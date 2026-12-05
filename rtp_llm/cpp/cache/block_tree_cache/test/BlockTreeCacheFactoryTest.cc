@@ -694,6 +694,48 @@ TEST(BlockTreeCacheFactoryUtilityTest, TierBlockCountsUseWideIntermediateProduct
               (std::vector<size_t>{size_t{1} << 30}));
 }
 
+TEST(BlockTreeCacheFactoryUtilityTest, HostTierBlockCountsRebalanceLinearCapForHostPrefixSource) {
+    // Qwen4 hybrid layout: LINEAR (113 blks x 108 MiB) + FULL host_prefix_source (1188 blks x 3.2 MiB)
+    // with 24 GiB Host RAM and enable_memory_cache=1.
+    constexpr size_t kMiB           = 1024UL * 1024UL;
+    constexpr size_t kBudgetBytes   = 24UL * 1024UL * kMiB;
+    constexpr size_t kLinearStride  = 108UL * kMiB;
+    constexpr size_t kFullStride    = 3276800UL;  // 3.125 MiB (~3.2 MiB)
+    const std::vector<size_t>         device_blocks = {113, 1188};
+    const std::vector<size_t>         pool_strides  = {kLinearStride, kFullStride};
+    const std::vector<CacheGroupType> group_types   = {CacheGroupType::LINEAR, CacheGroupType::FULL};
+
+    // With has_host_source=true: LINEAR capped at <= 20% (>= 2 blocks) and FULL gets >= 75% (actual ~80%).
+    const auto rebalanced =
+        computeHostTierBlockCounts(kBudgetBytes, device_blocks, pool_strides, group_types, /*has_host_source=*/true);
+    ASSERT_EQ(rebalanced.size(), 2u);
+    EXPECT_GE(rebalanced[0], 2u);
+    EXPECT_GE(rebalanced[1], 2u);
+    const size_t linear_bytes = rebalanced[0] * kLinearStride;
+    const size_t full_bytes   = rebalanced[1] * kFullStride;
+    EXPECT_LE(linear_bytes + full_bytes, kBudgetBytes);
+    EXPECT_LE(linear_bytes * 100, kBudgetBytes * 20);
+    EXPECT_GE(full_bytes * 100, kBudgetBytes * 75);
+
+    // Without host_prefix_source: identical to legacy proportional computeTierBlockCounts.
+    const auto legacy =
+        computeHostTierBlockCounts(kBudgetBytes, device_blocks, pool_strides, group_types, /*has_host_source=*/false);
+    EXPECT_EQ(legacy, computeTierBlockCounts(kBudgetBytes, device_blocks, pool_strides));
+
+    // Small-budget floor: when 2 * linear_stride > 20%, LINEAR still keeps >= 2 blocks.
+    const size_t small_budget = 4 * kLinearStride;  // 20% = 0.8 * stride < 2 * stride
+    const auto   small_counts =
+        computeHostTierBlockCounts(small_budget, device_blocks, pool_strides, group_types, /*has_host_source=*/true);
+    EXPECT_EQ(small_counts[0], 2u);
+    EXPECT_GE(small_counts[1], 2u);
+    EXPECT_LE(small_counts[0] * kLinearStride + small_counts[1] * kFullStride, small_budget);
+
+    // Already-small LINEAR share (< 20% proportional) must NOT be inflated above proportional.
+    const auto small_linear = computeHostTierBlockCounts(
+        kBudgetBytes, {20, 1000}, {kFullStride, kFullStride}, group_types, /*has_host_source=*/true);
+    EXPECT_EQ(small_linear, computeTierBlockCounts(kBudgetBytes, {20, 1000}, {kFullStride, kFullStride}));
+}
+
 TEST_F(BlockTreeCacheFactoryTest, FactoryConsumesNegotiatedBlockCounts) {
     const auto    config = makeSingleConfig();
     block_transfer_engine_test::TempDirGuard disk_dir("negotiated_tier_counts");

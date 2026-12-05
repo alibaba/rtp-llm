@@ -39,6 +39,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa import fmha_validation
 from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
     HostPagedReader,
     LayerHotCache,
+    attention_kv_geometry,
     read_counter_tensor,
     required_host_payload_bytes,
     validate_host_preflight,
@@ -283,6 +284,31 @@ class ColdPrefillAndDryRunBypassTest(unittest.TestCase):
             required_payload_bytes=req_bytes,
         )
         self.assertEqual(errors.tolist(), [0, 2, 3, 0, 3])
+
+    def test_attention_kv_geometry_supports_qwen4_exp_attention_without_attn_configs(self):
+        # Real Qwen4ExpAttention has head_num, num_key_value_groups, head_dim and NO attn_configs.
+        qwen4_attn_stub = SimpleNamespace(
+            head_num=24,
+            num_key_value_groups=12,
+            head_dim=256,
+        )
+        self.assertFalse(hasattr(qwen4_attn_stub, "attn_configs"))
+        kv_heads, head_dim = attention_kv_geometry(qwen4_attn_stub)
+        self.assertEqual((kv_heads, head_dim), (2, 256))
+
+        layer_cache = SimpleNamespace(
+            qsa_host_offsets=(4096, 0),
+            seq_size_per_block=128,
+            kv_cache_base=torch.empty((16, 2, 2, 128, 256), dtype=torch.bfloat16),
+        )
+        req_bytes = required_host_payload_bytes(layer_cache, kv_heads, head_dim)
+        self.assertEqual(req_bytes, 4096 + 128 * 4 * 256 * 2)
+
+        # Objects with attn_configs continue to resolve via attn_configs.
+        legacy_attn_stub = SimpleNamespace(
+            attn_configs=SimpleNamespace(kv_head_num=1, size_per_head=128)
+        )
+        self.assertEqual(attention_kv_geometry(legacy_attn_stub), (1, 128))
 
     def test_validate_host_preflight_target_verify_suffix_and_active_write_and_slots(self):
         # Verify Target Verify (is_prefill=True, is_target_verify=True):

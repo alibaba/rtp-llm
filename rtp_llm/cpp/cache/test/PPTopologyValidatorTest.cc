@@ -440,4 +440,37 @@ TEST(PPTopologyValidatorTest, TierSizingRejectsInconsistentEnablementAndMissingG
     EXPECT_NE(result.error.find("missing BlockTreeCache group-set sizing"), std::string::npos);
 }
 
+TEST(PPTopologyValidatorTest, HostPrefixSourceHybridRebalancesLinearHostRamBitIdenticalToFactory) {
+    constexpr size_t kMiB          = 1024UL * 1024UL;
+    constexpr size_t kBudgetBytes  = 24UL * 1024UL * kMiB;
+    constexpr size_t kLinearStride = 108UL * kMiB;
+    constexpr size_t kFullStride   = 3276800UL;
+
+    StageCacheSnapshot stage;
+    auto full_group              = makeGroupSnapshot("full", CacheGroupType::FULL, 1188, 128, 128);
+    full_group.host_prefix_source = true;
+    auto full_policy             = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    full_policy.host_prefix_source = true;
+    full_group.policy_fingerprint = full_policy.policyFingerprint();
+    auto linear_group            = makeGroupSnapshot("linear", CacheGroupType::LINEAR, 113, 128, 128);
+
+    stage.groups                       = {full_group, linear_group};
+    stage.block_tree.group_sets        = {{"full", kFullStride}, {"linear", kLinearStride}};
+    stage.block_tree.host_budget_bytes = kBudgetBytes;
+
+    auto       peer   = StageCacheSnapshot::deserialize(stage.serialize());
+    const auto result = validatePPTopology({stage, peer});
+    ASSERT_TRUE(result.ok) << result.error;
+
+    const auto expected = computeHostTierBlockCounts(
+        kBudgetBytes, {1188, 113}, {kFullStride, kLinearStride}, {CacheGroupType::FULL, CacheGroupType::LINEAR}, true);
+    const size_t full_blocks = result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::FULL, true));
+    const size_t lin_blocks  = result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::LINEAR, false));
+    EXPECT_EQ(full_blocks, expected[0]);
+    EXPECT_EQ(lin_blocks, expected[1]);
+    EXPECT_GE(full_blocks * kFullStride * 100, kBudgetBytes * 75);
+    EXPECT_LE(lin_blocks * kLinearStride * 100, kBudgetBytes * 20);
+    EXPECT_GE(lin_blocks, 2u);
+}
+
 }  // namespace rtp_llm

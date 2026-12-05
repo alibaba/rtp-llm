@@ -1913,6 +1913,7 @@ class Qwen4ExpModel(Qwen35Model):
         preflight_validated_single = False
         if getattr(self.config, "qwen4_hisparse", False):
             from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+                attention_kv_geometry,
                 required_host_payload_bytes,
                 validate_host_directory,
                 validate_host_preflight,
@@ -1926,10 +1927,11 @@ class Qwen4ExpModel(Qwen35Model):
                     if getattr(layer_cache, "qsa_host_offsets", None) is None:
                         continue
                     decoder = self.layers[qsa_layer]
+                    kv_heads, head_dim = attention_kv_geometry(decoder.self_attn)
                     req_bytes = required_host_payload_bytes(
                         layer_cache,
-                        int(decoder.self_attn.attn_configs.kv_head_num),
-                        int(decoder.self_attn.attn_configs.size_per_head),
+                        kv_heads,
+                        head_dim,
                     )
                     page_tokens = int(layer_cache.seq_size_per_block)
                     resident_pages = int(layer_cache.kv_cache_base.shape[0])

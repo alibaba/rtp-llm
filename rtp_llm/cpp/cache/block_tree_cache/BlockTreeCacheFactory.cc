@@ -507,17 +507,22 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         }
     }
 
-    std::vector<size_t> device_block_counts;
-    std::vector<size_t> pool_strides;
+    std::vector<size_t>         device_block_counts;
+    std::vector<size_t>         pool_strides;
+    std::vector<CacheGroupType> group_types;
     for (size_t i = 0; i < group_members.size(); ++i) {
+        const auto& policy = cache_config.topology().group(group_members[i].front()).policy;
         device_block_counts.push_back(
             poolForTag(cache_config.topology(), group_pools, group_members[i].front())->totalBlocksNum() + 1);
         pool_strides.push_back(backing_layouts[i].pool_stride);
+        group_types.push_back(policy.group_type);
     }
 
-    const auto tier_block_counts = [&](size_t bytes, const TierBlockNumOverrides* agreed) {
+    const auto tier_block_counts = [&](size_t bytes, const TierBlockNumOverrides* agreed, bool is_host) {
         if (agreed == nullptr) {
-            return computeTierBlockCounts(bytes, device_block_counts, pool_strides);
+            return is_host ? computeHostTierBlockCounts(bytes, device_block_counts, pool_strides, group_types,
+                                                        has_host_source) :
+                             computeTierBlockCounts(bytes, device_block_counts, pool_strides);
         }
         std::vector<size_t> counts;
         for (size_t i = 0; i < group_members.size(); ++i) {
@@ -539,7 +544,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         const size_t bytes        = static_cast<size_t>(kv_cache_config.memory_cache_size_mb) * 1024UL * 1024UL;
         std::vector<size_t> block_counts;
         if (general_host_enabled) {
-            block_counts = tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->host : nullptr);
+            block_counts = tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->host : nullptr, true);
         } else {
             std::vector<size_t> ids, weights, strides;
             for (size_t id = 0; id < group_members.size(); ++id) {
@@ -582,8 +587,9 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
 
     std::vector<BlockTreeDiskBlockPoolPtr> disk_pools(group_members.size());
     if (disk_enabled && !group_members.empty()) {
-        const size_t bytes        = static_cast<size_t>(kv_cache_config.disk_cache_size_mb) * 1024UL * 1024UL;
-        const auto   block_counts = tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->disk : nullptr);
+        const size_t bytes = static_cast<size_t>(kv_cache_config.disk_cache_size_mb) * 1024UL * 1024UL;
+        const auto   block_counts =
+            tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->disk : nullptr, false);
         auto guard =
             createDiskMountGuard(kv_cache_config, parallelism_config.local_world_size, parallelism_config.local_rank);
         if (!guard) {

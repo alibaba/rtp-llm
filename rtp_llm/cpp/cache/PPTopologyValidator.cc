@@ -163,9 +163,11 @@ BlockTreeCacheBlockNums computeStageTierBlockNums(const StageCacheSnapshot&     
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
     }
-    std::vector<std::string> keys;
+    std::vector<std::string>    keys;
     std::vector<size_t>         device_blocks;
     std::vector<size_t>         strides;
+    std::vector<CacheGroupType> group_types;
+    bool                        has_host_source = false;
     for (const auto& group_set : sizing.group_sets) {
         const auto group = std::find_if(
             groups.begin(), groups.end(), [&](const auto& entry) { return entry.tag == group_set.first_tag; });
@@ -174,10 +176,13 @@ BlockTreeCacheBlockNums computeStageTierBlockNums(const StageCacheSnapshot&     
         keys.push_back(blockTreeSetKey(group->type, local->host_prefix_source));
         device_blocks.push_back(group->logical_block_num);
         strides.push_back(group_set.pool_stride);
+        group_types.push_back(group->type);
+        has_host_source = has_host_source || local->host_prefix_source;
     }
-    const auto              host = sizing.host_budget_bytes > 0 ?
-                                       computeTierBlockCounts(sizing.host_budget_bytes, device_blocks, strides) :
-                                       std::vector<size_t>{};
+    const auto host = sizing.host_budget_bytes > 0 ?
+                          computeHostTierBlockCounts(
+                              sizing.host_budget_bytes, device_blocks, strides, group_types, has_host_source) :
+                          std::vector<size_t>{};
     const auto              disk = sizing.disk_budget_bytes > 0 ?
                                        computeTierBlockCounts(sizing.disk_budget_bytes, device_blocks, strides) :
                                        std::vector<size_t>{};

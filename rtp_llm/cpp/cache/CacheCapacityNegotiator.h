@@ -33,6 +33,16 @@ std::vector<size_t> computeTierBlockCounts(size_t                     capacity_b
                                            const std::vector<size_t>& device_block_counts,
                                            const std::vector<size_t>& pool_strides);
 
+// Compute HOST-tier physical block counts across group sets. When
+// `has_host_source` is true on a hybrid LINEAR + non-LINEAR topology, cap
+// LINEAR's Host RAM share at min(proportional, max(2 * sum_linear_strides,
+// capacity_bytes / 5)) so host_prefix_source (FULL) retains >= 80% of Host RAM.
+std::vector<size_t> computeHostTierBlockCounts(size_t                             capacity_bytes,
+                                               const std::vector<size_t>&         device_block_counts,
+                                               const std::vector<size_t>&         pool_strides,
+                                               const std::vector<CacheGroupType>& group_types,
+                                               bool                               has_host_source);
+
 /**
  * Final physical block counts: DEVICE per tag, HOST/DISK per serving GroupSet.
  */

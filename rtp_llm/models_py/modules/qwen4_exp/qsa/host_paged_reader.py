@@ -66,6 +66,14 @@ def validate_host_directory(attention):
         )
 
 
+def attention_kv_geometry(attn) -> tuple[int, int]:
+    """Resolve (kv_heads, head_dim) from attn_configs or Qwen4ExpAttention attrs."""
+    attn_cfg = getattr(attn, "attn_configs", None)
+    if attn_cfg is not None:
+        return int(attn_cfg.kv_head_num), int(attn_cfg.size_per_head)
+    return int(attn.head_num // attn.num_key_value_groups), int(attn.head_dim)
+
+
 def required_host_payload_bytes(kv_cache, kv_heads: int, head_dim: int) -> int:
     """Exact minimum host-page payload_bytes required by qsa_host_gather.h:165-171."""
     offsets = getattr(kv_cache, "qsa_host_offsets", None)
