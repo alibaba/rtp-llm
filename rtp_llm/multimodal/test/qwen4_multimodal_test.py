@@ -8,9 +8,6 @@ from unittest.mock import patch
 import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_ROPE_POS_TAG
-from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_execution import (
-    semantic_token_ids,
-)
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_position_state import (
     QSAPositionState,
 )
@@ -270,50 +267,6 @@ class Qwen4MultimodalTest(unittest.TestCase):
             ),
         )
 
-    def test_semantic_ids_are_independent_from_cache_hashes(self):
-        original = torch.tensor([7, -10, 800000, 8, -20, 9], dtype=torch.int32)
-        inputs = SimpleNamespace(
-            input_ids=original,
-            multimodal_inputs=SimpleNamespace(
-                mm_features_locs=torch.tensor([1, 4]),
-                mm_extra_input=[
-                    torch.tensor([20, 20], dtype=torch.int32),
-                    torch.tensor([21], dtype=torch.int32),
-                ],
-                multimodal_features=[torch.zeros(2, 4), torch.zeros(1, 4)],
-            ),
-        )
-        result = semantic_token_ids(inputs)
-        self.assertEqual(result.tolist(), [7, 20, 20, 8, 21, 9])
-        self.assertEqual(original.tolist(), [7, -10, 800000, 8, -20, 9])
-
-    def test_semantic_marker_covers_only_the_remaining_feature_rows(self):
-        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        for device in devices:
-            for flat in (False, True):
-                with self.subTest(device=device, tp_flattened=flat):
-                    features = torch.zeros(6, 4, device=device)[2:4]
-                    marker = torch.tensor([21, 21], dtype=torch.int32, device=device)
-                    if flat:
-                        marker = marker.reshape(-1)
-                    inputs = SimpleNamespace(
-                        input_ids=torch.tensor(
-                            [7, -10, -11, 8], dtype=torch.int32, device=device
-                        ),
-                        multimodal_inputs=SimpleNamespace(
-                            mm_features_locs=torch.tensor([1], device=device),
-                            mm_extra_input=[marker],
-                            multimodal_features=[features],
-                        ),
-                    )
-                    with patch.object(
-                        torch.Tensor,
-                        "item",
-                        side_effect=AssertionError("semantic marker host read"),
-                    ):
-                        actual = semantic_token_ids(inputs)
-                    self.assertEqual(actual.tolist(), [7, 21, 21, 8])
-
     def check_tail(self, device):
         generator = torch.Generator().manual_seed(31)
         coords = torch.randint(
@@ -464,24 +417,21 @@ class Qwen4MultimodalTest(unittest.TestCase):
 
     def test_pure_text_ple_needs_no_device_scalar_read(self):
         from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_execution import (
-            ple_input_ids,
+            PLEExecution,
         )
 
-        ids = torch.tensor([7, 8], dtype=torch.int32)
-        inputs = SimpleNamespace(
-            input_ids=ids,
-            embedding_inputs=SimpleNamespace(text_tokens_mask=torch.ones_like(ids)),
-            multimodal_inputs=SimpleNamespace(
-                multimodal_features=[], mm_extra_input=[]
-            ),
+        windows = torch.tensor(
+            [[7, -1, -1, -1], [8, 7, -1, -1]], dtype=torch.int32
         )
         with patch.object(
             torch.Tensor, "item", side_effect=AssertionError("text mask readback")
         ):
-            self.assertIs(ple_input_ids(inputs, 9), ids)
-        inputs.embedding_inputs.text_tokens_mask = torch.ones(3, dtype=torch.int32)
-        with self.assertRaisesRegex(RuntimeError, "size does not match"):
-            ple_input_ids(inputs, 9)
+            resolved = PLEExecution._resolve_engram_windows(
+                windows, 2, windows.device
+            )
+            self.assertIs(resolved, windows)
+        with self.assertRaisesRegex(RuntimeError, "geometry mismatch"):
+            PLEExecution._resolve_engram_windows(windows, 3, windows.device)
 
     def test_coordinate_tail_and_page_snapshots_cpu(self):
         self.check_tail("cpu")
@@ -570,22 +520,52 @@ class Qwen4MultimodalTest(unittest.TestCase):
         torch.testing.assert_close(pool[3, 1], expected, atol=0, rtol=0)
 
     def test_ple_uses_semantic_ids_with_visual_mask(self):
-        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_execution import (
-            ple_input_ids,
+        from rtp_llm.models_py.modules.qwen4_exp.ple.ple import (
+            Qwen4ExpNGramEmbedding,
         )
 
-        inputs = SimpleNamespace(
-            input_ids=torch.tensor([7, -100, 800000, 8]),
-            embedding_inputs=SimpleNamespace(
-                text_tokens_mask=torch.tensor([1, 0, 0, 1])
-            ),
-            multimodal_inputs=SimpleNamespace(
-                mm_features_locs=torch.tensor([1]),
-                mm_extra_input=[torch.tensor([20, 20], dtype=torch.int32)],
-                multimodal_features=[torch.zeros(2, 4)],
-            ),
+        embedding = Qwen4ExpNGramEmbedding(
+            [torch.randn(32, 4, dtype=torch.bfloat16)],
+            torch.tensor([11, 13], dtype=torch.long),
+            torch.tensor([0, 11], dtype=torch.long),
+            torch.tensor([3, 5, 7], dtype=torch.long),
+            ngram_size=3,
+            eos_token_id=9,
         )
-        self.assertEqual(ple_input_ids(inputs, 9).tolist(), [7, 20, 20, 8])
+        # Semantic IDs [7, 20, 20, 8] -> [t, t-1, t-2, t-3] windows.
+        semantic_windows = torch.tensor(
+            [
+                [7, -1, -1, -1],
+                [20, 7, -1, -1],
+                [20, 20, 7, -1],
+                [8, 20, 20, 7],
+            ],
+            dtype=torch.int32,
+        )
+        semantic_history = torch.tensor([[9, 9, 7, 20, 20, 8]], dtype=torch.long)
+        torch.testing.assert_close(
+            embedding.hashed_ids_from_windows(semantic_windows),
+            embedding.hashed_ids(semantic_history, 4).squeeze(0),
+            rtol=0,
+            atol=0,
+        )
+        # Masked visual tokens (-1) map to EOS (9) with EOS segment reset.
+        masked_windows = torch.tensor(
+            [
+                [7, -1, -1, -1],
+                [-1, 7, -1, -1],
+                [-1, -1, 7, -1],
+                [8, -1, -1, 7],
+            ],
+            dtype=torch.int32,
+        )
+        masked_history = torch.tensor([[9, 9, 7, 9, 9, 8]], dtype=torch.long)
+        torch.testing.assert_close(
+            embedding.hashed_ids_from_windows(masked_windows),
+            embedding.hashed_ids(masked_history, 4).squeeze(0),
+            rtol=0,
+            atol=0,
+        )
 
     def test_draft_graph_normalizes_target_visual_position_offset(self):
         from unittest.mock import Mock

@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import torch
 import torch.distributed
@@ -37,6 +37,30 @@ _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
 _canonical_p2p = None
+_tp2_p2p_allgather = None
+_disable_custom_all_reduce_override: Optional[bool] = None
+_destroy_hooks: List[Callable[[], None]] = []
+
+
+def register_destroy_hook(hook: Callable[[], None]) -> None:
+    """Register a cleanup callback invoked during destroy_distributed_environment()."""
+    if hook not in _destroy_hooks:
+        _destroy_hooks.append(hook)
+
+
+def custom_all_reduce_enabled(
+    disable_custom_all_reduce: Optional[bool] = None,
+) -> bool:
+    """Unified check honoring explicit override, server-wide override, then FT_DISABLE_CUSTOM_AR."""
+    override = (
+        disable_custom_all_reduce
+        if disable_custom_all_reduce is not None
+        else _disable_custom_all_reduce_override
+    )
+    if override is not None:
+        return not override
+    value = os.getenv("FT_DISABLE_CUSTOM_AR")
+    return value is None or value.strip().lower() not in ("1", "true", "on", "yes")
 
 
 def _get_rocm_rccl():
@@ -98,6 +122,26 @@ def _init_all_reduce(
         collective_config,
     )
     _canonical_p2p = module.get_canonical_p2p()
+
+
+def prepare_tp2_p2p_allgather(parallelism_config: ParallelismConfig) -> None:
+    """Prepare the SM90 TP2 all-gather for models with byte or vocabulary shards."""
+    global _tp2_p2p_allgather
+    if (
+        _tp2_p2p_allgather is not None
+        or parallelism_config.tp_size != 2
+        or not _initialized
+        or not torch.distributed.is_initialized()
+        or not _tp_group_is_single_node(parallelism_config)
+    ):
+        return
+    from rtp_llm.models_py.distributed.tp2_p2p_all_gather import init_tp2_p2p_allgather
+
+    _tp2_p2p_allgather = init_tp2_p2p_allgather(
+        _get_group(Group.TP),
+        torch.device("cuda", parallelism_config.local_rank),
+        disable_custom_all_reduce=_disable_custom_all_reduce_override,
+    )
 
 
 def _make_cpu_tp_broadcaster_base_path(
@@ -194,9 +238,12 @@ def init_distributed_environment(
         RuntimeError: If changing a live collective policy without destroying it
     """
     global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
-
+    global _disable_custom_all_reduce_override
     if collective_config is None:
         collective_config = CollectiveConfig()
+    _disable_custom_all_reduce_override = (
+        True if collective_config.all_reduce_backend != "auto" else None
+    )
 
     # Check if already initialized (and not destroyed)
     if _initialized and torch.distributed.is_initialized():
@@ -817,7 +864,8 @@ def destroy_distributed_environment():
     to reinitialize the distributed environment.
     """
     global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
-    global _canonical_p2p
+    global _canonical_p2p, _tp2_p2p_allgather, _disable_custom_all_reduce_override
+    _disable_custom_all_reduce_override = None
 
     rank = torch.distributed.get_rank()
     logging.info(f"[rank: {rank}] Destroying distributed environment")
@@ -831,6 +879,18 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
+    hooks = list(_destroy_hooks)
+    _destroy_hooks.clear()
+    for hook in hooks:
+        hook()
+    try:
+        from rtp_llm.models_py.distributed.flashinfer_all_reduce import (
+            destroy_flashinfer_allreduce,
+        )
+
+        destroy_flashinfer_allreduce()
+    except ImportError:
+        pass
 
     try:
         import librtp_compute_ops
@@ -855,6 +915,10 @@ def destroy_distributed_environment():
     from rtp_llm.models_py.distributed import pynccl_cp
 
     pynccl_cp.destroy()
+
+    if _tp2_p2p_allgather is not None:
+        _tp2_p2p_allgather.close()
+    _tp2_p2p_allgather = None
 
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
@@ -980,33 +1044,34 @@ def broadcast(tensor: torch.Tensor, src: int, group: Group) -> None:
 
 
 def all_reduce(
-    tensor: torch.Tensor, group: Group, *, inplace: bool = True
+    tensor: torch.Tensor, group: Group, *, inplace: Optional[bool] = True
 ) -> torch.Tensor:
     """All-reduce a tensor across all ranks in the group.
 
     Args:
         tensor: Tensor to all-reduce.
         group: Process group to use
-        inplace: If true, write fast-path results back to ``tensor``. Defaults to
-            true to preserve the in-place contract of torch.distributed.all_reduce.
+        inplace: True updates tensor, False preserves it, and None permits the
+            selected backend to return its own output or update tensor.
 
     Returns:
         All-reduced tensor.
     """
+    write_input = inplace is not False
     rocm_rccl = _get_rocm_rccl()
     if rocm_rccl is not None:
         rocm_rccl.ensure_capture_comm_ready(group == Group.TP)
         if rocm_rccl.should_use_capture_collectives(group == Group.TP):
-            target = tensor if inplace else tensor.clone()
+            target = tensor if write_input else tensor.clone()
             return rocm_rccl.capture_all_reduce(target, _get_group(group))
 
     if group == Group.TP:
         if _canonical_p2p is not None and _canonical_p2p.should_use(tensor):
-            return _canonical_p2p.all_reduce(tensor, inplace=inplace)
+            return _canonical_p2p.all_reduce(tensor, inplace=write_input)
 
         all_reduce_comm = _get_all_reduce_module().get_all_reduce()
         if all_reduce_comm is not None and all_reduce_comm.should_use(tensor):
-            if inplace:
+            if inplace is True:
                 # IPC first stages the input, so the registered reduction may
                 # write directly back into its original destination. Avoid a
                 # second device copy at every model-layer collective.
@@ -1017,9 +1082,9 @@ def all_reduce(
         if symm_mem_comm is not None and symm_mem_comm.should_torch_symm_mem_allreduce(
             tensor
         ):
-            return symm_mem_comm.all_reduce(tensor, out=tensor if inplace else None)
+            return symm_mem_comm.all_reduce(tensor, out=tensor if write_input else None)
 
-    target = tensor if inplace else tensor.clone()
+    target = tensor if write_input else tensor.clone()
     process_group = _get_group(group)
     torch.distributed.all_reduce(
         target, op=torch.distributed.ReduceOp.SUM, group=process_group
@@ -1050,6 +1115,8 @@ def _all_gather_impl(
                 return gathered.view(
                     [world_size * tensor.shape[0]] + list(tensor.shape)[1:]
                 )
+        if _tp2_p2p_allgather is not None and _tp2_p2p_allgather.should_use(tensor):
+            return _tp2_p2p_allgather.all_gather(tensor)
 
     process_group = _get_group(group)
     world_size = torch.distributed.get_world_size(process_group)
@@ -1090,11 +1157,6 @@ def all_gather(tensor: torch.Tensor, group: Group) -> torch.Tensor:
         (shape: [world_size * tensor.shape[0]] + list(tensor.shape)[1:])
     """
     return _all_gather_impl(tensor, group)
-
-    # reference old implementation
-    # tensor_list = [torch.zeros_like(tensor) for _ in range(world_size)]
-    # torch.distributed.all_gather(tensor_list, tensor, group=process_group)
-    # return torch.cat(tensor_list, dim=0)
 
 
 def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:

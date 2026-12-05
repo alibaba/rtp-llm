@@ -74,6 +74,13 @@ class CausalAttention(nn.Module):
                 layernorm_eps,
             )
 
+    def _tp_all_reduce(self, output: torch.Tensor) -> torch.Tensor:
+        try:
+            reduce = self.tp_all_reduce
+        except AttributeError:
+            reduce = all_reduce
+        return reduce(output, group=Group.TP)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -84,7 +91,7 @@ class CausalAttention(nn.Module):
         attn_output = self._attention_output(hidden_states, fmha_impl, kv_cache, gate)
         output = self.o_proj(attn_output)
         if self.tp_size > 1:
-            output = all_reduce(output, group=Group.TP)
+            output = self._tp_all_reduce(output)
         return output
 
     def forward_without_output_bias(
@@ -106,7 +113,7 @@ class CausalAttention(nn.Module):
         if self.tp_size > 1 or not self.o_proj.supports_deferred_bias:
             output = self.o_proj(attn_output)
             if self.tp_size > 1:
-                output = all_reduce(output, group=Group.TP)
+                output = self._tp_all_reduce(output)
             return output, None
         output = self.o_proj.forward_without_bias(attn_output)
         return output, self.o_proj.bias

@@ -46,7 +46,7 @@ struct NormalModelInputGathererConfig {
 
 class NormalModelInputGatherer {
 public:
-    explicit NormalModelInputGatherer(const NormalModelInputGathererConfig& config);
+    explicit NormalModelInputGatherer(const NormalModelInputGathererConfig& config, bool device_input = false);
 
     // All-or-none batch plan. Empty means the caller must join bookkeeping
     // before constructing StreamGroups or gathering from host stream state.
@@ -63,6 +63,13 @@ public:
                                                              const std::vector<std::string>& group_tags,
                                                              TensorHolder&                   host_holder) const;
 
+    absl::StatusOr<torch::Tensor> gatherKvCacheBlockId(const StreamGroups&             stream_groups,
+                                                       const std::vector<std::string>& group_tags,
+                                                       TensorHolder&                   host_holder,
+                                                       bool                            kernel,
+                                                       torch::DeviceType               output_device = torch::kCUDA,
+                                                       bool ignore_mtp_cache_snapshot = false) const;
+
 private:
     GptModelInputs allocateModelInputBuffers(const StreamGroups& stream_groups) const;
     void           initializeKvCacheMetadata(GptModelInputs& model_input) const;
@@ -72,6 +79,9 @@ private:
                                          TensorHolder&       host_holder) const;
 
     NormalModelInputGathererConfig config_;
+    // Freeze startup options before engine workers run. getenv must not race
+    // with environment updates from Python or runtime initialization.
+    const bool device_input_enabled_;
 };
 
 }  // namespace rtp_llm

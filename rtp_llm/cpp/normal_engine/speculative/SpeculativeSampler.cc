@@ -6,7 +6,6 @@
 #include <map>
 #include <cerrno>
 #include <cstdlib>
-#include <cmath>
 #include <limits>
 #include "rtp_llm/cpp/normal_engine/speculative/DSparkSampleSeed.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -251,7 +250,7 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
         || target.scalar_type() != torch::kInt32 || !draft.is_contiguous() || !target.is_contiguous()
         || draft.dim() != 2 || draft.size(0) == 0 || draft.size(1) != static_cast<int64_t>(propose_step_)
         || target.dim() != 2 || target.size(1) < 1 || target.size(0) != draft.size(0) * (propose_step_ + 1)
-        || probs.dim() != 3 || probs.size(2) != graphs->vocab)
+        || (probs.defined() && (probs.dim() != 3 || probs.size(2) != graphs->vocab)))
         return false;
     const int64_t batch = draft.size(0), token_count = batch * (propose_step_ + 1);
     const auto    found = graphs->entries.lower_bound(batch);
@@ -409,8 +408,11 @@ FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int 
     FastTopKSamplerOutput output;
 
     if (top_k == 1) {
-        output.token_ids = torch::argmax(logits, -1, true);
-        output.all_probs = torch::zeros_like(logits).scatter_(-1, output.token_ids, 1.0);
+        output.token_ids = (logits.scalar_type() == torch::kInt64 && logits.dim() == 2 && logits.size(1) == 1) ?
+                               (d2t_map_.defined() ? logits.clone() : logits) :
+                               torch::argmax(logits, -1, true);
+        // Argmax is a point mass. Rejection sampling consumes the mapped token
+        // directly, without materializing or carrying a dense one-hot tensor.
     } else {
         auto draft_probs = torch::softmax(logits, -1);
         output.token_ids = std::get<1>(torch::topk(draft_probs, top_k, -1));
@@ -1123,14 +1125,27 @@ SamplerOutput SpeculativeSampler::sampleDFlashDraft(const torch::Tensor&        
     return output;
 }
 
+void SpeculativeSamplerOutput::enqueueHostTransferIfNeeded() {
+    if (accept_tokens_cpu.defined() && accept_len_cpu.defined()) {
+        return;
+    }
+    accept_tokens_cpu =
+        torch::empty_like(accept_tokens, accept_tokens.options().device(torch::kCPU).pinned_memory(true));
+    accept_len_cpu = torch::empty_like(accept_len, accept_len.options().device(torch::kCPU).pinned_memory(true));
+    accept_tokens_cpu.copy_(accept_tokens, /*non_blocking=*/true);
+    accept_len_cpu.copy_(accept_len, /*non_blocking=*/true);
+    transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+}
+
 SpeculativeSamplerOutput SpeculativeSampler::forward(const std::list<GenerateStreamPtr>& streams,
-                                                      SamplerOutput& draft, SamplerOutput& target) {
+                                                     SamplerOutput&                      draft,
+                                                     SamplerOutput&                      target) {
     SpeculativeSamplingParams params;
-    params.do_sample = torch::empty({static_cast<int64_t>(streams.size())}, torch::kBool);
+    params.do_sample    = torch::empty({static_cast<int64_t>(streams.size())}, torch::kBool);
     params.force_accept = torch::empty_like(params.do_sample);
-    int64_t row = 0;
+    int64_t row         = 0;
     for (const auto& stream : streams) {
-        params.do_sample.data_ptr<bool>()[row] = stream->generateConfig()->stochastic();
+        params.do_sample.data_ptr<bool>()[row]      = stream->generateConfig()->stochastic();
         params.force_accept.data_ptr<bool>()[row++] = stream->forceSpAccept();
         params.generators.push_back(stream->getGenerator());
         params.seeds.push_back(stream->generateConfig()->random_seed);
@@ -1177,7 +1192,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     auto target_token_probs   = target_sampler_output.all_probs;
     auto draft_candidate_ids  = draft_sampler_output.all_probs_indices;
     auto target_candidate_ids = target_sampler_output.all_probs_indices;
-    if (draft_candidate_ids.defined() && !target_candidate_ids.defined()) {
+    if (draft_candidate_ids.defined() && !target_candidate_ids.defined() && target_token_probs.defined()) {
         // A compact draft can pair with a dense target only through the
         // original full-vocabulary rejection interface.
         auto dense = torch::zeros({draft_token_probs.size(0), draft_token_probs.size(1), target_token_probs.size(2)},
@@ -1189,8 +1204,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     const bool draft_probs_point_mass = draft_sampler_output.token_ids_are_point_mass;
     // Greedy top_k==1 verification may skip materializing the target one-hot
     // matrix; the rejection kernel then synthesizes q from target_token_ids
-    // (bit-identical to the matrix). target_token_probs stays defined with its
-    // [B, steps+1, vocab] shape for the launch-config validation below.
+    // (bit-identical to the matrix).
     const bool target_probs_point_mass = target_sampler_output.token_ids_are_point_mass;
 
     buffer_holder_.hold_host(draft_token_ids);
@@ -1206,10 +1220,19 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     auto  masks = torch::empty({2, (long)batch_size}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
     auto* do_sample_ptr  = masks.data_ptr<bool>();
     auto* force_mask_ptr = do_sample_ptr + batch_size;
-    bool  has_force      = false;
+    auto  do_sample_cpu  = params.do_sample.is_contiguous() ? params.do_sample : params.do_sample.contiguous();
+    auto  force_accept_cpu =
+        params.force_accept.defined() ?
+            (params.force_accept.is_contiguous() ? params.force_accept : params.force_accept.contiguous()) :
+            torch::Tensor();
+    bool any_do_sample = false;
+    bool has_force     = false;
     for (int64_t row = 0; row < batch_size; ++row) {
-        do_sample_ptr[row] = params.do_sample.data_ptr<bool>()[row];
-        force_mask_ptr[row] = params.force_accept.data_ptr<bool>()[row];
+        do_sample_ptr[row]  = do_sample_cpu.data_ptr<bool>()[row];
+        force_mask_ptr[row] = (force_accept_cpu.defined() && force_accept_cpu.numel() > row) ?
+                                  force_accept_cpu.data_ptr<bool>()[row] :
+                                  false;
+        any_do_sample |= do_sample_ptr[row];
         has_force |= force_mask_ptr[row];
     }
     buffer_holder_.hold_host(masks);
@@ -1222,20 +1245,26 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // ROCm/generic return false and keep the legacy chain byte-for-byte.
     const bool finalize_in_kernel = execRejectionSamplingSupportsFinalize();
 
-    // An undefined force mask retains the ordinary rejection path.
-    auto          rand_options      = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
-    torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
+    const bool any_generator =
+        std::any_of(params.generators.begin(), params.generators.end(), [](const auto& g) { return g.defined(); });
+    const bool any_seed =
+        std::any_of(params.seeds.begin(), params.seeds.end(), [](const auto& s) { return s.has_value(); });
 
-    // Override per-stream uniform samples when random_seed is set, so acceptance
-    // is reproducible for a fixed seed.
-    //
-    // Bounded DSpARK verification keys those draws by (seed, absolute position)
-    // instead of a stateful generator: the budget decides per round how many
-    // draft positions are verified, so a generator draw would land on a
-    // different absolute position whenever the budget or the accepted prefix
-    // changed. Every other speculative path keeps the historical generator draw
-    // byte for byte.
-    {
+    // An undefined force mask retains the ordinary rejection path.
+    auto          rand_options = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
+    torch::Tensor uniform_samples_d;
+    if (any_do_sample || any_generator || any_seed) {
+        uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
+
+        // Override per-stream uniform samples when random_seed is set, so acceptance
+        // is reproducible for a fixed seed.
+        //
+        // Bounded DSpARK verification keys those draws by (seed, absolute position)
+        // instead of a stateful generator: the budget decides per round how many
+        // draft positions are verified, so a generator draw would land on a
+        // different absolute position whenever the budget or the accepted prefix
+        // changed. Every other speculative path keeps the historical generator draw
+        // byte for byte.
         struct SeededRow {
             int64_t  row;
             uint64_t seed;
@@ -1252,9 +1281,8 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
             if (valid_draft_lengths.defined() && seed.has_value()) {
                 // seqLength() is the pre-round prefix, so the first verified
                 // draft position is exactly seqLength().
-                counter_rows.push_back({idx,
-                                        static_cast<uint64_t>(static_cast<int64_t>(*seed)),
-                                        params.base_positions[idx]});
+                counter_rows.push_back(
+                    {idx, static_cast<uint64_t>(static_cast<int64_t>(*seed)), params.base_positions[idx]});
             } else {
                 auto gen = generator;
                 if (gen.defined()) {
@@ -1284,6 +1312,9 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
             uniform_samples_d.index_copy_(
                 0, rows.to(target_device, /*non_blocking=*/true), host.to(target_device, /*non_blocking=*/true));
         }
+    } else {
+        // Greedy verification never consumes uniform draws.
+        uniform_samples_d = torch::empty({(long)batch_size, (long)propose_step_ + 1}, rand_options);
     }
 
     if (replayRejectionGraph(sample_output,
@@ -1306,14 +1337,14 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // With the folded finalize the kernel writes every element of both output
     // buffers on every path (forced rows included), so the zero inits are dead
     // stores; without it the legacy kernels/ops keep their zero-init contract.
-    auto int_out_options      = torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false);
-    const int64_t token_count = static_cast<int64_t>(batch_size) * (static_cast<int64_t>(propose_step_) + 1);
-    const int64_t result_count = static_cast<int64_t>(batch_size) * (static_cast<int64_t>(propose_step_) + 3);
-    auto result_d = finalize_in_kernel ? torch::empty({result_count}, int_out_options) : torch::Tensor();
+    auto          int_out_options = torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false);
+    const int64_t token_count     = static_cast<int64_t>(batch_size) * (static_cast<int64_t>(propose_step_) + 1);
+    const int64_t result_count    = static_cast<int64_t>(batch_size) * (static_cast<int64_t>(propose_step_) + 3);
+    auto          result_d        = finalize_in_kernel ? torch::empty({result_count}, int_out_options) : torch::Tensor();
     auto          output_token_ids_d =
         finalize_in_kernel ?
-                     result_d.narrow(0, 0, token_count).view({batch_size, static_cast<int64_t>(propose_step_ + 1)}) :
-                     torch::zeros({batch_size, static_cast<int64_t>(propose_step_ + 1)}, int_out_options);
+            result_d.narrow(0, 0, token_count).view({batch_size, static_cast<int64_t>(propose_step_ + 1)}) :
+            torch::zeros({batch_size, static_cast<int64_t>(propose_step_ + 1)}, int_out_options);
     auto output_accepted_token_num_d =
         finalize_in_kernel ? result_d.narrow(0, token_count, batch_size) : torch::zeros({batch_size}, int_out_options);
     auto verified_lengths_d =
@@ -1322,7 +1353,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     RTP_LLM_CHECK_WITH_INFO(draft_probs_point_mass
                                 || (draft_token_probs_d_t.defined() && draft_token_probs_d_t.dim() == 3),
                             "draft probabilities must be [B, steps, vocab] unless token ids define a point mass");
-    if (!draft_probs_point_mass && !target_candidate_ids.defined()
+    if (!draft_probs_point_mass && !target_probs_point_mass && !target_candidate_ids.defined()
         && draft_token_probs_d_t.size(2) != target_token_probs_d_t.size(2)) {
         const int64_t target_vocab_size = target_token_probs_d_t.size(2);
         const int64_t num_spec          = draft_token_probs_d_t.size(1);
@@ -1362,6 +1393,8 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
     {
         RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.execRejectionSampling");
+        // Write 0 directly into rejected tail slots so async sampling does not
+        // need a follow-up (output == -1) + masked_fill_ pass.
         execRejectionSampling({
             draft_token_probs_d_t,
             draft_token_ids_d_t,

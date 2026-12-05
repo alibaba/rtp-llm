@@ -21,13 +21,14 @@ glm5_indexer_topk_cuda_copts = copts() + cuda_default_copts_without_arch() + [
     '--cuda-include-ptx=sm_103', '--cuda-gpu-arch=sm_103',
 ]
 
-# The DeepSeek V4 TopK uses CTA clusters and requires SM90+. CUDA Runtime reports
-# this host as SM103, so emit an exact SM103 cubin alongside production SM100.
+# The radix-select TopK uses CTA clusters and requires SM90+. Include Hopper
+# alongside the production Blackwell architectures.
 dsv4_indexer_topk_cuda_copts = copts() + cuda_default_copts_without_arch() + [
     '-O3',
     # TopK is defined by exact FP32 ordering. The global CUDA defaults enable
     # ftz=true, which collapses distinct subnormal scores to zero in compares.
     '-nvcc_options=ftz=false',
+    '--cuda-include-ptx=sm_90', '--cuda-gpu-arch=sm_90',
     '--cuda-include-ptx=sm_100', '--cuda-gpu-arch=sm_100',
     '--cuda-include-ptx=sm_100a', '--cuda-gpu-arch=sm_100a',
     '--cuda-include-ptx=sm_103', '--cuda-gpu-arch=sm_103',
@@ -513,6 +514,43 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "tp2_p2p_all_gather",
+    srcs = ["tp2_p2p_all_gather.cu"],
+    hdrs = ["tp2_p2p_all_gather.h"],
+    copts = cuda_copts() + ["-nvcc_options=ftz=false"],
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "contiguous_silu_fp8",
+    srcs = ["contiguous_silu_fp8.cu"],
+    hdrs = ["contiguous_silu_fp8.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = copts() + cuda_default_copts_without_arch() + [
+        "--cuda-gpu-arch=sm_90",
+        "-nvcc_options=ftz=false",
+        "-nvcc_options=fmad=false",
+    ],
+)
+
+cc_library(
+    name = "head_ipc_gather",
+    srcs = ["head_ipc_gather.cu"],
+    hdrs = ["head_ipc_gather.h"],
+    copts = cuda_copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+)
 
 cc_library(
     name = "v41_quantization",

@@ -1252,10 +1252,11 @@ void GenerateStream::setReserveStep(size_t reserve_step) {
     complete_token_ids_->setReserveStep(static_cast<int>(reserve_step));
 }
 
-StreamState GenerateStream::moveToNext() {
+StreamState GenerateStream::moveToNext(bool coalesce_mtp_lookahead) {
     // Grow capacity from the published bound without waiting for accepted
     // tokens. Any required join must remain outside mutex_: specUpdate uses it.
-    if (!prepareMtpCacheForNextStep()) {
+    // The error transition skips reservation and defers KV release to the last worker.
+    if (!hasEvent(StreamEvents::Error) && !prepareMtpCacheForNextStep()) {
         waitPendingAsyncBookkeeping();
     }
 
@@ -1275,7 +1276,7 @@ StreamState GenerateStream::moveToNext() {
             && !generate_status_->checkFinished()) {
             return old_status;
         }
-        state                 = generate_status_->moveToNext();
+        state                 = generate_status_->moveToNext(coalesce_mtp_lookahead);
         const auto new_status = getStatus();
         if (old_status == StreamState::LOADING_CACHE && new_status != StreamState::LOADING_CACHE
             && cache_exposed_wait_start_us_ > 0) {
@@ -1362,7 +1363,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
         return true;
     }
     if (!hasMtpCacheSnapshot(state) || state.next_seq_len_upper_bound <= 0 || !stream_cache_resource_
-        || maxBatchSize() != 1 || hasNumBeams()) {
+        || maxBatchSize() != 1 || hasNumBeams() || mtpCacheSnapshotNeedsHostRegather()) {
         return false;
     }
     if (stream_cache_resource_->singleBatchNeedBlocks(state.next_seq_len_upper_bound, static_cast<int>(reserve_step_))
@@ -1410,6 +1411,10 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
             // Filling an old sparse slot must follow the same pending
             // permutation. Join and regather authoritative host tables rather
             // than replacing an already-advanced device prefix with host data.
+            std::lock_guard<std::mutex> state_lock(*mtp_async_state_mutex_);
+            if (mtp_async_state_.epoch == state.epoch) {
+                mtp_cache_snapshot_needs_host_regather_ = true;
+            }
             return false;
         }
     }
@@ -1444,7 +1449,53 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
                             "MTP cache reservation raced another state publication");
     mtp_async_state_.next_kv_cache_block_id_gpu        = std::move(physical);
     mtp_async_state_.next_kv_cache_kernel_block_id_gpu = std::move(kernel);
+    // The rebuilt GPU tables widened in place; drop the published batch so the
+    // next round overlays the wider snapshot and broadcasts it to TP peers.
+    mtp_async_state_.batch.reset();
     return true;
+}
+
+bool GenerateStream::needsAsyncBookkeepingJoinForKvReservation() const {
+    if (getStatus() != StreamState::RUNNING || !hasPendingAsyncBookkeeping()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (!hasPendingAsyncBookkeeping() || generate_status_->checkFinished()) {
+        return false;
+    }
+    const auto state = getMtpAsyncDeviceState();
+    if (state.epoch == 0) {
+        const auto normal_state = getNormalAsyncDeviceState();
+        if (!stream_cache_resource_ || !stream_cache_resource_->canReclaimLinearHistory(maxBatchSize())) {
+            return normal_state.next_real_seq_len <= 0;
+        }
+        return !(normal_state.epoch != 0 && normal_state.next_real_seq_len > 0
+                 && stream_cache_resource_->singleBatchNeedBlocks(
+                        normal_state.next_real_seq_len, static_cast<int>(reserve_step_))
+                        == 0);
+    }
+    if (!hasMtpCacheSnapshot(state) || state.next_seq_len_upper_bound <= 0 || !stream_cache_resource_
+        || maxBatchSize() != 1 || hasNumBeams() || mtpCacheSnapshotNeedsHostRegather()) {
+        return true;
+    }
+    if (canReserveMtpCacheWithoutBookkeepingJoin(state)) {
+        return false;
+    }
+    if (stream_cache_resource_->singleBatchNeedBlocks(state.next_seq_len_upper_bound, static_cast<int>(reserve_step_))
+        == 0) {
+        return false;
+    }
+    // Non-reclaim streams with a live snapshot grow in place inside
+    // prepareMtpCacheForNextStep() without joining the async worker.
+    if (stream_cache_resource_->canReclaimLinearHistory(maxBatchSize())) {
+        return true;
+    }
+    const auto& manager = stream_cache_resource_->resourceContext().cache_manager;
+    if (manager && manager->cacheConfig().linear_replay.enabled() && !stream_cache_resource_->linearReplayLease()) {
+        return true;
+    }
+    return false;
 }
 
 void GenerateStream::setPPInflight() {
@@ -1461,6 +1512,78 @@ void GenerateStream::clearPPInflight() {
 
 bool GenerateStream::isPPInflight() const {
     return pp_inflight_.load(std::memory_order_acquire) != 0;
+}
+
+bool GenerateStream::needsProactiveMtpKvGrowth() const {
+    if (getStatus() != StreamState::RUNNING || hasPendingAsyncBookkeeping() || isContextStream()
+        || maxBatchSize() != 1 || hasNumBeams() || stream_cache_resource_ == nullptr || reserve_step_ <= 1) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (hasErrorWithoutLock() || generate_status_->checkFinished() || stream_cache_resource_->isResourceReleased()
+        || !stream_cache_resource_->getKVBlockUpdateMapping().empty()) {
+        return false;
+    }
+    const int64_t committed  = static_cast<int64_t>(seqLength());
+    const int64_t reserve    = static_cast<int64_t>(reserve_step_);
+    const int64_t next_round = committed + reserve;
+    const int64_t max_useful = static_cast<int64_t>(maxTokenNum());
+    if (next_round >= max_useful) {
+        return false;
+    }
+    return stream_cache_resource_->singleBatchNeedBlocks(static_cast<int>(next_round), static_cast<int>(reserve)) > 0;
+}
+
+bool GenerateStream::proactiveGrowMtpKvBlock(bool coalesce_one_page) {
+    if (getStatus() != StreamState::RUNNING || hasPendingAsyncBookkeeping() || isContextStream()
+        || maxBatchSize() != 1 || hasNumBeams() || stream_cache_resource_ == nullptr || reserve_step_ <= 1) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (getStatus() != StreamState::RUNNING || hasPendingAsyncBookkeeping() || hasErrorWithoutLock()
+        || generate_status_->checkFinished() || stream_cache_resource_->isResourceReleased()
+        || !stream_cache_resource_->getKVBlockUpdateMapping().empty()) {
+        return false;
+    }
+    const int64_t committed  = static_cast<int64_t>(seqLength());
+    const int64_t reserve    = static_cast<int64_t>(reserve_step_);
+    const int64_t block_sz   = static_cast<int64_t>(seqSizePerBlock());
+    const int64_t next_round = committed + reserve;
+    const int64_t max_useful = static_cast<int64_t>(maxTokenNum());
+    if (block_sz <= 0 || next_round >= max_useful) {
+        return false;
+    }
+    // Keep FULL and LINEAR groups growing together on one boundary, bounded by
+    // one page above committed length (so LINEAR tail retention remains intact)
+    // and clamped so we never allocate an extra page beyond maxTokenNum().
+    const int64_t sync_target = committed + 2 * reserve;
+    const int64_t upper_bound = max_useful > reserve ? (max_useful - reserve) : next_round;
+    const int64_t desired     = coalesce_one_page ?
+                                    std::max(next_round, std::min(committed + block_sz, upper_bound)) :
+                                    std::max(next_round, std::min(sync_target, upper_bound));
+    const int64_t target =
+        std::min<int64_t>({desired, committed + block_sz, static_cast<int64_t>(maxSeqLen())});
+    if (target <= committed) {
+        return false;
+    }
+    const bool need_target =
+        stream_cache_resource_->singleBatchNeedBlocks(static_cast<int>(target), static_cast<int>(reserve)) > 0;
+    if (!need_target) {
+        return false;
+    }
+    auto status = stream_cache_resource_->incrKVBlock(static_cast<int>(target));
+    if (status.ok()) {
+        return true;
+    }
+    // Under memory pressure, fall back to only the strictly required next-round
+    // capacity; if that also fails, leave the stream untouched (non-fatal) so
+    // the scheduler handles OOM/preemption on the next round.
+    if (next_round < target
+        && stream_cache_resource_->singleBatchNeedBlocks(static_cast<int>(next_round), static_cast<int>(reserve)) > 0) {
+        status = stream_cache_resource_->incrKVBlock(static_cast<int>(next_round));
+        return status.ok();
+    }
+    return false;
 }
 
 bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDeviceState& state) const {
@@ -1510,6 +1633,7 @@ bool GenerateStream::replaceMtpCacheSnapshot(uint64_t                   expected
     mtp_async_state_.next_kv_cache_kernel_block_id_gpu = std::move(kernel);
     mtp_async_state_.cache_snapshot_host_buffers       = std::move(host_buffers);
     mtp_async_state_.cache_snapshot_upload_pending     = upload_pending;
+    mtp_cache_snapshot_needs_host_regather_            = false;
     return true;
 }
 

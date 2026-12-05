@@ -48,6 +48,18 @@ py_test(
 )
 
 py_test(
+    name = "entry_env_test",
+    srcs = glob(
+        ["*.py"],
+        exclude = ["*_test.py"],
+    ) + ["test/entry_env_test.py"],
+    main = "test/entry_env_test.py",
+    imports = [".."],
+    env = {"GPU_COUNT": "0"},
+    deps = SMOKE_FRAMEWORK_DEPS,
+)
+
+py_test(
     name = "remote_cache_cleanup_test",
     srcs = glob(["*.py"], exclude = ["entry.py"]),
     main = "remote_cache_cleanup_test.py",
@@ -107,6 +119,11 @@ py_test(
         "//rtp_llm:tiktoken",
         "//rtp_llm:uvicorn",
     ],
+)
+
+filegroup(
+    name = "qwen_vl_image_fixture",
+    srcs = ["data/model/qwen_vl/1.jpeg"],
 )
 
 filegroup(
@@ -345,4 +362,61 @@ custom_smoke_test(
     gpu_type = ["SM100_ARM_CU13"],
     tags = ["dsv41_cuda13", "model_contract", "dspark_contract"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
+)
+
+# Reserve five GPUs; the custom lifecycle splits them into TP4 plus one ViT GPU.
+custom_smoke_test(
+    name = "qwen4_native_fp8_cache64_vit2_tp4_sm90",
+    main = "qwen4_serving_contract_test.py",
+    smoke_args = "--world_size 5",
+    gpu_type = ["H20_CU13"],
+    tags = ["qwen4_serving_contract"],
+    data = ["//rtp_llm:sdk", "data/model/qwen_vl/1.jpeg"],
+)
+
+custom_smoke_test(
+    name = "qwen4_native_fp8_cache64_vit2_tp4_sm90_functional",
+    main = "qwen4_serving_contract_test.py",
+    args = ["--image-question=animal"],
+    smoke_args = "--world_size 5",
+    gpu_type = ["H20_CU13"],
+    tags = ["qwen4_serving_contract"],
+    data = ["//rtp_llm:sdk", "data/model/qwen_vl/1.jpeg"],
+)
+
+# P0 text-only TP4 contract: no extra ViT GPU or image request.
+custom_smoke_test(
+    name = "qwen4_native_fp8_cache128_text_tp4_sm120",
+    main = "qwen4_text_contract_test.py",
+    smoke_args = "--world_size 4",
+    gpu_type = ["RTX_5000_PRO_CU13"],
+    tags = ["qwen4_text_contract"],
+    data = ["//rtp_llm:sdk", "qwen4_serving_contract_test.py"],
+)
+
+# P1 isolated ViT integration, retaining all existing 64-token target defaults.
+custom_smoke_test(
+    name = "qwen4_native_fp8_cache128_vit2_tp4_sm120_functional",
+    main = "qwen4_serving_contract_test.py",
+    args = [
+        "--image-question=animal",
+        "--cache-block-size=128",
+        "--decode-capture-config=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16",
+        "--concurrency-limit=16",
+    ],
+    smoke_args = "--world_size 5",
+    gpu_type = ["RTX_5000_PRO_CU13"],
+    tags = ["qwen4_serving_contract"],
+    data = ["//rtp_llm:sdk", "data/model/qwen_vl/1.jpeg"],
+)
+
+# Native FP8 TP4/EP4 all-gather contract; DeepEP remains disabled.
+custom_smoke_test(
+    name = "qwen4_native_fp8_cache128_text_tp4_ep4_sm120",
+    main = "qwen4_text_contract_test.py",
+    args = ["--ep-size=4"],
+    smoke_args = "--world_size 4",
+    gpu_type = ["RTX_5000_PRO_CU13"],
+    tags = ["qwen4_text_contract"],
+    data = ["//rtp_llm:sdk", "qwen4_serving_contract_test.py"],
 )

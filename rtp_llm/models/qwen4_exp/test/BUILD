@@ -79,6 +79,19 @@ py_test(
 )
 
 py_test(
+    name = "offline_nvfp4_test",
+    srcs = ["offline_nvfp4_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "attention_fp8_runtime_test",
+    srcs = ["attention_fp8_runtime_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    exec_properties = {'gpu':'RTX_5000_PRO_CU13'},
+)
+
+py_test(
     name = "full_fp8_test",
     srcs = ["full_fp8_test.py"],
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},

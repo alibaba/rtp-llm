@@ -18,11 +18,15 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.type import ExecutorType
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config_resolver import (
     MoeConfigResolver,
 )
-from rtp_llm.models_py.triton_kernels.common.activation import silu_and_mul
+from rtp_llm.models_py.triton_kernels.common.activation import (
+    silu_and_mul,
+    try_ep_silu_and_mul,
+)
 from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
     get_default_config,
     invoke_fused_moe_kernel,
     moe_align_block_size_torch,
+    sum_moe_routes,
 )
 from rtp_llm.utils.model_weight import W
 
@@ -114,14 +118,18 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             if output is not None:
                 return CombineForwardPayload(fused_expert_output=output)
 
+        M, K = hidden_states.shape
+        use_decode_alignment = self._decode_alignment and 0 < M <= (
+            64 if self.E == 256 else 32
+        )
+        aligned_experts = self.E
         load_topk_ids = topk_ids.reshape(-1)
         if self.ep_size > 1:
             local_ids = topk_ids - self.start_expert_id
             local_mask = (local_ids >= 0) & (local_ids < self.num_experts_per_partition)
-            topk_ids = local_ids.clamp(min=0, max=self.num_experts_per_partition - 1)
-            topk_weights = topk_weights * local_mask
+            topk_ids = torch.where(local_mask, local_ids, self.E)
+            aligned_experts += 1
 
-        M, K = hidden_states.shape
         top_k = topk_ids.size(1)
         device = hidden_states.device
         dtype = hidden_states.dtype
@@ -146,8 +154,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         block_m2 = config2["BLOCK_SIZE_M"]
         align = moe_align_block_size_torch
         if (
-            self._decode_alignment
-            and 0 < M <= 32
+            use_decode_alignment
             and topk_ids.dtype == torch.int32
             and topk_ids.is_contiguous()
         ):
@@ -157,7 +164,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
             align = moe_align_decode
         sorted_token_ids, expert_ids, num_tokens_post_padded = align(
-            topk_ids, block_m1, self.E
+            topk_ids, block_m1, aligned_experts
         )
         if block_m1 == block_m2:
             sorted_token_ids2, expert_ids2, num_tokens_post_padded2 = (
@@ -167,7 +174,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             )
         else:
             sorted_token_ids2, expert_ids2, num_tokens_post_padded2 = align(
-                topk_ids, block_m2, self.E
+                topk_ids, block_m2, aligned_experts
             )
 
         # GEMM1: hidden_states @ w1.T → intermediate1 [M*top_k, 2*inter]
@@ -187,6 +194,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             top_k=top_k,
             config=config1,
             compute_type=compute_type,
+            skip_remote_experts=self.ep_size > 1,
             expert_token_counts=counts,
             load_topk_ids=load_topk_ids,
             load_expert_offset=(
@@ -198,7 +206,10 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         intermediate2 = torch.empty(
             M * top_k, self.inter_size, device=device, dtype=dtype
         )
-        silu_and_mul(intermediate2, intermediate1)
+        if self.ep_size == 1 or not try_ep_silu_and_mul(
+            intermediate2, intermediate1, flat_topk_ids, self.E
+        ):
+            silu_and_mul(intermediate2, intermediate1)
 
         # GEMM2: intermediate2 @ w2.T → out [M*top_k, K]
         out = torch.empty(M * top_k, K, device=device, dtype=dtype)
@@ -215,12 +226,13 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             top_k=1,
             config=config2,
             compute_type=compute_type,
+            skip_remote_experts=self.ep_size > 1,
             expert_token_counts=None,
             load_topk_ids=None,
             load_expert_offset=0,
         )
 
         # Sum reduce over top_k: out is [M*top_k, K], reshape and sum
-        output = out.view(M, top_k, K).sum(dim=1)
+        output = sum_moe_routes(out.view(M, top_k, K))
 
         return CombineForwardPayload(fused_expert_output=output)

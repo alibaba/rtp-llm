@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <deque>
+#include <future>
 #include <list>
 #include <map>
 #include <memory>
@@ -130,10 +131,30 @@ protected:
         bool                       valid = false;
     };
 
+    absl::Status waitPendingTargetCommit();
+    absl::Status waitPendingTargetVerdict();
+    absl::Status waitPendingTargetCommitAndVerdict();
     bool isTpRank0() const;
     bool finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
                                              const std::list<GenerateStreamPtr>& streams);
 
+    bool                reduceSpeculativeTargetPrepareStatus(bool local_ok);
+    bool                reduceSpeculativeTargetVerdictStatus(bool local_ok);
+    static bool         asyncPrepareAllowed(bool requested, bool target_commit_hooks);
+    static absl::Status validateSpeculativeTargetExecutionPolicy(bool target_commit_hooks, bool eplb_enabled);
+    bool                deviceSpeculativeHandoffEnabled() const;
+    bool                speculativeTargetTransactionsEnabled() const;
+    absl::Status        rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase);
+    absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
+    absl::Status        prepareAndCommitSpeculativeTargetState(torch::Tensor&                    accept_len,
+                                                               size_t                            batch_size,
+                                                               bool                              is_fake_stream  = false,
+                                                               std::shared_future<absl::Status>* pending_commit  = nullptr,
+                                                               std::shared_future<absl::Status>* pending_verdict = nullptr);
+    absl::Status        commitSpeculativeTargetState(const torch::Tensor& accept_len, bool defer_verdict = false);
+    absl::Status        settleSpeculativeTargetVerdict();
+    void                rollbackSpeculativeTargetStateOrFailStop(const char* phase);
+    void                rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
     void maybePrintModelInput(const GptModelInputs& model_input, const std::string& prefix) const;
     void beginProfiledWork();
 
@@ -155,10 +176,18 @@ protected:
     // owns a single phase (prepare, forward, broadcast, dispatch) and
     // preserves the original PROFILE_SCOPE labels.
     void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
-    void
-    launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size, bool geometry_ready = false);
-    // Fork draft prepare only when the attention metadata is already final.
-    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
+    std::optional<GptModelInputs> launchTargetVerifyPrepareAsync(const GptModelInputs& model_input,
+                                                                 size_t                batch_size,
+                                                                 bool                  geometry_ready = false);
+    // Device handoff prepares immutable dense geometry before rejection.
+    // The compact host path can only prepare after acceptance is known.
+    // An optional pre-recorded event lets callers launch the background thread
+    // after target verify submission (avoiding CUDA driver lock contention
+    // during target verify cudaGraphLaunch) without waiting for target verify
+    // GPU kernels to complete.
+    void launchDraftPrefillPrepareAsync(const GptModelInputs&         model_input,
+                                        bool                          post_rejection    = false,
+                                        std::shared_ptr<torch::Event> input_ready_event = nullptr);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
     void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
                                                          const StreamGroups&   stream_groups) const;
@@ -205,33 +234,33 @@ protected:
                                                       std::shared_ptr<torch::Event>                rejection_event);
     void         finishEarlyMtpTargetLogprobsFinalize(std::shared_ptr<MtpTargetLogprobs>& early_finalize_state,
                                                       MtpTargetLogprobs&                  target_logprobs);
-    absl::Status dispatchDecodeOutput(const StreamGroups&                          stream_groups,
-                                      const std::list<GenerateStreamPtr>&          streams,
-                                      const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
-                                      MtpTargetLogprobs                            target_logprobs,
-                                      const torch::Tensor&                         verify_position_ids,
-                                      const torch::Tensor&                         kv_cache_block_id,
-                                      const torch::Tensor&                         kv_cache_kernel_block_id,
-                                      GptModelOutputs                              draft_prefill_model_output,
-                                      SamplerOutput                                draft_prefill_sampler_output,
-                                      const std::optional<LinearReplayInputs>&     linear_replay,
+    absl::Status dispatchDecodeOutput(const StreamGroups&                                   stream_groups,
+                                      const std::list<GenerateStreamPtr>&                   streams,
+                                      const speculative::SpeculativeSamplerOutput&          speculative_sampler_output,
+                                      const torch::Tensor&                                  verify_position_ids,
+                                      GptModelOutputs                                       draft_prefill_model_output,
+                                      SamplerOutput                                         draft_prefill_sampler_output,
+                                      const std::optional<LinearReplayInputs>&              linear_replay,
                                       const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
-                                      std::shared_ptr<torch::Event>                         rejection_event,
                                       std::shared_ptr<torch::Event>                         draft_event,
-                                      const torch::Tensor&                                  engram_anchor,
-                                      torch::Tensor&                                        engram_output,
-                                      std::shared_ptr<RecordedBatch>                        recorded_batch = nullptr);
+                                      std::vector<GenerateStream::MtpAsyncDeviceState>      next_device_states,
+                                      std::shared_ptr<RecordedBatch>                        recorded_batch,
+                                      MtpTargetLogprobs                                     target_logprobs,
+                                      std::shared_future<absl::Status>                      target_commit     = {},
+                                      std::shared_ptr<torch::Event>                         rejection_event   = nullptr,
+                                      MtpDecodeDispatchSnapshot                             dispatch_snapshot = {},
+                                      std::shared_ptr<torch::Event>                         snapshot_ready    = nullptr);
 
     torch::Tensor gatherPreviousTargetTokens(const StreamGroups& stream_groups,
                                              int64_t             batch_size,
                                              bool                use_device_state,
                                              bool&               from_device_state);
 
-    void draftModelDecode(GptModelInputs&             model_input,
-                          const StreamGroups&         stream_groups,
-                          std::vector<torch::Tensor>& draft_probs_list,
-                          torch::Tensor&              draft_token_ids_t,
-                          int64_t&                    model_forward_us);
+    void draftModelDecode(GptModelInputs&       model_input,
+                          const StreamGroups&   stream_groups,
+                          torch::Tensor&        draft_token_ids_t,
+                          int64_t&              model_forward_us,
+                          const GptModelInputs* verify_geometry = nullptr);
 
     bool useDeviceInput() const;
     bool checkDeviceInput() const;
@@ -259,12 +288,11 @@ protected:
                         std::list<GenerateStreamPtr>&       prefill_streams,
                         std::list<GenerateStreamPtr>&       decode_streams);
 
-    // Env-gated stream-async switch. Default off unless
-    // RTP_LLM_STREAM_ASYNC=1 is exported at server start.
+    // Models advertising device handoff enable the shared async pipeline as
+    // one policy. Existing environment opt-ins remain for other models.
     bool useStreamAsync() const;
 
-    // Device-state feature gates. Defaults stay off; each consumer keeps its
-    // own runtime guard before taking an async path.
+    // Device state remains authoritative until the next round is prepared.
     bool useAsyncDeviceState() const;
 
     bool useAsyncPrepare() const;
@@ -273,33 +301,84 @@ protected:
                                     const LinearReplayInputs&                             replay,
                                     const std::vector<GenerateStream::LinearReplayRound>& rounds,
                                     const torch::Tensor&                                  accept_lengths);
+    void refreshLinearReplayActiveBlocks(LinearReplayInputs&  replay,
+                                         const torch::Tensor& kv_cache_kernel_block_id) const;
+    bool prepareContinuedLinearReplayRounds(const StreamGroups&                               stream_groups,
+                                            const std::shared_ptr<const MtpDecodeBatchState>& batch,
+                                            const GptModelInputs&                             model_input,
+                                            std::vector<GenerateStream::LinearReplayRound>&   rounds) const;
 
     // Opt-in to overlap post-rejection draft prepare with the TP broadcast
     // when an earlier prepare was not launched.
     // Enable with RTP_LLM_MTP_ASYNC_DRAFT_PREPARE_POST_REJECTION=1.
     bool useAsyncDraftPreparePostRejection() const;
 
-    // Opt-in gate to skip the broad sync at decodeStep start.
+    // Device handoff skips the broad sync at decodeStep start.
     // Device state, epoch-guarded clears, and single-slotted workers preserve
     // correctness while bookkeeping overlaps the next step.
     bool useDropBroadSync() const;
 
-    // Attach next-step device state, then fork a worker that waits on caller-
-    // recorded rejection/draft events and runs D2H/specUpdate/KV release off
-    // the main thread.
+    // Build an unpublished continuation while the target commit runs. Its GPU
+    // operations depend on rejection/extend outputs, not the host verdict.
+    std::vector<GenerateStream::MtpAsyncDeviceState>
+    prepareDecodeDeviceStates(const StreamGroups&                                   stream_groups,
+                              const speculative::SpeculativeSamplerOutput&          spec_decode_output,
+                              const torch::Tensor&                                  verify_position_ids,
+                              const torch::Tensor&                                  kv_cache_block_id,
+                              const torch::Tensor&                                  kv_cache_kernel_block_id,
+                              const MergedOutput&                                   draft_prefill_output,
+                              const GptModelInputs*                                 draft_input_template,
+                              bool                                                  peer_cache_table_refresh_needed = false,
+                              const std::vector<GenerateStream::LinearReplayRound>* replay_rounds                   = nullptr,
+                              const torch::Tensor&                                  engram_anchor                   = {},
+                              torch::Tensor*                                        engram_output                   = nullptr,
+                              MtpDecodeDispatchSnapshot*                            dispatch_snapshot               = nullptr,
+                              std::shared_ptr<torch::Event>*                        snapshot_ready                  = nullptr);
+
+    // Proactively grow KV blocks for the next speculative round while the
+    // current round is executing on GPU and prior-round host bookkeeping has
+    // already joined. Returns true if host tables grew and replaced the
+    // physical/kernel CUDA tables used to build the next continuation state.
+    bool proactivelyGrowMtpKvCacheForNextRound(const StreamGroups&             stream_groups,
+                                               const std::vector<std::string>& group_tags,
+                                               torch::Tensor&                  kv_cache_block_id,
+                                               torch::Tensor&                  kv_cache_kernel_block_id);
+
+    // Prepare immutable continuation tensors while the current GPU round runs.
+    // Peers advance cache tables only after the next root capacity decision.
+    std::shared_ptr<MtpDecodeBatchState>
+    prepareDecodeBatchState(const torch::Tensor&                         previous_seq_lengths,
+                            const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                            const torch::Tensor&                         verify_position_ids,
+                            const torch::Tensor&                         kv_cache_block_id,
+                            const torch::Tensor&                         kv_cache_kernel_block_id,
+                            const MergedOutput&                          draft_prefill_output,
+                            const GptModelInputs*                        draft_input_template,
+                            bool                                         cache_snapshot,
+                            const torch::Tensor&                         precomputed_next_seq_lengths = {},
+                            const torch::Tensor&                         precomputed_hidden_idx       = {});
+
+    void advanceDecodeCacheTables(GptModelInputs&      next,
+                                  const torch::Tensor& previous_seq_lengths,
+                                  const torch::Tensor& accept_lengths,
+                                  const torch::Tensor& blocks,
+                                  const torch::Tensor& kernel_blocks);
+    void prepareNextDraftAttentionInputs(const GptModelInputs& inputs);
+
+    // Publish immutable device continuation immediately. The host bookkeeping
+    // worker waits for target commit and sampler/draft readiness before output.
     absl::Status dispatchDecodeAsync(const StreamGroups&                                   stream_groups,
                                      const speculative::SpeculativeSamplerOutput&          spec_decode_output,
-                                     MtpTargetLogprobs                                     target_logprobs,
-                                     const torch::Tensor&                                  verify_position_ids,
-                                     const torch::Tensor&                                  kv_cache_block_id,
-                                     const torch::Tensor&                                  kv_cache_kernel_block_id,
                                      MergedOutput                                          draft_prefill_output,
                                      const std::optional<LinearReplayInputs>&              linear_replay,
                                      const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
-                                     std::shared_ptr<torch::Event>                         rejection_event,
                                      std::shared_ptr<torch::Event>                         draft_event,
-                                     const torch::Tensor&                                  engram_anchor,
-                                     torch::Tensor&                                        engram_output);
+                                     std::vector<GenerateStream::MtpAsyncDeviceState>      next_device_states,
+                                     MtpTargetLogprobs                                     target_logprobs,
+                                     std::shared_future<absl::Status>                      target_commit     = {},
+                                     std::shared_ptr<torch::Event>                         rejection_event   = nullptr,
+                                     MtpDecodeDispatchSnapshot                             dispatch_snapshot = {},
+                                     std::shared_ptr<torch::Event>                         snapshot_ready    = nullptr);
 
     // Synchronous dispatch also publishes the same per-stream device state as
     // the async path, using the host seqLength after specUpdate as truth.
@@ -308,7 +387,7 @@ protected:
                                    const torch::Tensor&                         verify_position_ids,
                                    const MergedOutput&                          draft_prefill_output);
 
-    static torch::Tensor advanceDSparkPositionIds(const torch::Tensor& verify_position_ids,
+    static torch::Tensor advanceVerifyPositionIds(const torch::Tensor& verify_position_ids,
                                                   const torch::Tensor& accept_len,
                                                   int64_t              batch_size,
                                                   int64_t              verify_width);
@@ -405,6 +484,7 @@ private:
     // table must be re-gathered between draft propose and target verify.
     bool is_linear_attention_model_   = false;
     bool v41_async_cache_reservation_ = false;
+    bool target_eplb_enabled_         = false;
 
     torch::Tensor d2t_map_;
 
@@ -435,6 +515,9 @@ private:
 
     AsyncRunner target_verify_prepare_runner_;
     AsyncRunner draft_prefill_prepare_runner_;
+    // One preparation per round, consumed after its worker is joined.
+    bool target_verify_prepare_forked_ = false;
+    bool draft_prefill_prepare_forked_ = false;
     // Declare the worker after its target so destruction joins the worker first.
     std::unique_ptr<SpecLogitsVerifyRunner> spec_logits_verify_runner_;
     AsyncRunner                             spec_logits_verify_async_runner_;
@@ -447,8 +530,28 @@ private:
     torch::Tensor             dspark_cache_store_status_;
     std::function<bool(bool)> dspark_cache_store_status_reducer_for_test_;
 
+    // Test seam for the host transaction control transport.
+    std::function<bool(bool)> speculative_target_status_reducer_for_test_;
+    std::function<bool(bool)> speculative_target_verdict_status_reducer_for_test_;
     std::function<void()>     before_model_forward_;
     std::function<void()>     after_model_forward_;
+    // Destroy the workers before the model and transaction status transport.
+    // Declare target_verdict_runner_ BEFORE target_commit_runner_ so C++
+    // reverse-order destruction joins target_commit_runner_ first (preventing
+    // new launches onto a destroyed verdict worker) and then target_verdict_runner_.
+    bool                       device_speculative_handoff_enabled_ = false;
+    std::optional<AsyncRunner> target_verdict_runner_;
+    std::optional<AsyncRunner> target_commit_runner_;
+    // GPU continuation can be queued before the host verdict. The next target
+    // phase consumes pending_target_commit_ (fast enqueue + stream event), while
+    // post-verify and output worker consume pending_target_verdict_.
+    std::shared_future<absl::Status> pending_target_commit_;
+    std::shared_ptr<torch::Event>    pending_target_commit_event_;
+    std::shared_future<absl::Status> pending_target_verdict_;
+    // Consumed once at the next decode boundary. A peer's transition is lazy:
+    // the root must first confirm its batch/cache snapshot is still reusable.
+    std::function<void(GptModelInputs&, bool)> next_decode_inputs_;
+    std::shared_ptr<const MtpDecodeBatchState> published_decode_batch_;
     bool                      profile_work_started_ = false;
 };
 }  // namespace rtp_llm

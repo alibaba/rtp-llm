@@ -2,10 +2,33 @@
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.fp8_kernel import FP8_GROUP_QUANT_V2_MIN_ELEMENTS
 from rtp_llm.models_py.kernels.cuda.gdn_sm120.norm import (
     _prefill_gated_norm,
-    norm_quant,
+    flat_head_norm,
+    launch_norm_quant,
 )
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear import (
+    CudaFp8DeepGEMMLinear,
+)
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_flashinfer_linear import (
+    CudaFp8FlashinferLinear,
+)
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
+    CudaFp8GEMMLinear,
+)
+from rtp_llm.models_py.utils.device_capability import (
+    cached_device_capability,
+    sm90_pdl_enabled,
+)
+
+
+def _unmodified(module, methods):
+    return (
+        not module._forward_hooks
+        and not module._forward_pre_hooks
+        and all(name not in module.__dict__ for name in methods)
+    )
 
 
 class Qwen4PrefillGatedNorm(torch.nn.Module):
@@ -38,15 +61,24 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
 
     def _supports_prefill(self, x, gate):
         width = x.shape[-1] if x.ndim == 2 else 0
+        capability = cached_device_capability(x.device)
+        sm90 = capability == (9, 0)
+        max_rows = 32768 if sm90 else (8192 if width == 3072 else 12288)
         return (
-            self.role in ("PREFILL", "PDFUSION")
+            (capability == (12, 0) or sm90)
+            and self.role in ("PREFILL", "PDFUSION")
             and x.is_cuda
             and torch.version.hip is None
             and x.ndim == 2
             and width in (768, 1536, 3072)
-            and 2048 <= x.shape[0] <= 12288
-            and (width != 3072 or x.shape[0] <= 8192)
-            and self.group_size == 128
+            and (not sm90 or (flat_head_norm is not None and width == 3072))
+            and (256 if sm90 else 2048) <= x.shape[0] <= max_rows
+            and self._supports_norm_layout(x, gate)
+        )
+
+    def _supports_norm_layout(self, x, gate):
+        return (
+            self.group_size == 128
             and self.activation == "sigmoid"
             and self.bias is None
             and self.weight.shape == (128,)
@@ -59,7 +91,6 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
             and gate.stride(0) > 0
             and self.weight.is_contiguous()
             and not any(t.requires_grad for t in (x, gate, self.weight))
-            and torch.cuda.get_device_capability(x.device) == (12, 0)
         )
 
     def forward(self, x, gate):
@@ -69,53 +100,76 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
             )
         return self.native(x, gate)
 
-    def forward_project(self, x, gate, projection):
-        """Explicit GDN consumer; preserve the BF16 norm quantization boundary."""
-        if not (
-            norm_quant is not None
+    def forward_project(self, x, gate, projection, *, pre_ready_gate=False):
+        """Preserve the BF16 norm rounding and the selected FP8 quantizer."""
+        capability = cached_device_capability(x.device)
+        sm90 = capability == (9, 0)
+        if launch_norm_quant is None:
+            return projection(self(x, gate))
+        v2 = x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
+        if sm90:
+            if not (
+                torch.version.hip is None
+                and x.is_cuda
+                and x.ndim == 2
+                and x.shape[1] == 3072
+                and 1 <= x.shape[0] <= 32768
+                and self._supports_norm_layout(x, gate)
+            ):
+                return projection(self(x, gate))
+        elif not (
+            capability == (12, 0)
             and self._supports_prefill(x, gate)
             and x.shape[1] in (1536, 3072)
             and x.shape[0] <= 8192
+            and v2
         ):
             return projection(self(x, gate))
-
-        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear import (
-            CudaFp8DeepGEMMLinear,
-        )
-        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
-            CudaFp8GEMMLinear,
-        )
-
-        def unmodified(module, methods):
-            return (
-                not module._forward_hooks
-                and not module._forward_pre_hooks
-                and all(name not in module.__dict__ for name in methods)
-            )
 
         consumer = projection
         if type(projection) is CudaFp8GEMMLinear:
             # The model's LinearFactory returns this dispatcher, not its inner
             # backend. Follow the same BF16-input dispatch as its forward; do
             # not force DeepGEMM where the wrapper selects FlashInfer.
-            if not unmodified(projection, ("forward", "_should_use_flashinfer")):
+            if not _unmodified(projection, ("forward", "_should_use_flashinfer")):
                 return projection(self(x, gate))
             if projection._should_use_flashinfer(x):
-                return projection(self(x, gate))
-            consumer = projection._deepgemm_linear
+                if not sm90:
+                    return projection(self(x, gate))
+                consumer = projection._flashinfer_linear
+            else:
+                consumer = projection._deepgemm_linear
 
-        if (
-            type(consumer) is CudaFp8DeepGEMMLinear
-            and consumer.scale_ue8m0
-            and consumer.K == x.shape[1]
-            and x.numel() >= 4 * 1024 * 1024
-            and consumer.N == 2560
-            and consumer.weight.device == x.device
-            and unmodified(self, ("forward",))
-            and unmodified(consumer, ("forward", "quantize_input", "forward_quantized"))
-            and not torch.nn.modules.module._global_forward_pre_hooks
-            and not torch.nn.modules.module._global_forward_hooks
-        ):
-            quantized, scales = norm_quant(x, gate, self.weight, self.eps)
-            return consumer.forward_quantized(quantized, scales)
+        if type(consumer) in (CudaFp8DeepGEMMLinear, CudaFp8FlashinferLinear):
+            try:
+                scale_ue8m0 = consumer.scale_ue8m0
+            except AttributeError:
+                scale_ue8m0 = False
+            if (
+                scale_ue8m0 == (not sm90)
+                and consumer.K == x.shape[1]
+                and consumer.N == 2560
+                and consumer.weight.device == x.device
+                and _unmodified(self, ("forward",))
+                and _unmodified(self.native, ("forward",))
+                and _unmodified(
+                    consumer, ("forward", "quantize_input", "forward_quantized")
+                )
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+            ):
+                groups = 8
+                if sm90 and x.shape[0] <= 256:
+                    groups = 1 if x.shape[0] < 48 else 2 if x.shape[0] <= 64 else 4
+                quantized, scales = launch_norm_quant(
+                    x,
+                    gate,
+                    self.weight,
+                    self.eps,
+                    groups=groups,
+                    scale_ue8m0=not sm90,
+                    v2=v2,
+                    pdl=pre_ready_gate and sm90_pdl_enabled(x.device),
+                )
+                return consumer.forward_quantized(quantized, scales)
         return projection(self(x, gate))

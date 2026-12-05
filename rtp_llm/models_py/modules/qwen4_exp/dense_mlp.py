@@ -9,6 +9,8 @@ from rtp_llm.ops import ActivationType
 
 
 class Qwen4DenseMLP(DenseMLP):
+    tp_all_reduce = None
+
     def forward(self, x: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
         fused_down = None
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
@@ -36,5 +38,6 @@ class Qwen4DenseMLP(DenseMLP):
         ffn_tp_size = self.parallelism_config.get_ffn_tp_size()
         output = fused_down if fused_down is not None else self.down_proj(activated)
         if not skip_allreduce and ffn_tp_size > 1:
-            output = all_reduce(output, group=Group.TP)
+            reduce = all_reduce if self.tp_all_reduce is None else self.tp_all_reduce
+            output = reduce(output, group=Group.TP)
         return output

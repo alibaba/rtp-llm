@@ -3,11 +3,41 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.modules import module as module_hooks
 
 from rtp_llm.models_py.modules.base.common.fp8_linear import (
     dense_projection,
     make_projection,
 )
+from rtp_llm.models_py.utils.device_capability import cached_device_capability
+
+try:
+    from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
+        DeferredTp2Sublayer,
+    )
+except ImportError:
+    DeferredTp2Sublayer = ()
+
+try:
+    from rtp_llm.models_py.triton_kernels.gated_residual import (
+        down as _hc_down,
+        inject as _hc_inject,
+        mix as _hc_mix,
+        norm as _hc_norm,
+        prefill_inject_norm as _hc_prefill_inject_norm,
+        prefill_up_mix as _hc_prefill_up_mix,
+        splitk_inject as _hc_splitk_inject,
+        up_mix as _hc_up_mix,
+    )
+except ImportError:
+    _hc_down = None
+    _hc_inject = None
+    _hc_mix = None
+    _hc_norm = None
+    _hc_prefill_inject_norm = None
+    _hc_prefill_up_mix = None
+    _hc_splitk_inject = None
+    _hc_up_mix = None
 
 
 def grouped_rms_norm(
@@ -22,12 +52,8 @@ def grouped_rms_norm(
     and cost bit-exactness. So these norms deliberately do NOT take the loader's
     ``plus_one``, unlike the rest of the repo's RMSNorms.
     """
-    if x.is_cuda and torch.version.hip is None:
-        from rtp_llm.models_py.triton_kernels.gated_residual.norm import (
-            try_grouped_rms_norm,
-        )
-
-        result = try_grouped_rms_norm(x, gamma, group_size, eps)
+    if _hc_norm is not None and x.is_cuda and torch.version.hip is None:
+        result = _hc_norm.try_grouped_rms_norm(x, gamma, group_size, eps)
         if result is not None:
             return result
     out = x.float().unflatten(-1, (x.shape[-1] // group_size, group_size))
@@ -45,12 +71,18 @@ def inject_into_residual(
     ``hyper_input`` is ``[..., hc_mult * hidden]``, ``sublayer_out`` is
     ``[..., hidden]`` and ``inject_weights`` is ``[..., hc_mult]``.
     """
-    if hyper_input.is_cuda and torch.version.hip is None:
-        from rtp_llm.models_py.triton_kernels.gated_residual.inject import (
-            try_fused_inject,
+    if (
+        not torch.is_tensor(sublayer_out)
+        and type(sublayer_out) is DeferredTp2Sublayer
+    ):
+        fused = sublayer_out.workspace.try_inject_only(
+            hyper_input, sublayer_out, inject_weights
         )
-
-        result = try_fused_inject(hyper_input, sublayer_out, inject_weights)
+        if fused is not None:
+            return fused
+        sublayer_out = sublayer_out.materialize()
+    if _hc_inject is not None and hyper_input.is_cuda and torch.version.hip is None:
+        result = _hc_inject.try_fused_inject(hyper_input, sublayer_out, inject_weights)
         if result is not None:
             return result
     injection = sublayer_out.unsqueeze(-2) * inject_weights.unsqueeze(-1)
@@ -117,6 +149,24 @@ class GatedResidual(nn.Module):
         scales = weight_scales or (None, None, None)
         self.down_projection = make_projection(mix_down, scales[0], role=role)
         self.up_projection = make_projection(mix_up, scales[1], role=role)
+        self.bf16_fp8_up = None
+        if (
+            self.up_projection is not None
+            and self.up_projection.use_scaled_mm
+            and self.up_projection.bias is None
+            and tuple(mix_up.shape) == (10240, 320)
+            and mix_up.dtype == torch.float8_e4m3fn
+            and mix_up.is_cuda
+            and torch.version.hip is None
+            and cached_device_capability(mix_up.device) == (9, 0)
+        ):
+            # Prepare before graph capture; preserve the original FP8 weight.
+            self.bf16_fp8_up = (
+                self.up_projection.weight.float() * self.up_projection.scale
+            ).to(torch.bfloat16).contiguous()
+            # A live update cannot refresh this precomputed graph input safely.
+            mix_up._rtp_requires_restart_for_update = True
+            scales[1]._rtp_requires_restart_for_update = True
         self.inject_projection = (
             make_projection(inject, scales[2], role=role)
             if inject is not None
@@ -130,6 +180,7 @@ class GatedResidual(nn.Module):
 
             self._persistent_counters = get_persistent_counters(mix_down.device)
         self.merged_down_inject = None
+        self.bf16_fp8_down_inject = None
         if (
             inject is not None
             and hc_mult == 4
@@ -144,6 +195,54 @@ class GatedResidual(nn.Module):
             self.merged_down_inject = torch.cat(
                 (mix_down, inject, mix_down.new_zeros((padding, hc_hidden))), dim=0
             ).contiguous()
+
+        # This path changes the down projection's numerical rounding.
+        # Build the dequantized copy once during model initialization, never
+        # during forward or CUDA Graph replay; unsupported cases fall back.
+        if (
+            inject is not None
+            and hc_mult == 4
+            and self.down_projection is not None
+            and self.down_projection.use_scaled_mm
+            and mix_down.dtype == torch.float8_e4m3fn
+            and tuple(mix_down.shape) == (320, 10240)
+            and mix_down.is_cuda
+            and torch.version.hip is None
+            and cached_device_capability(mix_down.device) == (9, 0)
+        ):
+            inject_bf16 = (
+                self.inject_projection.compute_weight
+                if self.inject_projection is not None
+                else inject
+            )
+            if (
+                inject_bf16 is not None
+                and inject_bf16.dtype == torch.bfloat16
+                and inject_bf16.device == mix_down.device
+            ):
+                down_bf16 = (
+                    self.down_projection.weight.float() * self.down_projection.scale
+                ).to(torch.bfloat16)
+                padding = (-(down_bf16.shape[0] + hc_mult)) % 16
+                self.bf16_fp8_down_inject = torch.cat(
+                    (down_bf16, inject_bf16, down_bf16.new_zeros((padding, hc_hidden))),
+                    dim=0,
+                ).contiguous()
+                for source in (mix_down, scales[0], inject, scales[2]):
+                    if source is not None:
+                        source._rtp_requires_restart_for_update = True
+
+    def _use_bf16_down_inject(self, x: torch.Tensor) -> bool:
+        """Select the prebuilt BF16 projection when its input is supported."""
+        merged = self.bf16_fp8_down_inject
+        return (
+            merged is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.device == merged.device
+            and 1 <= x.numel() // self.hc_hidden_size <= 32768
+        )
 
     def _norm(self, hyper_input: torch.Tensor) -> torch.Tensor:
         return grouped_rms_norm(
@@ -162,7 +261,8 @@ class GatedResidual(nn.Module):
             self.down_projection is not None
             and self.down_projection.use_scaled_mm
             and tuple(self.down_projection.weight.shape) == (320, 10240)
-            and 8192 <= hyper_input.numel() // self.hc_hidden_size <= 12288
+            and not self._use_bf16_down_inject(hyper_input)
+            and 1 <= hyper_input.numel() // self.hc_hidden_size <= 32768
             and hyper_input.is_cuda
             and torch.version.hip is None
         ):
@@ -195,23 +295,75 @@ class GatedResidual(nn.Module):
         sublayer_out: torch.Tensor,
         inject_weights: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if (
-            not self._has_forward_hooks()
-            and self.down_projection is not None
+        fp8_down = (
+            self.down_projection is not None
             and self.down_projection.use_scaled_mm
             and tuple(self.down_projection.weight.shape) == (320, 10240)
+        )
+        rows = hyper_input.numel() // self.hc_hidden_size
+        if (
+            not torch.is_tensor(sublayer_out)
+            and type(sublayer_out) is DeferredTp2Sublayer
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
-                try_inject_grouped_norm,
+            bf16_only = (
+                self.down_projection is None
+                and self.merged_down_inject is not None
             )
-
-            fused = try_inject_grouped_norm(
+            if (fp8_down or bf16_only) and not (
+                self._forward_pre_hooks
+                or self._forward_hooks
+                or module_hooks._global_forward_pre_hooks
+                or module_hooks._global_forward_hooks
+            ):
+                collect_scale = (
+                    fp8_down
+                    and rows <= 32768
+                    and not self._use_bf16_down_inject(hyper_input)
+                )
+                fused = sublayer_out.workspace.try_inject_grouped_norm(
+                    hyper_input,
+                    sublayer_out,
+                    inject_weights,
+                    self.norm_gamma,
+                    self.norm_eps,
+                    collect_scale=collect_scale,
+                )
+                if fused is not None:
+                    residual, normed, scale = fused
+                    return self._forward_normed(
+                        residual, normed, down_input_scale=scale
+                    )
+            sublayer_out = sublayer_out.materialize()
+        bf16_candidate = (
+            (
+                (self.hc_hidden_size == 10240 and 4096 <= rows <= 32768)
+                or (
+                    self.down_projection is None
+                    and self.merged_down_inject is not None
+                )
+            )
+            and hyper_input.is_cuda
+            and torch.version.hip is None
+            and cached_device_capability(hyper_input.device) == (9, 0)
+        )
+        if (
+            _hc_prefill_inject_norm is not None
+            and not self._has_forward_hooks()
+            and (fp8_down or bf16_candidate)
+        ):
+            collect_scale = (
+                fp8_down
+                and rows <= 32768
+                and not self._use_bf16_down_inject(hyper_input)
+                and not self._can_use_persistent_mix(hyper_input)
+            )
+            fused = _hc_prefill_inject_norm.try_inject_grouped_norm(
                 hyper_input,
                 sublayer_out,
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
-                collect_scale=not self._can_use_persistent_mix(hyper_input),
+                collect_scale=collect_scale,
             )
             if fused is not None:
                 residual, normed, scale = fused
@@ -268,6 +420,9 @@ class GatedResidual(nn.Module):
         return w_down, s_down, w_up, s_up, w_inj
 
     def _can_use_persistent_mix(self, x: torch.Tensor) -> bool:
+        # SM90 uses fused down/inject + mix-reduce/FP8-prequant kernels below.
+        if x.is_cuda and cached_device_capability(x.device) == (9, 0):
+            return False
         if self._has_forward_hooks():
             return False
         for proj in (self.down_projection, self.up_projection, self.inject_projection):
@@ -294,7 +449,10 @@ class GatedResidual(nn.Module):
     def _forward_normed(
         self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if not self._has_forward_hooks():
+        if (
+            not (normed.is_cuda and cached_device_capability(normed.device) == (9, 0))
+            and not self._has_forward_hooks()
+        ):
             hooked = any(
                 proj is not None and (proj._forward_pre_hooks or proj._forward_hooks)
                 for proj in (
@@ -326,20 +484,39 @@ class GatedResidual(nn.Module):
                         return mixed, hyper_input, inject_weights
 
         inject_weights = None
-        merged = self.merged_down_inject
+        bf16_fp8_candidate = self._use_bf16_down_inject(normed)
+        merged = self.bf16_fp8_down_inject if bf16_fp8_candidate else self.merged_down_inject
+        rows = normed.numel() // self.hc_hidden_size
+        bf16_up = self.bf16_fp8_up
+        # On SM90, cuBLASLt picks a slow split-K kernel with an explicit Memset
+        # for BF16 (M=8, 320) @ (320, 10240), whereas M=9 picks the fast
+        # non-split-K 192x16 tile with zero Memset. Pad one zero row directly in
+        # the preceding epilogue kernel and slice back to 8 rows after F.linear.
+        pad_up_m8 = (
+            bf16_up is not None
+            and normed.ndim == 2
+            and rows == 8
+            and self.mix_down.shape[0] == 320
+            and self.hc_hidden_size == 10240
+            and normed.dtype == torch.bfloat16
+            and normed.device == bf16_up.device
+            and cached_device_capability(normed.device) == (9, 0)
+        )
+        # Wide BF16 inputs use separate projections to preserve the model's
+        # down/inject rounding.
         if (
-            merged is not None
+            _hc_down is not None
+            and merged is not None
             and normed.is_contiguous()
             and normed.dtype == merged.dtype
             and normed.device == merged.device
-            and 1 <= normed.numel() // self.hc_hidden_size <= 32
+            and (1 <= rows <= 32 or bf16_fp8_candidate)
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.down import (
-                down_inject_epilogue,
-            )
-
-            mix, inject_weights = down_inject_epilogue(
-                F.linear(normed, merged), self.mix_down.shape[0], self.hc_mult
+            mix, inject_weights = _hc_down.down_inject_epilogue(
+                F.linear(normed, merged),
+                self.mix_down.shape[0],
+                self.hc_mult,
+                pad_rows=1 if pad_up_m8 else 0,
             )
         else:
             down = (
@@ -348,66 +525,84 @@ class GatedResidual(nn.Module):
                 else self.down_projection(normed, input_scale=down_input_scale)
             )
             fused = None
-            if (
-                self.inject_projection is not None
-                and self.inject_projection.compute_weight is not None
-            ):
-                from rtp_llm.models_py.triton_kernels.gated_residual.splitk_inject import (
-                    try_splitk_down_inject,
-                )
-
-                fused = try_splitk_down_inject(
-                    normed, self.inject_projection.compute_weight, down
+            inject_weight = (
+                self.inject_projection.compute_weight
+                if self.inject_projection is not None
+                else self.inject
+            )
+            if _hc_splitk_inject is not None and inject_weight is not None:
+                fused = _hc_splitk_inject.try_splitk_down_inject(
+                    normed, inject_weight, down
                 )
             if (
                 fused is None
+                and _hc_down is not None
                 and self.hc_mult == 4
                 and down.is_cuda
                 and torch.version.hip is None
             ):
-                from rtp_llm.models_py.triton_kernels.gated_residual.down import (
-                    separate_down_inject_epilogue,
-                )
-
                 injection = (
                     dense_projection(normed, self.inject, self.inject_projection)
                     if self.inject is not None
                     else None
                 )
-                fused = separate_down_inject_epilogue(down, injection)
+                fused = _hc_down.separate_down_inject_epilogue(
+                    down, injection, pad_rows=1 if pad_up_m8 else 0
+                )
             if fused is None:
                 mix = F.silu(down / self.hc_mult)
             else:
                 mix, inject_weights = fused
         mixed = None
         up = self.up_projection
-        if up is not None and up.bias is None and up.role in ("DECODE", "PDFUSION"):
-            from rtp_llm.models_py.triton_kernels.gated_residual.up_mix import (
-                try_fp8_up_mix,
-            )
-
-            mixed = try_fp8_up_mix(mix, up.weight, up.scale, normed, self.hc_mult)
+        use_bf16_up = (
+            bf16_up is not None
+            and mix.dtype == torch.bfloat16
+            and mix.device == bf16_up.device
+        )
         if (
             mixed is None
+            and _hc_up_mix is not None
+            and not use_bf16_up
+            and up is not None
+            and up.bias is None
+            and up.role in ("DECODE", "PDFUSION")
+        ):
+            mixed = _hc_up_mix.try_fp8_up_mix(
+                mix, up.weight, up.scale, normed, self.hc_mult
+            )
+        if (
+            mixed is None
+            and _hc_prefill_up_mix is not None
+            and not use_bf16_up
             and up is not None
             and up.bias is None
             and up.role in ("PREFILL", "DECODE", "PDFUSION")
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.prefill_up_mix import (
-                try_fp8_prefill_up_mix,
-            )
-
-            mixed = try_fp8_prefill_up_mix(
+            mixed = _hc_prefill_up_mix.try_fp8_prefill_up_mix(
                 mix, up.weight, up.scale, normed, self.hc_mult
             )
         if mixed is None:
-            mix_logits = dense_projection(mix, self.mix_up, self.up_projection)
-            if normed.is_cuda and torch.version.hip is None:
-                from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
-                    try_fused_mix_reduce,
-                )
-
-                mixed = try_fused_mix_reduce(mix_logits, normed, self.hc_mult)
+            if use_bf16_up:
+                mix_logits = F.linear(mix, bf16_up)
+                if pad_up_m8 and mix_logits.shape[0] != rows:
+                    mix_logits = mix_logits[:rows]
+            else:
+                mix_logits = dense_projection(mix, self.mix_up, self.up_projection)
+            if _hc_mix is not None and normed.is_cuda and torch.version.hip is None:
+                fp8_req = _hc_mix._mix_reduce_fp8_request.get()
+                if fp8_req is not None and _hc_mix.is_fp8_supported(
+                    mix_logits, normed, self.hc_mult
+                ):
+                    bundle = _hc_mix.fused_mix_reduce_fp8(
+                        mix_logits, normed, self.hc_mult, mode=fp8_req.mode
+                    )
+                    fp8_req.result = bundle
+                    mixed = bundle.x
+                else:
+                    mixed = _hc_mix.try_fused_mix_reduce(
+                        mix_logits, normed, self.hc_mult
+                    )
             if mixed is None:
                 branches = (self.hc_mult, self.hidden_size)
                 mix = torch.sigmoid(mix_logits)

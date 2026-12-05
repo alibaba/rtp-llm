@@ -52,12 +52,13 @@ struct LinearReplayPlan {
         if (channels > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
             throw std::overflow_error("LINEAR replay channel count overflows int64");
         }
-        if (vector_gate && slots > std::numeric_limits<int64_t>::max() / 2) {
+        if (slots > std::numeric_limits<int64_t>::max() / 2) {
             throw std::overflow_error("LINEAR replay banked slot count overflows int64");
         }
-        // Fused KDA CTAs share K/G logs across tiles. Preserve their read bank
-        // while they write the next verify window to the other bank.
-        const int64_t    kg_slots = vector_gate ? 2 * slots : slots;
+        // Fused verify CTAs share K/G logs across value tiles. Preserve the
+        // previous round's read bank while writing the next verify window to
+        // the opposite bank.
+        const int64_t    kg_slots = 2 * slots;
         LinearReplayPlan plan;
         plan.group_ids        = std::move(groups);
         plan.k_shape          = {kg_slots, steps, key_dims[0], key_dims[1]};

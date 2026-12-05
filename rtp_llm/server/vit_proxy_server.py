@@ -3,11 +3,12 @@ VIT Proxy Server - 主进程代理服务器
 负责接收外部请求并分发到工作进程，解决 SO_REUSEPORT 流量打偏问题
 """
 
+import hashlib
+import json
 import logging
 import queue
 import threading
 import time
-import uuid
 from collections import defaultdict
 from concurrent import futures
 from typing import NamedTuple, Optional
@@ -20,6 +21,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     CacheVersionPB,
     EmptyPB,
     MultimodalHashRequestPB,
+    MultimodalHashResponsePB,
     MultimodalInputsPB,
     MultimodalOutputPB,
     ReleaseLeasePB,
@@ -426,11 +428,15 @@ class WorkerConnectionPool:
         """获取工作进程的 stub，如果不存在则创建"""
         with self.lock:
             if worker_address not in self.channels:
+                backoff_ms = max(100, int(WORKER_RECOVERY_INTERVAL_SEC * 1000))
                 channel = grpc.insecure_channel(
                     worker_address,
                     options=[
                         ("grpc.max_send_message_length", 1024 * 1024 * 1024),
                         ("grpc.max_receive_message_length", 1024 * 1024 * 1024),
+                        ("grpc.initial_reconnect_backoff_ms", backoff_ms),
+                        ("grpc.min_reconnect_backoff_ms", backoff_ms),
+                        ("grpc.max_reconnect_backoff_ms", backoff_ms),
                     ],
                 )
                 stub = MultimodalRpcServiceStub(channel)
@@ -469,7 +475,6 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
         self.load_balancer = load_balancer
         self.connection_pool = connection_pool
         self.default_rpc_timeout_seconds = default_rpc_timeout_seconds
-        self._hash_worker_instance = uuid.uuid4().hex
         self.profiler = MMProfiler()
         self._transport_router = MMOutputProxyRouter(connection_pool, transport_config)
         kmonitor.init()
@@ -513,47 +518,6 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
             context.set_code(code)
             context.set_details(details)
         raise error
-
-    def GetMultimodalHashes(self, request: MultimodalHashRequestPB, context):
-        """Acquire routing hashes through the same worker pool as embeddings."""
-        deadline = _resolve_forwarding_deadline_seconds(
-            (request.timeout_ms or 120000) / 1000.0, context
-        )
-        attempted = set()
-        while len(attempted) < len(self.load_balancer.worker_addresses):
-            timeout = _resolve_forwarding_timeout_seconds(deadline)
-            if timeout is None:
-                self._abort_deadline_exceeded(context, "ViT hash forwarding timeout")
-            try:
-                worker = self.load_balancer.get_worker(attempted)
-            except RuntimeError:
-                break
-            attempted.add(worker)
-            self.load_balancer.increment_connections(worker)
-            try:
-                stub = self.connection_pool.get_stub(worker)
-                call = stub.GetMultimodalHashes.future(
-                    request,
-                    timeout=timeout,
-                    metadata=dashscope_greennet_metadata(
-                        dict(context.invocation_metadata() or ())
-                    ),
-                )
-                if not context.add_callback(call.cancel):
-                    call.cancel()
-                response = call.result()
-                # The endpoint represents this worker pool. Probe and fill may
-                # reach different children; their UUIDs are not endpoint restarts.
-                response.worker_instance = self._hash_worker_instance
-                self.load_balancer.set_worker_alive(worker, True)
-                return response
-            except grpc.RpcError as error:
-                if not _is_retryable_worker_rpc_error(error):
-                    self._abort_with_worker_status(context, error)
-                self.load_balancer.set_worker_alive(worker, False)
-            finally:
-                self.load_balancer.decrement_connections(worker)
-        self._abort_unavailable(context, "No healthy ViT worker for hash acquisition")
 
     def RemoteMultimodalEmbedding(
         self, request: MultimodalInputsPB, context
@@ -975,6 +939,65 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
             # its callback immediately. Late callbacks cannot change LB state.
             probe.complete(StatusProbeResult(worker_address, None, False))
             probe.cancel()
+
+    def GetMultimodalHashes(
+        self, request: MultimodalHashRequestPB, context
+    ) -> MultimodalHashResponsePB:
+        # Return one concrete worker's metadata unchanged. A proxy does not own
+        # an aggregate cache directory, but content hashes remain valid when a
+        # later embedding request is handled by another worker.
+        timeout_s = self.default_rpc_timeout_seconds
+        if request.timeout_ms > 0:
+            timeout_s = min(timeout_s, request.timeout_ms / 1000.0)
+        deadline = _resolve_forwarding_deadline_seconds(timeout_s, context)
+        attempted_workers: set[str] = set()
+        routing_key = json.dumps(
+            sorted(set(request.keys)), separators=(",", ":")
+        ).encode()
+        while len(attempted_workers) < len(self.load_balancer.worker_addresses):
+            remaining = _resolve_forwarding_timeout_seconds(deadline)
+            if remaining is None:
+                self._abort_deadline_exceeded(context, "ViT hash forwarding timed out")
+            candidates = [
+                addr
+                for addr in self.load_balancer.get_alive_worker_addresses()
+                if addr not in attempted_workers
+            ]
+            if not candidates:
+                break
+            # Probe and missing-input submission carry the same complete key set.
+            # Rendezvous selection keeps their worker_instance stable even while
+            # unrelated requests advance the embedding load balancer.
+            address = max(
+                candidates,
+                key=lambda addr: hashlib.sha256(routing_key + addr.encode()).digest(),
+            )
+            attempted_workers.add(address)
+            self.load_balancer.increment_connections(address)
+            try:
+                stub = self.connection_pool.get_stub(address)
+                call = stub.GetMultimodalHashes.future(
+                    request,
+                    timeout=remaining,
+                    metadata=dashscope_greennet_metadata(
+                        dict(context.invocation_metadata() or ())
+                    ),
+                )
+                if not context.add_callback(call.cancel):
+                    call.cancel()
+                response = call.result()
+                self.load_balancer.set_worker_alive(address, True)
+                return response
+            except grpc.RpcError as error:
+                if _is_retryable_worker_rpc_error(error):
+                    self.load_balancer.set_worker_alive(address, False)
+                    continue
+                _forward_worker_error_metadata(context, error)
+                self._abort_with_worker_status(context, error)
+            finally:
+                self.load_balancer.decrement_connections(address)
+        self._abort_unavailable(context, "No healthy VIT worker for hash lookup")
+
 
     def WaitGreenNetVerdict(self, request: MultimodalInputsPB, context) -> EmptyPB:
         """Forward the prefill-side GreenNet gate to one VIT worker.

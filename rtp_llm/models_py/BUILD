@@ -458,6 +458,102 @@ exports_files(
     ["model_desc/cp_mtp_hidden_handoff.py"],
     visibility = ["//rtp_llm/models_py/model_desc/test:__pkg__"],
 )
+exports_files(
+    ["utils/cutlass.py"],
+    visibility = ["//rtp_llm/models_py/utils/test:__pkg__"],
+)
+
+# Kernel-only test closure for the qwen4_exp qsa prefill-score scorer: the
+# real production module and the torch and triton wheels it imports.
+py_library(
+    name = "qsa_prefill_score_testlib",
+    testonly = True,
+    srcs = [
+        "kernels/cuda/qsa/indexer_prefill_score.py",
+    ],
+    data = [
+        "//rtp_llm:__init__.py",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm:triton",
+    ],
+)
+
+# Exact PLE leaf modules without the full engine build closure.
+py_library(
+    name = "ple_component_testlib",
+    testonly = True,
+    srcs = [
+        "kernels/cuda/fp8_kernel/fp8_kernel.py",
+        "modules/__init__.py",
+        "modules/base/__init__.py",
+        "modules/base/common/__init__.py",
+        "modules/base/common/fp8_linear.py",
+        "modules/hybrid/__init__.py",
+        "modules/hybrid/gated_residual.py",
+        "modules/qwen4_exp/ple/__init__.py",
+        "modules/qwen4_exp/ple/ple.py",
+        "kernels/cuda/qwen4_ple/__init__.py",
+        "kernels/cuda/qwen4_ple/conv.py",
+        "kernels/cuda/qwen4_ple/gate.py",
+        "kernels/cuda/qwen4_ple/page_quant.py",
+        "kernels/cuda/fp8_input_quant.py",
+        "modules/qwen4_exp/ple/ple_decode_fusion_triton.py",
+        "kernels/cuda/qwen4_ple/gather.py",
+        "kernels/cuda/qwen4_ple/hash.py",
+        "modules/qwen4_exp/ple/ple_page_projection.py",
+        "modules/qwen4_exp/ple/ple_prefetch.py",
+    ],
+    data = [
+        "//rtp_llm:__init__.py",
+        "//rtp_llm:device/__init__.py",
+        "//rtp_llm:device/device_type.py",
+        "//rtp_llm:utils/fp8_constants.py",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["//rtp_llm:torch", "//rtp_llm:triton", "//rtp_llm/models_py/triton_kernels:common"],
+)
+
+# Real sparse-attention modules without the full native engine test closure.
+py_library(
+    name = "qsa_sparse_prefill_testlib",
+    testonly = True,
+    srcs = [
+        "kernels/cuda/qsa/sparse_fmha.py",
+        "kernels/cuda/qsa/sparse_prefill_bitmap.py",
+        "kernels/cuda/qsa/sparse_prefill_sm90.py",
+        "kernels/cuda/qsa/qsa_topk_triton.py",
+        "modules/qwen4_exp/qsa/prefill_filtered_topk.py",
+    ],
+    data = ["//rtp_llm:__init__.py"],
+    visibility = ["//visibility:public"],
+    deps = ["//rtp_llm:torch", "//rtp_llm:triton"],
+)
+
+py_library(
+    name = "qsa_packed_prefill_testlib",
+    testonly = True,
+    srcs = [
+        "kernels/cuda/qsa/cub_topk.py",
+        "kernels/cuda/qsa/indexer_norm_rope.py",
+        "kernels/cuda/qsa/qsa_topk_triton.py",
+        "modules/qwen4_exp/qsa/prefill_filtered_topk.py",
+        "modules/qwen4_exp/qsa/prefill_packed_indexer.py",
+    ],
+    data = [
+        "//rtp_llm/libs:frontend_libs",
+        "//rtp_llm/libs:libs",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":qsa_prefill_score_testlib",
+        "//rtp_llm:numpy",
+        "//rtp_llm:ops",
+        "//rtp_llm:setuptools",
+    ],
+)
 
 # CPU adapters for the existing model, scale and warmup implementations.
 py_library(

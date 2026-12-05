@@ -30,6 +30,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
+    qsa_assert_valid,
+    qsa_strict_validation_enabled,
+)
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     exact_head_rms_norm,
 )
@@ -52,6 +56,15 @@ def _normalized_rope_style_name(style: Any) -> str:
     else:
         value = str(style).rsplit(".", 1)[-1]
     return {"base": "Base", "mrope": "Mrope"}.get(value.lower(), value)
+
+
+# One constant inv_freq table per (base, rope_dim, device) geometry; see
+# cached_inv_freq below.
+_INV_FREQ_TABLES: dict = {}
+
+# One constant interleaved-MRoPE inv_freq table per (base, sections, device)
+# geometry; see cached_mrope_inv_freq below.
+_MROPE_INV_FREQ_TABLES: dict = {}
 
 
 def is_qsa_rope_style(rope_config: Any, expected_style: str) -> bool:
@@ -127,6 +140,102 @@ def _validate_logical_cache_positions(
         checks.verify()
 
 
+def cached_inv_freq(rope_config: Any, device: Any) -> torch.Tensor:
+    """Return the constant inverse-frequency table for one RoPE geometry.
+
+    The eager builders recompute ``base ** (-2 * arange(dim/2) / dim)`` on
+    every call, but the table only depends on ``(base, rope_dim, device)``,
+    so it is built once per geometry and reused.  The fused Triton text
+    kernel requires exactly this constant ``float32 [dim/2]`` table, and the
+    same values keep the eager fallback bit-identical.
+    """
+    base = float(rope_config.base)
+    rope_dim = int(rope_config.dim)
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        # Resolve the implicit current device so cuda and cuda:N share one
+        # entry; tensor devices always carry an explicit index.
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = (base, rope_dim, device)
+    table = _INV_FREQ_TABLES[key] if key in _INV_FREQ_TABLES else None
+    if table is None:
+        table = base ** (
+            -2.0
+            * torch.arange(rope_dim // 2, dtype=torch.float32, device=device)
+            / rope_dim
+        )
+        _INV_FREQ_TABLES[key] = table
+    return table
+
+
+def cached_mrope_inv_freq(rope_config: Any, device: Any) -> torch.Tensor:
+    """Return the constant interleaved-MRoPE inverse-frequency table.
+
+    The eager builder computes ``angle[:, i] = positions[:, axes[i]] / scale *
+    base ** (-2 * i / rope_dim)`` -- the frequency of interleaved slot ``i``
+    is the slot-indexed base table, and ``axes`` only selects which position
+    component feeds the slot.  A text transport repeats one position across
+    its three axes, so every slot then reads ``positions[:, 0]`` and the
+    fused text kernel fed this table reproduces the eager bytes.  The table
+    is cached per ``(base, sections, device)`` so the MRoPE geometry stays
+    self-contained should the construction ever grow per-section terms.
+    """
+    base = float(rope_config.base)
+    rope_dim = int(rope_config.dim)
+    sections = (
+        int(rope_config.mrope_dim1),
+        int(rope_config.mrope_dim2),
+        int(rope_config.mrope_dim3),
+    )
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        # Resolve the implicit current device so cuda and cuda:N share one
+        # entry; tensor devices always carry an explicit index.
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = (base, sections, device)
+    table = _MROPE_INV_FREQ_TABLES[key] if key in _MROPE_INV_FREQ_TABLES else None
+    if table is None:
+        table = base ** (
+            -2.0
+            * torch.arange(rope_dim // 2, dtype=torch.float32, device=device)
+            / rope_dim
+        )
+        _MROPE_INV_FREQ_TABLES[key] = table
+    return table
+
+
+def mrope_equal_axis_verdict(
+    position_ids: torch.Tensor, *, token_count: int, index_factor: int
+) -> Optional[bool]:
+    """Host-only equal-axes verdict for one transported MRoPE batch.
+
+    Text-shaped transports repeat one position across their three axes;
+    multimodal rows do not.  The verdict is computed only for host-resident
+    rows, where comparing the axes is plain CPU work that never touches the
+    device.  Device-resident rows return ``None`` -- no sync-free verdict
+    exists for them, so callers keep their eager builder.  Malformed counts
+    also return ``None`` so the eager builder keeps its exact legacy errors.
+    """
+    if position_ids.device.type != "cpu":
+        return None
+    if int(position_ids.numel()) != token_count * index_factor:
+        return None
+    rows = position_ids.reshape(token_count, index_factor)
+    return bool(torch.equal(rows, rows[:, :1].expand_as(rows)))
+
+
+def _first_axis_positions(
+    position_ids: torch.Tensor,
+    *,
+    token_count: int,
+    index_factor: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """First-axis ``[token_count]`` positions for a proven text transport."""
+    rows = position_ids.reshape(token_count, index_factor)
+    return rows[:, 0].to(device=device)
+
+
 def build_interleaved_mrope(
     position_ids: torch.Tensor,
     rope_config: Any,
@@ -191,9 +300,9 @@ def build_interleaved_mrope(
     axes[1 : 3 * sections[1] : 3] = 1
     axes[2 : 3 * sections[2] : 3] = 2
 
-    inv_freq = float(rope_config.base) ** (
-        -2.0 * torch.arange(rotary_pairs, dtype=torch.float32, device=device) / rope_dim
-    )
+    # Shared per-geometry cache: drops the per-call arange/pow chain while
+    # producing the exact table the eager reference computes.
+    inv_freq = cached_inv_freq(rope_config, device)
     scale = _rope_scale(rope_config, "MRoPE")
     angle = positions[:, axes].float().div(scale) * inv_freq.unsqueeze(0)
     cos_half = torch.cos(angle)
@@ -293,6 +402,8 @@ def build_qsa_rope(
     device: torch.device,
     logical_positions: Optional[torch.Tensor] = None,
     checks: Optional[DeviceChecks] = None,
+    inv_freq: Optional[torch.Tensor] = None,
+    validate_position_axes: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the QSA indexer RoPE builder from ``rope_config.style``.
 
@@ -300,6 +411,19 @@ def build_qsa_rope(
     position component addresses the same absolute cache row.  Prefix-free
     target MRoPE prefill intentionally omits that check so its existing
     multimodal position behavior is unchanged.
+
+    ``inv_freq`` (e.g. :func:`cached_inv_freq`) lets the Base-style fused
+    text kernel engage; text-shaped transports pass it while multimodal
+    MRoPE keeps the eager builder either way.
+
+    The MRoPE branch reaches the same fused kernel through
+    :func:`cached_mrope_inv_freq` once the transport is proven text-shaped:
+    ``logical_positions`` validated every axis against the cache rows,
+    ``validate_position_axes=False`` reports a caller-side proof, or the
+    rows are host-resident and :func:`mrope_equal_axis_verdict` compares
+    their axes without touching the device.  Device-resident rows without a
+    caller proof keep the eager builder -- reading their axes back would
+    synchronize the caller.
     """
     if is_qsa_rope_style(rope_config, "Base"):
         return build_base_rope(
@@ -310,18 +434,57 @@ def build_qsa_rope(
             device=device,
             logical_positions=logical_positions,
             checks=checks,
+            inv_freq=inv_freq,
         )
     if is_qsa_rope_style(rope_config, "Mrope"):
+        index_factor = int(rope_config.index_factor)
+        first_axis = None
         if logical_positions is not None:
             positions = _position_matrix(
                 position_ids,
                 token_count=token_count,
-                index_factor=int(rope_config.index_factor),
+                index_factor=index_factor,
                 device=device,
             )
             _validate_logical_cache_positions(
                 positions, logical_positions, rope_name="text-only MRoPE", checks=checks
             )
+            # The validated transport repeats one position across its axes,
+            # so the first axis is the position every interleaved slot reads.
+            first_axis = positions[:, 0]
+        elif not validate_position_axes:
+            # Caller-side proof, e.g. the plan window's host verdict over the
+            # whole suffix, which covers every selected block-start row.
+            first_axis = _first_axis_positions(
+                position_ids,
+                token_count=token_count,
+                index_factor=index_factor,
+                device=device,
+            )
+        elif mrope_equal_axis_verdict(
+            position_ids, token_count=token_count, index_factor=index_factor
+        ):
+            first_axis = _first_axis_positions(
+                position_ids,
+                token_count=token_count,
+                index_factor=index_factor,
+                device=device,
+            )
+        if first_axis is not None:
+            from rtp_llm.models_py.kernels.cuda.qsa.rope_triton import (
+                try_build_text_rope,
+            )
+
+            fused = try_build_text_rope(
+                first_axis,
+                rope_config,
+                "Mrope",
+                dtype=dtype,
+                device=device,
+                inv_freq=cached_mrope_inv_freq(rope_config, device),
+            )
+            if fused is not None:
+                return fused
         return build_interleaved_mrope(
             position_ids,
             rope_config,
@@ -330,6 +493,114 @@ def build_qsa_rope(
             device=device,
         )
     raise ValueError(f"qwen4 QSA does not support RoPE style {rope_config.style!r}")
+
+
+def mrope_decode_tail_verdict(
+    positions: torch.Tensor, compress_ratio: int
+) -> torch.Tensor:
+    """0-dim boolean verdict for validate_mrope_decode_tail (True=valid).
+
+    Computes the same tail predicate without any host synchronization so
+    per-request callers can consume it with a device-side assert.
+    """
+    tail_count = int(positions.shape[0]) % compress_ratio
+    if tail_count == 0:
+        return torch.ones((), dtype=torch.bool, device=positions.device)
+    tail = positions[-tail_count:].to(torch.long)
+    expected = positions.max().to(torch.long) - torch.arange(
+        tail_count - 1, -1, -1, device=positions.device
+    )
+    return (tail == expected[:, None].expand_as(tail)).all()
+
+
+def mrope_decode_tail_verdict_packed(
+    position_rows: torch.Tensor, cu_seqlens: torch.Tensor, compress_ratio: int
+) -> torch.Tensor:
+    """0-dim boolean verdict for validate_mrope_decode_tail over a packed batch.
+
+    ``position_rows`` is the packed ``[T, index_factor]`` position matrix and
+    ``cu_seqlens`` the matching integer ``[B + 1]`` partition of it
+    (``cu[0] == 0``, monotonic, ``cu[-1] == T``).  The verdict is True iff
+    :func:`mrope_decode_tail_verdict` is True for every request slice
+    ``position_rows[cu[b] : cu[b + 1]]``, computed by one masked batched
+    predicate instead of a per-request loop: a whole step validates without a
+    per-request kernel sequence or host synchronization.
+    """
+    if position_rows.dim() != 2:
+        raise ValueError(
+            "position_rows must be [T, index_factor], got "
+            f"{tuple(position_rows.shape)}"
+        )
+    if cu_seqlens.dim() != 1 or int(cu_seqlens.numel()) < 1:
+        raise ValueError("cu_seqlens must be an int [B + 1] vector")
+    if cu_seqlens.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"cu_seqlens must be int32 or int64, got {cu_seqlens.dtype}"
+        )
+    if cu_seqlens.device != position_rows.device:
+        # The partition describes the packed rows, so it follows them across
+        # devices (host-transported combo positions with a device cu, or the
+        # reverse in component fixtures); the [B + 1] copy is a no-op on the
+        # matching-device hot path, matching the legacy per-request verdict
+        # that computed on each slice's own device.
+        cu_seqlens = cu_seqlens.to(position_rows.device)
+    if compress_ratio <= 0:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
+    token_count = int(position_rows.shape[0])
+    batch_size = int(cu_seqlens.numel()) - 1
+    ends = cu_seqlens[1:].to(torch.long)
+    lengths = ends - cu_seqlens[:-1].to(torch.long)
+    tail_counts = lengths % compress_ratio
+    request_ids = torch.repeat_interleave(
+        torch.arange(batch_size, dtype=torch.long, device=position_rows.device),
+        lengths,
+        output_size=token_count,
+    )
+    rows = position_rows.to(torch.long)
+    # The per-request verdict compares the tail against the request's global
+    # maximum position (over every axis), so reduce the axes first and the
+    # requests second.  Empty requests keep the neutral fill value: they have
+    # no tail rows, so their maximum is never read.
+    request_max = torch.full(
+        (batch_size,),
+        torch.iinfo(torch.long).min,
+        dtype=torch.long,
+        device=rows.device,
+    ).scatter_reduce_(
+        0, request_ids, rows.max(dim=1).values, reduce="amax", include_self=True
+    )
+    # A tail row is a token whose distance from the request end is smaller
+    # than the request's unfinished-group size; its expected value on every
+    # axis is the request maximum minus that distance.
+    distance_from_end = (ends - 1).index_select(0, request_ids) - torch.arange(
+        token_count, dtype=torch.long, device=rows.device
+    )
+    in_tail = distance_from_end < tail_counts.index_select(0, request_ids)
+    expected = request_max.index_select(0, request_ids) - distance_from_end
+    matched = (rows == expected.unsqueeze(1)).all(dim=1)
+    return (matched | ~in_tail).all()
+
+
+def validate_mrope_decode_tail(positions: torch.Tensor, compress_ratio: int) -> None:
+    """Prove that decode can reconstruct an unfinished group's first position.
+
+    Completed groups retain their actual first-token MRoPE in the compressed
+    key. The raw-key ring does not retain positions. Therefore an unfinished
+    group must be a consecutive, equal-axis text suffix ending at the prompt's
+    maximum position, which the engine continues by adding one during decode.
+    Page-aligned prefix reuse calls this on its new suffix (pages are divisible
+    by the compression ratio), so the entire unfinished group is present.
+    """
+    # Complete compression groups have no unfinished tail to validate. Avoid
+    # materializing a device-side True and synchronizing the stream to read it.
+    if int(positions.shape[0]) % compress_ratio == 0:
+        return
+    if not bool(mrope_decode_tail_verdict(positions, compress_ratio)):
+        raise ValueError(
+            "qwen4 QSA unfinished MRoPE compression group requires a "
+            "consecutive equal-axis text tail ending at the maximum position; "
+            "historical image positions are not stored in indexer_state"
+        )
 
 
 def build_qsa_rope_from_logical_positions(
@@ -464,6 +735,9 @@ class Qwen4ExpQSAIndexer(nn.Module):
         self.max_selected = token_budget + compress_ratio - 1
         # Build with the same Torch pow/divide kernels as the reference before
         # capture. Device pow approximations can shift BF16 cos/sin values.
+        # The instance buffer mirrors the module-level cached_inv_freq table
+        # for this constructor geometry; accessors stay constructor-pinned so a
+        # drifted runtime config declines to the reference path.
         frequency = None
         score_weights = None
         self._score_weights_key = None
@@ -473,7 +747,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
             and int(rope_config.dim) == 64
             and qk_proj.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(qk_proj.device) == (12, 0)
+            and torch.cuda.get_device_capability(qk_proj.device) in ((9, 0), (12, 0))
         ):
             base = float(rope_config.base)
             frequency = base ** (

@@ -32,20 +32,23 @@ public:
                             const CacheConfig&                 cache_config,
                             const SpeculativeExecutionConfig&  sp_config,
                             bool                               warm_up,
-                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr):
+                            kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr,
+                            bool                               device_handoff           = false):
         NormalBatchStreamProcessor(model_config,
                                    pd_sep_config,
                                    profiling_debug_logging_config,
                                    cache_config,
                                    warm_up,
                                    /*async_worker_count=*/0,
-                                   capture_metrics_reporter),
+                                   capture_metrics_reporter,
+                                   device_handoff),
         propose_step_(sp_config.gen_num_per_cycle),
         vocab_size_(model_config.vocab_size),
         is_dspark_(sp_config.type == SP_TYPE_DSPARK),
         is_block_draft_(isBlockDraftType(sp_config.type)),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
-        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
+        dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor),
+        device_handoff_(device_handoff) {}
 
     mtp::DraftInputLayout draftInputLayout() const;
 
@@ -75,7 +78,14 @@ public:
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output,
                                 MtpTargetLogprobs                            target_logprobs,
-                                const MtpDecodeDispatchSnapshot*             snapshot = nullptr) const;
+                                const MtpDecodeDispatchSnapshot*             snapshot               = nullptr,
+                                const std::vector<torch::Tensor>&            prepared_draft_hiddens = {}) const;
+
+    absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
+                                const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                const MergedOutput&                          draft_prefill_output,
+                                MtpTargetLogprobs                            target_logprobs,
+                                const std::vector<torch::Tensor>&            prepared_draft_hiddens) const;
 
     // Wait for accepted lengths/tokens and reduce only accepted target rows.
     // An already-finalized payload is left unchanged.
@@ -90,6 +100,25 @@ public:
                                                             GptModelInputs&                                 model_input,
                                                             TensorHolder&                                   host_holder,
                                                             std::vector<GenerateStream::LinearReplayRound>& rounds) const;
+
+    // Gather committed host physical and kernel KV block tables directly onto
+    // CUDA (ignoring any prior-round MTP device snapshots). Callers must have
+    // already joined the prior round's async bookkeeping worker.
+    absl::StatusOr<std::pair<torch::Tensor, torch::Tensor>>
+    gatherCommittedHostKvCacheBlockTables(const StreamGroups&             stream_groups,
+                                          const std::vector<std::string>& group_tags,
+                                          TensorHolder&                   host_holder) const;
+
+    // Reuse only the same ordered requests from one publication. Admission,
+    // removal and reordering use the normal gather path. Cache-only invalidation
+    // may retain the continuation while requiring fresh physical/kernel tables.
+    struct PublishedDecodeBatch {
+        std::shared_ptr<const MtpDecodeBatchState> batch;
+        bool                                       has_cache_snapshot = false;
+    };
+    static PublishedDecodeBatch                       inspectPublishedDecodeBatch(const StreamGroups& stream_groups);
+    static std::shared_ptr<const MtpDecodeBatchState> publishedDecodeBatch(const StreamGroups& stream_groups,
+                                                                           bool require_cache_snapshot = true);
 
     // Produce the next round's immutable page table by applying the exact
     // state-block permutation used by GenerateStream::specUpdate. Other
@@ -111,7 +140,8 @@ public:
     absl::StatusOr<SamplerInputs> gatherSpecSamplerInput(const StreamGroups&    stream_groups,
                                                          const GptModelOutputs& model_output,
                                                          const torch::Tensor&   draft_token_ids,
-                                                         bool has_draft_to_target_mapping = false) const;
+                                                         bool                   has_draft_to_target_mapping   = false,
+                                                         bool                   allow_point_mass_target_probs = false) const;
 
     void prepareDecodeDraftModelInput(const StreamGroups& stream_groups,
                                       GptModelInputs&     model_input,
@@ -176,22 +206,16 @@ public:
                                          const GptModelOutputs&                       model_output,
                                          const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
                                          const size_t                                 batch_size,
-                                         torch::Tensor&                               hidden_states_d_t,
                                          TensorHolder&                                host_holder);
 
     void updateOneStepDraftSamplerOutput(const StreamGroups& stream_groups,
                                          SamplerOutput&      draft_sampler_output,
-                                         torch::Tensor&      draft_token_probs_d_t,
                                          TensorHolder&       host_holder);
 
-    void updateMultiStepDraftSamplerOutput(const StreamGroups&         stream_groups,
-                                           SamplerOutput&              draft_sampler_output,
-                                           torch::Tensor&              draft_token_ids_d_t,
-                                           torch::Tensor&              spec_token_ids_d_t,
-                                           torch::Tensor&              draft_token_probs_d_t,
-                                           std::vector<torch::Tensor>& draft_token_probs_list);
-
 protected:
+    bool useMtpDeviceInput() const;
+    bool useMtpDeviceState() const;
+
     void overlayMtpCacheSnapshots(const StreamGroups& stream_groups,
                                   GptModelInputs&     model_input,
                                   TensorHolder&       host_holder) const;
@@ -215,7 +239,8 @@ protected:
                                      const MergedOutput&                          draft_prefill_output,
                                      MtpTargetLogprobs&                           target_logprobs,
                                      std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
-                                     const MtpDecodeDispatchSnapshot*             snapshot = nullptr) const;
+                                     const MtpDecodeDispatchSnapshot*             snapshot               = nullptr,
+                                     const std::vector<torch::Tensor>&            prepared_draft_hiddens = {}) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 
@@ -230,6 +255,7 @@ protected:
     bool    is_block_draft_            = false;
     int32_t dspark_mask_token_id_      = -1;
     bool    dspark_sample_from_anchor_ = true;
+    bool    device_handoff_            = false;
 
     // gatherSpecSamplerInput runs serially on the executor thread. Keep its
     // history uploads on one stream so allocator reuse stays stream-ordered.
@@ -238,5 +264,6 @@ protected:
     // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
     // introduced on the scheduling thread.
     mtp::DSparkProposeInputBuffers dspark_propose_input_buffers_;
+    torch::Tensor                  post_draft_lm_base_cache_;
 };
 }  // namespace rtp_llm

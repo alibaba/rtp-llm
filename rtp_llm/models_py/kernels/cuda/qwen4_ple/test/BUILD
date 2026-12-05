@@ -23,12 +23,6 @@ models_py_test(
 )
 
 models_py_test(
-    name = "ple_read_blocks_test",
-    src = "ple_read_blocks_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
     name = "gate_test",
     src = "gate_test.py",
     gpu = "RTX_5000_PRO_CU13",

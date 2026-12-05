@@ -110,10 +110,12 @@ void invokeMtpPositionGather(const std::vector<const int32_t*>& rows, torch::Ten
 void invokeMtpPositionExpand(const torch::Tensor& bases, torch::Tensor& output, int64_t width, cudaStream_t stream);
 
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
+                                  const torch::Tensor& position_bases,
                                   torch::Tensor&       input_lengths,
                                   torch::Tensor&       prefix_lengths,
                                   torch::Tensor&       sequence_lengths_plus_1,
                                   torch::Tensor&       lm_output_indexes,
+                                  torch::Tensor&       position_ids,
                                   int32_t              tokens_per_batch,
                                   cudaStream_t         stream);
 
@@ -122,6 +124,7 @@ void invokeMtpSpecDecodeMetadataPrepare(torch::Tensor& input_lengths,
                                         int32_t        tokens_per_batch,
                                         cudaStream_t   stream);
 
+// Undefined metadata outputs reuse the immutable geometry prepared before draft.
 void invokeMtpSpecDecodeTokensMetadataPrepare(const std::vector<torch::Tensor>& token_columns,
                                               torch::Tensor&                    spec_tokens,
                                               torch::Tensor&                    input_lengths,
@@ -164,16 +167,16 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   int64_t              top_k,
                                   cudaStream_t         stream);
 
-// Single-kernel replacement for MtpBatchStreamProcessor::advanceLinearCacheBlockTable.
-// Applies the two sequential block swaps on every linear group specified by
-// bitmask `linear_group_mask` (up to 64 groups) and copies non-linear groups verbatim.
-void invokeAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
-                                        torch::Tensor&       next_table,
-                                        const torch::Tensor& previous_seq_lengths,
-                                        const torch::Tensor& accept_lengths,
-                                        int64_t              seq_size_per_block,
-                                        uint64_t             linear_group_mask,
-                                        cudaStream_t         stream);
+// Apply the accepted GDN state permutation to the selected groups in a table.
+// Non-linear groups are copied unchanged. The mask is relative to group 0 of
+// this view, so the caller can pass consecutive views of a wider topology.
+void invokeMtpAdvanceCacheTable(const torch::Tensor& current,
+                                const torch::Tensor& previous_seq_lengths,
+                                const torch::Tensor& accept_lengths,
+                                torch::Tensor&       next,
+                                uint64_t             linear_groups,
+                                int64_t              tokens_per_block,
+                                cudaStream_t         stream);
 
 // Single-kernel expansion for target-verify/draft position IDs when all per-axis offsets equal 0:
 // out_position_ids[(b * target_width + step) * factor + d] = prefix_lengths[b] + step.

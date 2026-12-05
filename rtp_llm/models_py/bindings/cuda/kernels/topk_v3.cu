@@ -25,7 +25,6 @@ using Cluster8  = impl::TopKCluster<8>;
 
 constexpr uint32_t kBlockSize               = impl::TopKConfig::kBlockSize;
 constexpr uint32_t kOccupancy               = impl::TopKConfig::kOccupancy;
-constexpr uint32_t kMaxTopK                 = impl::TopKConfig::kMaxTopK;
 constexpr uint32_t kReg1MaxSeqLen           = Register1::kMaxSeqLen;
 constexpr uint32_t kReg2MaxSeqLen           = Register2::kMaxSeqLen;
 constexpr uint32_t kReg4MaxSeqLen           = Register4::kMaxSeqLen;
@@ -96,22 +95,15 @@ __device__ __forceinline__ void trivial(const TopKProblemT<Score>& problem) {
     }
 }
 
-template<typename Score>
-__device__ __forceinline__ void copy_output(const TopKProblemT<Score>& problem, int32_t* destination) {
-    for (uint32_t i = threadIdx.x; i < problem.topk; i += blockDim.x) {
-        destination[i] = problem.out[i];
-    }
-}
-
 // Match torch.topk(...).values.isfinite(): select first, then invalidate
 // selected nonfinite values without refilling their slots. The raw entry point
 // instantiates this away, including the barrier, preserving its FP32 hot path.
-template<bool kFilterFinite, typename Score>
+template<bool kFilterFinite, bool kBypassL1 = false, typename Score>
 __device__ __forceinline__ void finish_output(const TopKProblemT<Score>& problem) {
     if constexpr (kFilterFinite) {
         __syncthreads();
         for (uint32_t i = threadIdx.x; i < problem.topk; i += blockDim.x) {
-            const int32_t index = problem.out[i];
+            const int32_t index = kBypassL1 ? __ldcg(&problem.out[i]) : problem.out[i];
             if (index < 0 || static_cast<uint32_t>(index) >= problem.seq_len
                 || !isfinite(problem.load(static_cast<uint32_t>(index)))) {
                 problem.out[i] = -1;
@@ -148,52 +140,50 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void main_kernel(const __gr
 template<typename ClusterImpl, bool kAlignedInput, bool kFilterFinite, typename Score>
 __global__ __launch_bounds__(kBlockSize,
                              kOccupancy) void direct_cluster_kernel(const __grid_constant__ Params<Score> params) {
-    auto               problem      = params.problem(blockIdx.x);
-    constexpr uint32_t cluster_size = ClusterImpl::kClusterSize;
-    const uint32_t     worker_rank  = blockIdx.x % cluster_size;
+    auto problem = params.problem(blockIdx.x);
     if (problem.seq_len <= problem.topk) {
-        if (blockIdx.y == worker_rank) {
+        if (blockIdx.y == 0) {
             trivial(problem);
             finish_output<kFilterFinite>(problem);
         }
         return;
     }
     __shared__ impl::MaxSmem<typename ClusterImpl::Smem> smem;
-    __shared__ int32_t                                   indices[kMaxTopK];
-    auto*                                                destination = problem.out;
-    const auto                                           cluster     = cooperative_groups::this_cluster();
-    problem.out                                                      = cluster.map_shared_rank(indices, worker_rank);
+    const auto                                           cluster = cooperative_groups::this_cluster();
+    // forward() writes disjoint final slots; an extra DSM output buffer is
+    // unnecessary and loses peer writes when copied back on SM90.
     ClusterImpl::template forward<false, kAlignedInput>(problem, &smem);
-    cluster.sync();
-    if (blockIdx.y == worker_rank) {
-        finish_output<kFilterFinite>(problem);
-        copy_output(problem, destination);
+    if constexpr (kFilterFinite) {
+        __threadfence();
+        cluster.sync();
+        if (blockIdx.y == 0) {
+            finish_output<kFilterFinite, /*kBypassL1=*/true>(problem);
+        }
+    } else {
+        cluster.sync();
     }
 }
 
 template<typename ClusterImpl, bool kAlignedInput, bool kFilterFinite, typename Score>
 __global__ __launch_bounds__(kBlockSize,
                              kOccupancy) void persistent_cluster_kernel(const __grid_constant__ Params<Score> params) {
-    constexpr uint32_t cluster_size = ClusterImpl::kClusterSize;
     __shared__ impl::MaxSmem<typename ClusterImpl::Smem> smem;
-    __shared__ int32_t                                   indices[kMaxTopK];
-    const auto                                           cluster     = cooperative_groups::this_cluster();
-    const uint32_t                                       worker_rank = blockIdx.x % cluster_size;
+    const auto                                           cluster = cooperative_groups::this_cluster();
     for (uint32_t row = blockIdx.x; row < params.batch; row += kPersistentClusters) {
-        auto  problem     = params.problem(row);
-        auto* destination = problem.out;
+        auto problem = params.problem(row);
         if (problem.seq_len <= problem.topk) {
-            if (blockIdx.y == worker_rank) {
+            if (blockIdx.y == 0) {
                 trivial(problem);
                 finish_output<kFilterFinite>(problem);
             }
         } else {
-            problem.out = cluster.map_shared_rank(indices, worker_rank);
             ClusterImpl::template forward<false, kAlignedInput>(problem, &smem);
-            cluster.sync();
-            if (blockIdx.y == worker_rank) {
-                finish_output<kFilterFinite>(problem);
-                copy_output(problem, destination);
+            if constexpr (kFilterFinite) {
+                __threadfence();
+                cluster.sync();
+                if (blockIdx.y == 0) {
+                    finish_output<kFilterFinite, /*kBypassL1=*/true>(problem);
+                }
             }
         }
         cluster.sync();

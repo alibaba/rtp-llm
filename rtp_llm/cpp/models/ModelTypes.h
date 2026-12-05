@@ -208,7 +208,11 @@ enum GptModelInputControlFlag : uint32_t {
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
     kControlDraftExtend         = 1u << 12,
-    kControlUniformVerify       = 1u << 13,
+    kControlUniformVerify      = 1u << 13,
+    // Transport-only decision: every rank continues from its committed local state.
+    kControlReuseLocalInputs   = 1u << 14,
+    kControlRefreshReusedCache = 1u << 15,
+    kControlLmHeadArgmaxOnly   = 1u << 16,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -217,7 +221,13 @@ std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t 
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
 bool hasRealPdPrefillRequest(const GptModelInputs& inputs);
-void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
+// Rank 0 selects reuse by supplying a callback. Peers may supply a candidate,
+// but invoke it only after the root-owned header confirms unchanged scheduling.
+// A normal/empty round still uses the same header and full synchronization path.
+void tpSyncModelInputs(GptModelInputs&                                                      inputs,
+                       const ParallelismConfig&                                             parallelism_config,
+                       const std::function<void(GptModelInputs&, bool reuse_cache_tables)>& reuse_local_inputs = {},
+                       bool refresh_reused_cache                                                               = false);
 
 struct HiddenStateCaptureFatalState {
     bool        failed{false};
@@ -271,10 +281,15 @@ public:
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
+    virtual void releaseBuffers(std::optional<torch::Stream> consumer_stream) {
+        releaseBuffers();
+    }
     virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
     }
-    virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
+    virtual void prepareAttentionInputs(const GptModelInputs& inputs) {}
+    // Cancel speculative preparation when scheduling selects a different batch.
+    virtual void discardPreparedAttentionInputs() noexcept {}
     virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
                                                                            int64_t /*valid_tokens*/) {
         return {ErrorCode::EXECUTION_EXCEPTION, "model does not support hidden-state capture"};
@@ -292,6 +307,78 @@ public:
         return {};
     }
 
+    // Optional target-verify side-state transaction. Models that stage
+    // recurrent/side-cache candidates during speculative target verification
+    // opt in here. The prepare phase must validate and select the accepted
+    // candidates without mutating persistent cache pools. Once every TP rank
+    // has prepared successfully, finish(true) tentatively applies that
+    // prevalidated plan while retaining enough original state for rollback.
+    // finish(false) discards an uncommitted plan or rolls back a tentative
+    // commit and must be idempotent. Both finish paths report errors instead
+    // of throwing so every TP rank can reach the same status rendezvous.
+    virtual bool hasSpeculativeTargetCommitHooks() const {
+        return false;
+    }
+
+    // Dense extend consumes GPU acceptance state without compacting on CPU.
+    // Its attention geometry is independent of acceptance and its cache pools
+    // are separate from the target transaction. This permits preparation and
+    // commit to overlap model execution. TP agreement needs a host transport.
+    virtual bool supportsDeviceSpeculativeHandoff() const {
+        return false;
+    }
+
+    // Stream-ordered predicated target commit with an independent off-path
+    // verdict settlement channel. When true, prepareSpeculativeTargetCommit(
+    // accept_len, /*defer_verdict=*/true) + finish(true) + finalize() enqueue
+    // all GPU work without blocking the CPU, and settleSpeculativeTargetVerdict()
+    // settles the deferred GPU verdict asynchronously.
+    virtual bool supportsAsyncSpeculativeTargetVerdict() const {
+        return false;
+    }
+
+    // Opt-in fast greedy target argmax and point-mass rejection sampling.
+    // Non-opting models keep the full-vocab target sampling path unchanged.
+    virtual bool supportsFastGreedyMtpSampling() const {
+        return false;
+    }
+
+    // Optional host consensus, selected collectively at model startup. nullopt
+    // means the original device collective. A transport/protocol exception is
+    // fail-stop and must propagate; asymmetric fallback is forbidden.
+    virtual std::optional<bool> reduceSpeculativeTargetPrepareStatus(bool /*local_ok*/) {
+        return std::nullopt;
+    }
+
+    // Dedicated host consensus channel for asynchronous target verdict
+    // settlement so it never interleaves with the main commit status channel.
+    virtual std::optional<bool> reduceSpeculativeTargetVerdictStatus(bool /*local_ok*/) {
+        return std::nullopt;
+    }
+
+    virtual std::string prepareSpeculativeTargetCommit(const torch::Tensor& /*accept_len*/) {
+        return {};
+    }
+
+    virtual std::string prepareSpeculativeTargetCommit(const torch::Tensor& accept_len, bool /*defer_verdict*/) {
+        return prepareSpeculativeTargetCommit(accept_len);
+    }
+
+    virtual std::string finishSpeculativeTargetCommit(bool /*commit*/) {
+        return {};
+    }
+
+    // Called only after every TP rank has tentatively committed. This releases
+    // the retained originals/undo log without changing the committed state.
+    // A finalize error is fail-stop because rollback is no longer legal.
+    virtual std::string finalizeSpeculativeTargetCommit() {
+        return {};
+    }
+
+    // Waits for and validates the oldest deferred speculative target verdict.
+    virtual std::string settleSpeculativeTargetVerdict() {
+        return {};
+    }
     // Optional spec-decode hand-off: target model exposes the pre-output-projection
     // residual buffer (DSv4: pre-``hc_head`` ``[T, hc*D]``) so MtpExecutor can
     // normalize it into ``GptModelOutputs::all_hidden_states`` instead of the

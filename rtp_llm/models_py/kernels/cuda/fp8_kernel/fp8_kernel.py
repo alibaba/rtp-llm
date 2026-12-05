@@ -125,6 +125,9 @@ def create_per_token_group_quant_fp8_output_scale(
         )
 
 
+FP8_GROUP_QUANT_V2_MIN_ELEMENTS = 4 * 1024 * 1024
+
+
 def can_use_per_token_group_quant_v3(x: torch.Tensor, eps: float = 1e-10) -> bool:
     """Metadata-only automatic dispatch; finite input is a caller precondition.
 
@@ -243,7 +246,7 @@ def sgl_per_token_group_quant_fp8(
                 return True
             # Microbench on the target 16..64K token sweep shows v2 wins
             # consistently once the quantized matrix has at least ~4M elements.
-            return x.numel() >= 4 * 1024 * 1024
+            return x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
 
         # The legacy kernel cannot consume fused or masked output geometry.
         # A caller's rounding contract takes precedence over the kernel override.
@@ -313,6 +316,24 @@ def sgl_per_token_group_quant_fp8(
     return x_q, x_s
 
 
+# Keep one accumulator per device and stream. Reset before each dynamic quant
+# because the absmax kernel reduces with atomicMax. Consumers must use the
+# returned scale on that stream before the next dynamic quant there. MoE
+# shared-expert overlap and prefill graph capture use distinct streams.
+_dynamic_scale_accumulators: "dict" = {}
+
+
+def _dynamic_scale_accumulator(device: torch.device) -> torch.Tensor:
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    if key in _dynamic_scale_accumulators:
+        buf = _dynamic_scale_accumulators[key]
+        buf.zero_()
+    else:
+        buf = torch.zeros(1, device=device, dtype=torch.float32)
+        _dynamic_scale_accumulators[key] = buf
+    return buf
+
+
 def scaled_fp8_per_tensor_quant(
     input: torch.Tensor,
     scale: Optional[torch.Tensor] = None,
@@ -330,7 +351,7 @@ def scaled_fp8_per_tensor_quant(
 
     if scale is None:
         # dynamic quant
-        scale = torch.zeros(1, device=input.device, dtype=torch.float32)
+        scale = _dynamic_scale_accumulator(input.device)
         per_tensor_quant_fp8(input, output, scale, False)
     else:
         # static quant

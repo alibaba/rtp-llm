@@ -29,6 +29,11 @@ import torch
 
 from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
 from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.kernels.cuda.qsa.contracts import qsa_strict_validation_enabled
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_step_plan import (
+    has_nonzero_prefill_prefix,
+    host_input_mirror,
+)
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.attn_factory import (
     AttentionImpl,
@@ -44,6 +49,15 @@ from rtp_llm.ops.fused_rope_kvcache_op import (
 
 from . import fmha_inputs, fmha_validation
 from .fmha_plans import IncrementalPrefillInputs, PagedInputs
+from .prefill_filtered_topk import BLOCK_SELECTION_WIDTH
+
+
+def _indexer_topk(owner):
+    try:
+        attn_configs = owner.attn_configs
+        return attn_configs.indexer_topk
+    except AttributeError:
+        return None
 
 
 class SparseGqaFmhaImpl(FMHAImplBase):
@@ -83,9 +97,16 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             if self.is_prefill
             else FusedRopeKVCacheDecodeOp
         )
-        self.rope_kvcache_impl = rope_writer_cls(attn_configs)
-        if not self.is_prefill:
-            self.rope_kvcache_impl.use_device_plus_1 = True
+        if torch.version.hip is not None:
+            from .rocm_rope_cache import RocmQsaRopeCache
+
+            self.rope_kvcache_impl = RocmQsaRopeCache(
+                attn_configs, is_prefill=self.is_prefill
+            )
+        else:
+            self.rope_kvcache_impl = rope_writer_cls(attn_configs)
+            if not self.is_prefill:
+                self.rope_kvcache_impl.use_device_plus_1 = True
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
@@ -136,6 +157,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         """
         if not isinstance(enabled, bool):
             raise TypeError("qwen4_exp MTP draft mode must be a bool")
+        if enabled and torch.version.hip is not None:
+            raise NotImplementedError("ROCm QSA MTP draft writer is not supported")
         if enabled and (not self.is_prefill or self.is_target_verify):
             raise RuntimeError(
                 "qwen4_exp MTP draft mode only supports ordinary prefill"
@@ -171,8 +194,10 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
     def _has_nonzero_prefill_prefix(self) -> bool:
-        prefixes = self.attn_inputs.prefix_lengths
-        return bool(prefixes.numel()) and bool(torch.any(prefixes != 0).item())
+        # Per-step frozen gate: the mirror facts compute the ``any`` verdict
+        # once per step; the per-layer dispatch checks only read the cached
+        # boolean instead of recomputing host tensor ops per call.
+        return has_nonzero_prefill_prefix(self.attn_inputs)
 
     def _validate_main_paged_geometry(
         self,
@@ -229,17 +254,31 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         selected_indices: torch.Tensor,
+        *,
+        trusted_selected: bool = False,
     ) -> dict:
-        return fmha_inputs._prepare_paged_inputs(self, qkv, kv_cache, selected_indices)
+        return fmha_inputs._prepare_paged_inputs(
+            self,
+            qkv,
+            kv_cache,
+            selected_indices,
+            trusted_selected=trusted_selected,
+        )
 
     def _prepare_incremental_prefill_inputs(
         self,
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         selected_indices: torch.Tensor,
+        *,
+        trusted_selected: bool = False,
     ) -> dict:
         return fmha_inputs._prepare_incremental_prefill_inputs(
-            self, qkv, kv_cache, selected_indices
+            self,
+            qkv,
+            kv_cache,
+            selected_indices,
+            trusted_selected=trusted_selected,
         )
 
     @staticmethod
@@ -293,6 +332,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise RuntimeError("qwen4_exp draft Graph query/selection capacity changed")
         self._qsa_main_cache_mutation_started = True
         qkv = self.rope_kvcache_impl.forward(qkv, kv_cache, self.rope_params)
+        fmha_inputs._wait_selection_stream(self, qkv.device)
         direct = try_draft_paged_attention(
             qkv,
             selected_indices,
@@ -359,6 +399,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and (not self.is_prefill or self.is_target_verify or self._is_draft_graph())
         )
 
+    def supports_device_cuda_graph_inputs(self) -> bool:
+        # Decode, target verify, and bounded MTP draft prefill refresh their
+        # captured device RoPE offsets directly. The runner can capture this
+        # preparation before attention: it reads only stable device tensors and
+        # has no host planner or mutable host state.
+        return bool(
+            not torch.version.hip
+            and self.support_cuda_graph()
+            and (not self.is_prefill or self.is_target_verify or self._is_draft_graph())
+        )
+
     @property
     def skip_host_block_table_mirror_d2h(self) -> bool:
         """Target-verify and decode graph replay read device block tables only."""
@@ -390,9 +441,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
     def forward_with_qk_norm_and_output_gate(
         self, qkv, kv_cache, layer_idx, gate, norm
     ):
+        try:
+            is_prefill = self.is_prefill
+        except AttributeError:
+            is_prefill = True
         if (
             norm is not None
-            and self.is_target_verify
+            and (self.is_target_verify or not is_prefill)
             and not self._is_mtp_draft
             and not self.attn_configs.use_logn_attn
         ):
@@ -429,6 +484,18 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                     and gate.device == qkv.device
                     and not gate.requires_grad
                 )
+                # Eager prefix-reuse prefill: the ragged paged kernels fuse the
+                # gate (sigmoid in the split/merge epilogue), so a clean
+                # [tokens, q_width] gate rides the attention call for free.
+                # Dense prefill (no prefix) and the MTP draft keep the torch
+                # path: neither has a fused-gate kernel route.
+                or (
+                    self._is_prefix_reuse_prefill()
+                    and not self._is_mtp_draft
+                    and gate.shape == (qkv.shape[0], self.q_width)
+                    and gate.device == qkv.device
+                    and not gate.requires_grad
+                )
             )
             and gate.dtype == torch.bfloat16
             and gate.is_contiguous()
@@ -452,12 +519,21 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         tensor directly. Both forms use packed ``[total_tokens, K]`` indices;
         the legacy uniform ``[B, S, K]`` form is accepted after validation.
         """
+        if torch.version.hip is not None and self._is_mtp_draft:
+            raise NotImplementedError("ROCm QSA MTP draft writer is not supported")
         if output_gate is not None and not (
             output_gate.shape == (qkv.shape[0], self.q_width)
             and output_gate.dtype == torch.bfloat16
             and output_gate.device == qkv.device
             and output_gate.is_contiguous()
-            and (self.is_target_verify or not self.is_prefill or self._is_draft_graph())
+            and (
+                self.is_target_verify
+                or not self.is_prefill
+                or self._is_draft_graph()
+                # Eager prefix-reuse prefill fuses the gate into the ragged
+                # split/merge kernels; dense prefill has no fused gate path.
+                or self._is_prefix_reuse_prefill()
+            )
         ):
             raise ValueError(
                 "fused QSA output gate requires a packed paged decode plan"
@@ -489,21 +565,27 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         paged_plan = None
         if is_incremental_prefill:
             paged_plan = self._prepare_incremental_prefill_inputs(
-                qkv, kv_cache, selected_indices
+                qkv, kv_cache, selected_indices, trusted_selected=trusted_selected
             )
         elif self.is_target_verify or not self.is_prefill:
-            paged_plan = self._prepare_paged_inputs(qkv, kv_cache, selected_indices)
+            paged_plan = self._prepare_paged_inputs(
+                qkv, kv_cache, selected_indices, trusted_selected=trusted_selected
+            )
 
         writer = self.rope_kvcache_impl
         fused_writer = None
-        if qk_norm is not None and self.is_target_verify:
+        if qk_norm is not None and (self.is_target_verify or not self.is_prefill):
             from rtp_llm.models_py.modules.qwen4_exp.qsa.main_qk_cache import (
                 prepare_main_qk_cache,
             )
 
+            try:
+                position_ids = self.rope_params.position_ids
+            except AttributeError:
+                position_ids = None
             fused_writer = prepare_main_qk_cache(
                 qkv,
-                self.rope_params.position_ids,
+                position_ids,
                 qk_norm,
                 self.attn_configs.rope_config,
                 kv_cache.kv_cache_base,
@@ -571,6 +653,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             if fused_writer is not None
             else writer.forward(qkv, kv_cache, self.rope_params)
         )
+        fmha_inputs._wait_selection_stream(self, qkv.device)
         # The production decode writer returns [tokens, q_heads, head_dim] while
         # the paged kernels consume the flat [tokens, width] view.
         if qkv.dim() == 3 and int(qkv.numel()) == int(qkv.shape[0]) * self.q_width:
@@ -584,7 +667,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
             output = self._forward_paged(
-                qkv[:, : self.q_width], kv_cache, paged_plan, output_gate
+                qkv[:, : self.q_width],
+                kv_cache,
+                paged_plan,
+                output_gate,
+                trusted_selected=trusted_selected,
             )
             if uses_stored_selection:
                 self._selected_indices = None
@@ -604,6 +691,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 kv_cache,
                 paged_plan,
                 trusted_selected=trusted_selected,
+                output_gate=output_gate,
             )
             if uses_stored_selection:
                 self._selected_indices = None
@@ -624,7 +712,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             common.apply_write_cache_store(
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
-            output = self._forward_paged(qkv, kv_cache, paged_plan, output_gate)
+            output = self._forward_paged(
+                qkv,
+                kv_cache,
+                paged_plan,
+                output_gate,
+                trusted_selected=trusted_selected,
+            )
             if uses_stored_selection:
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
@@ -639,11 +733,18 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             try_causal_qsa_prefill,
             try_ragged_causal_qsa_prefill,
         )
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_prefill_sm90 import (
+            supports_sm90_sparse_prefill,
+            try_sm90_sparse_prefill,
+        )
 
         tokens = int(qkv.shape[0])
         q, k, v = torch.split(qkv, [self.q_width, self.kv_width, self.kv_width], dim=-1)
 
-        lengths = [int(length) for length in self.attn_inputs.input_lengths.tolist()]
+        lengths = [
+            int(length)
+            for length in host_input_mirror(self.attn_inputs, "input_lengths").tolist()
+        ]
         if (
             not lengths
             or any(length <= 0 for length in lengths)
@@ -671,7 +772,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         owner_cu = getattr(self.attn_inputs, "cu_seqlens_device", None)
         if (
             trusted_selected
-            and self.attn_configs.indexer_topk == 512
+            and _indexer_topk(self) == 512
+            and selected_indices.shape[-1] != BLOCK_SELECTION_WIDTH
             and isinstance(cu, torch.Tensor)
             and isinstance(owner_cu, torch.Tensor)
             and cu.device == owner_cu.device
@@ -701,13 +803,27 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             seq_out = None
             # Together with the 2051-column selection, 512 scored blocks
             # identify the four-token compression layout.
-            if trusted_selected and self.attn_configs.indexer_topk == 512:
+            if (
+                trusted_selected
+                and _indexer_topk(self) == 512
+                and seq_selected.shape[-1] != BLOCK_SELECTION_WIDTH
+            ):
                 seq_out = try_causal_qsa_prefill(seq_q, seq_k, seq_v, seq_selected)
+            if trusted_selected and seq_selected.shape[-1] == BLOCK_SELECTION_WIDTH:
+                seq_out = try_sm90_sparse_prefill(
+                    seq_q, seq_k, seq_v, seq_selected, selected_has_count=True
+                )
+                if seq_out is None:
+                    raise ValueError("counted QSA selection requires SM90 prefill geometry")
             if seq_out is None:
+                if not supports_sm90_sparse_prefill(seq_q, seq_k, seq_v, seq_selected):
+                    seq_q, seq_k, seq_v = (
+                        tensor.contiguous() for tensor in (seq_q, seq_k, seq_v)
+                    )
                 seq_out = sparse_prefill_attn(
-                    seq_q.contiguous(),
-                    seq_k.contiguous(),
-                    seq_v.contiguous(),
+                    seq_q,
+                    seq_k,
+                    seq_v,
                     seq_selected,
                     **validation_kwargs,
                 )
@@ -725,6 +841,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         kv_cache: Optional[LayerKVCache],
         plan: PagedInputs | IncrementalPrefillInputs,
         output_gate: Optional[torch.Tensor] = None,
+        *,
+        trusted_selected: bool = False,
     ) -> torch.Tensor:
         """Run paged sparse GQA after the production decode RoPE/KV writer."""
         assert kv_cache is not None
@@ -742,17 +860,67 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
             sparse_paged_gqa_attn,
+            supports_bthd_paged_output,
+            try_h20_direct_paged_decode,
+            try_sm90_packed_paged_decode,
         )
 
-        q = q.view(batch, query_len, self.head_num, self.head_dim).transpose(1, 2)
+        try:
+            block_selection = self._qsa_block_selection
+        except AttributeError:
+            block_selection = None
+        self._qsa_block_selection = None
+        if (
+            self.attn_inputs.is_cuda_graph
+            and not self.is_target_verify
+            and not self._is_mtp_draft
+            and query_len == 1
+        ):
+            decode_q = q.view(batch, self.head_num, self.head_dim)
+            decode_args = (
+                decode_q,
+                kv_cache.kv_cache_base,
+                block_table,
+                kv_lens,
+                selected_indices,
+            )
+            decode_kwargs = {
+                "page_size": page_size,
+                "kv_head_num": self.kv_head_num,
+                "output_gate": output_gate,
+            }
+            if not self.is_prefill:
+                output = try_h20_direct_paged_decode(
+                    *decode_args,
+                    **decode_kwargs,
+                    block_selection=block_selection,
+                )
+                if output is not None:
+                    return output
+            if block_selection is None:
+                output = try_sm90_packed_paged_decode(*decode_args, **decode_kwargs)
+                if output is not None:
+                    return output
+
+        q_bhsd = q.view(batch, query_len, self.head_num, self.head_dim).transpose(1, 2)
+        use_bthd = query_len > 1 and supports_bthd_paged_output(
+            q_bhsd,
+            kv_cache.kv_cache_base,
+            selected_indices,
+            page_size=page_size,
+            kv_head_num=self.kv_head_num,
+            selected_has_count=False,
+            block_selection=block_selection,
+        )
         output = sparse_paged_gqa_attn(
-            q.contiguous(),
+            q_bhsd if use_bthd else q_bhsd.contiguous(),
             kv_cache.kv_cache_base,
             block_table,
             kv_lens,
             selected_indices.contiguous(),
             page_size=page_size,
             kv_head_num=self.kv_head_num,
+            **({"validate_selected": False} if trusted_selected else {}),
             **(
                 {
                     "output_gate": output_gate.view(
@@ -769,16 +937,21 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 if plan.validated_cache_blocks is not None
                 else {}
             ),
+            **({"bthd_output": True} if use_bthd else {}),
+            **({"block_selection": block_selection} if block_selection is not None else {}),
         )
+        if use_bthd:
+            return output.reshape(tokens, self.q_width)
         return output.transpose(1, 2).reshape(tokens, self.q_width)
 
     def _forward_ragged_paged(
         self,
         q: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
-        plan: PagedInputs | IncrementalPrefillInputs,
+        plan: IncrementalPrefillInputs,
         *,
         trusted_selected: bool = False,
+        output_gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run paged attention over packed incremental-prefill requests."""
         assert kv_cache is not None
@@ -790,37 +963,121 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             )
 
         from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            _qsa_fp8_output_request,
             sparse_paged_gqa_attn,
+            try_sm90_packed_paged_prefill,
         )
+
+        # Ragged incremental prefill may pad/slice/cat per-request outputs in BF16;
+        # never let a partial-request call consume the whole-batch FP8 merge request.
+        _fp8_tok = _qsa_fp8_output_request.set(None)
+        try:
+            return SparseGqaFmhaImpl._forward_ragged_paged_inner(
+                self,
+                q,
+                kv_cache,
+                plan,
+                trusted_selected=trusted_selected,
+                output_gate=output_gate,
+                sparse_paged_gqa_attn=sparse_paged_gqa_attn,
+                try_sm90_packed_paged_prefill=try_sm90_packed_paged_prefill,
+            )
+        finally:
+            _qsa_fp8_output_request.reset(_fp8_tok)
+
+    def _forward_ragged_paged_inner(
+        self,
+        q: torch.Tensor,
+        kv_cache: LayerKVCache,
+        plan: IncrementalPrefillInputs,
+        *,
+        trusted_selected: bool,
+        output_gate: Optional[torch.Tensor],
+        sparse_paged_gqa_attn,
+        try_sm90_packed_paged_prefill,
+    ) -> torch.Tensor:
+        tokens = int(plan.tokens)
+        step = plan.step_plan
+        if (
+            not self._is_mtp_draft
+            and trusted_selected
+            and step is not None
+            and not qsa_strict_validation_enabled()
+            and step.cu_seqlens is not None
+        ):
+            output = try_sm90_packed_paged_prefill(
+                q.view(tokens, self.head_num, self.head_dim),
+                kv_cache.kv_cache_base,
+                plan.block_table,
+                step.cu_seqlens,
+                plan.prefixes_device,
+                plan.selected_indices,
+                page_size=plan.page_size,
+                kv_head_num=self.kv_head_num,
+                output_gate=output_gate,
+            )
+            if output is not None:
+                return output.view(tokens, self.q_width)
 
         block_table = plan.block_table
         page_size = int(plan.page_size)
         requests = plan.requests
-        lengths = plan.lengths_host
+        try:
+            lengths = plan.lengths_host
+        except AttributeError:
+            lengths = None
+        if lengths is None:
+            lengths = tuple(int(r.end) - int(r.start) for r in requests)
         max_rows = max(lengths)
         batch_rows = self._is_mtp_draft and len(requests) > 1 and max_rows <= 4
         if batch_rows:
+            if output_gate is not None:
+                raise NotImplementedError(
+                    "the fused output gate is not wired for the padded "
+                    "draft batch path; route the gate through torch instead"
+                )
             # The draft's short, ragged windows share a single paged launch.
             # Invalid padded rows cannot read KV: their visible length is zero
             # and every selected index is -1. Restore packed order afterwards.
-            row_map = []
-            valid = []
-            packed_positions = []
-            for req_idx, request in enumerate(requests):
-                start, end = int(request.start), int(request.end)
-                length = end - start
-                for row in range(max_rows):
-                    row_map.append(start + min(row, length - 1))
-                    valid.append(row < length)
-                    if row < length:
-                        packed_positions.append(req_idx * max_rows + row)
-            row_map = torch.tensor(row_map, dtype=torch.long, device=q.device)
-            valid = torch.tensor(valid, dtype=torch.bool, device=q.device).view(
-                len(requests), max_rows
-            )
-            packed_positions = torch.tensor(
-                packed_positions, dtype=torch.long, device=q.device
-            )
+            # The frozen step plan already carries this step's padding map,
+            # validity mask and padded KV lengths; the prepare pass served it
+            # from a fingerprint-validated plan hit, so only plans built
+            # without one fall back to the inline rebuild below.
+            if (
+                step is not None
+                and step.selection_row_map is not None
+                and step.selection_valid is not None
+                and step.selection_valid_rows is not None
+                and step.padded_kv_lens is not None
+            ):
+                row_map = step.selection_row_map
+                valid = step.selection_valid
+                packed_positions = step.selection_valid_rows
+                kv_lens = step.padded_kv_lens
+            else:
+                row_map = []
+                valid = []
+                packed_positions = []
+                for req_idx, request in enumerate(requests):
+                    start, end = int(request.start), int(request.end)
+                    length = end - start
+                    for row in range(max_rows):
+                        row_map.append(start + min(row, length - 1))
+                        valid.append(row < length)
+                        if row < length:
+                            packed_positions.append(req_idx * max_rows + row)
+                row_map = torch.tensor(row_map, dtype=torch.long, device=q.device)
+                valid = torch.tensor(valid, dtype=torch.bool, device=q.device).view(
+                    len(requests), max_rows
+                )
+                packed_positions = torch.tensor(
+                    packed_positions, dtype=torch.long, device=q.device
+                )
+                row_offsets = torch.arange(
+                    1, max_rows + 1, dtype=torch.int32, device=q.device
+                )
+                kv_lens = plan.prefixes_device.unsqueeze(1) + row_offsets
+                kv_lens = torch.where(valid, kv_lens, 0)
             query = q.index_select(0, row_map).view(
                 len(requests), max_rows, self.head_num, self.head_dim
             )
@@ -828,11 +1085,12 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             selected = plan.selected_indices.index_select(0, row_map)
             selected = selected.view(len(requests), max_rows, -1)
             selected = torch.where(valid.unsqueeze(-1), selected, -1)
-            row_offsets = torch.arange(
-                1, max_rows + 1, dtype=torch.int32, device=q.device
+            gate = (
+                output_gate.index_select(0, row_map)
+                .view(len(requests), max_rows, self.head_num, self.head_dim)
+                if output_gate is not None
+                else None
             )
-            kv_lens = plan.prefixes_device.unsqueeze(1) + row_offsets
-            kv_lens = torch.where(valid, kv_lens, 0)
             output = sparse_paged_gqa_attn(
                 query,
                 kv_cache.kv_cache_base,
@@ -841,6 +1099,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 selected.contiguous(),
                 page_size=page_size,
                 kv_head_num=self.kv_head_num,
+                validate_selected=not trusted_selected,
+                output_gate=gate,
                 **self._paged_kv_scale_args(kv_cache),
             )
             return (
@@ -851,7 +1111,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         if (
             trusted_selected
-            and self.attn_configs.indexer_topk == 512
+            and _indexer_topk(self) == 512
             and len(requests) > 1
         ):
             from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
@@ -872,16 +1132,42 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 **self._paged_kv_scale_args(kv_cache),
             )
             if output is not None:
-                return output
+                return output * torch.sigmoid(output_gate) if output_gate is not None else output
 
         outputs = []
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            _grouped_split_supported,
+        )
+
         for request_idx, request in enumerate(requests):
             start, end = int(request.start), int(request.end)
             query_len = end - start
             request_q = q[start:end].view(1, query_len, self.head_num, self.head_dim)
             request_q = request_q.transpose(1, 2)
+            request_gate = None
+            if output_gate is not None:
+                request_gate = output_gate[start:end].view(
+                    1, query_len, self.head_num, self.head_dim
+                )
+            request_selected = request.selected_indices
+            # On the SM90 grouped geometry the query stays a strided BTHD
+            # view and the kernel writes BTHD directly; other geometries keep
+            # the contiguous BHSD contract.
+            fused_layout = _grouped_split_supported(
+                request_q,
+                kv_cache.kv_cache_base,
+                request_selected,
+                page_size=page_size,
+                selected_width=int(request_selected.shape[-1]),
+                kv_head_num=self.kv_head_num,
+            )
+            if not fused_layout:
+                request_q = request_q.contiguous()
             request_output = None
-            if trusted_selected and self.attn_configs.indexer_topk == 512:
+            if (
+                trusted_selected
+                and _indexer_topk(self) == 512
+            ):
                 from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
                     try_paged_causal_qsa_prefill,
                 )
@@ -898,19 +1184,30 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 )
             if request_output is None:
                 request_output = sparse_paged_gqa_attn(
-                    request_q.contiguous(),
+                    request_q,
                     kv_cache.kv_cache_base,
                     block_table[request_idx : request_idx + 1].contiguous(),
                     request.kv_lens,
-                    request.selected_indices,
+                    request_selected,
                     page_size=page_size,
                     kv_head_num=self.kv_head_num,
                     validate_selected=not trusted_selected,
+                    output_gate=request_gate,
+                    bthd_output=fused_layout,
                     **self._paged_kv_scale_args(kv_cache),
                 )
-            outputs.append(
-                request_output.transpose(1, 2).reshape(query_len, self.q_width)
-            )
+            else:
+                fused_layout = False
+                if request_gate is not None:
+                    request_output = request_output * torch.sigmoid(
+                        request_gate.transpose(1, 2)
+                    )
+            if fused_layout:
+                outputs.append(request_output.reshape(query_len, self.q_width))
+            else:
+                outputs.append(
+                    request_output.transpose(1, 2).reshape(query_len, self.q_width)
+                )
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 

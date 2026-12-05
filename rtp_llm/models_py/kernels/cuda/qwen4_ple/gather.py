@@ -8,28 +8,18 @@ import triton.language as tl
 
 from rtp_llm.resident_weights import prepare_host_for_cuda
 
+from .hash import _hash_two_three
 
-@triton.jit(do_not_specialize=["N"])
-def _gather_shards(
-    ids_ptr,
-    shard_ptrs,
-    scale_ptr,
-    out_ptr,
-    N,
-    SHARD_ROWS: tl.constexpr,
-    TOTAL_SHARDS: tl.constexpr,
-    D: tl.constexpr,
-    BD: tl.constexpr,
-    BR: tl.constexpr,
-    BF16: tl.constexpr,
-    FP8: tl.constexpr,
+
+@triton.jit
+def _lookup_shard_rows(
+    ids, live, cols, shard_ptrs, scale_ptr,
+    SHARD_ROWS: tl.constexpr, TOTAL_SHARDS: tl.constexpr,
+    D: tl.constexpr, BF16: tl.constexpr, FP8: tl.constexpr,
 ):
-    rows = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
-    cols = tl.arange(0, BD)
-    ids = tl.load(ids_ptr + rows, mask=rows < N, other=0)
     shard = ids // SHARD_ROWS
     local_row = ids % SHARD_ROWS
-    in_range = (rows < N) & (ids >= 0) & (shard < TOTAL_SHARDS)
+    in_range = live & (ids >= 0) & (shard < TOTAL_SHARDS)
     addr = tl.load(shard_ptrs + shard, mask=in_range, other=0)
     valid = in_range & (addr != 0)
     if FP8:
@@ -47,11 +37,209 @@ def _gather_shards(
         values = values.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16) * tl.load(
             scale_ptr
         ).to(tl.bfloat16)
-    tl.store(
-        out_ptr + rows[:, None] * D + cols[None, :],
-        values,
-        mask=(rows[:, None] < N) & (cols[None, :] < D),
+    return values
+
+
+@triton.jit(do_not_specialize=["N"])
+def _gather_shards(
+    ids_ptr, shard_ptrs, scale_ptr, out_ptr, N,
+    SHARD_ROWS: tl.constexpr, TOTAL_SHARDS: tl.constexpr,
+    D: tl.constexpr, BD: tl.constexpr, BR: tl.constexpr,
+    BF16: tl.constexpr, FP8: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+    cols = tl.arange(0, BD)
+    live = rows < N
+    ids = tl.load(ids_ptr + rows, mask=live, other=0)
+    values = _lookup_shard_rows(
+        ids, live, cols, shard_ptrs, scale_ptr, SHARD_ROWS, TOTAL_SHARDS, D, BF16, FP8,
     )
+    tl.store(
+        out_ptr + rows[:, None] * D + cols[None, :], values,
+        mask=live[:, None] & (cols[None, :] < D),
+    )
+
+
+@triton.jit
+def _gather_hashed_decode(
+    history, vocab, offsets, multipliers, shard_ptrs, out,
+    BATCH: tl.constexpr, SHARD_ROWS: tl.constexpr, TOTAL_SHARDS: tl.constexpr,
+    EOS: tl.constexpr, BR: tl.constexpr,
+):
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    request, head = rows // 16, rows % 16
+    live = request < BATCH
+    base = history + request * 3
+    ids = _hash_two_three(
+        tl.load(base + 2, live, EOS), tl.load(base + 1, live, EOS),
+        tl.load(base, live, EOS), head, tl.load(vocab + head),
+        tl.load(offsets + head), multipliers, EOS,
+    )
+    cols = tl.arange(0, 256)
+    values = _lookup_shard_rows(
+        ids, live, cols, shard_ptrs, None, SHARD_ROWS, TOTAL_SHARDS, 160, True, False,
+    )
+    tl.store(
+        out + rows[:, None] * 160 + cols[None, :], values,
+        mask=live[:, None] & (cols[None, :] < 160),
+    )
+
+
+def try_gather_hashed_decode(
+    history, vocab, offsets, multipliers, shards, pointer_table, total_shards, eos,
+):
+    """Fuse SM90 single-token hashing and pinned BF16 shard lookup."""
+    if not (
+        history.ndim == 2
+        and 16 <= history.shape[0] <= 512
+        and history.shape[1] == 3
+        and history.is_contiguous()
+        and is_supported(history, shards)
+        and shards[0].device.type == "cpu"
+        and shards[0].dtype == torch.bfloat16
+        and shards[0].shape[1] == 160
+        and torch.cuda.get_device_capability(history.device) == (9, 0)
+        and all(
+            tensor.shape == shape and tensor.device == history.device
+            and tensor.dtype == torch.int64 and tensor.is_contiguous()
+            for tensor, shape in (
+                (vocab, (16,)), (offsets, (16,)), (multipliers, (3,)),
+                (pointer_table, (total_shards,)),
+            )
+        )
+    ):
+        return None
+    batch = history.shape[0]
+    out = torch.empty((batch, 1, 16, 160), device=history.device, dtype=torch.bfloat16)
+    rows_per_cta = 8
+    _gather_hashed_decode[(triton.cdiv(batch * 16, rows_per_cta),)](
+        history, vocab, offsets, multipliers, pointer_table, out,
+        BATCH=batch, SHARD_ROWS=shards[0].shape[0], TOTAL_SHARDS=total_shards,
+        EOS=eos, BR=rows_per_cta, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _gather_hashed_engram_windows(
+    windows,
+    vocab,
+    offsets,
+    multipliers,
+    shard_ptrs,
+    scale_ptr,
+    out,
+    NUM_ROWS: tl.constexpr,
+    WINDOW_STRIDE: tl.constexpr,
+    SHARD_ROWS: tl.constexpr,
+    TOTAL_SHARDS: tl.constexpr,
+    EOS: tl.constexpr,
+    BR: tl.constexpr,
+    BF16: tl.constexpr,
+    FP8: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+    token, head = rows // 16, rows % 16
+    live = token < NUM_ROWS
+    base = windows + token * WINDOW_STRIDE
+    raw0 = tl.load(base + 0, live, -1).to(tl.int64)
+    raw1 = tl.load(base + 1, live, -1).to(tl.int64)
+    raw2 = tl.load(base + 2, live, -1).to(tl.int64)
+    current = tl.where(raw0 < 0, EOS, raw0)
+    previous = tl.where(raw1 < 0, EOS, raw1)
+    oldest = tl.where(raw2 < 0, EOS, raw2)
+    ids = _hash_two_three(
+        current,
+        previous,
+        oldest,
+        head,
+        tl.load(vocab + head),
+        tl.load(offsets + head),
+        multipliers,
+        EOS,
+    )
+    cols = tl.arange(0, 256)
+    values = _lookup_shard_rows(
+        ids, live, cols, shard_ptrs, scale_ptr, SHARD_ROWS, TOTAL_SHARDS, 160, BF16, FP8,
+    )
+    tl.store(
+        out + rows[:, None] * 160 + cols[None, :],
+        values,
+        mask=live[:, None] & (cols[None, :] < 160),
+    )
+
+
+def try_gather_hashed_engram_windows(
+    windows,
+    vocab,
+    offsets,
+    multipliers,
+    shards,
+    pointer_table,
+    total_shards,
+    eos,
+    *,
+    scale=None,
+):
+    """Fuse SM90 hashing of [N, >=3] engram_token_windows with pinned UVA lookup."""
+    if not (
+        windows.is_cuda
+        and torch.version.hip is None
+        and windows.ndim == 2
+        and 1 <= windows.shape[0] <= 512
+        and windows.shape[1] >= 3
+        and windows.dtype in (torch.int32, torch.int64)
+        and windows.stride(0) > 0
+        and windows.stride(1) == 1
+        and shards
+        and shards[0].device.type == "cpu"
+        and shards[0].dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and shards[0].shape[1] == 160
+        and torch.cuda.get_device_capability(windows.device) == (9, 0)
+        and all(
+            tensor.shape == shape
+            and tensor.device == windows.device
+            and tensor.dtype == torch.int64
+            and tensor.is_contiguous()
+            for tensor, shape in (
+                (vocab, (16,)),
+                (offsets, (16,)),
+                (multipliers, (3,)),
+                (pointer_table, (total_shards,)),
+            )
+        )
+    ):
+        return None
+    fp8 = shards[0].dtype == torch.float8_e4m3fn
+    if fp8 and (
+        scale is None
+        or scale.device != windows.device
+        or scale.numel() != 1
+        or scale.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return None
+    num_rows = int(windows.shape[0])
+    out = torch.empty((num_rows, 16, 160), device=windows.device, dtype=torch.bfloat16)
+    rows_per_cta = 8
+    _gather_hashed_engram_windows[(triton.cdiv(num_rows * 16, rows_per_cta),)](
+        windows,
+        vocab,
+        offsets,
+        multipliers,
+        pointer_table,
+        scale if fp8 else pointer_table,
+        out,
+        NUM_ROWS=num_rows,
+        WINDOW_STRIDE=windows.stride(0),
+        SHARD_ROWS=shards[0].shape[0],
+        TOTAL_SHARDS=total_shards,
+        EOS=eos,
+        BR=rows_per_cta,
+        BF16=not fp8,
+        FP8=fp8,
+        num_warps=4,
+    )
+    return out
 
 
 def is_supported(ids: torch.Tensor, shards: list[torch.Tensor]) -> bool:
@@ -161,7 +349,7 @@ def prepare_cpu_uva_shards(
 ) -> tuple[list[torch.Tensor], torch.Tensor]:
     """Pin CPU tables and resolve mapped addresses once, before graph capture.
 
-    cudaHostGetDevicePointer also covers Torch allocators configured to use
+    cuMemHostGetDevicePointer also covers Torch allocators configured to use
     cudaHostRegister, where a host address need not equal the device address.
     The returned CPU tensors own the allocations for all gather/replay calls.
     """
@@ -190,12 +378,14 @@ def prepare_cpu_uva_shards(
     ):
         raise ValueError("PLE CPU UVA shard geometry or indices are invalid")
     torch.cuda.init()
-    # dlsym through Torch's extension follows its CUDA dependency tree. Other
-    # extensions may legitimately load a second runtime in the same process.
-    runtime = ctypes.CDLL(torch._C.__file__)
-    get_pointer = runtime.cudaHostGetDevicePointer
+    # Torch wheels and compiled extensions may load different compatible
+    # libcudart builds in one process. Pinned allocations belong to the CUDA
+    # driver; resolving their mapped address through the driver avoids guessing
+    # which runtime created Torch's allocation (or rejecting a valid process).
+    driver = ctypes.CDLL("libcuda.so.1")
+    get_pointer = driver.cuMemHostGetDevicePointer_v2
     get_pointer.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint64),
         ctypes.c_void_p,
         ctypes.c_uint,
     ]
@@ -205,10 +395,12 @@ def prepare_cpu_uva_shards(
     with torch.cuda.device(device):
         for index, shard in zip(shard_indices, shards):
             owner = prepare_host_for_cuda(shard, device)
-            address = ctypes.c_void_p()
+            address = ctypes.c_uint64()
             code = get_pointer(ctypes.byref(address), owner.data_ptr(), 0)
-            if code or address.value is None:
-                raise RuntimeError(f"PLE CPU UVA pointer mapping failed: CUDA {code}")
+            if code or not address.value:
+                raise RuntimeError(
+                    f"PLE CPU UVA pointer mapping failed: CUDA driver {code}"
+                )
             pinned.append(owner)
             pointers[index] = address.value
         table = torch.tensor(pointers, dtype=torch.int64, device=device)

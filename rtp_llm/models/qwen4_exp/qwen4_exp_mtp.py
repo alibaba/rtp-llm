@@ -168,7 +168,6 @@ class Qwen4ExpMTP(Qwen4Exp):
             "hidden_size",
             "data_type",
             "enable_fp32_lm_head",
-            "_qwen4_full_fp8_nvfp4",
         )
         mismatches = [
             name
@@ -185,6 +184,25 @@ class Qwen4ExpMTP(Qwen4Exp):
             raise ValueError(
                 "qwen4_exp MTP cannot alias semantically incompatible target "
                 f"weights: {details}"
+            )
+
+        def _has_full_fp8(cfg) -> bool:
+            try:
+                if cfg._qwen4_full_fp8:
+                    return True
+            except AttributeError:
+                pass
+            try:
+                return bool(cfg._qwen4_full_fp8_nvfp4)
+            except AttributeError:
+                return False
+
+        target_full_fp8 = _has_full_fp8(target_config)
+        draft_full_fp8 = _has_full_fp8(draft_model_config)
+        if target_full_fp8 != draft_full_fp8:
+            raise ValueError(
+                "qwen4_exp MTP cannot alias semantically incompatible target "
+                f"weights: _qwen4_full_fp8={target_full_fp8!r}/{draft_full_fp8!r}"
             )
         target_storage = getattr(target_config, "_qwen4_dense_storage", "fp8")
         draft_storage = getattr(draft_model_config, "_qwen4_dense_storage", "fp8")
@@ -213,10 +231,7 @@ class Qwen4ExpMTP(Qwen4Exp):
         # local when that stage also owns the target input.
         share_embedding = target_model.parallelism_config.pp_rank == 0
         names = (W.embedding, W.lm_head) if share_embedding else (W.lm_head,)
-        if (
-            getattr(target_config, "_qwen4_full_fp8_nvfp4", False) is True
-            and target_vocab != "source_bf16"
-        ):
+        if target_full_fp8 and target_vocab != "source_bf16":
             from rtp_llm.model_loader.fp8_weight import FP8_STORAGE_SCALE_SUFFIX
 
             if share_embedding:
@@ -269,6 +284,7 @@ class Qwen4ExpMTP(Qwen4Exp):
         config.attn_config.rope_config.style = RopeStyle.Base
         config.attn_config.rope_config.base = int(mtp_config["rope_theta"])
         config._qwen4_ple_layer_ids = []
+        config.attn_config.enable_engram_token_windows = False
         # QSA is the released draft attention contract. Config construction may
         # keep it disabled for checkpoint-inspection tools, but shared load
         # validation refuses a silent dense fallback.

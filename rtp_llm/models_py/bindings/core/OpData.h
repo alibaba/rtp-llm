@@ -130,11 +130,12 @@ struct GptModelInputs {
     // to extra kv_cache blocks when normal inference only write last token mamba state.
     // So, the model has different inference logic for target verify and normal inference.
     // To select correct inference mode, we need to set this flag manually.
-    bool is_target_verify = false;
+    bool is_target_verify    = false;
+    bool lm_head_argmax_only = false;
     // V4.1 bounded verification uses packed query rows with ragged request
     // lengths. Independent of is_target_verify, which also classifies proposal.
     bool is_packed_target_verify = false;
-    bool uniform_verify_lengths = false;
+    bool uniform_verify_lengths  = false;
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;
@@ -196,6 +197,7 @@ struct GptModelOutputs {
 
     /** Downstream activations from a non-last target stage. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+    torch::Tensor draft_token_ids;
 };
 
 struct CopyParams {
@@ -472,8 +474,8 @@ struct RejectionSamplingParams {
     // of target_token_ids_d (greedy top_k==1 verification may skip
     // materializing the one-hot matrix). The kernel then synthesizes q as
     // one-hot(target_token) instead of reading target_probs_d, bit-identical
-    // to the materialized matrix. target_probs_d must still be defined with
-    // the [batch, num_speculative_tokens + 1, vocab] shape.
+    // to the materialized matrix. target_probs_d may be undefined or defined
+    // with the [batch, num_speculative_tokens + 1, vocab] shape.
     bool target_probs_point_mass = false;
     // Optional [batch] bool CUDA mask. A true row receives the force-accept
     // override: all draft tokens + the target bonus token (last column of the
@@ -503,6 +505,8 @@ struct RejectionSamplingParams {
     // Optional CUDA int32 [batch], written by the same rejection kernel.
     // Counts target-verified candidates L (or full gamma), before output clipping.
     torch::Tensor output_verified_draft_lengths_d;
+    // Token ID written into rejected tail slots when finalize_outputs is false.
+    int32_t rejected_pad_token_id = -1;
 };
 
 struct RejectionSamplingLaunchConfig {

@@ -40,6 +40,27 @@ namespace rtp_llm {
 class RecordedRequest;
 struct RecordedTokenTiming;
 
+// Immutable, batched continuation of an ordinary MTP round. Per-request views
+// keep the existing scheduler/output interfaces; an unchanged decode batch can
+// consume these tensors directly without rebuilding them from those views.
+struct MtpDecodeBatchState {
+    GptModelInputs       draft_inputs;
+    torch::Tensor        target_tokens;
+    torch::Tensor        next_seq_lengths;
+    torch::Tensor        accept_lengths;
+    torch::Tensor        accept_tokens;
+    std::vector<int64_t> stream_ids;
+    // Set on TP rank 0 when proactive in-round KV growth expanded the device
+    // page tables of this continuation batch so TP peers refresh via async GPU
+    // broadcast on the next round instead of advancing their older tables.
+    bool                 peer_cache_table_refresh_needed = false;
+    // Rank-0 expected per-row LINEAR replay lease slot and history log bank for
+    // the next round so continued batches can reuse device LinearReplayInputs
+    // while still refreshing per-round leases and block holds.
+    std::vector<int32_t> linear_replay_slot_ids;
+    std::vector<int32_t> linear_replay_log_banks;
+};
+
 // GenerateStream-owned buffers stay on host by default; KV cache is the device-side exception.
 
 struct StreamUpdateInfo {
@@ -488,7 +509,20 @@ public:
     size_t reserveStep() const {
         return reserve_step_;
     }
-    StreamState moveToNext();
+    StreamState moveToNext(bool coalesce_mtp_lookahead = false);
+    // moveToNext() runs under mutex_, while the async MTP worker needs the
+    // same mutex to commit accepted tokens/cache swaps. Decide whether a
+    // capacity-boundary join is needed before taking mutex_.
+    bool needsAsyncBookkeepingJoinForKvReservation() const;
+    // Check whether the next speculative round (committed + reserve_step_) will
+    // cross a KV page boundary (before hitting maxTokenNum()). Requires prior
+    // round async bookkeeping to have already completed on host.
+    bool needsProactiveMtpKvGrowth() const;
+    // Proactively grow host KV blocks (up to one page lookahead, clamped by
+    // maxTokenNum() / maxSeqLen()) while the current GPU round is in flight and
+    // prior round host bookkeeping has already joined. Non-fatal on OOM: returns
+    // true only if host KV block allocation succeeded and mutated the table.
+    bool proactiveGrowMtpKvBlock(bool coalesce_one_page = true);
 
     /** Each submitted PP execution holds one inflight reference until result dispatch commits or discards it.
      * The release/acquire pair publishes that update before terminal cleanup can reclaim the stream. */
@@ -752,6 +786,11 @@ public:
         sp_output_buffer_ = sp_output_buffer;
     }
 
+    // Set during admission, before any speculative bookkeeping can run.
+    void enableAsyncSpeculativeReserve() {
+        stream_async_reserve_ = true;
+    }
+
     SpeculativeExecutorStreamOutputPtr getSPOutputBuffer() {
         return sp_output_buffer_;
     }
@@ -785,8 +824,8 @@ public:
         torch::Tensor selected_target_token_gpu;
         torch::Tensor next_seq_len_gpu;
         // Position tuple of the next round's newest committed token. MTP
-        // carries this beside next_seq_len so MRoPE target-verify graphs can
-        // be prepared without consulting worker-owned host bookkeeping.
+        // carries this beside next_seq_len so draft and MRoPE/DSpARK target-verify
+        // graphs can be prepared without consulting worker-owned host bookkeeping.
         torch::Tensor next_position_ids_gpu;
         torch::Tensor engram_token_window_gpu;
         torch::Tensor propose_tokens_gpu;
@@ -802,7 +841,6 @@ public:
         // Main-thread mirrors used when DROP_BROAD_SYNC lets the next step run
         // before worker-side specUpdate has written sp_output_buffer fields.
         torch::Tensor last_hidden_states_gpu;
-        torch::Tensor draft_all_probs_gpu;
         torch::Tensor mtp_indexer_topk_gpu;
         // Upper bound for the sequence length represented by the previous
         // round. It equals host seqLength when no worker is pending; otherwise
@@ -816,6 +854,8 @@ public:
         // once bookkeeping catches up.
         // -1 = unset (first iter / cleared).
         int next_seq_len_upper_bound = -1;
+        std::shared_ptr<const MtpDecodeBatchState> batch;
+        int64_t                                    batch_row = -1;
         // Opt-in from the V4.1 TP1 decode executor. The stream additionally
         // verifies the retained SWA tail against this round's maximum advance.
         bool allow_async_cache_reservation = false;
@@ -833,8 +873,9 @@ public:
                                     || state.propose_tokens_gpu.scalar_type() == torch::kInt32,
                                 "MTP device-state proposal token IDs must be int32");
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        state.epoch      = ++mtp_async_epoch_counter_;
-        mtp_async_state_ = std::move(state);
+        state.epoch                              = ++mtp_async_epoch_counter_;
+        mtp_async_state_                         = std::move(state);
+        mtp_cache_snapshot_needs_host_regather_ = false;
         return mtp_async_state_.epoch;
     }
     void setEngramTokenWindowGpu(torch::Tensor history) {
@@ -852,7 +893,8 @@ public:
         if (mtp_async_state_.epoch != epoch) {
             return false;
         }
-        mtp_async_state_ = MtpAsyncDeviceState{};
+        mtp_async_state_                        = MtpAsyncDeviceState{};
+        mtp_cache_snapshot_needs_host_regather_ = false;
         return true;
     }
 
@@ -906,7 +948,20 @@ public:
         return valid(physical) && valid(kernel) && physical.size(0) == kernel.size(0);
     }
     bool hasMtpCacheSnapshot() const {
-        return hasMtpCacheSnapshot(getMtpAsyncDeviceState());
+        std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
+        return hasMtpCacheSnapshot(mtp_async_state_);
+    }
+    bool mtpCacheSnapshotNeedsHostRegather() const {
+        std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
+        return mtp_cache_snapshot_needs_host_regather_;
+    }
+    std::shared_ptr<const MtpDecodeBatchState> getMtpContinuationBatch(int64_t row, bool& has_cache_snapshot) const {
+        std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
+        if (!mtp_async_state_.batch || mtp_async_state_.batch_row != row) {
+            return nullptr;
+        }
+        has_cache_snapshot = hasMtpCacheSnapshot(mtp_async_state_);
+        return mtp_async_state_.batch;
     }
     bool canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDeviceState& state) const;
     // Called under the stream mutex; cache-key reads and host table updates
@@ -919,26 +974,30 @@ public:
                                          torch::Tensor              kernel,
                                          std::vector<torch::Tensor> host_buffers,
                                          bool                       upload_pending = false);
-    void         clearMtpCacheSnapshot() {
+    // Allocation changes only page mappings. The immutable token/hidden-state
+    // continuation remains valid for the same ordered batch after a table refresh.
+    void clearMtpCacheSnapshot(bool retain_batch = false) {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         mtp_async_state_.next_kv_cache_block_id_gpu        = torch::Tensor();
         mtp_async_state_.next_kv_cache_kernel_block_id_gpu = torch::Tensor();
         mtp_async_state_.cache_snapshot_upload_pending     = false;
         mtp_async_state_.cache_snapshot_host_buffers.clear();
+        mtp_cache_snapshot_needs_host_regather_            = false;
+        if (!retain_batch) {
+            mtp_async_state_.batch.reset();
+            mtp_async_state_.batch_row = -1;
+        }
     }
     torch::Tensor getLastHiddenStatesGpu() const {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         return mtp_async_state_.last_hidden_states_gpu;
     }
-    torch::Tensor getDraftAllProbsGpu() const {
-        std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        return mtp_async_state_.draft_all_probs_gpu;
-    }
     void clearSpecDecodeDeviceState() {
         // Unconditional legacy/testing escape hatch. Active MTP decode paths
         // should publish/overwrite MtpAsyncDeviceState instead of clearing it.
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        mtp_async_state_ = MtpAsyncDeviceState{};
+        mtp_async_state_                        = MtpAsyncDeviceState{};
+        mtp_cache_snapshot_needs_host_regather_ = false;
     }
 
     // Normal decode async device state. Unlike MTP, normal decode accepts one
@@ -1273,6 +1332,7 @@ protected:
     // their corresponding async/sync publisher installs a usable state.
     std::shared_ptr<std::mutex>        mtp_async_state_mutex_ = std::make_shared<std::mutex>();
     MtpAsyncDeviceState                mtp_async_state_;
+    bool                               mtp_cache_snapshot_needs_host_regather_ = false;
     uint64_t                           mtp_async_epoch_counter_ = 0;
     NormalAsyncDeviceState             normal_async_state_;
     uint64_t                           normal_async_epoch_counter_       = 0;

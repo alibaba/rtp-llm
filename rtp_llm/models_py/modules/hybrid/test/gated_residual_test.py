@@ -349,6 +349,114 @@ class GatedResidualTest(unittest.TestCase):
         self.assertEqual(torch.count_nonzero(result[0]), 0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_bf16_injection_norm_and_graph_replay(self):
+        from unittest.mock import patch
+        from rtp_llm.models_py.modules.hybrid.gated_residual import inject_into_residual
+        from rtp_llm.models_py.triton_kernels.gated_residual import prefill_inject_norm as inject_norm
+
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        torch.manual_seed(71)
+        width, rank = 10240, 320
+        gamma = torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.1
+        down = torch.randn(rank, width, device="cuda", dtype=torch.bfloat16) * 0.02
+        up = torch.randn(width, rank, device="cuda", dtype=torch.bfloat16) * 0.02
+        inject = torch.randn(4, width, device="cuda", dtype=torch.bfloat16) * 0.02
+        model = GatedResidual(gamma, down, up, inject, hc_mult=4, norm_eps=_EPS)
+        reference = GatedResidual(gamma, down, up, inject, hc_mult=4, norm_eps=_EPS)
+        reference.merged_down_inject = None
+        for rows in (1, 33, 128):
+            x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            sub = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            gate = torch.randn(rows, 4, device="cuda", dtype=torch.bfloat16)
+            def expected():
+                return reference(inject_into_residual(x, sub, gate))
+            with patch.object(inject_norm, "try_inject_grouped_norm", wraps=inject_norm.try_inject_grouped_norm) as combined:
+                actual = model.forward_with_injection(x, sub, gate)
+            self.assertTrue(combined.called)
+            for got, want in zip(actual, expected()):
+                torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = model.forward_with_injection(x, sub, gate)
+            x.normal_()
+            sub.normal_()
+            gate.normal_()
+            graph.replay()
+            for got, want in zip(actual, expected()):
+                torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_fp8_down_bf16_merged_default_and_graph(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        torch.manual_seed(73)
+        width, rank = 10240, 320
+        gamma = torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.01
+        down = (torch.randn(rank, width, device="cuda") * 8).to(torch.float8_e4m3fn)
+        down_scale = torch.tensor([0.002], device="cuda", dtype=torch.float32)
+        up = torch.randn(width, rank, device="cuda", dtype=torch.bfloat16) * 0.005
+        inject = torch.randn(4, width, device="cuda", dtype=torch.bfloat16) * 0.005
+        model = GatedResidual(gamma, down, up, inject, hc_mult=4, norm_eps=_EPS,
+                              weight_scales=(down_scale, None, None))
+        self.assertEqual(model.bf16_fp8_down_inject.shape, (336, width))
+        for tensor in (down, down_scale, inject):
+            self.assertTrue(tensor._rtp_requires_restart_for_update)
+        expected_down = (down.float() * down_scale).to(torch.bfloat16)
+        torch.testing.assert_close(model.bf16_fp8_down_inject[:320], expected_down, rtol=0, atol=0)
+        torch.testing.assert_close(model.bf16_fp8_down_inject[320:324], inject, rtol=0, atol=0)
+        reference = GatedResidual(gamma, expected_down, up, inject, hc_mult=4, norm_eps=_EPS)
+        reference.merged_down_inject = None
+        for rows in (1, 12, 33, 128):
+            x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            self.assertTrue(model._use_bf16_down_inject(x))
+            for got, want in zip(model(x), reference(x)):
+                torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+        x = torch.randn(12, width, device="cuda", dtype=torch.bfloat16)
+        model(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = model(x)
+        x.normal_()
+        graph.replay()
+        for got, want in zip(actual, reference(x)):
+            torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+        model.bf16_fp8_down_inject = None
+        self.assertFalse(model._use_bf16_down_inject(x))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_fp8_up_bf16_default_and_graph(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        torch.manual_seed(74)
+        width, rank = 10240, 320
+        gamma = torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.01
+        down = torch.randn(rank, width, device="cuda", dtype=torch.bfloat16) * 0.005
+        up = (torch.randn(width, rank, device="cuda") * 8).to(torch.float8_e4m3fn)
+        scale = torch.tensor([0.002], device="cuda", dtype=torch.float32)
+        inject = torch.randn(4, width, device="cuda", dtype=torch.bfloat16) * 0.005
+        model = GatedResidual(gamma, down, up, inject, hc_mult=4, norm_eps=_EPS,
+                              weight_scales=(None, scale, None))
+        self.assertTrue(up._rtp_requires_restart_for_update)
+        self.assertTrue(scale._rtp_requires_restart_for_update)
+        expected_up = (up.float() * scale).to(torch.bfloat16)
+        torch.testing.assert_close(model.bf16_fp8_up, expected_up, rtol=0, atol=0)
+        reference = GatedResidual(gamma, down, expected_up, inject, hc_mult=4, norm_eps=_EPS)
+        for rows in (1, 12, 33, 128):
+            x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            for got, want in zip(model(x), reference(x)):
+                torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+        x = torch.randn(12, width, device="cuda", dtype=torch.bfloat16)
+        model(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = model(x)
+        x.normal_()
+        graph.replay()
+        for got, want in zip(actual, reference(x)):
+            torch.testing.assert_close(got, want, atol=8e-3, rtol=1e-2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_fused_group_norm_matches_torch_and_replays(self):
         width = 4 * 2560
         gamma = (torch.randn(width, device="cuda") * 0.1).bfloat16()
@@ -378,6 +486,79 @@ class GatedResidualTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_fused_mix_reduce_fp8_matches_quantizers_and_replays(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        from rtp_llm.models_py.modules.qwen4_exp.gdn_fp8_input_projection import (
+            _quantize_ba,
+            _quantize_qkvz,
+        )
+        from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
+            fused_mix_reduce,
+            fused_mix_reduce_fp8,
+        )
+        from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
+
+        width = 4 * 2560
+        for rows in (1, 8, 16, 64, 256):
+            torch.manual_seed(100 + rows)
+            logits = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            normed = torch.randn_like(logits)
+            expected_x = fused_mix_reduce(logits, normed, 4)
+
+            for mode, v2 in (("attn_legacy", False), ("attn_v2", True)):
+                with self.subTest(rows=rows, mode=mode):
+                    bundle = fused_mix_reduce_fp8(logits, normed, 4, mode=mode)
+                    ref_q, ref_s, ref_p = _quantize_qkvz(expected_x, v2=v2)
+                    torch.testing.assert_close(bundle.x, expected_x, atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        bundle.q.view(torch.uint8), ref_q.view(torch.uint8), atol=0, rtol=0
+                    )
+                    torch.testing.assert_close(bundle.s, ref_s, atol=0, rtol=0)
+                    ba_q, ba_s = _quantize_ba(bundle.x, bundle.partial, wait_x=True)
+                    ref_ba_q, ref_ba_s = _quantize_ba(expected_x, ref_p)
+                    torch.testing.assert_close(
+                        ba_q.view(torch.uint8), ref_ba_q.view(torch.uint8), atol=0, rtol=0
+                    )
+                    torch.testing.assert_close(ba_s, ref_ba_s, atol=0, rtol=0)
+
+            with self.subTest(rows=rows, mode="moe_trt128"):
+                bundle = fused_mix_reduce_fp8(logits, normed, 4, mode="moe_trt128")
+                ref_q, ref_s = trt_fp8_quantize_128(expected_x, False)
+                torch.testing.assert_close(bundle.x, expected_x, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    bundle.q.view(torch.uint8), ref_q.view(torch.uint8), atol=0, rtol=0
+                )
+                torch.testing.assert_close(bundle.s, ref_s, atol=0, rtol=0)
+
+        logits = torch.randn(16, width, device="cuda", dtype=torch.bfloat16)
+        normed = torch.randn_like(logits)
+        # Warmup back-to-back PDL producer -> consumer chain before capture
+        warm = fused_mix_reduce_fp8(logits, normed, 4, mode="attn_legacy")
+        _quantize_ba(warm.x, warm.partial, wait_x=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = fused_mix_reduce_fp8(logits, normed, 4, mode="attn_legacy")
+            captured_ba_q, captured_ba_s = _quantize_ba(
+                captured.x, captured.partial, wait_x=True
+            )
+        logits.copy_(torch.randn_like(logits))
+        normed.copy_(torch.randn_like(normed))
+        graph.replay()
+        ref = fused_mix_reduce_fp8(logits, normed, 4, mode="attn_legacy")
+        ref_ba_q, ref_ba_s = _quantize_ba(ref.x, ref.partial, wait_x=True)
+        torch.testing.assert_close(captured.x, ref.x, atol=0, rtol=0)
+        torch.testing.assert_close(
+            captured.q.view(torch.uint8), ref.q.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(captured.s, ref.s, atol=0, rtol=0)
+        torch.testing.assert_close(captured.partial, ref.partial, atol=0, rtol=0)
+        torch.testing.assert_close(
+            captured_ba_q.view(torch.uint8), ref_ba_q.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(captured_ba_s, ref_ba_s, atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_fused_inject_matches_torch_and_replays(self):
         for rows in (1, 8, 17):
             with self.subTest(rows=rows):
@@ -399,6 +580,67 @@ class GatedResidualTest(unittest.TestCase):
         reference = hyper + (sublayer.unsqueeze(-2) * weights.unsqueeze(-1)).flatten(-2)
         graph.replay()
         torch.testing.assert_close(replayed, reference, atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_sm90_fp8_prefill_hc_and_down_inject(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        torch.manual_seed(79)
+        width, rank = 10240, 320
+        gamma = torch.randn(width, device="cuda", dtype=torch.bfloat16) * 0.01
+        down = (torch.randn(rank, width, device="cuda") * 8).to(torch.float8_e4m3fn)
+        down_scale = torch.tensor([0.002], device="cuda", dtype=torch.float32)
+        up = (torch.randn(width, rank, device="cuda") * 8).to(torch.float8_e4m3fn)
+        up_scale = torch.tensor([0.002], device="cuda", dtype=torch.float32)
+        inject = torch.randn(4, width, device="cuda", dtype=torch.bfloat16) * 0.005
+        model = GatedResidual(
+            gamma,
+            down,
+            up,
+            inject,
+            hc_mult=4,
+            norm_eps=_EPS,
+            weight_scales=(down_scale, up_scale, None),
+        )
+        ref = GatedResidual(
+            gamma,
+            (down.float() * down_scale).to(torch.bfloat16),
+            (up.float() * up_scale).to(torch.bfloat16),
+            inject,
+            hc_mult=4,
+            norm_eps=_EPS,
+        )
+        ref.merged_down_inject = None
+        for rows in (1, 8, 16, 128, 512):
+            x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            sub = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            gate = torch.randn(rows, 4, device="cuda", dtype=torch.bfloat16)
+            self.assertTrue(model._use_bf16_down_inject(x))
+            for got, want in zip(
+                model.forward_with_injection(x, sub, gate),
+                ref(inject_into_residual(x, sub, gate)),
+            ):
+                torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+            if rows == 8:
+                # Verify M=8 padded BF16 up-projection replays cleanly in CUDA Graph.
+                model.forward_with_injection(x, sub, gate)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    cg_out = model.forward_with_injection(x, sub, gate)
+                x.copy_(torch.randn_like(x))
+                sub.copy_(torch.randn_like(sub))
+                gate.copy_(torch.randn_like(gate))
+                g.replay()
+                for got, want in zip(
+                    cg_out,
+                    ref(inject_into_residual(x, sub, gate)),
+                ):
+                    torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+        self.assertFalse(
+            model._use_bf16_down_inject(
+                torch.empty((32769, width), device="meta", dtype=torch.bfloat16)
+            )
+        )
 
 
 if __name__ == "__main__":

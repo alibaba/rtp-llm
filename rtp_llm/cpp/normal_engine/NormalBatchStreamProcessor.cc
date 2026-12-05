@@ -10,13 +10,15 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const CacheConfig&                 cache_config,
     bool                               warm_up,
     int                                async_worker_count,
-    kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
+    kmonitor::MetricsReporterPtr       capture_metrics_reporter,
+    bool                               device_input) {
     model_input_gatherer_config_.num_layers              = model_config.num_layers;
     model_input_gatherer_config_.vocab_size              = model_config.vocab_size;
     model_input_gatherer_config_.input_vocab_size        = model_config.input_vocab_size;
     model_input_gatherer_config_.has_positional_encoding = model_config.has_positional_encoding;
     model_input_gatherer_config_.is_multimodal           = model_config.mm_model_config.is_multimodal;
-    model_input_gatherer_config_.has_engram              = !model_config.attn_config.v41_kv_source_layer_ids.empty();
+    model_input_gatherer_config_.has_engram =
+        model_config.attn_config.enable_engram_token_windows || !model_config.attn_config.v41_kv_source_layer_ids.empty();
     model_input_gatherer_config_.mm_position_ids_style =
         static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
     model_input_gatherer_config_.position_id_len_factor     = model_config.attn_config.rope_config.index_factor;
@@ -58,7 +60,7 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
 
-    model_input_gatherer_   = std::make_unique<NormalModelInputGatherer>(model_input_gatherer_config_);
+    model_input_gatherer_   = std::make_unique<NormalModelInputGatherer>(model_input_gatherer_config_, device_input);
     sampler_input_gatherer_ = std::make_unique<NormalSamplerInputGatherer>();
     output_dispatcher_ = std::make_unique<NormalOutputDispatcher>(model_config.output_vocab_ids, async_worker_count);
 }

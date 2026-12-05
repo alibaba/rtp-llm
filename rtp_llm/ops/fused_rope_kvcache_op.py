@@ -161,7 +161,19 @@ class FusedRopeKVCachePrefillOpBase:
             get_scalar_type(attn_inputs.dtype),
         )
         if attn_inputs.is_cuda_graph:
+            # Validate capacity with the host length mirrors during capture
+            # setup. The kernel needs the device prefixes that replay refreshes.
             self._prepare_graph_rope_cache(params)
+            try:
+                prefixes_device = attn_inputs.prefix_lengths_device
+            except AttributeError:
+                prefixes_device = None
+            if (
+                torch.is_tensor(prefixes_device)
+                and prefixes_device.is_cuda
+                and prefixes_device.numel() > 0
+            ):
+                params.prefix_lengths = prefixes_device
         return params
 
     def _forward(

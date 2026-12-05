@@ -18,6 +18,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     ExpertTokensMetadata,
     FinalizeArgs,
     FusedMoeDataRouter,
+    GlobalExpertIdsContext,
     should_skip_tp_allreduce,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
@@ -26,6 +27,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
 from rtp_llm.models_py.modules.factory.fused_moe.defs.type import RouterType
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config_resolver import (
     MoeConfigResolver,
+)
+from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
+    get_prequantized_mix_reduce,
 )
 from rtp_llm.models_py.triton_kernels.moe.ep_kernels import (
     recompute_topk_ids_sum_expert_count,
@@ -95,6 +99,29 @@ class PureTpRouterBase(FusedMoeDataRouter):
         """
         raise NotImplementedError
 
+    @property
+    def supports_global_expert_ids(self) -> bool:
+        return self.do_recompute_topk
+
+    def prepare_global_expert_ids(
+        self, a1, a1_scale, a2_scale, topk_weights, topk_ids
+    ) -> ExpertForwardPayload:
+        if not self.supports_global_expert_ids:
+            raise NotImplementedError("This PureTP router does not remap expert IDs")
+        assert a1_scale is None and a2_scale is None, "not support quanted moe"
+        expert_x, expert_x_scale = self._do_quant(a1)
+        return ExpertForwardPayload(
+            expert_x,
+            a1.dtype,
+            expert_x_scale,
+            ExpertTokensMetadata(None, None, None),
+            topk_ids,
+            topk_weights,
+            router_context=GlobalExpertIdsContext(
+                self.expert_start_id, self.expert_num_per_rank
+            ),
+        )
+
     def prepare(
         self,
         a1: torch.Tensor,
@@ -123,6 +150,7 @@ class PureTpRouterBase(FusedMoeDataRouter):
             ExpertTokensMetadata(None, num_recv_tokens_per_expert, None),
             adjusted_topk_ids,
             topk_weights,
+            expert_ids_are_local=self.do_recompute_topk,
         )
 
     def finalize(
@@ -221,6 +249,9 @@ class PureTpRouterFp8PerBlock(PureTpRouterBase):
                 scale_ue8m0=True,
             )
         else:
+            bundle = get_prequantized_mix_reduce(a1, "moe_trt128")
+            if bundle is not None:
+                return bundle.q, bundle.s
             from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
 
             return trt_fp8_quantize_128(a1, False)
