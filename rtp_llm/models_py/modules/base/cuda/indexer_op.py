@@ -401,6 +401,7 @@ class IndexerOp(nn.Module):
         max_seq_len: int,
         *,
         canonicalize: bool = True,
+        prefer_streaming: bool = False,
     ) -> None:
         # A stable selected set and order both matter for sparse attention.
         rtp_llm_ops.topk_v3_tie_break(
@@ -410,6 +411,7 @@ class IndexerOp(nn.Module):
             output,
             self.index_topk,
             min(max(int(max_seq_len), 1), logits.shape[1]),
+            prefer_streaming,
         )
         if canonicalize:
             if self.indexer_fused_topk:
@@ -426,10 +428,18 @@ class IndexerOp(nn.Module):
         row_ends: torch.Tensor,
         output: torch.Tensor,
         max_seq_len: int,
+        *,
+        prefer_streaming: bool = False,
     ) -> None:
         if self._prefill_topk_backend == "topk_v3_tie_break":
             self._run_stable_topk(
-                logits, row_starts, row_ends, output, max_seq_len, canonicalize=False
+                logits,
+                row_starts,
+                row_ends,
+                output,
+                max_seq_len,
+                canonicalize=False,
+                prefer_streaming=prefer_streaming,
             )
             return
         rtp_llm_ops.dsv4_top_k_per_row_prefill(
@@ -1385,6 +1395,11 @@ class IndexerOp(nn.Module):
                 and not torch.cuda.is_current_stream_capturing()
                 and chunk_rows * self.index_n_heads < 128 * deep_gemm.get_num_sms()
             )
+            # Full long-context chunks benefit from streaming stable selection;
+            # short tail chunks retain the cooperative multi-CTA selector.
+            stream_full_chunk = (
+                split_kv and prefill_max_kv_len >= 614_400 and 96 <= chunk_rows <= 144
+            )
             row_start = 0
             while row_start < nr:
                 row_end = min(row_start + chunk_rows, nr)
@@ -1413,6 +1428,7 @@ class IndexerOp(nn.Module):
                     ke[row_start:row_end],
                     topk_part,
                     prefill_max_kv_len,
+                    prefer_streaming=stream_full_chunk and row_end - row_start == chunk_rows,
                 )
                 del logits_p
                 self._write_prefill_topk(

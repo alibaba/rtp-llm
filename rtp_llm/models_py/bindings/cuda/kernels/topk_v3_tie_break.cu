@@ -135,10 +135,11 @@ cudaError_t launch_stable_cluster(const Params& params, cudaStream_t stream) {
     return cudaLaunchKernelEx(&config, stable_cluster_kernel<base::TopKCluster<Size>>, params);
 }
 
-cudaError_t launch_topk(const Params& params, int64_t k, int64_t max_seq_len, cudaStream_t stream) {
+cudaError_t launch_topk(
+    const Params& params, int64_t k, int64_t max_seq_len, bool prefer_streaming, cudaStream_t stream) {
     // Match GLM5.3 topk_v3's long-context cooperative plan. max_seq_len
     // is the score/table capacity; each row still scans only its valid range.
-    if (max_seq_len > 65536) {
+    if (max_seq_len > 65536 && !prefer_streaming) {
         if (params.rows <= 16) return launch_stable_cluster<8>(params, stream);
         if (params.rows <= 36) {
             return max_seq_len <= 524288 ? launch_stable_cluster<4>(params, stream)
@@ -171,7 +172,8 @@ void topk_v3_tie_break(const torch::Tensor& scores,
                        const torch::Tensor& row_ends,
                        torch::Tensor&       output,
                        int64_t              k,
-                       int64_t              max_seq_len) {
+                       int64_t              max_seq_len,
+                       bool                 prefer_streaming) {
     TORCH_CHECK(scores.is_cuda() && row_starts.is_cuda() && row_ends.is_cuda() && output.is_cuda(),
                 "scores, row_starts, row_ends, and output must be CUDA tensors");
     TORCH_CHECK(row_starts.device() == scores.device() && row_ends.device() == scores.device()
@@ -208,7 +210,7 @@ void topk_v3_tie_break(const torch::Tensor& scores,
                       .max_seq_len = static_cast<uint32_t>(max_seq_len),
     };
     const auto        stream = at::cuda::getCurrentCUDAStream(scores.get_device());
-    const cudaError_t error  = launch_topk(params, k, max_seq_len, stream);
+    const cudaError_t error  = launch_topk(params, k, max_seq_len, prefer_streaming, stream);
     TORCH_CHECK(error == cudaSuccess, "topk_v3_tie_break launch failed: ", cudaGetErrorString(error));
 }
 

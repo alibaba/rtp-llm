@@ -149,6 +149,26 @@ class StableTopkTest(unittest.TestCase):
         scores.copy_(pattern.repeat((width + 2) // 3)[:width].expand(rows, -1))
         self.check_cluster_case(scores, starts, ends, 2048)
 
+    def test_long_prefill_streaming_same_stable_selection(self):
+        width, topk = 614400, 2048
+        starts = torch.tensor([0, 1, 3, 5], device="cuda", dtype=torch.int32)
+        ends = torch.tensor([width, width - 1, topk, 5], device="cuda", dtype=torch.int32)
+        scores = torch.zeros((4, width), device="cuda", dtype=torch.float32)
+        scores[:, -topk + 10 :] = 1
+        bits = scores.view(torch.int32)
+        bits[:, 4] = 0x7FC00002
+        bits[:, 5] = 0x7FC00001
+        bits[:, 6] = -0x003FFFFF
+        bits[:, 7] = -0x80000000
+        expected = self.check_cluster_case(scores, starts, ends, topk)
+        actual = torch.empty_like(expected)
+        rtp_llm_ops.topk_v3_tie_break(
+            scores, starts, ends, actual, topk, width, prefer_streaming=True
+        )
+        torch.testing.assert_close(
+            actual.sort().values, expected.sort().values, rtol=0, atol=0
+        )
+
     def test_cluster_graph_replays_new_scores_and_ragged_metadata(self):
         width, k = 100003, 2048
         for rows in (14, 28, 60, 84):

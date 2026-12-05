@@ -265,7 +265,8 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("row_ends"),
                   py::arg("output"),
                   py::arg("k"),
-                  py::arg("max_seq_len"));
+                  py::arg("max_seq_len"),
+                  py::arg("prefer_streaming") = false);
 
 #endif  // !USE_PPU
 
