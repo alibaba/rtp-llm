@@ -14,6 +14,13 @@ import triton.language as tl
 
 _PREFILL_BLOCK_T = 64
 
+try:
+    from rtp_llm.ops.compute_ops import rtp_llm_ops as _RTP_LLM_OPS
+
+    _CUDA_COLD_W4_OP = getattr(_RTP_LLM_OPS, "paged_short_conv_cold_w4", None)
+except ImportError:
+    _CUDA_COLD_W4_OP = None
+
 
 @dataclass(frozen=True)
 class PagedShortConvMetadata:
@@ -431,6 +438,251 @@ def _paged_short_conv_prefill_kernel(
                         )
 
 
+@triton.jit(do_not_specialize=["max_block_count", "physical_block_count"])
+def _paged_short_conv_cold_w4_kernel(
+    x,
+    weight,
+    conv_state,
+    block_map,
+    query_start_loc,
+    batch_ptr,
+    token_chunk_offset_ptr,
+    output,
+    aux,
+    packed_aux,
+    stride_x_t,
+    stride_x_d,
+    stride_w_d,
+    stride_w_w,
+    stride_s_block,
+    stride_s_w,
+    stride_s_d,
+    stride_bm_b,
+    stride_bm_page,
+    stride_o_p,
+    stride_o_t,
+    stride_o_d,
+    stride_aux_t,
+    stride_aux_h,
+    stride_packed_aux_t,
+    stride_packed_aux_h,
+    max_block_count,
+    physical_block_count,
+    PROJECTION_SIZE: tl.constexpr,
+    BT: tl.constexpr,
+    BD: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+    HAS_RAW_AUX: tl.constexpr,
+    AUX_HEADS: tl.constexpr,
+    AUX_BLOCK: tl.constexpr,
+    NORM_QK: tl.constexpr,
+):
+    """Single-pass cold-prefill (prefix == 0) W=4 short conv with optional fused Q/K L2Norm."""
+    program = tl.program_id(0)
+    i_d = tl.program_id(1)
+    i_b = tl.load(batch_ptr + program).to(tl.int32)
+    i_t = tl.load(token_chunk_offset_ptr + program).to(tl.int32)
+    i_b_i64 = i_b.to(tl.int64)
+
+    sequence_start = tl.load(query_start_loc + i_b).to(tl.int64)
+    sequence_end = tl.load(query_start_loc + i_b + 1).to(tl.int64)
+    sequence_length = (sequence_end - sequence_start).to(tl.int32)
+    token_offset = i_t * BT
+
+    o_d = i_d * BD + tl.arange(0, BD)
+    o_d_i64 = o_d.to(tl.int64)
+
+    w_base = weight + o_d_i64 * stride_w_d
+    w0 = tl.load(w_base + 0 * stride_w_w).to(tl.float32)
+    w1 = tl.load(w_base + 1 * stride_w_w).to(tl.float32)
+    w2 = tl.load(w_base + 2 * stride_w_w).to(tl.float32)
+    w3 = tl.load(w_base + 3 * stride_w_w).to(tl.float32)
+
+    x_base = x + sequence_start * stride_x_t + o_d_i64 * stride_x_d
+    if i_t > 0:
+        t_m3 = token_offset - 3
+        t_m2 = token_offset - 2
+        t_m1 = token_offset - 1
+        x_m3 = tl.load(
+            x_base + t_m3.to(tl.int64) * stride_x_t,
+            mask=(t_m3 >= 0) & (t_m3 < sequence_length),
+            other=0.0,
+        ).to(tl.float32)
+        x_m2 = tl.load(
+            x_base + t_m2.to(tl.int64) * stride_x_t,
+            mask=(t_m2 >= 0) & (t_m2 < sequence_length),
+            other=0.0,
+        ).to(tl.float32)
+        x_m1 = tl.load(
+            x_base + t_m1.to(tl.int64) * stride_x_t,
+            mask=(t_m1 >= 0) & (t_m1 < sequence_length),
+            other=0.0,
+        ).to(tl.float32)
+    else:
+        x_m3 = tl.zeros((BD,), dtype=tl.float32)
+        x_m2 = tl.zeros((BD,), dtype=tl.float32)
+        x_m1 = tl.zeros((BD,), dtype=tl.float32)
+
+    heads_per_plane: tl.constexpr = PROJECTION_SIZE // BD
+    plane = (i_d // heads_per_plane).to(tl.int64)
+    head_d = ((i_d % heads_per_plane) * BD + tl.arange(0, BD)).to(tl.int64)
+    out_base = (
+        output
+        + plane * stride_o_p
+        + sequence_start * stride_o_t
+        + head_d * stride_o_d
+    )
+    do_norm = NORM_QK and (plane < 2)
+
+    for step in range(0, BT, 4):
+        t0 = token_offset + step
+        t1 = t0 + 1
+        t2 = t0 + 2
+        t3 = t0 + 3
+        m0 = t0 < sequence_length
+        m1 = t1 < sequence_length
+        m2 = t2 < sequence_length
+        m3 = t3 < sequence_length
+        x0 = tl.load(
+            x_base + t0.to(tl.int64) * stride_x_t, mask=m0, other=0.0
+        ).to(tl.float32)
+        x1 = tl.load(
+            x_base + t1.to(tl.int64) * stride_x_t, mask=m1, other=0.0
+        ).to(tl.float32)
+        x2 = tl.load(
+            x_base + t2.to(tl.int64) * stride_x_t, mask=m2, other=0.0
+        ).to(tl.float32)
+        x3 = tl.load(
+            x_base + t3.to(tl.int64) * stride_x_t, mask=m3, other=0.0
+        ).to(tl.float32)
+
+        y0 = x_m3 * w0 + x_m2 * w1 + x_m1 * w2 + x0 * w3
+        y1 = x_m2 * w0 + x_m1 * w1 + x0 * w2 + x1 * w3
+        y2 = x_m1 * w0 + x0 * w1 + x1 * w2 + x2 * w3
+        y3 = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3
+
+        y0 = y0 * tl.sigmoid(y0)
+        y1 = y1 * tl.sigmoid(y1)
+        y2 = y2 * tl.sigmoid(y2)
+        y3 = y3 * tl.sigmoid(y3)
+
+        b0 = tl.cast(y0, dtype=output.dtype.element_ty, fp_downcast_rounding="rtne")
+        b1 = tl.cast(y1, dtype=output.dtype.element_ty, fp_downcast_rounding="rtne")
+        b2 = tl.cast(y2, dtype=output.dtype.element_ty, fp_downcast_rounding="rtne")
+        b3 = tl.cast(y3, dtype=output.dtype.element_ty, fp_downcast_rounding="rtne")
+
+        if do_norm:
+            q0 = b0.to(tl.float32)
+            b0 = (q0 * tl.rsqrt(tl.sum(q0 * q0, axis=0) + 1e-6)).to(
+                output.dtype.element_ty
+            )
+            q1 = b1.to(tl.float32)
+            b1 = (q1 * tl.rsqrt(tl.sum(q1 * q1, axis=0) + 1e-6)).to(
+                output.dtype.element_ty
+            )
+            q2 = b2.to(tl.float32)
+            b2 = (q2 * tl.rsqrt(tl.sum(q2 * q2, axis=0) + 1e-6)).to(
+                output.dtype.element_ty
+            )
+            q3 = b3.to(tl.float32)
+            b3 = (q3 * tl.rsqrt(tl.sum(q3 * q3, axis=0) + 1e-6)).to(
+                output.dtype.element_ty
+            )
+
+        tl.store(out_base + t0.to(tl.int64) * stride_o_t, b0, mask=m0)
+        tl.store(out_base + t1.to(tl.int64) * stride_o_t, b1, mask=m1)
+        tl.store(out_base + t2.to(tl.int64) * stride_o_t, b2, mask=m2)
+        tl.store(out_base + t3.to(tl.int64) * stride_o_t, b3, mask=m3)
+
+        x_m3 = x1
+        x_m2 = x2
+        x_m1 = x3
+
+    if HAS_RAW_AUX and i_d == 0:
+        o_h = tl.arange(0, AUX_BLOCK)
+        o_h_i64 = o_h.to(tl.int64)
+        m_h = o_h < AUX_HEADS
+        for step in range(BT):
+            t = token_offset + step
+            if t < sequence_length:
+                aux_t = sequence_start + t
+                aux_values = tl.load(
+                    aux + aux_t * stride_aux_t + o_h_i64 * stride_aux_h,
+                    mask=m_h,
+                    other=0,
+                )
+                tl.store(
+                    packed_aux
+                    + aux_t * stride_packed_aux_t
+                    + o_h_i64 * stride_packed_aux_h,
+                    tl.cast(
+                        aux_values,
+                        dtype=packed_aux.dtype.element_ty,
+                        fp_downcast_rounding="rtne",
+                    ),
+                    mask=m_h,
+                )
+
+    if HAS_CACHE:
+        local_end = tl.minimum(token_offset + BT, sequence_length)
+        should_write = (local_end > 0) & (
+            (local_end % PAGE_SIZE == 0) | (local_end == sequence_length)
+        )
+        write_page = (local_end - 1) // PAGE_SIZE
+        write_page_valid = (write_page >= 0) & (write_page < max_block_count)
+        write_block = tl.load(
+            block_map
+            + i_b_i64 * stride_bm_b
+            + tl.where(write_page_valid, write_page, 0).to(tl.int64) * stride_bm_page,
+            mask=should_write & write_page_valid,
+            other=0,
+        ).to(tl.int64)
+        if should_write & (write_block > 0) & (write_block < physical_block_count):
+            s_base = conv_state + write_block * stride_s_block + o_d_i64 * stride_s_d
+            if local_end == token_offset + BT:
+                tl.store(
+                    s_base + 0 * stride_s_w,
+                    tl.cast(
+                        x_m3,
+                        dtype=conv_state.dtype.element_ty,
+                        fp_downcast_rounding="rtne",
+                    ),
+                )
+                tl.store(
+                    s_base + 1 * stride_s_w,
+                    tl.cast(
+                        x_m2,
+                        dtype=conv_state.dtype.element_ty,
+                        fp_downcast_rounding="rtne",
+                    ),
+                )
+                tl.store(
+                    s_base + 2 * stride_s_w,
+                    tl.cast(
+                        x_m1,
+                        dtype=conv_state.dtype.element_ty,
+                        fp_downcast_rounding="rtne",
+                    ),
+                )
+            else:
+                for k in tl.static_range(3):
+                    src_t = local_end - 3 + k
+                    v = tl.load(
+                        x_base + src_t.to(tl.int64) * stride_x_t,
+                        mask=(src_t >= 0) & (src_t < sequence_length),
+                        other=0,
+                    )
+                    tl.store(
+                        s_base + k * stride_s_w,
+                        tl.cast(
+                            v,
+                            dtype=conv_state.dtype.element_ty,
+                            fp_downcast_rounding="rtne",
+                        ),
+                    )
+
+
 def paged_short_conv_prefill(
     mixed_qkv: torch.Tensor,
     fused_weight: torch.Tensor,
@@ -445,6 +697,7 @@ def paged_short_conv_prefill(
     current_conv_state: torch.Tensor | None = None,
     continuation_mask: torch.Tensor | None = None,
     normalize_qk: bool = False,
+    has_prefix: bool = True,
 ) -> (
     tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -592,60 +845,161 @@ def paged_short_conv_prefill(
     mask_arg = continuation_mask if has_current_state else prefix_lengths
     aux_arg = aux if pack_aux else mixed_qkv
     packed_aux_arg = packed_aux if packed_aux is not None else output
-    block_d = 64
-    grid = (metadata.total_chunks, triton.cdiv(channels, block_d))
-    _paged_short_conv_prefill_kernel[grid](
-        mixed_qkv,
-        fused_weight,
-        cache_arg,
-        block_arg,
-        prefix_lengths,
-        cu_seqlens,
-        metadata.batch_ptr,
-        metadata.token_chunk_offset_ptr,
-        output,
-        aux_arg,
-        packed_aux_arg,
-        current_arg,
-        mask_arg,
-        mixed_qkv.stride(0),
-        mixed_qkv.stride(1),
-        fused_weight.stride(0),
-        fused_weight.stride(1),
-        *(conv_state.stride() if has_cache else (0, 0, 0)),
-        *(linear_block_map.stride() if has_cache else (0, 0)),
-        output.stride(0),
-        output.stride(1),
-        output.stride(2),
-        aux_arg.stride(0),
-        aux_arg.stride(1),
-        packed_aux_arg.stride(0),
-        packed_aux_arg.stride(1),
-        *(current_conv_state.stride() if has_current_state else (0, 0, 0)),
-        linear_block_map.shape[1] if has_cache else 0,
-        conv_state.shape[0] if has_cache else 0,
-        PROJECTION_SIZE=projection_size,
-        D=channels,
-        W=fused_weight.shape[1],
-        BW=triton.next_power_of_2(fused_weight.shape[1]),
-        BT=_PREFILL_BLOCK_T,
-        BD=block_d,
-        PAGE_SIZE=page_size,
-        HAS_CACHE=has_cache,
-        HAS_CURRENT_STATE=has_current_state,
-        HAS_RAW_AUX=pack_aux,
-        AUX_HEADS=(aux.shape[1] if pack_aux else 1),
-        AUX_BLOCK=(triton.next_power_of_2(aux.shape[1]) if pack_aux else 1),
-        num_warps=4,
+    use_cold_w4_fast_path = (
+        not has_prefix
+        and not has_current_state
+        and fused_weight.shape[1] == 4
+        and projection_size % 128 == 0
+        and (not has_cache or page_size % _PREFILL_BLOCK_T == 0)
+        and (not pack_aux or aux.shape[1] <= 256)
     )
-    q, k = output[0], output[1]
-    if normalize_qk and tokens:
-        from fla.modules.l2norm import l2norm_fwd
+    if use_cold_w4_fast_path:
+        use_cuda_cold_w4 = False
+        if (
+            tokens > 0
+            and metadata.total_chunks > 0
+            and mixed_qkv.dtype == torch.bfloat16
+            and fused_weight.dtype in (torch.float32, torch.bfloat16)
+            and mixed_qkv.stride(1) == 1
+            and (mixed_qkv.stride(0) % 4 == 0)
+            and (mixed_qkv.data_ptr() % 8 == 0)
+            and cu_seqlens.dtype == torch.int32
+            and cu_seqlens.is_contiguous()
+            and metadata.batch_ptr.dtype == torch.int32
+            and metadata.batch_ptr.is_contiguous()
+            and metadata.token_chunk_offset_ptr.dtype == torch.int32
+            and metadata.token_chunk_offset_ptr.is_contiguous()
+            and (
+                not has_cache
+                or (
+                    conv_state.dtype == torch.bfloat16
+                    and conv_state.stride(2) == 1
+                    and (conv_state.stride(1) % 4 == 0)
+                    and (conv_state.stride(0) % 4 == 0)
+                    and (conv_state.data_ptr() % 8 == 0)
+                    and linear_block_map.dtype == torch.int32
+                )
+            )
+            and (
+                not pack_aux
+                or (aux.dtype == torch.bfloat16 and aux.stride(1) == 1)
+            )
+        ):
+            cuda_cold_w4_fn = _CUDA_COLD_W4_OP
+            if cuda_cold_w4_fn is not None:
+                cuda_cold_w4_fn(
+                    mixed_qkv,
+                    fused_weight,
+                    conv_state if has_cache else None,
+                    linear_block_map if has_cache else None,
+                    cu_seqlens,
+                    metadata.batch_ptr,
+                    metadata.token_chunk_offset_ptr,
+                    output,
+                    aux if pack_aux else None,
+                    packed_aux if pack_aux else None,
+                    projection_size,
+                    page_size,
+                    normalize_qk,
+                )
+                use_cuda_cold_w4 = True
+        if not use_cuda_cold_w4 and tokens > 0 and metadata.total_chunks > 0:
+            block_d = 128
+            grid = (metadata.total_chunks, channels // block_d)
+            _paged_short_conv_cold_w4_kernel[grid](
+                mixed_qkv,
+                fused_weight,
+                cache_arg,
+                block_arg,
+                cu_seqlens,
+                metadata.batch_ptr,
+                metadata.token_chunk_offset_ptr,
+                output,
+                aux_arg,
+                packed_aux_arg,
+                mixed_qkv.stride(0),
+                mixed_qkv.stride(1),
+                fused_weight.stride(0),
+                fused_weight.stride(1),
+                *(conv_state.stride() if has_cache else (0, 0, 0)),
+                *(linear_block_map.stride() if has_cache else (0, 0)),
+                output.stride(0),
+                output.stride(1),
+                output.stride(2),
+                aux_arg.stride(0),
+                aux_arg.stride(1),
+                packed_aux_arg.stride(0),
+                packed_aux_arg.stride(1),
+                linear_block_map.shape[1] if has_cache else 0,
+                conv_state.shape[0] if has_cache else 0,
+                PROJECTION_SIZE=projection_size,
+                BT=_PREFILL_BLOCK_T,
+                BD=block_d,
+                PAGE_SIZE=page_size,
+                HAS_CACHE=has_cache,
+                HAS_RAW_AUX=pack_aux,
+                AUX_HEADS=(aux.shape[1] if pack_aux else 1),
+                AUX_BLOCK=(triton.next_power_of_2(aux.shape[1]) if pack_aux else 1),
+                NORM_QK=normalize_qk,
+                num_warps=1,
+                num_stages=2,
+            )
+        q, k = output[0], output[1]
+    else:
+        block_d = 64
+        grid = (metadata.total_chunks, triton.cdiv(channels, block_d))
+        _paged_short_conv_prefill_kernel[grid](
+            mixed_qkv,
+            fused_weight,
+            cache_arg,
+            block_arg,
+            prefix_lengths,
+            cu_seqlens,
+            metadata.batch_ptr,
+            metadata.token_chunk_offset_ptr,
+            output,
+            aux_arg,
+            packed_aux_arg,
+            current_arg,
+            mask_arg,
+            mixed_qkv.stride(0),
+            mixed_qkv.stride(1),
+            fused_weight.stride(0),
+            fused_weight.stride(1),
+            *(conv_state.stride() if has_cache else (0, 0, 0)),
+            *(linear_block_map.stride() if has_cache else (0, 0)),
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            aux_arg.stride(0),
+            aux_arg.stride(1),
+            packed_aux_arg.stride(0),
+            packed_aux_arg.stride(1),
+            *(current_conv_state.stride() if has_current_state else (0, 0, 0)),
+            linear_block_map.shape[1] if has_cache else 0,
+            conv_state.shape[0] if has_cache else 0,
+            PROJECTION_SIZE=projection_size,
+            D=channels,
+            W=fused_weight.shape[1],
+            BW=triton.next_power_of_2(fused_weight.shape[1]),
+            BT=_PREFILL_BLOCK_T,
+            BD=block_d,
+            PAGE_SIZE=page_size,
+            HAS_CACHE=has_cache,
+            HAS_CURRENT_STATE=has_current_state,
+            HAS_RAW_AUX=pack_aux,
+            AUX_HEADS=(aux.shape[1] if pack_aux else 1),
+            AUX_BLOCK=(triton.next_power_of_2(aux.shape[1]) if pack_aux else 1),
+            num_warps=4,
+        )
+        q, k = output[0], output[1]
+        if normalize_qk and tokens:
+            from fla.modules.l2norm import l2norm_fwd
 
-        # Q and K are adjacent planar outputs. Flatten head vectors as a view
-        # and normalize them in one launch with cuLA's existing L2Norm.
-        qk, _ = l2norm_fwd(output[:2].view(-1, 128))
-        q, k = qk.view(2, tokens, projection_size).unbind(0)
+            # Q and K are adjacent planar outputs. Flatten head vectors as a view
+            # and normalize them in one launch with cuLA's existing L2Norm.
+            qk, _ = l2norm_fwd(output[:2].view(-1, 128))
+            q, k = qk.view(2, tokens, projection_size).unbind(0)
     result = (q, k, output[2])
     if aux is None:
         return result

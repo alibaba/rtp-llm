@@ -612,3 +612,20 @@ def fused_router_topk_and_pack(
     scaling_factor: float = 1.0,
     enable_pdl: bool = True,
 ) -> None: ...
+
+
+def paged_short_conv_cold_w4(
+    mixed_qkv: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: typing.Optional[torch.Tensor],
+    block_map: typing.Optional[torch.Tensor],
+    cu_seqlens: torch.Tensor,
+    batch_ptr: torch.Tensor,
+    token_chunk_offset_ptr: torch.Tensor,
+    output: torch.Tensor,
+    aux: typing.Optional[torch.Tensor],
+    packed_aux: typing.Optional[torch.Tensor],
+    projection_size: int,
+    page_size: int,
+    normalize_qk: bool,
+) -> None: ...

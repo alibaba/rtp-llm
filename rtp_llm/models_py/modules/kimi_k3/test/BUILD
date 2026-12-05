@@ -100,3 +100,25 @@ py_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
+
+py_test(
+    name = "test_cula_kda_prefill_perf",
+    srcs = ["test_cula_kda_prefill_perf.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+        "//rtp_llm:triton",
+    ] + select({
+        "@//:using_cuda13_x86": [
+            cuda13_requirement("cuda-linear-attention"),
+            cuda13_requirement("flash-linear-attention"),
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13"],
+)

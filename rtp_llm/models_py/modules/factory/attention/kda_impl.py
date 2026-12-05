@@ -346,7 +346,21 @@ class KdaPrefill(KdaBase):
                     attn_meta,
                     world_rank=self.parallelism_config.world_rank,
                 )
-            elif any(attn_inputs.prefix_lengths.tolist()):
+            prefix_lengths_host = attn_inputs.prefix_lengths
+            has_prefix = (
+                True
+                if (
+                    prefix_lengths_host is None
+                    or prefix_lengths_host.device.type != "cpu"
+                    or torch.cuda.is_current_stream_capturing()
+                )
+                else bool(any(prefix_lengths_host.tolist()))
+            )
+            if (
+                kv_cache_tensor is None
+                and prefix_lengths_host is not None
+                and any(prefix_lengths_host.tolist())
+            ):
                 raise ValueError("A cached KDA prefix requires recurrent cache storage")
             q, k, v, beta = paged_short_conv_prefill(
                 mixed_qkv,
@@ -361,6 +375,7 @@ class KdaPrefill(KdaBase):
                 current_conv_state=current_conv_state,
                 continuation_mask=continuation_mask,
                 normalize_qk=self.normalize_paged_qk,
+                has_prefix=has_prefix,
             )
             mixed_qkv = (q, k, v)
         else:

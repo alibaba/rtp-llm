@@ -17,6 +17,7 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp4_quant.h"
 #endif
 
+#include "rtp_llm/models_py/bindings/cuda/kernels/paged_short_conv_cold_w4.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #include "rtp_llm/models_py/bindings/common/kernels/moe/ep_utils.h"
 
@@ -149,6 +150,23 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("nvfp4_packet")  = py::none(),
                   py::arg("nvfp4_rowwise") = false);
 #endif
+
+    rtp_ops_m.def("paged_short_conv_cold_w4",
+                  &paged_short_conv_cold_w4,
+                  "Vectorized cold-prefill W=4 paged short conv1d with optional Q/K L2Norm",
+                  py::arg("mixed_qkv"),
+                  py::arg("weight"),
+                  py::arg("conv_state"),
+                  py::arg("block_map"),
+                  py::arg("cu_seqlens"),
+                  py::arg("batch_ptr"),
+                  py::arg("token_chunk_offset_ptr"),
+                  py::arg("output"),
+                  py::arg("aux"),
+                  py::arg("packed_aux"),
+                  py::arg("projection_size"),
+                  py::arg("page_size"),
+                  py::arg("normalize_qk"));
 
     rtp_ops_m.def("cublas_gemm_bf16_bf16_fp32",
                   &torch_ext::cublas_gemm_bf16_bf16_fp32,

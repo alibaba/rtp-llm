@@ -301,6 +301,145 @@ def prepare_cula_kda_prefill_metadata(
     return CulaKdaPrefillMetadata(block_size, sequences, packed)
 
 
+@dataclass(frozen=True)
+class _CulaSm100Primitives:
+    real_chunk_kda: object
+    chunk_kda_fwd_intra: object
+    chunk_gated_delta_rule_fwd_h: object
+    chunk_gla_fwd_o: object
+    is_blackwell: object
+    cp_mode_off: object
+    prepare_chunk_indices: object
+    l2norm_fwd: object
+    rcp_ln2: float
+
+
+_CULA_SM100_PRIMITIVES: _CulaSm100Primitives | None = None
+_CULA_SM100_PRIMITIVES_LOADED = False
+
+
+def _get_cula_sm100_primitives() -> _CulaSm100Primitives | None:
+    global _CULA_SM100_PRIMITIVES, _CULA_SM100_PRIMITIVES_LOADED
+    if not _CULA_SM100_PRIMITIVES_LOADED:
+        _CULA_SM100_PRIMITIVES_LOADED = True
+        try:
+            from cula.kda.chunk import chunk_kda as real_chunk_kda
+            from cula.kda.chunk_intra import chunk_kda_fwd_intra
+            from cula.ops.kda.cp_mode import CPMode
+            from cula.ops.kda.sm100.delta_h import chunk_gated_delta_rule_fwd_h
+            from cula.ops.kda.sm100.fwd_o import chunk_gla_fwd_o
+            from cula.utils import is_blackwell
+            from fla.modules.l2norm import l2norm_fwd
+            from fla.ops.utils.constant import RCP_LN2
+            from fla.ops.utils.index import prepare_chunk_indices
+
+            _CULA_SM100_PRIMITIVES = _CulaSm100Primitives(
+                real_chunk_kda=real_chunk_kda,
+                chunk_kda_fwd_intra=chunk_kda_fwd_intra,
+                chunk_gated_delta_rule_fwd_h=chunk_gated_delta_rule_fwd_h,
+                chunk_gla_fwd_o=chunk_gla_fwd_o,
+                is_blackwell=is_blackwell,
+                cp_mode_off=CPMode.OFF,
+                prepare_chunk_indices=prepare_chunk_indices,
+                l2norm_fwd=l2norm_fwd,
+                rcp_ln2=float(RCP_LN2),
+            )
+        except (ImportError, AttributeError):
+            _CULA_SM100_PRIMITIVES = None
+    return _CULA_SM100_PRIMITIVES
+
+
+def _cula_packed_prefill_sm100_fast(
+    primitives: _CulaSm100Primitives,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound,
+    metadata,
+    block_size: int,
+    qk_normalized: bool,
+) -> torch.Tensor:
+    from rtp_llm.models_py.triton_kernels.kda.gate import kda_gate_chunk_cumsum_fast
+
+    q4, k4, v4, g4 = (x.unsqueeze(0).contiguous() for x in (q, k, v, g))
+    scale = 128**-0.5
+    lower_bound_f = None if lower_bound is None else float(lower_bound)
+    if not qk_normalized:
+        q4, _ = primitives.l2norm_fwd(q4)
+        k4, _ = primitives.l2norm_fwd(k4)
+    chunk_indices = (
+        primitives.prepare_chunk_indices(
+            metadata.cu_seqlens, 64, cu_seqlens_cpu=metadata.cu_seqlens_cpu
+        )
+        if metadata.cu_seqlens is not None
+        else None
+    )
+    g_cumsum, beta_fp32 = kda_gate_chunk_cumsum_fast(
+        g4,
+        a_log,
+        chunk_size=64,
+        scale=primitives.rcp_ln2,
+        dt_bias=dt_bias,
+        cu_seqlens=metadata.cu_seqlens,
+        output_dtype=torch.float32,
+        chunk_indices=chunk_indices,
+        lower_bound=lower_bound_f,
+        beta=raw_beta,
+    )
+    w, u, qg, kg, Aqk, Akk = primitives.chunk_kda_fwd_intra(
+        q=q4,
+        k=k4,
+        v=v4,
+        gk=g_cumsum,
+        beta=beta_fp32,
+        scale=scale,
+        cu_seqlens=metadata.cu_seqlens,
+        chunk_size=64,
+        chunk_indices=chunk_indices,
+        safe_gate=lower_bound is not None,
+        disable_recompute=False,
+        use_tf32_inverse=True,
+        unified_gref=False,
+    )
+    h, v_new, _ = primitives.chunk_gated_delta_rule_fwd_h(
+        k=kg,
+        w=w,
+        u=u,
+        gk=g_cumsum,
+        initial_state=metadata.initial_states,
+        output_final_state=False,
+        chunk_size=64,
+        cu_seqlens=metadata.cu_seqlens,
+        chunk_indices=chunk_indices,
+        cu_seqlens_cpu=metadata.cu_seqlens_cpu,
+        use_intracard_cp=primitives.cp_mode_off,
+        checkpoint_states=metadata.checkpoints,
+        checkpoint_interval=block_size,
+        checkpoint_offsets=metadata.checkpoint_offsets,
+    )
+    # chunk_gla_fwd_o writes every token in [0, T); padding_ranges are explicitly
+    # zeroed by the caller below, and paged KDA prefill never runs under CUDA Graph.
+    output = torch.empty_like(v4)
+    primitives.chunk_gla_fwd_o(
+        q=q4,
+        v=v_new,
+        g=g_cumsum,
+        A=Aqk,
+        h=h,
+        o=output,
+        scale=scale,
+        cu_seqlens=metadata.cu_seqlens,
+        chunk_size=64,
+        chunk_indices=chunk_indices,
+        is_varlen=metadata.cu_seqlens is not None,
+    )
+    return output
+
+
 def _cula_packed_prefill(
     chunk_kda,
     q,
@@ -327,34 +466,63 @@ def _cula_packed_prefill(
     raw_beta = beta.unsqueeze(0).contiguous()
     if raw_beta.data_ptr() % 16:
         raw_beta = raw_beta.clone()
+    primitives = _get_cula_sm100_primitives()
+    use_fast_sm100 = (
+        primitives is not None
+        and chunk_kda is primitives.real_chunk_kda
+        and q.shape[0] > 0
+        and q.shape[1] == v.shape[1]
+        and q.shape[-1] == 128
+        and (lower_bound is not None and -5.0 <= float(lower_bound) < 0.0)
+        and primitives.is_blackwell(q.device)
+    )
     with torch.inference_mode():
-        output, final, published = chunk_kda(
-            *(x.unsqueeze(0).contiguous() for x in (q, k, v, g)),
-            raw_beta,
-            scale=128**-0.5,
-            initial_state=metadata.initial_states,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=not qk_normalized,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
-            cu_seqlens=metadata.cu_seqlens,
-            cu_seqlens_cpu=metadata.cu_seqlens_cpu,
-            safe_gate=lower_bound is not None,
-            lower_bound=None if lower_bound is None else float(lower_bound),
-            disable_recompute=False,
-            use_intracard_cp=False,
-            A_log=a_log,
-            dt_bias=dt_bias,
-            checkpoint_interval=block_size,
-            checkpoint_states=metadata.checkpoints,
-            checkpoint_offsets=metadata.checkpoint_offsets,
-        )
-    if (
-        final is not None
-        or published is None
-        or published.data_ptr() != metadata.checkpoints.data_ptr()
-    ):
-        raise RuntimeError("cuLA did not publish the requested FP32 KDA checkpoints")
+        if use_fast_sm100:
+            assert primitives is not None
+            output = _cula_packed_prefill_sm100_fast(
+                primitives,
+                q,
+                k,
+                v,
+                g,
+                raw_beta,
+                a_log,
+                dt_bias,
+                lower_bound,
+                metadata,
+                block_size,
+                qk_normalized,
+            )
+        else:
+            output, final, published = chunk_kda(
+                *(x.unsqueeze(0).contiguous() for x in (q, k, v, g)),
+                raw_beta,
+                scale=128**-0.5,
+                initial_state=metadata.initial_states,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=not qk_normalized,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
+                cu_seqlens=metadata.cu_seqlens,
+                cu_seqlens_cpu=metadata.cu_seqlens_cpu,
+                safe_gate=lower_bound is not None,
+                lower_bound=None if lower_bound is None else float(lower_bound),
+                disable_recompute=False,
+                use_intracard_cp=False,
+                A_log=a_log,
+                dt_bias=dt_bias,
+                checkpoint_interval=block_size,
+                checkpoint_states=metadata.checkpoints,
+                checkpoint_offsets=metadata.checkpoint_offsets,
+            )
+            if (
+                final is not None
+                or published is None
+                or published.data_ptr() != metadata.checkpoints.data_ptr()
+            ):
+                raise RuntimeError(
+                    "cuLA did not publish the requested FP32 KDA checkpoints"
+                )
     store_kda_prefill_states(
         metadata.checkpoints[0], metadata.checkpoint_blocks, cache_states
     )

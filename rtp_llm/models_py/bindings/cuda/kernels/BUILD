@@ -628,3 +628,15 @@ cc_library(
         "--cuda-gpu-arch=sm_100f",
     ],
 )
+
+cc_library(
+    name = "paged_short_conv_cold_w4",
+    srcs = ["paged_short_conv_cold_w4.cu"],
+    hdrs = ["paged_short_conv_cold_w4.h"],
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts() + ["-O3"],
+    visibility = ["//visibility:public"],
+)
