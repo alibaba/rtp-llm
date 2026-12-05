@@ -555,3 +555,196 @@ def _prepare_decode_metadata(
         cp_rank,
     )
     tl.store(slots + row, slot, valid)
+
+
+@triton.jit(do_not_specialize=["total_direct_tokens"])
+def _scatter_fp8_indexer_kv_kernel(
+    Src,
+    Slots,
+    Dst,
+    Cache,
+    Direct,
+    total_direct_tokens,
+    KERNEL_PAGE: tl.constexpr,
+    HAS_DIRECT: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(Slots + token)
+    dst = tl.load(Dst + token) if HAS_DIRECT else tl.cast(-1, tl.int64)
+    if (slot >= 0) | (dst >= 0):
+        cols = tl.arange(0, 32)
+        src_base = token * 33
+        k_vals = tl.load(Src + src_base + cols)
+        s_val = tl.load(Src + src_base + 32)
+        if slot >= 0:
+            block_idx = slot // KERNEL_PAGE
+            block_off = slot % KERNEL_PAGE
+            block_base = block_idx * (KERNEL_PAGE * 33)
+            tl.store(Cache + block_base + block_off * 32 + cols, k_vals)
+            tl.store(Cache + block_base + KERNEL_PAGE * 32 + block_off, s_val)
+        if HAS_DIRECT:
+            if dst >= 0:
+                tl.store(Direct + dst * 32 + cols, k_vals)
+                tl.store(
+                    Direct + total_direct_tokens.to(tl.int64) * 32 + dst, s_val
+                )
+
+
+def scatter_fp8_indexer_kv_to_cache(
+    gathered_u8: torch.Tensor,
+    slots: torch.Tensor,
+    cache_u8: torch.Tensor,
+    kernel_page_size: int,
+    *,
+    direct_out: torch.Tensor | None = None,
+    canonical_dst: torch.Tensor | None = None,
+    total_direct_tokens: int = 0,
+) -> None:
+    """Scatter gathered [N, 132] FP8 Indexer records to block-planar cache and optional canonical buffer."""
+    if (
+        gathered_u8.dtype != torch.uint8
+        or gathered_u8.ndim != 2
+        or gathered_u8.shape[1] != 132
+        or not gathered_u8.is_contiguous()
+    ):
+        raise ValueError("gathered FP8 Indexer buffer must be contiguous uint8[N, 132]")
+    if (
+        cache_u8.dtype != torch.uint8
+        or cache_u8.ndim != 3
+        or cache_u8.shape[1] != kernel_page_size
+        or cache_u8.shape[2] != 132
+        or not cache_u8.is_contiguous()
+    ):
+        raise ValueError("FP8 Indexer cache must be contiguous uint8[blocks, page, 132]")
+    num_tokens = gathered_u8.shape[0]
+    if not gathered_u8.is_cuda or cache_u8.device != gathered_u8.device:
+        raise ValueError("FP8 scatter buffers must share a CUDA device")
+    if (
+        slots.shape != (num_tokens,)
+        or slots.dtype != torch.int64
+        or not slots.is_contiguous()
+        or slots.device != gathered_u8.device
+    ):
+        raise ValueError("slots must be contiguous CUDA int64[N]")
+    has_direct = direct_out is not None
+    if has_direct:
+        if (
+            canonical_dst is None
+            or canonical_dst.shape != (num_tokens,)
+            or canonical_dst.dtype != torch.int64
+            or not canonical_dst.is_contiguous()
+            or canonical_dst.device != gathered_u8.device
+            or direct_out.dtype != torch.uint8
+            or direct_out.device != gathered_u8.device
+            or direct_out.ndim != 2
+            or direct_out.shape != (total_direct_tokens, 132)
+            or not direct_out.is_contiguous()
+        ):
+            raise ValueError("invalid direct FP8 Indexer destination buffer")
+    if num_tokens == 0:
+        return
+    src_i32 = gathered_u8.view(torch.int32).reshape(-1)
+    cache_i32 = cache_u8.view(torch.int32).reshape(-1)
+    direct_i32 = direct_out.view(torch.int32).reshape(-1) if has_direct else src_i32
+    dst_ptr = canonical_dst if has_direct else slots
+    with torch.cuda.device(gathered_u8.device):
+        _scatter_fp8_indexer_kv_kernel[(num_tokens,)](
+            src_i32,
+            slots,
+            dst_ptr,
+            cache_i32,
+            direct_i32,
+            total_direct_tokens,
+            KERNEL_PAGE=kernel_page_size,
+            HAS_DIRECT=has_direct,
+            num_warps=1,
+        )
+
+
+@triton.jit
+def _scatter_fp8_sfa_kv_kernel(
+    Src,
+    Slots,
+    Dst,
+    Cache,
+    Direct,
+    HAS_DIRECT: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(Slots + token)
+    dst = tl.load(Dst + token) if HAS_DIRECT else tl.cast(-1, tl.int64)
+    if (slot >= 0) | (dst >= 0):
+        cols = tl.arange(0, 128)
+        mask = cols < 82
+        vals = tl.load(Src + token * 82 + cols, mask=mask)
+        if slot >= 0:
+            tl.store(Cache + slot * 82 + cols, vals, mask=mask)
+        if HAS_DIRECT:
+            if dst >= 0:
+                tl.store(Direct + dst * 82 + cols, vals, mask=mask)
+
+
+def scatter_fp8_sfa_kv_to_cache(
+    gathered_u8: torch.Tensor,
+    slots: torch.Tensor,
+    cache_u8: torch.Tensor,
+    *,
+    direct_out: torch.Tensor | None = None,
+    canonical_dst: torch.Tensor | None = None,
+) -> None:
+    """Scatter gathered [N, 656] fp8_ds_mla records to paged cache and optional canonical buffer."""
+    if (
+        gathered_u8.dtype != torch.uint8
+        or gathered_u8.ndim != 2
+        or gathered_u8.shape[1] != 656
+        or not gathered_u8.is_contiguous()
+    ):
+        raise ValueError("gathered FP8 SFA buffer must be contiguous uint8[N, 656]")
+    if (
+        cache_u8.dtype != torch.uint8
+        or cache_u8.ndim != 3
+        or cache_u8.shape[2] != 656
+        or not cache_u8.is_contiguous()
+    ):
+        raise ValueError("FP8 SFA cache must be contiguous uint8[blocks, page, 656]")
+    num_tokens = gathered_u8.shape[0]
+    if not gathered_u8.is_cuda or cache_u8.device != gathered_u8.device:
+        raise ValueError("FP8 scatter buffers must share a CUDA device")
+    if (
+        slots.shape != (num_tokens,)
+        or slots.dtype != torch.int64
+        or not slots.is_contiguous()
+        or slots.device != gathered_u8.device
+    ):
+        raise ValueError("slots must be contiguous CUDA int64[N]")
+    has_direct = direct_out is not None
+    if has_direct:
+        if (
+            canonical_dst is None
+            or canonical_dst.shape != (num_tokens,)
+            or canonical_dst.dtype != torch.int64
+            or not canonical_dst.is_contiguous()
+            or canonical_dst.device != gathered_u8.device
+            or direct_out.dtype != torch.uint8
+            or direct_out.device != gathered_u8.device
+            or direct_out.ndim != 2
+            or direct_out.shape[1] != 656
+            or not direct_out.is_contiguous()
+        ):
+            raise ValueError("invalid direct FP8 SFA destination buffer")
+    if num_tokens == 0:
+        return
+    src_i64 = gathered_u8.view(torch.int64).reshape(-1)
+    cache_i64 = cache_u8.view(torch.int64).reshape(-1)
+    direct_i64 = direct_out.view(torch.int64).reshape(-1) if has_direct else src_i64
+    dst_ptr = canonical_dst if has_direct else slots
+    with torch.cuda.device(gathered_u8.device):
+        _scatter_fp8_sfa_kv_kernel[(num_tokens,)](
+            src_i64,
+            slots,
+            dst_ptr,
+            cache_i64,
+            direct_i64,
+            HAS_DIRECT=has_direct,
+            num_warps=4,
+        )

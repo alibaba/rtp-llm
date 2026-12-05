@@ -7,26 +7,15 @@ import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 import triton
-import triton.language as tl
+from rtp_llm.models_py.triton_kernels.mla.scan_lengths import (
+    _prepare_scan_lengths,
+)
 import tvm_ffi
 
 from ._fia2a.mla_fused_bf16 import PageRRFusedMLABF16
 from ._fia2a.mla_fused_fp8 import PageRRFusedMLAFP8
 from ._fia2a.ops import _merge_splits_serial, _pack, merge_local_splits
 from ._fia2a.workspace import get_workspace
-
-
-@triton.jit
-def _prepare_scan_lengths(
-    bounds,
-    scan_lengths,
-    queries: tl.constexpr,
-    block: tl.constexpr,
-):
-    request = tl.program_id(0)
-    query = tl.arange(0, block)
-    lengths = tl.load(bounds + request * queries + query, query < queries, other=0)
-    tl.store(scan_lengths + request, tl.max(lengths, axis=0))
 
 
 @functools.cache

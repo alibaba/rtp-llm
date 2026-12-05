@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+
+from rtp_llm.models_py.utils.arch import is_sm10x
 from torch import nn
 
 
@@ -137,7 +139,7 @@ class KimiK3AttentionResidual(nn.Module):
             and prefix_sum.dtype == torch.bfloat16
             and prefix_sum.shape[1] == 7168
             and active_blocks <= 8
-            and torch.cuda.get_device_capability(prefix_sum.device)[0] == 10
+            and is_sm10x(prefix_sum.device)
         ):
             from rtp_llm.ops.compute_ops import rtp_llm_ops
 

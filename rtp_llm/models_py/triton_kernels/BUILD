@@ -83,6 +83,10 @@ py_library(
 py_library(
     name = "sparse_mla",
     srcs = glob(["sparse_mla/*.py"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+    ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"]
 )
 
@@ -99,7 +103,10 @@ py_library(
 py_library(
     name = "mla",
     srcs = glob(["mla/*.py"]),
-    deps = ["//rtp_llm:torch"] + triton_deps(["triton"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+    ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"],
 )
 

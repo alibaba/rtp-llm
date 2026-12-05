@@ -192,5 +192,75 @@ class CollectiveInitializationTest(unittest.TestCase):
         initialize.assert_not_called()
 
 
+
+class UserBuffersEnvironmentTest(unittest.TestCase):
+    def test_user_buffers_env_multinode_tp4_dp4_uses_group_rank_and_local_device(self):
+        # Multi-node TP4 DP4 EP16 (2 nodes x 8 GPUs): each TP4 subgroup is single-node.
+        tp_group = object()
+        fake_ub = SimpleNamespace(init_user_buffers_communicator=MagicMock())
+        for world_rank, local_rank, expected_tp_rank in (
+            (4, 4, 0),
+            (5, 5, 1),
+            (6, 6, 2),
+            (7, 7, 3),
+            (12, 4, 0),
+            (15, 7, 3),
+        ):
+            fake_ub.init_user_buffers_communicator.reset_mock()
+            pc = ParallelismConfig()
+            pc.world_size = 16
+            pc.local_world_size = 8
+            pc.tp_size = 4
+            pc.dp_size = 4
+            pc.ep_size = 16
+            pc.world_rank = world_rank
+            pc.local_rank = local_rank
+            pc.use_ub_comm = True
+            pc.prefill_cp_config.comm_buffer_size = 64 * 1024 * 1024
+            with (
+                patch.object(collective, "_get_group", return_value=tp_group) as get_grp,
+                patch.object(arch, "is_cuda", return_value=True),
+                patch.object(dist, "get_rank", return_value=expected_tp_rank),
+                patch.object(dist, "get_world_size", return_value=4),
+                patch.dict(
+                    sys.modules,
+                    {"rtp_llm.models_py.distributed.user_buffers": fake_ub},
+                ),
+            ):
+                collective.init_user_buffers_environment(pc)
+            get_grp.assert_called_once_with(collective.Group.TP)
+            fake_ub.init_user_buffers_communicator.assert_called_once_with(
+                tp_group,
+                expected_tp_rank,
+                4,
+                64 * 1024 * 1024,
+                device_id=local_rank,
+            )
+
+    def test_user_buffers_env_skips_cross_node_tp(self):
+        tp_group = object()
+        fake_ub = SimpleNamespace(init_user_buffers_communicator=MagicMock())
+        pc = ParallelismConfig()
+        pc.world_size = 16
+        pc.local_world_size = 8
+        pc.tp_size = 16
+        pc.dp_size = 1
+        pc.ep_size = 16
+        pc.world_rank = 9
+        pc.local_rank = 1
+        pc.use_ub_comm = True
+        with (
+            patch.object(collective, "_initialized", True),
+            patch.object(collective, "_group_map", {collective.Group.TP: tp_group}),
+            patch.object(arch, "is_cuda", return_value=True),
+            patch.dict(
+                sys.modules,
+                {"rtp_llm.models_py.distributed.user_buffers": fake_ub},
+            ),
+        ):
+            collective.init_user_buffers_environment(pc)
+        fake_ub.init_user_buffers_communicator.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

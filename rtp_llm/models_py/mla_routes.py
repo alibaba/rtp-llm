@@ -36,6 +36,7 @@ def run_sparse_indexer(
     *,
     encoded_q_lora=None,
     prepared_key=None,
+    sfa_params=None,
 ):
     if indexer is None or cache is None:
         return None
@@ -49,6 +50,7 @@ def run_sparse_indexer(
         cp_params=fmha.cp_params,
         **({"encoded_q_lora": encoded_q_lora} if encoded_q_lora is not None else {}),
         **({"prepared_key": prepared_key} if prepared_key is not None else {}),
+        **({"sfa_params": sfa_params} if sfa_params is not None else {}),
     )
     _publish_indexer_cache(fmha.attn_inputs, cache)
     return topk
@@ -63,7 +65,9 @@ def _publish_indexer_cache(inputs, cache):
         inputs.cache_store_writer.write(inputs.cache_store_inputs, cache)
 
 
-def run_prepared_sparse_indexer(indexer, query, weights, cache, fmha):
+def run_prepared_sparse_indexer(
+    indexer, query, weights, cache, fmha, *, sfa_params=None
+):
     """Complete history once after natural K ingress and query projection.
 
     The caller has already written K. Warmup/non-sparse routes still publish
@@ -81,6 +85,7 @@ def run_prepared_sparse_indexer(indexer, query, weights, cache, fmha):
                 fmha.fmha_params,
                 fmha.attn_inputs,
                 fmha.cp_params,
+                **({"sfa_params": sfa_params} if sfa_params is not None else {}),
             )
     _publish_indexer_cache(fmha.attn_inputs, cache)
     return topk

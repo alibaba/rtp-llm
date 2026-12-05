@@ -78,5 +78,32 @@ class ArchTest(TestCase):
             self.assertEqual(queried_devices, [1, 0, 2])
 
 
+    def test_supports_pdl_gates_cuda_sm90_plus_and_excludes_hip_and_cpu(self):
+        with (
+            patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=True),
+            patch("torch.version.hip", None),
+            patch(
+                "torch.cuda.get_device_capability",
+                side_effect=lambda device_id: {0: (8, 9), 1: (9, 0), 2: (10, 3)}[
+                    device_id
+                ],
+            ) as get_cap,
+        ):
+            self.assertFalse(arch.supports_pdl(0))
+            self.assertTrue(arch.supports_pdl(1))
+            self.assertTrue(arch.supports_pdl(2))
+            self.assertTrue(arch.supports_pdl(torch.device("cuda:2")))
+            self.assertFalse(arch.supports_pdl(torch.device("cpu")))
+            self.assertEqual(get_cap.call_count, 3)
+
+        with (
+            patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=True),
+            patch("torch.version.hip", "6.2.0"),
+        ):
+            self.assertFalse(arch.supports_pdl(1))
+
+        with patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=False):
+            self.assertFalse(arch.supports_pdl(1))
+
 if __name__ == "__main__":
     main()

@@ -2,6 +2,8 @@
 
 import torch
 
+from rtp_llm.models_py.utils.arch import get_sm
+
 from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig, ModelOptFp4Config
 from rtp_llm.models.kimi_k3.nvfp4_config import uses_fp8_output
 from rtp_llm.models_py.modules.factory.linear import LinearFactory
@@ -41,9 +43,7 @@ def create_kimi_projection(config, weights, name, scale_key=None, hardware=None)
             raise ValueError(
                 f"{name}: selected NVFP4 projection requires packed E2M1 weight codes"
             )
-        if not weight.is_cuda or torch.cuda.get_device_capability(
-            weight.device
-        ) not in ((10, 0), (10, 3)):
+        if not weight.is_cuda or get_sm(weight.device) not in ((10, 0), (10, 3)):
             raise ValueError("K3.1 NVFP4 requires CUDA SM100/SM103 hardware")
         if torch.version.cuda is None or int(torch.version.cuda.split(".")[0]) < 13:
             raise ValueError("K3.1 NVFP4 requires the repository's CUDA13 dependencies")

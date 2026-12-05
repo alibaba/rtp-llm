@@ -21,7 +21,7 @@ from rtp_llm.models_py.modules.kimi_k3.residual import KimiK3AttentionResidual
 from rtp_llm.models_py.triton_kernels.common.activation import (
     rmsnorm_sigmoid_gate_per_token_group_quant_fp8,
 )
-from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
     fused_q_kv_rmsnorm,
     rounded_add_rmsnorm,
 )
@@ -138,7 +138,7 @@ class SharedModelingTest(unittest.TestCase):
         for rows, tp in cases:
             model, inputs, embedding = self._mtp_fixture(rows, tp)
             with patch(
-                "rtp_llm.models_py.triton_kernels.common.layernorm_gated.fused_q_kv_rmsnorm",
+                "rtp_llm.models_py.triton_kernels.mla.rmsnorm.fused_q_kv_rmsnorm",
                 wraps=fused_q_kv_rmsnorm,
             ) as fused:
                 graph, actual = capture(lambda: model._project_local_mtp_input(inputs))
@@ -169,7 +169,7 @@ class SharedModelingTest(unittest.TestCase):
         model, inputs, embedding = self._mtp_fixture(8, 4)
         model.hnorm.variance_epsilon = 1e-6
         with patch(
-            "rtp_llm.models_py.triton_kernels.common.layernorm_gated.fused_q_kv_rmsnorm",
+            "rtp_llm.models_py.triton_kernels.mla.rmsnorm.fused_q_kv_rmsnorm",
             wraps=fused_q_kv_rmsnorm,
         ) as fused:
             graph, actual = capture(lambda: model._project_local_mtp_input(inputs))

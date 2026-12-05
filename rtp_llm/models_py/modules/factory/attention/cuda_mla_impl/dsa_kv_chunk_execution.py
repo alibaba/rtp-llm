@@ -38,6 +38,7 @@ class DsaPreparedKVBlock:
     native_schedule: object = None
     indexer_decode_positions: object = None
     fp8_dequant_metadata: object = None
+    monotonic_first_position: int | None = None
 
 
 def _prefill_block_layout(block, request_count, device):
@@ -110,6 +111,8 @@ class DsaKVExecution:
     def __init__(self, params, name):
         owner = params.workspace_owner
         self.owner, self.name = owner, name
+        self.accepts_direct_mega_topk_slots = name == "sfa" and not params.is_prefill
+        self._direct_mega_topk = None
         self.fp8_indexer = name == "indexer" and owner.indexer_use_fp8
         self.direct_native_page_size = None
         self.fp8_sfa = name == "sfa" and owner.sfa_use_fp8
@@ -614,6 +617,11 @@ class DsaKVExecution:
                 positions, requests, slices, host_slices = _prefill_block_layout(
                     block, len(lengths), device
                 )
+                mono_first_pos = (
+                    int(block.starts[0])
+                    if len(block.requests) == 1 and int(block.starts[0]) >= 0
+                    else None
+                )
                 self.blocks.append(
                     DsaPreparedKVBlock(
                         descriptor,
@@ -623,6 +631,7 @@ class DsaKVExecution:
                         requests,
                         slices,
                         host_slices=host_slices,
+                        monotonic_first_position=mono_first_pos,
                         fp8_dequant_metadata=(
                             (
                                 torch.zeros((1, 1), device=device, dtype=torch.int32),

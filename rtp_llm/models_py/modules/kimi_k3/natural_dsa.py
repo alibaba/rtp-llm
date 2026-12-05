@@ -234,7 +234,7 @@ def validate_shared_restore(layout, plan, cache=None):
     key = (type(plan), tuple(plan.lengths), plan.size, str(layout.restore.device))
     expected, padding = _shared_restore_reference(key[0], key[1], key[2])
     if layout.restore.is_cuda:
-        from rtp_llm.models_py.triton_kernels.common.validate_zigzag import (
+        from rtp_llm.models_py.triton_kernels.sparse_mla.validate_zigzag import (
             validate_zigzag,
         )
 

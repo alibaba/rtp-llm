@@ -24,13 +24,15 @@ class UserBufferCommunicator:
         local_rank: int,
         world_size: int,
         buffer_size: int = 1024 * 1024,
+        device_id: Optional[int] = None,
     ):
         """
         Initialize UserBufferCommunicator.
             group: ProcessGroup
-            local_rank: The local rank (GPU index) for this process
-            world_size: Total number of GPUs in the communication group
+            local_rank: Rank of this process within ``group`` (``0 .. world_size - 1``)
+            world_size: Total number of GPUs in ``group``
             buffer_size: Size of communication buffers in bytes (default: 1MB)
+            device_id: Local CUDA device ordinal (defaults to ``local_rank``)
 
         Raises:
             RuntimeError: If CUDA is not available or P2P access cannot be enabled
@@ -38,13 +40,19 @@ class UserBufferCommunicator:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available")
 
-        if local_rank >= torch.cuda.device_count():
+        if not (0 <= local_rank < world_size):
+            raise ValueError(
+                f"local_rank {local_rank} out of range for group world_size {world_size}"
+            )
+        resolved_device = local_rank if device_id is None else device_id
+        if not (0 <= resolved_device < torch.cuda.device_count()):
             raise RuntimeError(
-                f"local_rank {local_rank} exceeds available GPU count {torch.cuda.device_count()}"
+                f"device_id {resolved_device} exceeds available GPU count {torch.cuda.device_count()}"
             )
         self.local_rank = local_rank
+        self.device_id = resolved_device
         self.world_size = world_size
-        self.device = torch.device(f"cuda:{local_rank}")
+        self.device = torch.device(f"cuda:{resolved_device}")
         self.buffer_size = buffer_size
         self.per_rank_buffer_size = buffer_size // world_size
         self.group = group
@@ -116,27 +124,34 @@ class UserBufferCommunicator:
         return buffer_ptrs, handles
 
     def _enable_p2p_access(self):
-        """Check if enable P2P access between all GPU pairs."""
-        current_device = self.local_rank
+        """Check if enable P2P access between all GPU pairs in the group."""
+        current_device = self.device_id
+        peer_devices = [None] * self.world_size
+        torch.distributed.all_gather_object(
+            peer_devices, current_device, group=self.group
+        )
 
-        for other_rank in range(self.world_size):
-            if other_rank == current_device:
+        for other_rank, other_device in enumerate(peer_devices):
+            if other_rank == self.local_rank or other_device == current_device:
                 continue
             try:
                 can_access = torch.cuda.can_device_access_peer(
-                    current_device, other_rank
+                    current_device, other_device
                 )
                 if can_access:
                     logging.info(
-                        f"[Rank {current_device}] P2P access available to rank {other_rank}"
+                        f"[Rank {self.local_rank} cuda:{current_device}] "
+                        f"P2P access available to rank {other_rank} cuda:{other_device}"
                     )
                 else:
                     logging.warning(
-                        f"[Rank {current_device}] P2P access NOT available to rank {other_rank}"
+                        f"[Rank {self.local_rank} cuda:{current_device}] "
+                        f"P2P access NOT available to rank {other_rank} cuda:{other_device}"
                     )
             except Exception as e:
                 logging.warning(
-                    f"[Rank {current_device}] Error checking P2P access to rank {other_rank}: {e}"
+                    f"[Rank {self.local_rank} cuda:{current_device}] "
+                    f"Error checking P2P access to rank {other_rank} cuda:{other_device}: {e}"
                 )
 
     def can_handle_tensor(self, tensor: torch.Tensor) -> bool:
@@ -296,13 +311,17 @@ def init_user_buffers_communicator(
     world_rank: int,
     world_size: int,
     buffer_size: int,
+    device_id: Optional[int] = None,
 ) -> UserBufferCommunicator:
     """
     Initialize the global CUDA P2P communicator.
 
     Args:
-        world_rank: World rank of this process
-        world_size: Total number of processes
+        group: ProcessGroup for the P2P domain
+        world_rank: Rank of this process within ``group``
+        world_size: Number of processes in ``group``
+        buffer_size: Shared buffer size in bytes
+        device_id: Local CUDA device ordinal (defaults to ``world_rank``)
 
     Returns:
         Initialized communicator instance
@@ -314,7 +333,7 @@ def init_user_buffers_communicator(
         return _global_communicator
 
     _global_communicator = UserBufferCommunicator(
-        group, world_rank, world_size, buffer_size
+        group, world_rank, world_size, buffer_size, device_id=device_id
     )
     return _global_communicator
 

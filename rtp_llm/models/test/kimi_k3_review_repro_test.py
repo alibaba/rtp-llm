@@ -447,7 +447,7 @@ class K3ReviewFindingsReproTest(unittest.TestCase):
     def test_normalize_sparse_partial_uses_int64_row_offset(self):
         import re
 
-        from rtp_llm.models_py.kernels.cuda.dsa_kv_chunk import _normalize_partial
+        from rtp_llm.models_py.triton_kernels.mla.dsa_kv_chunk import _normalize_partial
 
         compiled = _normalize_partial.warmup(
             torch.bfloat16,  # Output
@@ -460,10 +460,11 @@ class K3ReviewFindingsReproTest(unittest.TestCase):
             128,  # l0
             1,  # l1
             HEADS=128,
+            HBLOCK=128,
             DIM=512,
             BLOCK=512,
             HAS_LENGTHS=False,
-            grid=(40000, 128),
+            grid=(40000,),
         )
         ttir = compiled.asm["ttir"]
         # Output addptr with 1D vector of 512 offsets must be i64.
@@ -589,9 +590,11 @@ class K3ReviewFindingsReproTest(unittest.TestCase):
         import re
 
         from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+            layer_norm_gated_fwd_kernel,
+        )
+        from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
             fused_q_kv_rmsnorm,
             grouped_q_kv_rmsnorm,
-            layer_norm_gated_fwd_kernel,
             rounded_add_rmsnorm,
         )
 

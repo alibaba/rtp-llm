@@ -3,6 +3,8 @@
 from functools import lru_cache
 
 import torch
+
+from rtp_llm.models_py.utils.arch import get_sm, is_sm10x
 from torch import nn
 
 from rtp_llm.models.kimi_k3.kimi_k3_weight import KimiK3WeightNames as K3W
@@ -24,8 +26,8 @@ from rtp_llm.models_py.modules.kimi_k3.projection import create_kimi_projection
 from rtp_llm.models_py.triton_kernels.common.activation import gate_sigmoid_mul
 from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
     FusedRMSNormGated,
-    fused_q_kv_rmsnorm,
 )
+from rtp_llm.models_py.triton_kernels.mla.rmsnorm import fused_q_kv_rmsnorm
 from rtp_llm.models_py.utils.module_profiler import profile_scope
 from rtp_llm.ops import RoleType
 from rtp_llm.ops.compute_ops import PyAttentionInputs
@@ -82,7 +84,7 @@ class _KimiK3AttentionQuantization:
         produce_fp4 = (
             (decode_nvfp4 or self.eligible_nvfp4_ag(hidden, attention_inputs, metadata))
             and hidden.shape[1] == 7168
-            and torch.cuda.get_device_capability(hidden.device)[0] == 10
+            and is_sm10x(hidden.device)
         )
         residual_scope = (
             "attention_residual_nvfp4"
@@ -308,7 +310,7 @@ class KimiK3MLA(nn.Module, _KimiK3AttentionQuantization):
             and self.output.is_f16_linear
             and weight.is_cuda
             and weight.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(weight.device) in ((10, 3), (10, 7))
+            and get_sm(weight.device) in ((10, 3), (10, 7))
             and (
                 self.q_rank + self.kv_rank + self.suffix_dim,
                 self.heads * self.v_dim,

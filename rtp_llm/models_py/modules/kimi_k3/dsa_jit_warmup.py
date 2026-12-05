@@ -5,7 +5,7 @@ import time
 
 import torch
 
-from rtp_llm.models_py.kernels.cuda.fp8_indexer_cache import pack_indexer_pages64
+from rtp_llm.models_py.triton_kernels.sparse_mla.fp8_indexer_cache import pack_indexer_pages64
 from rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup import (
     _run_deepgemm_warmup_launches_serialized,
 )
@@ -14,11 +14,11 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_page_rr_cache
     _restore_mla_page_rr_prefix,
 )
 from rtp_llm.models_py.modules.kimi_k3.mla_jit_warmup import _warmup_decode_metadata
-from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
     grouped_q_kv_rmsnorm,
     independent_q_kv_rmsnorm,
 )
-from rtp_llm.models_py.triton_kernels.common.validate_zigzag import validate_zigzag
+from rtp_llm.models_py.triton_kernels.sparse_mla.validate_zigzag import validate_zigzag
 
 
 def _warmup_grouped_norm(attention, prepared):

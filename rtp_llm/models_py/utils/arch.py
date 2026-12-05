@@ -25,8 +25,8 @@ def _canonical_cuda_device(device_id: Optional[Union[int, torch.device]]) -> int
 
 
 @functools.cache
-def _get_sm_for_device(device_id: int) -> Tuple[int, int]:
-    major, minor = torch.cuda.get_device_capability(device_id)
+def _get_sm_for_device(device_id: int, get_capability_fn) -> Tuple[int, int]:
+    major, minor = get_capability_fn(device_id)
     return major, minor
 
 
@@ -56,7 +56,7 @@ def get_num_device_sms() -> int:
 
 def get_sm(device_id: Optional[Union[int, torch.device]] = None) -> Tuple[int, int]:
     device_id = _canonical_cuda_device(device_id)
-    return _get_sm_for_device(device_id)
+    return _get_sm_for_device(device_id, torch.cuda.get_device_capability)
 
 
 def _is_explicit_non_cuda_device(
@@ -84,3 +84,14 @@ def is_blackwell(device_id: Optional[Union[int, torch.device]] = None) -> bool:
     if not is_cuda() or _is_explicit_non_cuda_device(device_id):
         return False
     return get_sm(device_id)[0] in (10, 12)
+
+
+def supports_pdl(device_id: Optional[Union[int, torch.device]] = None) -> bool:
+    """Programmatic Dependent Launch (PDL): NVIDIA CUDA SM 9.0+ (Hopper / Blackwell)."""
+    if (
+        not is_cuda()
+        or torch.version.hip is not None
+        or _is_explicit_non_cuda_device(device_id)
+    ):
+        return False
+    return get_sm(device_id)[0] >= 9

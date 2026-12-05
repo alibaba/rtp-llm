@@ -26,6 +26,7 @@ py_library(
     ]),
     visibility = ["//visibility:public"],
     deps = [
+        "//rtp_llm:device",
         "//rtp_llm:ops",
         "//rtp_llm:torch",
     ],
@@ -409,7 +410,11 @@ py_library(
         "//rtp_llm:torch_extension_lock",
         "//rtp_llm/models_py/triton_kernels:common",
         "//rtp_llm/models_py/triton_kernels:fla",
-    ] + triton_deps(["triton"]),
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda13_x86": ["//rtp_llm:nvidia-cutlass-dsl"],
+        "@//:using_cuda13_arm": ["//rtp_llm:nvidia-cutlass-dsl"],
+        "//conditions:default": [],
+    }),
     visibility = ["//rtp_llm/models_py:__subpackages__"],
 )
 

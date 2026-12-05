@@ -2,6 +2,8 @@
 
 import torch
 
+from rtp_llm.models_py.utils.arch import is_sm10x
+
 from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
 from rtp_llm.models_py.distributed.collective_torch import get_mla_dcp
 from rtp_llm.models_py.modules.factory.attention import common
@@ -331,7 +333,7 @@ class KimiK3MlaImpl(MlaImplBase):
         self.block_table = mla_params.attn_inputs.kv_cache_kernel_block_id_device
         fp8 = self.kv_cache_type == KvCacheDataType.FP8
         self._uses_bf16_workspace_budget = (
-            not fp8 and torch.cuda.get_device_capability()[0] == 10
+            not fp8 and is_sm10x()
         )
         self._prefill_plan_packed = (
             self._uses_bf16_workspace_budget and self.quant_config is None
