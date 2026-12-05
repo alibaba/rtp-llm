@@ -326,6 +326,42 @@ class StoreTest(JitCacheTestBase):
         restored = snap_store.prepare_restore(self.root / "restored")
         self.assertEqual(contents(restored.staging), expected)
 
+    def test_flashinfer_cute_dsl_object_and_meta_survive_snapshot_restore(self):
+        component = replace(
+            next(item for item in jit.COMPONENTS if item.name == "flashinfer"),
+            local_dir=self.root / "local" / "flashinfer",
+        )
+        manager = jit.JitCacheManager(
+            jit.Scope("test", component.local_dir.parent, (component,)), ""
+        )
+        op_dir = ".cache/flashinfer/0.7.5/103a/cached_ops/gdn_blackwell_prefill_sm103a_cute_dsl"
+        products = {
+            f"{op_dir}/kernel.o": b"object-code",
+            f"{op_dir}/meta.json": b'{"arch": "sm103a"}',
+            f"{op_dir}/kernel.o.tmp.123": b"partial",
+            f"{op_dir}/meta.json.tmp.123": b"partial",
+            ".cache/flashinfer/0.7.5/103a/cached_ops/tmp/op.lock": b"lock",
+        }
+        for rel, payload in products.items():
+            path = component.local_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        self.assertTrue(component.should_sync(f"{op_dir}/kernel.o", "moved", 11))
+        self.assertTrue(component.should_sync(f"{op_dir}/meta.json", "moved", 18))
+        self.assertFalse(
+            component.should_sync(f"{op_dir}/meta.json.tmp.123", "closed", 7)
+        )
+        snap_store = self.make_store()
+        snap_store.publish_snapshot(manager._snapshot_files())
+        restored = snap_store.prepare_restore(self.root / "restored")
+        self.assertEqual(
+            contents(restored.staging),
+            {
+                f"flashinfer/{op_dir}/kernel.o": b"object-code",
+                f"flashinfer/{op_dir}/meta.json": b'{"arch": "sm103a"}',
+            },
+        )
+
     def test_deep_gemm_completed_entry_survives_snapshot_restore(self):
         component = replace(
             next(item for item in jit.COMPONENTS if item.name == "deep_gemm"),
