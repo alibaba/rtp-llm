@@ -47,6 +47,7 @@ from rtp_llm.models_py.triton_kernels.causal_conv1d.paged_short_conv_prefill imp
     prepare_paged_short_conv_metadata,
 )
 from rtp_llm.models_py.triton_kernels.moe.activation import situ_and_mul
+from rtp_llm.models_py.utils.arch import get_sm, is_sm10x
 from rtp_llm.models_py.utils.module_profiler import profile_scope
 from rtp_llm.ops import FMHAConfig, HybridAttentionType, RoleType
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
@@ -162,6 +163,7 @@ class KimiK3DenseMLP(nn.Module):
             weights[W.ffn_w1] = gate[:, start:stop].contiguous()
             weights[W.ffn_w3] = up[:, start:stop].contiguous()
             weights[W.ffn_w2] = down[start:stop, :].contiguous()
+        self._tp_dense = tp_dense
         self.input_transition = (
             partial(all_gather, group=Group.TP) if tp_dense else lambda value: value
         )
@@ -342,7 +344,7 @@ class KimiK3DecoderLayer(nn.Module):
                     and attended.is_contiguous()
                     and self.mlp_norm.weight.is_contiguous()
                 ):
-                    from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+                    from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
                         rounded_add_rmsnorm,
                     )
 
@@ -481,6 +483,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         self._setup_dsa()
         self._fp8_collective = None
         self._bf16_collective_decided = False
+        self._decode_bf16_collectives = None
         self.norm = RMSNorm(
             weights.get_global_weight(W.final_ln_gamma), model_config.layernorm_eps
         )
@@ -504,6 +507,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         self._initialize_bf16_collective(init_resource)
         self._initialize_nvfp4_prefill_ag(init_resource)
         self._initialize_decode_nvfp4_ag(init_resource)
+        self._initialize_decode_bf16_collectives(init_resource)
         from rtp_llm.models_py.modules.kimi_k3.kernel_jit_warmup import (
             warmup_kimi_k3_kernel_jit,
         )
@@ -519,8 +523,10 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         ):
             return
         # Every TP rank must make this topology decision before the store vote.
-        if self.tp_size == 8 and not _tp_group_is_single_node(self.parallelism_config):
-            logging.info("K3 BF16 projection fusion disabled for cross-node TP8")
+        if not _tp_group_is_single_node(self.parallelism_config):
+            logging.info(
+                "K3 BF16 projection fusion disabled for cross-node TP%d", self.tp_size
+            )
             return
         from rtp_llm.models_py.modules.factory.linear.impl.cuda.bf16_comm_fusion import (
             Bf16CollectiveProjection,
@@ -541,10 +547,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         )
         device = attentions[0].input.weight.device if eligible else None
         tp_group = _get_group(Group.TP)
-        local_ready = eligible and torch.cuda.get_device_capability(device) in (
-            (10, 0),
-            (10, 3),
-        )
+        local_ready = eligible and get_sm(device) in ((10, 0), (10, 3))
         if not agree_on_optional_collective(
             tp_group, local_ready, "k3_bf16_projection"
         ):
@@ -888,7 +891,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
             and hidden.is_cuda
             and hidden.dtype == torch.bfloat16
             and hidden.shape[-1] == 7168
-            and torch.cuda.get_device_capability(hidden.device)[0] == 10
+            and is_sm10x(hidden.device)
         )
         mlp_delta = None
         mlp_shared_delta = None
@@ -972,11 +975,13 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
                     hidden, self._routing_plan, "to_zigzag"
                 )
         hidden = self._publish_mtp_prefill_hidden(hidden)
-        return (
-            all_gather(hidden, Group.TP)
-            if gather_output and self.tp_size > 1 and layout is None
-            else hidden
-        )
+        if gather_output and self.tp_size > 1 and layout is None:
+            if self._decode_bf16_collectives is not None:
+                return self._decode_bf16_collectives.all_gather_modeling_boundary(
+                    hidden
+                )
+            return all_gather(hidden, Group.TP)
+        return hidden
 
     def forward(self, inputs, fmha_impl=None):
         hidden = self._forward_layers(None, inputs, fmha_impl)
@@ -987,7 +992,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
 
     def _initialize_nvfp4_prefill_ag(self, init_resource):
         if (
-            self.tp_size != 8
+            self.tp_size not in (2, 4, 8, 16)
             or init_resource.is_decode_role
             or not _tp_group_is_single_node(self.parallelism_config)
         ):
@@ -1010,8 +1015,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         device = attentions[0].input.weight.device
         if not agree_on_optional_collective(
             group,
-            device.type == "cuda"
-            and torch.cuda.get_device_capability(device) == (10, 3),
+            device.type == "cuda" and get_sm(device) == (10, 3),
             "k3_nvfp4_prefill",
         ):
             return
@@ -1076,7 +1080,32 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
                 gate_columns,
                 rowwise=True,
             ),
+            packed_slots=2,
         )
         collective = DecodeNvfp4AllGather(group, direct)
         for attention in attentions:
             attention._decode_nvfp4_ag = collective
+
+    def _initialize_decode_bf16_collectives(self, init_resource):
+        if (
+            self._decode_bf16_collectives is not None
+            or not init_resource.is_decode_role
+            or type(self) is not KimiK3Model
+            or self.tp_size not in (2, 4, 8, 16)
+            or self.config.hidden_size % 8 != 0
+            or not _tp_group_is_single_node(self.parallelism_config)
+        ):
+            return
+        from rtp_llm.models_py.distributed.collective_torch import Bf16TpCollectives
+
+        collectives = Bf16TpCollectives(
+            self.layers[0].attention.input.weight.device,
+            max_tokens=self._projection_staging_tokens,
+            hidden_size=self.config.hidden_size,
+        )
+        self._decode_bf16_collectives = collectives
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None and getattr(mlp, "_tp_dense", False):
+                mlp.input_transition = collectives.all_gather
+                mlp.output_transition = collectives.reduce_scatter

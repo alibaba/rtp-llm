@@ -16,7 +16,7 @@ from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp4_comm_fusion import (
 from rtp_llm.models_py.modules.kimi_k3.residual import KimiK3AttentionResidual
 
 TP = 4
-LOCAL_ROWS = (4, 16, 17, 24, 32, 132)
+LOCAL_ROWS = (1, 3, 4, 5, 16, 17, 24, 32, 132)
 HIDDEN = 7168
 GRAPH_WARMUPS = 4
 
@@ -153,15 +153,13 @@ def _verify_packed_projection(device, group):
             packet = make_packet(rows, columns)
             reference = exchange.gather_and_unpack(packet)
             layout = exchange.gather_gemm_layout(packet)
-            if rows % 4:
-                assert layout is None
-                _verify_layout(exchange(packet), nccl(packet), rows, columns)
-            elif layout is None:
+            if layout is None:
                 raise RuntimeError(
                     f"packed {case} GEMM-layout AG unavailable for {rows} rows"
                 )
-            else:
-                _verify_layout(layout, reference, rows, columns)
+            _verify_layout(layout, reference, rows, columns)
+            if rows % 4:
+                _verify_layout(layout, nccl(packet), rows, columns)
 
             expected = project(packet, exchange.gather_and_unpack, *projection)
             capture_stream.wait_stream(torch.cuda.current_stream(device))

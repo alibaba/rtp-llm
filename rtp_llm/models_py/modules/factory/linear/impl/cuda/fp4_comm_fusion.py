@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp4_linear import Fp4Activation
+from rtp_llm.models_py.utils.arch import get_sm
 from rtp_llm.models_py.utils.module_profiler import profile_scope
 
 
@@ -106,6 +107,43 @@ class DecodeNvfp4AllGather:
     def __init__(self, group, direct):
         self.group = group
         self.direct = direct
+        self._slot = 0
+        self._last_capture_id = 0
+
+    def _select_slot_and_barrier(self):
+        """Choose alternating output slot and whether an entry barrier is required.
+
+        With 2 symmetric output slots:
+          - Call 0 of every CUDA Graph capture uses slot 0 with
+            entry_barrier=True to synchronize all ranks before any slot reuse
+            across graph replays or graph switches.
+          - Calls 1..L-1 within the same capture alternate slots (1, 0, 1, ...)
+            with entry_barrier=False; the preceding call's exit barrier
+            guarantees every rank finished consuming the alternate slot before
+            any rank can overwrite it.
+          - Eager calls (capture_id == 0) always use slot 0 with
+            entry_barrier=True so interleaved CUDAGraph.replay() -> eager
+            transitions can never observe stale Python slot state.
+        """
+        if self.direct is None or getattr(self.direct, "packed_slots", 1) < 2:
+            return 0, True
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        get_capture_id = getattr(rtp_llm_ops, "cuda_stream_capture_id", None)
+        if get_capture_id is None:
+            return 0, True
+        capture_id = int(get_capture_id())
+        if capture_id != 0:
+            if capture_id != self._last_capture_id:
+                self._last_capture_id = capture_id
+                self._slot = 1
+                return 0, True
+            slot = self._slot
+            self._slot ^= 1
+            return slot, False
+        self._last_capture_id = 0
+        self._slot = 0
+        return 0, True
 
     def gather_gemm_layout(self, packet):
         """Publish final activation fields into the serialized AG workspace."""
@@ -121,10 +159,9 @@ class DecodeNvfp4AllGather:
         wire = packet.wire
         if (
             self.direct is None
-            or self.group.size() != 4
+            or self.group.size() not in (2, 4, 8, 16)
             or width != 7168
             or local_rows <= 0
-            or local_rows % 4
             or not packet.rowwise
             or gate_cols not in (0, 96)
             or not wire.is_contiguous()
@@ -136,25 +173,35 @@ class DecodeNvfp4AllGather:
             custom_ag_decode_nvfp4 = rtp_llm_ops.custom_all_gather_decode_nvfp4
         except AttributeError:
             return None
-        if torch.cuda.get_device_capability(wire.device) != (10, 3):
+        if get_sm(wire.device) != (10, 3):
             return None
 
         rows = local_rows * self.group.size()
         fp4_bytes = nvfp4_packet_capacity(rows, width, rowwise=True)
-        output = self.direct.storage["values"][: self.group.size() * wire.numel()]
-        blocks = min(
-            max(8, (wire.numel() + 16383) // 16384), self.direct.counters.numel()
-        )
+        slot, entry_barrier = self._select_slot_and_barrier()
+        slot_offset = slot * getattr(self.direct, "packed_slot_bytes", 0)
+        total_bytes = self.group.size() * wire.numel()
+        output = self.direct.storage["values"][slot_offset : slot_offset + total_bytes]
+        output_mc_ptr = self.direct.pointers["values"] + slot_offset
+        if gate_cols:
+            blocks = min(
+                max(24, (wire.numel() + 8191) // 8192), self.direct.counters.numel()
+            )
+        else:
+            blocks = min(
+                max(8, (wire.numel() + 16383) // 16384), self.direct.counters.numel()
+            )
         with profile_scope("RTP::attention.decode.nvfp4_gemm_layout_ag"):
             custom_ag_decode_nvfp4(
                 wire.view(1, -1),
                 output.view(self.group.size(), -1),
                 self.direct.storage["semaphores"],
-                self.direct.pointers["values"],
+                output_mc_ptr,
                 self.direct.pointers["semaphores"],
                 self.direct.rank,
                 blocks,
                 local_rows,
+                entry_barrier,
             )
         fp4_packet = PackedNvfp4Activation(
             output[:fp4_bytes], torch.Size((rows, width)), True
@@ -163,10 +210,16 @@ class DecodeNvfp4AllGather:
         if not gate_cols:
             return fp4, (fp4.values, fp4.block_scales.T[:rows]), fp4.scale
         fp8_end = fp4_bytes + rows * width
-        scales_end = fp8_end + rows * (width // 128)
+        aligned_rows = _align(rows, 4)
+        scales_end = fp8_end + aligned_rows * (width // 128)
         gate_end = scales_end + rows * gate_cols * 4
         fp8 = output[fp4_bytes:fp8_end].view(torch.float8_e4m3fn).view(rows, width)
-        scales = output[fp8_end:scales_end].view(torch.int32).view(width // 512, rows).T
+        scales = (
+            output[fp8_end:scales_end]
+            .view(torch.int32)
+            .view(width // 512, aligned_rows)
+            .T[:rows]
+        )
         head_gate = (
             output[scales_end:gate_end].view(torch.float32).view(rows, gate_cols)
         )
@@ -179,6 +232,7 @@ class DecodeNvfp4AllGather:
         return self.gather_and_unpack(packet)
 
     def gather_and_unpack(self, packet):
+        self._last_capture_id = 0
         from rtp_llm.models_py.triton_kernels.common.nvfp4 import unpack_decode_nvfp4
 
         wire = packet.wire

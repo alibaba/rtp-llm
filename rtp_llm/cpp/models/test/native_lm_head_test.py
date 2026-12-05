@@ -248,10 +248,23 @@ def _tp_worker(rank, rendezvous):
         startup_allreduce_calls += 1
         return buffer
 
-    def gather(recv, mode, send, inplace):
-        assert mode == 0 and len(recv) == 1 and not send and inplace
+    def gather(recv, mode, send, inplace, transpose_gather=False):
+        assert mode == 0 and len(recv) == 1
+        world = dist.get_world_size()
+        if transpose_gather:
+            assert len(send) == 1 and not inplace
+            rows, cols = send[0].shape
+            gathered = torch.empty(
+                (world, rows, cols), dtype=send[0].dtype, device=send[0].device
+            )
+            dist.all_gather_into_tensor(
+                gathered.reshape(-1), send[0].contiguous().reshape(-1)
+            )
+            recv[0].copy_(gathered.permute(1, 0, 2).reshape(rows, cols * world))
+            return
+        assert not send and inplace
         dest = recv[0].view(-1)
-        size = dest.numel() // dist.get_world_size()
+        size = dest.numel() // world
         dist.all_gather_into_tensor(dest, dest.narrow(0, rank * size, size))
 
     _extension.register_comm_ops(unexpected, startup_allreduce, gather, unexpected, unexpected)

@@ -57,7 +57,29 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("rank"),
                   py::arg("blocks"),
                   py::arg("threads"));
-    rtp_ops_m.def("custom_all_gather_decode_nvfp4", &custom_all_gather_decode_nvfp4);
+    rtp_ops_m.def("custom_all_gather_decode_nvfp4",
+                  &custom_all_gather_decode_nvfp4,
+                  py::arg("input"),
+                  py::arg("workspace"),
+                  py::arg("semaphores"),
+                  py::arg("output_mc_ptr"),
+                  py::arg("semaphore_mc_ptr"),
+                  py::arg("rank"),
+                  py::arg("blocks"),
+                  py::arg("local_rows"),
+                  py::arg("entry_barrier") = true);
+    rtp_ops_m.def("cuda_stream_capture_id", &cuda_stream_capture_id);
+    rtp_ops_m.def("custom_all_gather_transpose",
+                  &custom_all_gather_transpose,
+                  py::arg("input"),
+                  py::arg("output"),
+                  py::arg("workspace"),
+                  py::arg("semaphores"),
+                  py::arg("workspace_mc_ptr"),
+                  py::arg("semaphore_mc_ptr"),
+                  py::arg("rank"),
+                  py::arg("blocks"),
+                  py::arg("threads"));
     rtp_ops_m.def("custom_all_gather_fp8_direct",
                   &custom_all_gather_fp8_direct,
                   py::arg("values"),

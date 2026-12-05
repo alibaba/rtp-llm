@@ -156,10 +156,10 @@ __device__ __forceinline__ void trigger_dependents() {
 #endif
 }
 
-// Thread 0 alone owns the reservation and arrival count. The reservation must
-// precede the PDL wait, but signalling must follow it: signalling promises
-// that this rank's preceding producer grid flushed.
-template<uint32_t WorldSize>
+// Thread 0 alone owns the reservation and arrival count. Callers with PDL
+// wait_primary() must synchronize before constructing MulticastBarrier so a
+// secondary grid cannot steal the primary grid's semaphore counter window.
+template<uint32_t WorldSize, uint32_t Stages = 2>
 struct MulticastBarrier {
     Semaphore* local;
     Semaphore* mc;
@@ -168,7 +168,7 @@ struct MulticastBarrier {
     __device__ __forceinline__ MulticastBarrier(Semaphore* local_base, Semaphore* mc_base):
         local(local_base + blockIdx.x), mc(mc_base + blockIdx.x), window(0) {
         if (threadIdx.x == 0)
-            window = atomicAdd(&local->counter, 2 * WorldSize);
+            window = atomicAdd(&local->counter, Stages * WorldSize);
     }
 
     template<bool ReleaseAcquire>
@@ -372,12 +372,56 @@ __global__ void all_gather_direct_kernel(const __grid_constant__ Params p) {
     barrier.template arrive<true>(1);
 }
 
+template<uint32_t WorldSize>
+__global__ void all_gather_transpose_staged_kernel(const __grid_constant__ Params p) {
+    wait_primary();
+    const MulticastBarrier<WorldSize> barrier(p.sem_local, p.sem_mc);
+    barrier.template arrive<true>(0);
+    __syncthreads();
+
+    const uint32_t tid       = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t step      = gridDim.x * blockDim.x;
+    const uint32_t slot_vecs = static_cast<uint32_t>(p.slot_bytes / 16);
+    const uint32_t dst_base  = p.rank * slot_vecs;
+
+    // Phase 1: Multicast local [rows, cols] linearly into workspace_mc[rank * slot_vecs + vid].
+    // Fixed per-block vid partitioning makes workspace reuse shape-agnostic across calls.
+    for (uint32_t vid = tid; vid < p.value_vecs; vid += step) {
+        Vector value;
+        load_vector<false>(value, p.input, vid);
+        multicast_vector(p.workspace_mc, dst_base + vid, value);
+    }
+
+    __syncthreads();
+    barrier.template arrive<true>(1);
+    __syncthreads();
+
+    // Phase 2: Read all WorldSize ranks' chunks for this block's vids with .sys scope
+    // (avoiding stale SM L1) and write transposed into caller-owned output[row, src_rank, col].
+    const uint32_t row_vecs = p.groups;
+    for (uint32_t vid = tid; vid < p.value_vecs; vid += step) {
+        const uint32_t row = vid / row_vecs;
+        const uint32_t col = vid - row * row_vecs;
+#pragma unroll
+        for (uint32_t src_rank = 0; src_rank < WorldSize; ++src_rank) {
+            Vector value;
+            load_vector<true>(value, p.workspace, src_rank * slot_vecs + vid);
+            const uint32_t out_idx = (row * WorldSize + src_rank) * row_vecs + col;
+            store_vector(p.output, out_idx, value);
+        }
+    }
+    trigger_dependents();
+}
+
 struct DecodeNvfp4Layout {
-    static constexpr uint32_t world_size      = 4;
     static constexpr uint32_t width           = 7168;
     static constexpr uint32_t groups          = width / 16;
     static constexpr uint32_t gate_cols       = 96;
     static constexpr uint32_t scale_tile_rows = 128;
+
+    static constexpr __host__ __device__ int64_t align4(int64_t m) {
+        return (m + 3) / 4 * 4;
+    }
 
     static constexpr __host__ __device__ int64_t fp4_codes(int64_t m) {
         return m * width / 2;
@@ -388,11 +432,11 @@ struct DecodeNvfp4Layout {
     }
 
     static constexpr __host__ __device__ int64_t fp4_bytes(int64_t m) {
-        return fp4_codes(m) + fp4_block_bytes(m) + m * sizeof(float);
+        return fp4_codes(m) + fp4_block_bytes(m) + align4(m) * sizeof(float);
     }
 
-    static constexpr int64_t fp8_bytes(int64_t m) {
-        return m * (width + width / 128 + gate_cols * sizeof(float));
+    static constexpr __host__ __device__ int64_t fp8_bytes(int64_t m) {
+        return m * width + align4(m) * (width / 128) + m * gate_cols * sizeof(float);
     }
 
     // One word contains the four consecutive FP4 block scales in a K tile.
@@ -402,76 +446,164 @@ struct DecodeNvfp4Layout {
     }
 };
 
-__device__ __forceinline__ void
-multicast_decode_rows(const uint8_t* input, uint8_t* output, int64_t bytes, uint32_t tid, uint32_t step) {
-    for (uint32_t i = tid; i < bytes / sizeof(Vector); i += step) {
-        Vector value;
-        load_vector<false>(value, input, i);
-        multicast_vector(output, i, value);
-    }
-}
-
 // Publish contiguous codes and remap live scales from each shard's swizzled
 // tiles to the corresponding rows in the gathered GEMM layout.
-template<bool Dsa>
+// When EntryBarrier is false (double-buffered alternating output slots),
+// each rank immediately multicasts into the alternate slot and executes a
+// single release-acquire exit barrier.
+template<uint32_t WorldSize, bool Dsa, bool EntryBarrier>
 __global__ void all_gather_decode_nvfp4_kernel(const __grid_constant__ Params p) {
     using L = DecodeNvfp4Layout;
-    const MulticastBarrier<L::world_size> barrier(p.sem_local, p.sem_mc);
     wait_primary();
-    barrier.template arrive<false>(0);
-    __syncthreads();
+    const MulticastBarrier<WorldSize, EntryBarrier ? 2u : 1u> barrier(p.sem_local, p.sem_mc);
+    if constexpr (EntryBarrier) {
+        barrier.template arrive<true>(0);
+        __syncthreads();
+    }
 
     const uint32_t tid         = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t step        = gridDim.x * blockDim.x;
     const uint32_t local_rows  = p.rows;
     const uint32_t rows        = p.output_rows;
     const uint32_t row_start   = p.rank * local_rows;
-    const int64_t  codes_bytes = L::fp4_codes(local_rows);
-    multicast_decode_rows(p.input, p.output_mc + p.rank * codes_bytes, codes_bytes, tid, step);
+    const bool     rows_pow2   = (local_rows & (local_rows - 1)) == 0;
+    const uint32_t rows_shift  = rows_pow2 ? (__ffs(local_rows) - 1) : 0;
+    const uint32_t rows_mask   = local_rows - 1;
 
-    const auto* block_in  = reinterpret_cast<const uint32_t*>(p.input + codes_bytes);
-    auto*       block_out = reinterpret_cast<uint32_t*>(p.output_mc + L::fp4_codes(rows));
-    for (uint32_t i = tid; i < local_rows * (L::groups / 4); i += step) {
-        const uint32_t group = i / local_rows;
-        const uint32_t row   = i % local_rows;
-        multicast_word(block_out + L::block_scale_word(row_start + row, group),
-                       block_in[L::block_scale_word(row, group)]);
-    }
+    const bool     rows_aligned4   = (local_rows & 3u) == 0;
+    const int64_t  codes_bytes     = L::fp4_codes(local_rows);
+    const uint32_t codes_vecs      = static_cast<uint32_t>(codes_bytes / sizeof(Vector));
+    const uint32_t scale_words     = local_rows * (L::groups / 4);
+    const uint32_t row_scale_work  = rows_aligned4 ? (local_rows >> 2) : local_rows;
+    const int64_t  local_fp4_bytes = L::fp4_bytes(local_rows);
+    const int64_t  fp4_bytes       = L::fp4_bytes(rows);
 
-    const int64_t local_fp4_bytes  = L::fp4_bytes(local_rows);
-    const int64_t fp4_bytes        = L::fp4_bytes(rows);
-    const int64_t row_scales_bytes = local_rows * sizeof(float);
-    multicast_decode_rows(p.input + local_fp4_bytes - row_scales_bytes,
-                          p.output_mc + fp4_bytes - rows * sizeof(float) + p.rank * row_scales_bytes,
-                          row_scales_bytes,
-                          tid,
-                          step);
+    uint8_t*       codes_dst = p.output_mc + p.rank * codes_bytes;
+    const auto*    block_in  = reinterpret_cast<const uint32_t*>(p.input + codes_bytes);
+    auto*          block_out = reinterpret_cast<uint32_t*>(p.output_mc + L::fp4_codes(rows));
+    const uint8_t* rsc_in    = p.input + codes_bytes + L::fp4_block_bytes(local_rows);
+    uint8_t*       rsc_dst   = p.output_mc + L::fp4_codes(rows) + L::fp4_block_bytes(rows)
+                               + int64_t(row_start) * sizeof(float);
 
-    if constexpr (Dsa) {
+    const uint32_t off_scale = codes_vecs;
+    const uint32_t off_rsc   = off_scale + scale_words;
+    const uint32_t fp4_work  = off_rsc + row_scale_work;
+
+    if constexpr (!Dsa) {
+        for (uint32_t w = tid; w < fp4_work; w += step) {
+            if (w < off_scale) {
+                Vector value;
+                load_vector<false>(value, p.input, w);
+                multicast_vector(codes_dst, w, value);
+            } else if (w < off_rsc) {
+                const uint32_t idx   = w - off_scale;
+                const uint32_t group = rows_pow2 ? (idx >> rows_shift) : (idx / local_rows);
+                const uint32_t row   = rows_pow2 ? (idx & rows_mask) : (idx - group * local_rows);
+                multicast_word(block_out + L::block_scale_word(row_start + row, group),
+                               block_in[L::block_scale_word(row, group)]);
+            } else {
+                const uint32_t idx = w - off_rsc;
+                if (rows_aligned4) {
+                    Vector value;
+                    load_vector<false>(value, rsc_in, idx);
+                    multicast_vector(rsc_dst, idx, value);
+                } else {
+                    multicast_word(reinterpret_cast<uint32_t*>(rsc_dst) + idx,
+                                   reinterpret_cast<const uint32_t*>(rsc_in)[idx]);
+                }
+            }
+        }
+    } else {
         constexpr uint32_t scale_groups     = L::width / 512;
         const int64_t      fp8_codes_bytes  = int64_t(local_rows) * L::width;
-        const uint32_t     local_scale_vecs = local_rows / 4;
+        const uint32_t     fp8_code_vecs    = static_cast<uint32_t>(fp8_codes_bytes / sizeof(Vector));
+        const uint32_t     local_scale_rows = static_cast<uint32_t>(L::align4(local_rows));
+        const uint32_t     out_scale_rows   = static_cast<uint32_t>(L::align4(rows));
+        const uint32_t     local_scale_vecs = local_rows >> 2;
+        const uint32_t     out_scale_vecs   = rows >> 2;
+        const uint32_t     fp8_scale_work   = rows_aligned4 ? (scale_groups * local_scale_vecs)
+                                                            : (scale_groups * local_rows);
         const int64_t      gate_bytes       = int64_t(local_rows) * L::gate_cols * sizeof(float);
-        const auto*        fp8_in           = p.input + local_fp4_bytes;
-        auto*              fp8_out          = p.output_mc + fp4_bytes;
-        multicast_decode_rows(fp8_in, fp8_out + p.rank * fp8_codes_bytes, fp8_codes_bytes, tid, step);
-        for (uint32_t i = tid; i < scale_groups * local_scale_vecs; i += step) {
-            const uint32_t group = i / local_scale_vecs;
-            const uint32_t row4  = i % local_scale_vecs;
-            Vector         value;
-            load_vector<false>(value, fp8_in + fp8_codes_bytes, i);
-            multicast_vector(fp8_out + L::world_size * fp8_codes_bytes,
-                             group * (rows / 4) + p.rank * local_scale_vecs + row4,
-                             value);
+        const uint32_t     gate_vecs        = static_cast<uint32_t>(gate_bytes / sizeof(Vector));
+        const int64_t      local_gate_off   = fp8_codes_bytes + int64_t(scale_groups) * local_scale_rows * sizeof(uint32_t);
+        const int64_t      out_gate_off     = int64_t(WorldSize) * fp8_codes_bytes
+                                              + int64_t(scale_groups) * out_scale_rows * sizeof(uint32_t);
+        const uint8_t*     fp8_in           = p.input + local_fp4_bytes;
+        uint8_t*           fp8_out          = p.output_mc + fp4_bytes;
+        uint8_t*           fp8_codes_dst    = fp8_out + p.rank * fp8_codes_bytes;
+        const uint8_t*     fp8_scales_in    = fp8_in + fp8_codes_bytes;
+        uint8_t*           fp8_scales_dst   = fp8_out + int64_t(WorldSize) * fp8_codes_bytes;
+        const uint8_t*     gate_in          = fp8_in + local_gate_off;
+        uint8_t*           gate_dst         = fp8_out + out_gate_off + p.rank * gate_bytes;
+        const uint32_t     lsv_shift        = (rows_aligned4 && rows_pow2) ? (rows_shift - 2) : 0;
+        const uint32_t     lsv_mask         = local_scale_vecs - 1;
+        const uint32_t     pad_scale_cols   = (p.rank == 0 && out_scale_rows > rows) ? (out_scale_rows - rows) : 0;
+        const uint32_t     fp8_pad_work     = scale_groups * pad_scale_cols;
+
+        const uint32_t off_fp8_scales = fp4_work + fp8_code_vecs;
+        const uint32_t off_gate       = off_fp8_scales + fp8_scale_work;
+        const uint32_t total_work     = off_gate + gate_vecs;
+
+        for (uint32_t w = tid; w < total_work; w += step) {
+            if (w < off_scale) {
+                Vector value;
+                load_vector<false>(value, p.input, w);
+                multicast_vector(codes_dst, w, value);
+            } else if (w < off_rsc) {
+                const uint32_t idx   = w - off_scale;
+                const uint32_t group = rows_pow2 ? (idx >> rows_shift) : (idx / local_rows);
+                const uint32_t row   = rows_pow2 ? (idx & rows_mask) : (idx - group * local_rows);
+                multicast_word(block_out + L::block_scale_word(row_start + row, group),
+                               block_in[L::block_scale_word(row, group)]);
+            } else if (w < fp4_work) {
+                const uint32_t idx = w - off_rsc;
+                if (rows_aligned4) {
+                    Vector value;
+                    load_vector<false>(value, rsc_in, idx);
+                    multicast_vector(rsc_dst, idx, value);
+                } else {
+                    multicast_word(reinterpret_cast<uint32_t*>(rsc_dst) + idx,
+                                   reinterpret_cast<const uint32_t*>(rsc_in)[idx]);
+                }
+            } else if (w < off_fp8_scales) {
+                const uint32_t idx = w - fp4_work;
+                Vector         value;
+                load_vector<false>(value, fp8_in, idx);
+                multicast_vector(fp8_codes_dst, idx, value);
+            } else if (w < off_gate) {
+                const uint32_t idx = w - off_fp8_scales;
+                if (rows_aligned4) {
+                    const uint32_t group = rows_pow2 ? (idx >> lsv_shift) : (idx / local_scale_vecs);
+                    const uint32_t row4  = rows_pow2 ? (idx & lsv_mask) : (idx - group * local_scale_vecs);
+                    Vector         value;
+                    load_vector<false>(value, fp8_scales_in, idx);
+                    multicast_vector(fp8_scales_dst, group * out_scale_vecs + p.rank * local_scale_vecs + row4, value);
+                } else {
+                    const uint32_t group = rows_pow2 ? (idx >> rows_shift) : (idx / local_rows);
+                    const uint32_t row   = rows_pow2 ? (idx & rows_mask) : (idx - group * local_rows);
+                    multicast_word(reinterpret_cast<uint32_t*>(fp8_scales_dst) + group * out_scale_rows + row_start
+                                       + row,
+                                   reinterpret_cast<const uint32_t*>(fp8_scales_in)[group * local_scale_rows + row]);
+                }
+            } else {
+                const uint32_t idx = w - off_gate;
+                Vector         value;
+                load_vector<false>(value, gate_in, idx);
+                multicast_vector(gate_dst, idx, value);
+            }
         }
-        const int64_t gate_offset = fp8_codes_bytes + scale_groups * local_rows * sizeof(uint32_t);
-        multicast_decode_rows(
-            fp8_in + gate_offset, fp8_out + L::world_size * gate_offset + p.rank * gate_bytes, gate_bytes, tid, step);
+        if (fp8_pad_work > 0) {
+            for (uint32_t idx = tid; idx < fp8_pad_work; idx += step) {
+                const uint32_t group = idx / pad_scale_cols;
+                const uint32_t col   = rows + (idx - group * pad_scale_cols);
+                multicast_word(reinterpret_cast<uint32_t*>(fp8_scales_dst) + group * out_scale_rows + col, 0u);
+            }
+        }
     }
 
     trigger_dependents();
     __syncthreads();
-    barrier.template arrive<true>(1);
+    barrier.template arrive<true>(EntryBarrier ? 1u : 0u);
 }
 
 void check_tensor(const torch::Tensor& tensor, const torch::Tensor& input, at::ScalarType type, const char* name) {
@@ -676,30 +808,58 @@ void custom_all_gather_decode_nvfp4(const torch::Tensor& input,
                                     int64_t              semaphore_mc_ptr,
                                     int64_t              rank,
                                     int64_t              blocks,
-                                    int64_t              local_rows) {
+                                    int64_t              local_rows,
+                                    bool                 entry_barrier) {
     using L = DecodeNvfp4Layout;
     auto p  = make_params(input, workspace, rank, at::kByte);
-    TORCH_CHECK(p.world_size == L::world_size && p.rows == 1 && local_rows > 0 && local_rows % 4 == 0
-                    && local_rows <= std::numeric_limits<uint32_t>::max() / L::world_size,
-                "Decode NVFP4 all-gather requires TP4 Kimi K3.1 packets with 4-row alignment");
+    TORCH_CHECK((p.world_size == 2 || p.world_size == 4 || p.world_size == 8 || p.world_size == 16)
+                    && p.rows == 1 && local_rows > 0
+                    && local_rows <= std::numeric_limits<uint32_t>::max() / p.world_size,
+                "Decode NVFP4 all-gather requires TP2/4/8/16 Kimi K3.1 packets");
     const int64_t fp4_bytes = L::fp4_bytes(local_rows);
     const int64_t dsa_bytes = fp4_bytes + L::fp8_bytes(local_rows);
     const bool    dsa       = input.nbytes() == dsa_bytes;
     TORCH_CHECK(input.nbytes() == fp4_bytes || dsa, "Invalid Decode NVFP4 packet size");
-    const int64_t total_rows   = L::world_size * local_rows;
+    const int64_t total_rows   = int64_t(p.world_size) * local_rows;
     const int64_t output_bytes = L::fp4_bytes(total_rows) + (dsa ? L::fp8_bytes(total_rows) : 0);
     TORCH_CHECK(workspace.nbytes() >= output_bytes, "Decode NVFP4 workspace is too small");
-    TORCH_CHECK(input.data_ptr() != workspace.data_ptr(), "Decode NVFP4 input aliases the AG workspace");
+    const auto in_begin = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const auto in_end   = in_begin + static_cast<uintptr_t>(input.nbytes());
+    const auto ws_begin = reinterpret_cast<uintptr_t>(workspace.data_ptr());
+    const auto ws_end   = ws_begin + static_cast<uintptr_t>(workspace.nbytes());
+    TORCH_CHECK(in_end <= ws_begin || ws_end <= in_begin, "Decode NVFP4 input overlaps the AG workspace");
     constexpr int              threads = 256;
     const c10::cuda::CUDAGuard guard(input.device());
     const int                  sms = check_launch(p, blocks, threads, false, false);
     bind_direct(p, input, workspace, semaphores, output_mc_ptr, semaphore_mc_ptr, sms);
     p.rows        = local_rows;
     p.output_rows = total_rows;
-    if (dsa)
-        launch(all_gather_decode_nvfp4_kernel<true>, p, blocks, threads);
-    else
-        launch(all_gather_decode_nvfp4_kernel<false>, p, blocks, threads);
+    dispatch_world_size(p.world_size, [&](auto size) {
+        constexpr uint32_t W = decltype(size)::value;
+        if (dsa) {
+            if (entry_barrier)
+                launch(all_gather_decode_nvfp4_kernel<W, true, true>, p, blocks, threads);
+            else
+                launch(all_gather_decode_nvfp4_kernel<W, true, false>, p, blocks, threads);
+        } else {
+            if (entry_barrier)
+                launch(all_gather_decode_nvfp4_kernel<W, false, true>, p, blocks, threads);
+            else
+                launch(all_gather_decode_nvfp4_kernel<W, false, false>, p, blocks, threads);
+        }
+    });
+}
+
+int64_t cuda_stream_capture_id() {
+    cudaStream_t            stream = at::cuda::getCurrentCUDAStream();
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    unsigned long long      id     = 0;
+#if CUDART_VERSION >= 13000
+    C10_CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, &id));
+#else
+    C10_CUDA_CHECK(cudaStreamGetCaptureInfo_v2(stream, &status, &id));
+#endif
+    return status == cudaStreamCaptureStatusActive ? static_cast<int64_t>(id) : 0;
 }
 
 void custom_all_gather_fp8_staging(const torch::Tensor& values,
@@ -748,6 +908,88 @@ void custom_all_gather_fp8_direct(const torch::Tensor& values,
             launch(all_gather_direct_kernel<decltype(size)::value, true, true>, p, blocks, threads);
         else
             launch(all_gather_direct_kernel<decltype(size)::value, true, false>, p, blocks, threads);
+    });
+}
+
+void custom_all_gather_transpose(const torch::Tensor& input,
+                                 torch::Tensor&       output,
+                                 torch::Tensor&       workspace,
+                                 torch::Tensor&       semaphores,
+                                 int64_t              workspace_mc_ptr,
+                                 int64_t              semaphore_mc_ptr,
+                                 int64_t              rank,
+                                 int64_t              blocks,
+                                 int64_t              threads) {
+    TORCH_CHECK(input.is_cuda() && input.dim() == 2 && input.is_contiguous(),
+                "Custom all-gather transpose requires a contiguous 2D CUDA input");
+    TORCH_CHECK(output.is_cuda() && output.dim() == 2 && output.is_contiguous()
+                    && output.device() == input.device() && output.scalar_type() == input.scalar_type(),
+                "Custom all-gather transpose output must match input device and dtype");
+    TORCH_CHECK(input.size(0) > 0 && input.size(1) > 0,
+                "Custom all-gather transpose requires nonempty input");
+    TORCH_CHECK(output.size(0) == input.size(0) && output.size(1) % input.size(1) == 0,
+                "Custom all-gather transpose output must have shape [rows, TP * cols]");
+    const int64_t world_size = output.size(1) / input.size(1);
+    TORCH_CHECK(world_size == 2 || world_size == 4 || world_size == 8 || world_size == 16,
+                "Custom all-gather transpose requires TP2/4/8/16");
+    TORCH_CHECK(rank >= 0 && rank < world_size, "Custom all-gather transpose rank is outside its TP group");
+    const int64_t row_bytes = input.size(1) * input.element_size();
+    TORCH_CHECK(row_bytes % 16 == 0,
+                "Custom all-gather transpose requires 16-byte aligned row width");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0
+                    && reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
+                "Custom all-gather transpose input/output must be 16-byte aligned");
+    const auto in_begin  = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const auto in_end    = in_begin + static_cast<uintptr_t>(input.nbytes());
+    const auto out_begin = reinterpret_cast<uintptr_t>(output.data_ptr());
+    const auto out_end   = out_begin + static_cast<uintptr_t>(output.nbytes());
+    TORCH_CHECK(in_end <= out_begin || out_end <= in_begin,
+                "Custom all-gather transpose input and output must not overlap");
+
+    check_tensor(workspace, input, at::kByte, "workspace");
+    check_tensor(semaphores, input, at::kByte, "semaphores");
+    TORCH_CHECK(workspace.dim() == 1 && workspace.numel() > 0 && workspace.numel() % world_size == 0,
+                "Custom all-gather transpose workspace must be uint8[TP * slot_bytes]");
+    const int64_t slot_bytes = workspace.numel() / world_size;
+    TORCH_CHECK(slot_bytes % 16 == 0 && slot_bytes >= input.nbytes(),
+                "Custom all-gather transpose workspace slot is too small or misaligned");
+
+    const c10::cuda::CUDAGuard guard(input.device());
+    const auto*                properties = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(properties->major == 10 && (properties->minor == 0 || properties->minor == 3),
+                "Custom all-gather transpose is enabled only on SM100/SM103");
+    const int sms = properties->multiProcessorCount;
+    TORCH_CHECK(blocks > 0 && blocks <= sms,
+                "Custom all-gather transpose grid must fit concurrently on the GPU");
+    TORCH_CHECK(threads >= 32 && threads <= 1024 && threads % 32 == 0,
+                "Invalid custom all-gather transpose block size");
+    TORCH_CHECK(semaphores.dim() == 2 && semaphores.size(0) == sms && semaphores.size(1) == sizeof(Semaphore)
+                    && reinterpret_cast<uintptr_t>(semaphores.data_ptr()) % alignof(Semaphore) == 0,
+                "Custom all-gather transpose semaphores must be uint8[SM_count, 128]");
+    check_mc(workspace_mc_ptr, workspace.nbytes(), 16, "workspace address");
+    check_mc(semaphore_mc_ptr, semaphores.nbytes(), 128, "semaphore address");
+
+    const int64_t step = blocks * threads;
+    check_indices(workspace.numel() / 16, step);
+    check_indices(output.nbytes() / 16, step);
+
+    Params p{};
+    p.input        = static_cast<const uint8_t*>(input.data_ptr());
+    p.output       = static_cast<uint8_t*>(output.data_ptr());
+    p.workspace    = workspace.data_ptr<uint8_t>();
+    p.workspace_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(workspace_mc_ptr));
+    p.sem_local    = reinterpret_cast<Semaphore*>(semaphores.data_ptr<uint8_t>());
+    p.sem_mc       = reinterpret_cast<Semaphore*>(static_cast<uintptr_t>(semaphore_mc_ptr));
+    p.slot_bytes   = slot_bytes;
+    p.rank         = static_cast<uint32_t>(rank);
+    p.world_size   = static_cast<uint32_t>(world_size);
+    p.rows         = static_cast<uint32_t>(input.size(0));
+    p.groups       = static_cast<uint32_t>(row_bytes / 16);
+    p.value_vecs   = static_cast<uint32_t>(input.nbytes() / 16);
+    p.total_vecs   = p.value_vecs;
+
+    dispatch_world_size(p.world_size, [&](auto size) {
+        launch(all_gather_transpose_staged_kernel<decltype(size)::value>, p, blocks, threads);
     });
 }
 

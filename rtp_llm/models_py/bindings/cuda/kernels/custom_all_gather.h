@@ -42,7 +42,10 @@ void custom_all_gather_decode_nvfp4(const torch::Tensor& input,
                                     int64_t              semaphore_mc_ptr,
                                     int64_t              rank,
                                     int64_t              blocks,
-                                    int64_t              local_rows);
+                                    int64_t              local_rows,
+                                    bool                 entry_barrier = true);
+
+int64_t cuda_stream_capture_id();
 
 // FP8 payloads are raw uint8[local_rows, K], with packed scale words in
 // int32[ceil(K/512), align(local_rows, 4)]. Outputs are uint8[8*local_rows, K]
@@ -71,5 +74,22 @@ void custom_all_gather_fp8_direct(const torch::Tensor& values,
                                   int64_t              rank,
                                   int64_t              blocks,
                                   int64_t              threads);
+
+
+// Generic 2D row-aligned AllGather with fused last-dim transpose:
+// input [rows, cols] -> output [rows, TP * cols] (caller-owned).
+// Works for any contiguous CUDA dtype with (cols * elem_size) % 16 == 0.
+// workspace is symmetric uint8[TP * slot_bytes] with slot_bytes >= input.nbytes()
+// and slot_bytes % 16 == 0; semaphores is symmetric uint8[SM_count, 128].
+// All calls sharing a workspace must launch with identical (blocks, threads).
+void custom_all_gather_transpose(const torch::Tensor& input,
+                                 torch::Tensor&       output,
+                                 torch::Tensor&       workspace,
+                                 torch::Tensor&       semaphores,
+                                 int64_t              workspace_mc_ptr,
+                                 int64_t              semaphore_mc_ptr,
+                                 int64_t              rank,
+                                 int64_t              blocks,
+                                 int64_t              threads);
 
 }  // namespace rtp_llm

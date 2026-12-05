@@ -674,6 +674,7 @@ def _register_process_groups_to_cpp():
         mode: int,
         send_buffers: List[torch.Tensor],
         inplace: bool,
+        transpose_gather: bool = False,
     ) -> None:
         """All-gather tensors from all ranks into recv_buffers.
 
@@ -704,6 +705,29 @@ def _register_process_groups_to_cpp():
                     and recv_buf.is_contiguous()
                     and send_tensor.is_contiguous()
                 ):
+                    if transpose_gather:
+                        if (
+                            mode == _CPP_PARALLEL_MODE_TP
+                            and _tp_all_gather_transpose is not None
+                            and _tp_all_gather_transpose.can_run(send_tensor, recv_buf)
+                        ):
+                            _tp_all_gather_transpose.all_gather_transpose(
+                                send_tensor, recv_buf
+                            )
+                            continue
+                        rows, cols = send_tensor.shape
+                        gathered = torch.empty(
+                            (world_size, rows, cols),
+                            dtype=send_tensor.dtype,
+                            device=send_tensor.device,
+                        )
+                        torch.distributed.all_gather_into_tensor(
+                            gathered.reshape(-1), send_tensor.reshape(-1), group=pg
+                        )
+                        recv_buf.copy_(
+                            gathered.permute(1, 0, 2).reshape(rows, cols * world_size)
+                        )
+                        continue
                     # Fast path for C++ explicit-send allgather: keep the 2D
                     # output shape so c10d can launch directly without local
                     # rank-slice packing or Python-side CUDA promotion.
@@ -726,9 +750,23 @@ def _register_process_groups_to_cpp():
                 ).contiguous()
             else:
                 send_tensor, _ = _ensure_cuda(send_tensor, device_id)
-            torch.distributed.all_gather_into_tensor(
-                gpu_recv_flat, send_tensor, group=pg
-            )
+            if transpose_gather:
+                rows, cols = send_tensor.shape
+                gathered = torch.empty(
+                    (world_size, rows, cols),
+                    dtype=send_tensor.dtype,
+                    device=gpu_recv.device,
+                )
+                torch.distributed.all_gather_into_tensor(
+                    gathered.reshape(-1), send_tensor.reshape(-1), group=pg
+                )
+                gpu_recv.copy_(
+                    gathered.permute(1, 0, 2).reshape(rows, cols * world_size)
+                )
+            else:
+                torch.distributed.all_gather_into_tensor(
+                    gpu_recv_flat, send_tensor, group=pg
+                )
             if recv_on_cpu:
                 recv_buf.copy_(gpu_recv)
 
@@ -782,6 +820,21 @@ def _register_process_groups_to_cpp():
             f"tp_size={_parallelism_config.tp_size}, base_path={base_path})"
         )
 
+    global _tp_all_gather_transpose
+    tp_pg = mode_to_group.get(_CPP_PARALLEL_MODE_TP)
+    if (
+        _tp_all_gather_transpose is None
+        and _parallelism_config is not None
+        and tp_pg is not None
+        and _parallelism_config.tp_size in (2, 4, 8, 16)
+        and _tp_group_is_single_node(_parallelism_config)
+        and torch.cuda.is_available()
+    ):
+        _tp_all_gather_transpose = create_custom_all_gather_transpose(
+            tp_pg,
+            torch.device("cuda", torch.cuda.current_device()),
+        )
+
 
 def distributed_environment_initialized() -> bool:
     """Check if distributed environment is initialized.
@@ -796,24 +849,35 @@ def init_user_buffers_environment(parallelism_config: ParallelismConfig):
     """Initialize user buffers communicator for context parallelism."""
     from rtp_llm.models_py.utils.arch import is_cuda
 
-    if parallelism_config.use_ub_comm and is_cuda():
-
-        from rtp_llm.models_py.distributed.user_buffers import (
-            init_user_buffers_communicator,
+    if not (parallelism_config.use_ub_comm and is_cuda()):
+        return
+    if not _tp_group_is_single_node(parallelism_config):
+        logging.warning(
+            "[rank: %d] Skipping user buffers communicator: TP group (tp_size=%d) "
+            "spans multiple nodes and cannot use CUDA IPC",
+            parallelism_config.world_rank,
+            parallelism_config.tp_size,
         )
+        return
 
-        local_rank = parallelism_config.local_rank
-        world_size = parallelism_config.world_size
+    from rtp_llm.models_py.distributed.user_buffers import (
+        init_user_buffers_communicator,
+    )
 
-        buffer_size = parallelism_config.prefill_cp_config.comm_buffer_size
+    tp_group = _get_group(Group.TP)
+    tp_rank = torch.distributed.get_rank(tp_group)
+    tp_size = torch.distributed.get_world_size(tp_group)
+    device_id = parallelism_config.local_rank
+    buffer_size = parallelism_config.prefill_cp_config.comm_buffer_size
 
-        logging.info(
-            f"[rank: {parallelism_config.world_rank}] Initializing user buffers communicator "
-            f"with buffer_size: {buffer_size}, local_rank: {local_rank}, world_size: {world_size}"
-        )
-        init_user_buffers_communicator(
-            _get_group(Group.TP), local_rank, world_size, buffer_size
-        )
+    logging.info(
+        f"[rank: {parallelism_config.world_rank}] Initializing user buffers communicator "
+        f"with buffer_size: {buffer_size}, tp_rank: {tp_rank}, tp_size: {tp_size}, "
+        f"device_id: {device_id}"
+    )
+    init_user_buffers_communicator(
+        tp_group, tp_rank, tp_size, buffer_size, device_id=device_id
+    )
 
 
 def destroy_distributed_environment():
@@ -823,7 +887,7 @@ def destroy_distributed_environment():
     to reinitialize the distributed environment.
     """
     global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
-    global _canonical_p2p
+    global _canonical_p2p, _tp_all_gather_transpose
 
     rank = torch.distributed.get_rank()
     logging.info(f"[rank: {rank}] Destroying distributed environment")
@@ -837,6 +901,7 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
+    _tp_all_gather_transpose = None
 
     try:
         import librtp_compute_ops
@@ -1156,6 +1221,42 @@ def all_to_all_single(
     return output
 
 
+def all_to_all_single_splits(
+    output: torch.Tensor,
+    tensor: torch.Tensor,
+    output_split_sizes: list[int],
+    input_split_sizes: list[int],
+    group: Group,
+) -> torch.Tensor:
+    """Variable-split dim-0 all_to_all_single across the process group."""
+
+    process_group = _get_group(group)
+    world_size = torch.distributed.get_world_size(process_group)
+    if world_size <= 1:
+        if output.shape != tensor.shape:
+            raise ValueError("Single-rank all_to_all_single_splits shape mismatch")
+        output.copy_(tensor)
+        return output
+    send = tensor.contiguous()
+    if (
+        not output.is_contiguous()
+        or output.dtype != send.dtype
+        or output.device != send.device
+        or output.untyped_storage().data_ptr() == send.untyped_storage().data_ptr()
+    ):
+        raise ValueError(
+            "all_to_all_single_splits requires separate contiguous output matching dtype/device"
+        )
+    torch.distributed.all_to_all_single(
+        output,
+        send,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=process_group,
+    )
+    return output
+
+
 def all_gather_into(
     output: torch.Tensor,
     tensor: torch.Tensor,
@@ -1278,8 +1379,8 @@ _LAUNCHES = (
     (128, 256),
     (128, 256),
     (96, 512),
-    (128, 256),
-    (128, 256),
+    (128, 512),
+    (128, 512),
     (128, 512),
 )
 
@@ -1494,10 +1595,12 @@ class PushReduceScatter:
         self.rank = rank
 
     def reduce_scatter(self, partial: torch.Tensor, output: torch.Tensor) -> None:
-        # Use the existing TP8 / hidden=7168 buckets as the initial launch profile
-        # for each supported TP size. The bumper
-        # CTA keeps phases consistent when either blocks or threads changes.
-        index = min(bisect_left(_ROWS, partial.shape[0]), len(_ROWS) - 1)
+        # Index _ROWS/_LAUNCHES by TP8-equivalent rows (8 * local_m) so the
+        # thread count matches per-rank shard vectors across TP2/4/8/16 (single
+        # poll/reduce trip per thread on TP4 M=64/128/192/256; unchanged on TP8).
+        # The bumper CTA keeps phases consistent when blocks or threads changes.
+        scaled_m = partial.shape[0] * 8 // len(self.peers)
+        index = min(bisect_left(_ROWS, scaled_m), len(_ROWS) - 1)
         blocks, threads = _LAUNCHES[index]
         blocks = min(blocks, self.counters.numel() - 1)
         self.kernel(
@@ -1571,6 +1674,7 @@ def create_custom_all_gather(
     fp8: bool,
     staging_only: bool = True,
     packed_bytes: Optional[int] = None,
+    packed_slots: int = 1,
 ):
     """Return a workspace or collectively retain the existing AG backend.
 
@@ -1584,6 +1688,8 @@ def create_custom_all_gather(
         return None
     if max_m <= 0 or max_m % world_size:
         raise ValueError("custom AG capacity must be positive and divisible by TP size")
+    if packed_slots not in (1, 2):
+        raise ValueError("Packed AG supports 1 or 2 output slots")
     if packed_bytes is not None and (
         type(packed_bytes) is not int
         or fp8
@@ -1612,6 +1718,7 @@ def create_custom_all_gather(
             fp8,
             staging_only,
             packed_bytes,
+            packed_slots,
             props.multi_processor_count,
             _nvlink_fabric(str(props.uuid)),
         )
@@ -1674,7 +1781,7 @@ def create_custom_all_gather(
         )
         if packed_bytes is not None:
             storage["values"] = symm.empty(
-                world_size * packed_bytes, dtype=torch.uint8, device=device
+                packed_slots * world_size * packed_bytes, dtype=torch.uint8, device=device
             )
         else:
             storage["values"] = symm.empty(
@@ -1719,7 +1826,14 @@ def create_custom_all_gather(
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
     workspace = CustomAllGather(
-        kernels, storage, handles, counters, group.rank(), fp8, world_size
+        kernels,
+        storage,
+        handles,
+        counters,
+        group.rank(),
+        fp8,
+        world_size,
+        packed_slots=packed_slots if packed_bytes is not None else 1,
     )
     logging.info(
         "[CUSTOM_AG] enabled TP%d max_m=%d k=%d fp8=%s packed_bytes=%s workspace=%.3f MiB",
@@ -1741,7 +1855,18 @@ class CustomAllGather:
     Own the symmetric allocations and handles for the entire model/graph lifetime.
     """
 
-    def __init__(self, kernels, storage, handles, counters, rank, fp8, world_size):
+    def __init__(
+        self,
+        kernels,
+        storage,
+        handles,
+        counters,
+        rank,
+        fp8,
+        world_size,
+        *,
+        packed_slots: int = 1,
+    ):
         self.staging_kernel, self.direct_kernel = kernels
         self.storage = storage
         self.handles = handles
@@ -1749,6 +1874,12 @@ class CustomAllGather:
         self.rank = rank
         self.fp8 = fp8
         self.world_size = world_size
+        self.packed_slots = packed_slots
+        self.packed_slot_bytes = (
+            storage["values"].numel() // packed_slots
+            if storage["values"].ndim == 1
+            else 0
+        )
         self.pointers = {
             name: int(handle.multicast_ptr) for name, handle in handles.items()
         }
@@ -1804,12 +1935,13 @@ class CustomAllGather:
 
     def can_gather_packed(self, size: int) -> bool:
         buffer = self.storage["values"]
+        limit = self.packed_slot_bytes if self.packed_slot_bytes else buffer.numel()
         return (
             not self.fp8
             and buffer.ndim == 1
             and buffer.dtype == torch.uint8
             and size % 16 == 0
-            and 0 < size * self.world_size <= buffer.numel()
+            and 0 < size * self.world_size <= limit
         )
 
     def all_gather_packed(self, local_packet: torch.Tensor) -> torch.Tensor:
@@ -1927,6 +2059,240 @@ class Fp8Activation:
 
 
 # BF16 TP workspace ownership
+
+
+_tp_all_gather_transpose: Optional["CustomAllGatherTranspose"] = None
+_DEFAULT_AG_TRANSPOSE_MAX_BYTES = 96 * 1024 * 1024  # 96 MiB gathered capacity
+
+
+class CustomAllGatherTranspose:
+    """SM100/SM103 NVSwitch multicast AllGather with fused last-dim transpose.
+
+    Gathers [rows, cols] across TP ranks into caller-owned [rows, TP * cols]
+    in a single CUDA kernel using fixed-grid MulticastBarrier + multimem.st.
+    """
+
+    def __init__(
+        self,
+        kernel,
+        workspace: torch.Tensor,
+        semaphores: torch.Tensor,
+        workspace_handle,
+        semaphore_handle,
+        rank: int,
+        world_size: int,
+        blocks: int,
+        threads: int,
+    ):
+        self.kernel = kernel
+        self.workspace = workspace
+        self.semaphores = semaphores
+        # Retain symmetric-memory handles for the lifetime of the workspace.
+        self._handles = (workspace_handle, semaphore_handle)
+        self.workspace_mc_ptr = int(workspace_handle.multicast_ptr)
+        self.semaphore_mc_ptr = int(semaphore_handle.multicast_ptr)
+        self.rank = rank
+        self.world_size = world_size
+        self.slot_bytes = workspace.numel() // world_size
+        self.blocks = blocks
+        self.threads = threads
+
+    def can_run(self, local_input: torch.Tensor, output: Optional[torch.Tensor] = None) -> bool:
+        if (
+            not local_input.is_cuda
+            or local_input.device != self.workspace.device
+            or local_input.dim() != 2
+            or not local_input.is_contiguous()
+            or local_input.numel() == 0
+            or local_input.data_ptr() % 16 != 0
+        ):
+            return False
+        row_bytes = local_input.size(1) * local_input.element_size()
+        if row_bytes % 16 != 0 or local_input.nbytes > self.slot_bytes:
+            return False
+        if output is not None:
+            if (
+                not output.is_cuda
+                or output.device != local_input.device
+                or output.dtype != local_input.dtype
+                or output.dim() != 2
+                or not output.is_contiguous()
+                or output.shape != (local_input.size(0), local_input.size(1) * self.world_size)
+                or output.data_ptr() % 16 != 0
+            ):
+                return False
+            in_begin = local_input.data_ptr()
+            in_end = in_begin + local_input.nbytes
+            out_begin = output.data_ptr()
+            out_end = out_begin + output.nbytes
+            if not (in_end <= out_begin or out_end <= in_begin):
+                return False
+        return True
+
+    def all_gather_transpose(
+        self, local_input: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        if output is None:
+            output = torch.empty(
+                (local_input.size(0), local_input.size(1) * self.world_size),
+                dtype=local_input.dtype,
+                device=local_input.device,
+            )
+        self.kernel(
+            local_input,
+            output,
+            self.workspace,
+            self.semaphores,
+            self.workspace_mc_ptr,
+            self.semaphore_mc_ptr,
+            self.rank,
+            self.blocks,
+            self.threads,
+        )
+        return output
+
+
+def create_custom_all_gather_transpose(
+    group,
+    device,
+    *,
+    max_bytes: int = _DEFAULT_AG_TRANSPOSE_MAX_BYTES,
+    blocks: int = 128,
+    threads: int = 512,
+) -> Optional[CustomAllGatherTranspose]:
+    """Collectively create an SM100/SM103 multicast AllGather+Transpose workspace."""
+    world_size = group.size()
+    if world_size not in (2, 4, 8, 16) or max_bytes <= 0:
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    slot_bytes = ((max_bytes + world_size - 1) // world_size + 15) // 16 * 16
+    total_bytes = slot_bytes * world_size
+    failure = ""
+    try:
+        import torch.distributed._symmetric_memory as symm
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        kernel = getattr(rtp_llm_ops, "custom_all_gather_transpose", None)
+        if kernel is None:
+            raise RuntimeError("custom_all_gather_transpose op unavailable")
+        props = torch.cuda.get_device_properties(device)
+        if (props.major, props.minor) not in ((10, 0), (10, 3)):
+            raise RuntimeError("requires SM100/SM103")
+        if symm.get_backend(device) != "CUDA":
+            raise RuntimeError("requires CUDA symmetric-memory backend")
+        launch_blocks = min(blocks, props.multi_processor_count)
+        metadata = (
+            socket.gethostname(),
+            str(props.uuid),
+            total_bytes,
+            launch_blocks,
+            threads,
+            props.multi_processor_count,
+            _nvlink_fabric(str(props.uuid)),
+        )
+    except Exception as exc:
+        failure = str(exc)
+    if not _all_ready(not failure, group):
+        logging.info(
+            "[CUSTOM_AG_TRANSPOSE] NCCL fallback retained: %s",
+            failure or "unsupported peer",
+        )
+        return None
+
+    peers_metadata = [None] * world_size
+    dist.all_gather_object(peers_metadata, metadata, group=group)
+    try:
+        uuids = [item[1] for item in peers_metadata]
+        hostnames = [item[0] for item in peers_metadata]
+        cross_host = len(set(hostnames)) > 1
+        if (
+            any(item[2:-1] != metadata[2:-1] for item in peers_metadata)
+            or len(set(uuids)) != world_size
+            or not _nvlink_peers(
+                uuids,
+                hostnames=hostnames,
+                fabrics=[item[-1] for item in peers_metadata],
+            )
+        ):
+            raise RuntimeError("requires distinct NVLink peers with matching SM counts")
+    except Exception as exc:
+        failure = str(exc)
+    if not _all_ready(not failure, group):
+        logging.info(
+            "[CUSTOM_AG_TRANSPOSE] NCCL fallback retained: %s",
+            failure or "unsupported topology",
+        )
+        return None
+
+    try:
+        workspace = symm.empty(total_bytes, dtype=torch.uint8, device=device)
+        semaphores = symm.empty(
+            (props.multi_processor_count, 128), dtype=torch.uint8, device=device
+        )
+        if cross_host and not (
+            _is_fabric_allocation(workspace) and _is_fabric_allocation(semaphores)
+        ):
+            raise RuntimeError("cross-host NVLink requires CUDA FABRIC allocations")
+    except Exception as exc:
+        failure = str(exc)
+        workspace = None
+        semaphores = None
+    if not _all_ready(not failure, group):
+        logging.warning(
+            "[CUSTOM_AG_TRANSPOSE] workspace allocation failed: %s",
+            failure or "peer allocation failed",
+        )
+        return None
+
+    try:
+        ws_handle = symm.rendezvous(workspace, group=group)
+        sem_handle = symm.rendezvous(semaphores, group=group)
+        if not ws_handle.multicast_ptr or not sem_handle.multicast_ptr:
+            raise RuntimeError("missing multicast mapping")
+    except Exception as exc:
+        failure = str(exc)
+        ws_handle = None
+        sem_handle = None
+    if not _all_ready(not failure, group):
+        logging.warning(
+            "[CUSTOM_AG_TRANSPOSE] multicast mapping failed: %s",
+            failure or "peer mapping failed",
+        )
+        return None
+
+    semaphores.zero_()
+    torch.cuda.synchronize(device)
+    dist.barrier(group=group)
+    comm = CustomAllGatherTranspose(
+        kernel,
+        workspace,
+        semaphores,
+        ws_handle,
+        sem_handle,
+        group.rank(),
+        world_size,
+        launch_blocks,
+        threads,
+    )
+    logging.info(
+        "[CUSTOM_AG_TRANSPOSE] enabled TP%d capacity=%.1f MiB blocks=%d threads=%d",
+        world_size,
+        total_bytes / (1024 * 1024),
+        launch_blocks,
+        threads,
+    )
+    return comm
+
+
+def all_gather_transpose_tp(
+    local_input: torch.Tensor, output: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    """Fast-path TP AllGather+Transpose ([rows, cols] -> [rows, TP*cols]) if enabled."""
+    comm = _tp_all_gather_transpose
+    if comm is None or not comm.can_run(local_input, output):
+        return None
+    return comm.all_gather_transpose(local_input, output)
 
 
 class Bf16TpCollectives:
@@ -2266,4 +2632,7 @@ __all__ = [
     "MlaDcpCommunicator",
     "get_mla_dcp",
     "Bf16TpCollectives",
+    "CustomAllGatherTranspose",
+    "create_custom_all_gather_transpose",
+    "all_gather_transpose_tp",
 ]

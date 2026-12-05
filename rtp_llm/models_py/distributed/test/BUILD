@@ -317,3 +317,50 @@ py_test(
     tags = ["L20_CU13"],
     timeout = "moderate",
 )
+
+py_test(
+    name = "custom_all_gather_transpose_test",
+    srcs = ["custom_all_gather_transpose_test.py"],
+    deps = _K31_VERIFY_DEPS,
+    env = {"GPU_COUNT": "2"},
+    tags = ["SM103_CU13", "multi_device"],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "2",
+    },
+    target_compatible_with = _K31_VERIFY_PLATFORMS,
+    timeout = "long",
+)
+
+
+py_test(
+    name = "custom_all_gather_decode_nvfp4_test",
+    srcs = ["custom_all_gather_decode_nvfp4_test.py"],
+    deps = [
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    env = {"GPU_COUNT": "2"},
+    tags = ["SM103_CU13", "multi_device"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
+    target_compatible_with = _K31_VERIFY_PLATFORMS,
+    timeout = "moderate",
+)
+
+
+py_test(
+    name = "push_reduce_scatter_test",
+    srcs = ["push_reduce_scatter_test.py"],
+    deps = [
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    env = {"GPU_COUNT": "4"},
+    tags = ["SM103_CU13", "multi_device"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "4"},
+    target_compatible_with = _K31_VERIFY_PLATFORMS,
+    timeout = "moderate",
+)

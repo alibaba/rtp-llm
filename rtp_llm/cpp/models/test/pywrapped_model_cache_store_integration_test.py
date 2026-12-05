@@ -1440,8 +1440,16 @@ def _run_capture_submit_uds_rank(rank: int, base_path: str) -> None:
             return tensor.fill_(min(value, peer))
         return tensor
 
-    def gather(*args):
+    def gather(recv_list, mode, send_list=None, inplace=True, transpose_gather=False):
         calls.append("logits")
+        if not inplace and send_list:
+            for recv, send in zip(recv_list, send_list):
+                if transpose_gather:
+                    cols = send.shape[-1]
+                    recv[..., rank * cols : (rank + 1) * cols].copy_(send)
+                else:
+                    rows = send.shape[0]
+                    recv[rank * rows : (rank + 1) * rows].copy_(send)
 
     def unexpected(*args):
         raise AssertionError("unexpected point-to-point operation")

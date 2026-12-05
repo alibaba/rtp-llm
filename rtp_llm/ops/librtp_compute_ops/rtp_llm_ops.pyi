@@ -9,7 +9,7 @@ import librtp_compute_ops
 import libth_transformer_config
 import torch
 import typing
-__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'attn_res', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'custom_all_gather_decode_nvfp4', 'custom_all_gather_direct', 'custom_all_gather_fp8_direct', 'custom_all_gather_fp8_staging', 'custom_all_gather_staging', 'debug_kernel', 'dispose_communicator', 'dsa_select_page_rr_candidates', 'dsa_select_topk_candidates', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'is_cuda_fabric_allocation', 'layernorm', 'mega_topk', 'mega_topk_resident_clusters', 'mega_topk_workspace_bytes', 'mla_decode_q_concat_cache_insert', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'nvfp4_quantize', 'nvfp4_quantize_strided_from_amax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'push_reduce_scatter', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
+__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'attn_res', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_and_upconvert_fp8_kv_cache_padded', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'cuda_stream_capture_id', 'custom_all_gather_decode_nvfp4', 'custom_all_gather_direct', 'custom_all_gather_fp8_direct', 'custom_all_gather_fp8_staging', 'custom_all_gather_staging', 'custom_all_gather_transpose', 'debug_kernel', 'dispose_communicator', 'dsa_select_page_rr_candidates', 'dsa_select_topk_candidates', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_add_layernorm_quant_fp8', 'fused_bias_add', 'fused_bias_gelu', 'fused_bias_gelu_quant_fp8', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'is_cuda_fabric_allocation', 'layernorm', 'mega_topk', 'mega_topk_resident_clusters', 'mega_topk_workspace_bytes', 'mla_decode_q_concat_cache_insert', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'nvfp4_quantize', 'nvfp4_quantize_strided_from_amax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'push_reduce_scatter', 'record_expert_load', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
 
 
 class FlashInferMlaAttnParams(librtp_compute_ops.ParamsBase):
@@ -437,6 +437,17 @@ def dsa_select_page_rr_candidates(
 def is_cuda_fabric_allocation(tensor: torch.Tensor) -> bool: ...
 
 
+def custom_all_gather_transpose(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    semaphores: torch.Tensor,
+    workspace_mc_ptr: int,
+    semaphore_mc_ptr: int,
+    rank: int,
+    blocks: int,
+    threads: int,
+) -> None: ...
 def custom_all_gather_staging(
     input: torch.Tensor,
     output: torch.Tensor,
@@ -484,8 +495,11 @@ def custom_all_gather_decode_nvfp4(
     rank: int,
     blocks: int,
     local_rows: int,
-    /,
+    entry_barrier: bool = True,
 ) -> None: ...
+
+
+def cuda_stream_capture_id() -> int: ...
 
 
 def custom_all_gather_fp8_direct(

@@ -109,13 +109,19 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
     }
     const uint32_t tid             = bx * blockDim.x + threadIdx.x;
     const uint32_t step            = (gridDim.x - 1) * blockDim.x;
+    const int64_t  local_bytes     = int64_t(params.local_vecs) * 16;
     const int64_t  phase_offset    = phase * WorldSize * params.stride_bytes;
     const int64_t  producer_offset = phase_offset + params.rank * params.stride_bytes;
-    for (uint32_t vid = tid; vid < WorldSize * params.local_vecs; vid += step) {
-        const uint32_t dst_rank  = vid / params.local_vecs;
-        const uint32_t local_vid = vid - dst_rank * params.local_vecs;
+
+    // Flat parallel push to remote peers only (skips self-loopback while keeping
+    // all W-1 remote destinations fed concurrently from t=0).
+    const uint32_t remote_vecs = (WorldSize - 1u) * params.local_vecs;
+    for (uint32_t vid = tid; vid < remote_vecs; vid += step) {
+        const uint32_t peer_slot = vid / params.local_vecs;
+        const uint32_t local_vid = vid - peer_slot * params.local_vecs;
+        const uint32_t dst_rank  = peer_slot + (peer_slot >= params.rank ? 1u : 0u);
         Vector         v;
-        load<false>(v, params.input, vid);
+        load<false>(v, params.input + int64_t(dst_rank) * local_bytes, local_vid);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             // Two +zero BF16 values would be indistinguishable from empty.
@@ -126,20 +132,25 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
     }
     trigger_dependents();
 
-    auto*        poll_base = params.peers[params.rank] + phase_offset;
-    const Vector zero      = {};
+    const uint8_t* self_src  = params.input + int64_t(params.rank) * local_bytes;
+    auto*          poll_base = params.peers[params.rank] + phase_offset;
+    const Vector   zero      = {};
     for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
-        Vector values[WorldSize];
+        Vector self_val;
+        load<false>(self_val, self_src, vid);
+        Vector   values[WorldSize];
         uint64_t poll_start = 0;
-        uint32_t polls = 0;
+        uint32_t polls      = 0;
         while (true) {
             bool empty = false;
 #pragma unroll
             for (uint32_t rank = 0; rank < WorldSize; ++rank) {
-                load<true>(values[rank], poll_base + rank * params.stride_bytes, vid);
+                if (rank != params.rank) {
+                    load<true>(values[rank], poll_base + int64_t(rank) * params.stride_bytes, vid);
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    empty |= values[rank].words[j] == 0;
+                    for (int j = 0; j < 4; ++j)
+                        empty |= values[rank].words[j] == 0;
+                }
             }
             if (!empty)
                 break;
@@ -148,9 +159,10 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
         float2 acc[4];
 #pragma unroll
         for (uint32_t rank = 0; rank < WorldSize; ++rank) {
+            const Vector& v = (rank == params.rank) ? self_val : values[rank];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const auto pair = __bfloat1622float2(values[rank].pairs[j]);
+                const auto pair = __bfloat1622float2(v.pairs[j]);
                 acc[j].x        = rank == 0 ? pair.x : acc[j].x + pair.x;
                 acc[j].y        = rank == 0 ? pair.y : acc[j].y + pair.y;
             }
@@ -162,7 +174,9 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
         store<false>(params.output, vid, out);
 #pragma unroll
         for (uint32_t rank = 0; rank < WorldSize; ++rank) {
-            store<false>(poll_base + rank * params.stride_bytes, vid, zero);
+            if (rank != params.rank) {
+                store<false>(poll_base + int64_t(rank) * params.stride_bytes, vid, zero);
+            }
         }
     }
     __syncthreads();
