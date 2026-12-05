@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
@@ -273,6 +274,17 @@ bool StreamCacheResource::usesHostWriteWindow() const {
     return stream_->chunkedPrefillEnabled() && stream_->isContextStream() && usesHostMain();
 }
 
+bool StreamCacheResource::keepsHostPrefixOnDevice() const {
+    if (!resource_context_.cache_manager || !batch_kv_cache_resource_) {
+        return false;
+    }
+    const auto serving = batch_kv_cache_resource_->servingPrefix();
+    if (serving && serving->hasHostPages()) {
+        return false;
+    }
+    return resource_context_.cache_manager->shouldKeepHostPrefixOnDevice();
+}
+
 int StreamCacheResource::reachableTokens() const {
     // maxTokenNum() is min(max_seq_len, input_length + max_new_tokens): the
     // longest sequence this request can still produce.
@@ -363,7 +375,8 @@ absl::Status StreamCacheResource::initKVBlock() {
 
     // Direct Host hits already own readable pages. Copy-based lower-tier
     // reuse is still published by finalizeAllocatorLoad().
-    publishReuseLengths(result.reuse_len, servingPrefix() ? result.reuse_len : 0, 0, 0);
+    const auto serving = servingPrefix();
+    publishReuseLengths(result.reuse_len, serving && serving->hasHostPages() ? result.reuse_len : 0, 0, 0);
     allocator_load_context_ = std::move(result.async_context);
     return absl::OkStatus();
 }
@@ -545,8 +558,21 @@ absl::Status StreamCacheResource::incrKVBlock(int                               
     malloc_info.rolling_host_prefill         = usesHostWriteWindow();
     malloc_info.max_total_tokens             = reachableTokens();
 
-    malloc_info.reserve_host_write =
-        malloc_info.rolling_host_prefill || (!stream_->isContextStream() && usesHostMain());
+    bool need_host_write_seal = false;
+    if (malloc_info.rolling_host_prefill || (!stream_->isContextStream() && usesHostMain())) {
+        const auto serving = batch_kv_cache_resource_ ? batch_kv_cache_resource_->servingPrefix() : nullptr;
+        const bool already_host_backed = serving && serving->hasHostPages();
+        const int  target_seq_len =
+            seq_len_override >= 0 ? seq_len_override : stream_->completeTokenIdsPtr()->seqLength();
+        const int  reserve_step =
+            stream_->isContextStream() ? 0 : stream_->completeTokenIdsPtr()->getReserveStep();
+        const size_t extra_blocks =
+            static_cast<size_t>(std::max(0, singleBatchNeedBlocks(target_seq_len, reserve_step)))
+            * static_cast<size_t>(std::max(1, batch_kv_cache_resource_->batchSize()));
+        need_host_write_seal =
+            already_host_backed || !resource_context_.cache_manager->shouldKeepHostPrefixOnDevice(extra_blocks);
+    }
+    malloc_info.reserve_host_write = need_host_write_seal;
 
     auto result = resource_context_.cache_manager->malloc(malloc_info);
     if (!result.success) {

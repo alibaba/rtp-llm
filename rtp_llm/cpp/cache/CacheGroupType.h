@@ -68,6 +68,9 @@ struct CacheGroupPolicy {
     bool shared_chunk_state = false;
     // Keep reusable sparse-attention history in its own Host serving set.
     bool host_prefix_source = false;
+    // Keep host_prefix_source blocks on GPU while free device blocks >= pct%
+    // of total blocks (0 = legacy eager Host seal; range [0, 100]).
+    int device_keep_watermark_pct = 0;
     // Advertised by a LINEAR writer using the private chunk-state provider.
     bool private_linear_chunk_state = false;
 
@@ -86,7 +89,7 @@ struct CacheGroupPolicy {
             << static_cast<int>(memory_placement) << ':' << active_tail_blocks << ':' << (validate_tail_blocks ? 1 : 0)
             << ':' << static_cast<int>(cp_mapping) << ':' << static_cast<int>(cp_slice) << ':' << sliding_window_size
             << ':' << (shared_chunk_state ? 1 : 0) << ':' << (host_prefix_source ? 1 : 0)
-            << ':' << (private_linear_chunk_state ? 1 : 0);
+            << ':' << device_keep_watermark_pct << ':' << (private_linear_chunk_state ? 1 : 0);
         return oss.str();
     }
 };

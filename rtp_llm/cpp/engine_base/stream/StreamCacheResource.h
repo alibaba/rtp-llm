@@ -119,6 +119,7 @@ public:
     bool hasLinearChunkWriter(const std::string& tag) const;
     bool usesHostMain() const;
     bool usesHostWriteWindow() const;
+    bool keepsHostPrefixOnDevice() const;
     int  reachableTokens() const;
     bool hasHostWriteReservation() const {
         return static_cast<bool>(batch_kv_cache_resource_->hostWriteReservation());

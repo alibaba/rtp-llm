@@ -1875,19 +1875,25 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::init<>())
         .def_readwrite("enable_prefix_reuse", &CacheReusePolicyDesc::enable_prefix_reuse)
         .def_readwrite("host_prefix_source", &CacheReusePolicyDesc::host_prefix_source)
-        .def(py::pickle([](const CacheReusePolicyDesc& self) {
-                            return py::make_tuple(self.enable_prefix_reuse, self.host_prefix_source);
-                        },
-                        [](py::tuple t) {
-                            CacheReusePolicyDesc c;
-                            if (t.size() != 1 && t.size() != 2)
-                                throw std::runtime_error("Invalid CacheReusePolicyDesc state!");
-                            c.enable_prefix_reuse = t[0].cast<std::optional<bool>>();
-                            if (t.size() == 2) {
-                                c.host_prefix_source = t[1].cast<std::optional<bool>>();
-                            }
-                            return c;
-                        }));
+        .def_readwrite("device_keep_watermark_pct", &CacheReusePolicyDesc::device_keep_watermark_pct)
+        .def(py::pickle(
+            [](const CacheReusePolicyDesc& self) {
+                return py::make_tuple(
+                    self.enable_prefix_reuse, self.host_prefix_source, self.device_keep_watermark_pct);
+            },
+            [](py::tuple t) {
+                CacheReusePolicyDesc c;
+                if (t.size() < 1 || t.size() > 3)
+                    throw std::runtime_error("Invalid CacheReusePolicyDesc state!");
+                c.enable_prefix_reuse = t[0].cast<std::optional<bool>>();
+                if (t.size() >= 2) {
+                    c.host_prefix_source = t[1].cast<std::optional<bool>>();
+                }
+                if (t.size() >= 3) {
+                    c.device_keep_watermark_pct = t[2].cast<std::optional<int>>();
+                }
+                return c;
+            }));
 
     py::class_<CacheCapacityPolicyDesc>(m, "CacheCapacityPolicyDesc")
         .def(py::init<>())

@@ -20,6 +20,7 @@ only the newly generated token, and no attention input carries token history.
 They therefore get a second, tiny int64 region of their own.
 """
 
+import os
 from typing import List
 
 from rtp_llm.config.model_config import ModelConfig
@@ -231,6 +232,15 @@ def build_qwen4_exp_kv_cache_spec_descs(
                 if desc.cache_type == KVCacheSpecType.MHA:
                     reuse = desc.reuse or CacheReusePolicyDesc()
                     reuse.host_prefix_source = True
+                    watermark_pct = int(
+                        os.environ.get("QWEN4_HISPARSE_DEVICE_KEEP_WATERMARK_PCT", "25")
+                    )
+                    if not 0 <= watermark_pct <= 100:
+                        raise ValueError(
+                            "QWEN4_HISPARSE_DEVICE_KEEP_WATERMARK_PCT must be in [0, 100], "
+                            f"got {watermark_pct}"
+                        )
+                    reuse.device_keep_watermark_pct = watermark_pct
                     desc.reuse = reuse
                 elif desc.cache_type == KVCacheSpecType.LINEAR:
                     tail = desc.tail or CacheTailPolicyDesc()

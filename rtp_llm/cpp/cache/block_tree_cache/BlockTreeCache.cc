@@ -513,10 +513,27 @@ void BlockTreeCache::onWorkflowSettledLocked(bool check_watermark) {
     }
 }
 
+void BlockTreeCache::checkDeviceWatermark() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (commit_fenced_) {
+        return;
+    }
+    checkWatermark();
+}
+
 void BlockTreeCache::checkWatermark() {
     for (Tier tier : {Tier::DISK, Tier::HOST, Tier::DEVICE}) {
         const auto watermark = config_.watermarkForTier(tier);
-        if (!config_.isTierEnabled(tier) || !watermark.enabled()) {
+        const bool has_host_source_watermark =
+            tier == Tier::DEVICE
+            && std::any_of(tree_->groupSets().begin(), tree_->groupSets().end(), [](const auto& set) {
+                   if (set->groupTags().empty()) {
+                       return false;
+                   }
+                   const auto& policy = set->group(set->groupTags().front()).policy;
+                   return policy.host_prefix_source && policy.device_keep_watermark_pct > 0;
+               });
+        if (!config_.isTierEnabled(tier) || (!watermark.enabled() && !has_host_source_watermark)) {
             continue;
         }
         evictor_.scheduleWatermarkEvictionsLocked(tier, watermark);

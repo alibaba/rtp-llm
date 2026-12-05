@@ -1107,7 +1107,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     RTP_LLM_CHECK(model_rows == stream_groups.totalDecodeBatchSize());
     for (const auto& stream : stream_groups.contextStreams()) {
         const auto rows = static_cast<size_t>(stream->currentBatchSize());
-        if (stream->streamCacheResource().usesHostWriteWindow()) {
+        if (stream->streamCacheResource().usesHostWriteWindow()
+            && stream->streamCacheResource().hasHostWriteReservation()) {
             host_windows.emplace_back(request_rows.size(), stream->prefixLength() + stream->currentChunkLen());
             (void)cache_reads.owners();
         }

@@ -23,7 +23,19 @@ class BlockTreeTaskPool;
 struct ServingPrefixGroup {
     size_t first_block = 0;
     std::shared_ptr<const MultiNodeResource> device;
+    // Empty means contiguous [first_block + i]; non-empty gives the exact logical column per entry.
+    std::vector<size_t> device_block_indices;
     std::vector<HostBlockPool::ExecutionLease> host;
+    // Empty means contiguous [first_block + i]; non-empty gives the exact logical column per entry.
+    std::vector<size_t> host_block_indices;
+
+    size_t deviceColumn(size_t i) const {
+        return device_block_indices.empty() ? first_block + i : device_block_indices[i];
+    }
+
+    size_t hostColumn(size_t i) const {
+        return host_block_indices.empty() ? first_block + i : host_block_indices[i];
+    }
 };
 
 // Descriptors and in-flight tickets may share this snapshot. The request can
@@ -32,6 +44,15 @@ struct ServingPrefix {
     size_t matched_blocks = 0;
     std::vector<ServingPrefixGroup> groups;
     RoutedExpertPages route_pages;
+
+    bool hasHostPages() const {
+        for (const auto& group : groups) {
+            if (!group.host.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct HostWriteReservation {

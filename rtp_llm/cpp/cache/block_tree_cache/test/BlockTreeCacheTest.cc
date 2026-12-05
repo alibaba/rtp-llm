@@ -519,6 +519,309 @@ TEST_F(ServingPrefixTest, LinearProviderOwnsRealPrivatePoolReferences) {
     EXPECT_EQ(pool->freeBlocksNum(), original);
 }
 
+TEST_F(ServingPrefixTest, DeviceKeepWatermarkKeepsAboveDemotesBelowAndServesMixedPrefix) {
+    auto host_config = std::make_shared<HostBlockPoolConfig>();
+    host_config->pool_type = BlockPoolType::HOST;
+    host_config->pool_name = "watermark_host_test";
+    host_config->physical_block_count = 8;
+    auto host = std::make_shared<HostBlockPool>(std::move(host_config));
+    host->markInitialized();
+
+    std::vector<DeviceBlockPoolPtr> device_pools;
+    for (size_t i = 0; i < 3; ++i) {
+        auto pool_cfg = std::make_shared<DeviceBlockPoolConfig>(device_pools_[i]->config());
+        pool_cfg->physical_block_count = 9;  // 8 usable blocks
+        pool_cfg->memory_layouts[0].block_num = 9;
+        pool_cfg->memory_layouts[0].kv_block_pool_size_bytes = 9;
+        pool_cfg->memory_layouts[0].total_size_bytes = 9;
+        pool_cfg->total_size_bytes = 9;
+        auto pool = std::make_shared<DeviceBlockPool>(std::move(pool_cfg));
+        pool->markInitialized();
+        device_pools.push_back(std::move(pool));
+    }
+    std::vector<GroupSetPtr> sets{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[0]}, host, nullptr),
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[1]}, nullptr, nullptr),
+        std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[2]}, nullptr, nullptr),
+    };
+    std::vector<block_transfer_engine_test::TestGroupConfig> groups;
+    for (size_t i = 0; i < sets.size(); ++i) {
+        auto policy = defaultCacheGroupPolicy(i == 2 ? CacheGroupType::LINEAR : CacheGroupType::FULL);
+        policy.host_prefix_source = i == 0;
+        if (i == 0) {
+            policy.device_keep_watermark_pct = 25;
+        }
+        groups.push_back(
+            block_transfer_engine_test::makeTestGroupBase(policy, {static_cast<int>(i)}, 1, 0, 128, 1));
+    }
+    auto topology = block_transfer_engine_test::makeTestTopology(std::move(groups));
+    for (size_t i = 0; i < sets.size(); ++i) {
+        sets[i]->initialize(i, topology, {topology->groupTags()[i]});
+    }
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+    auto cache = makeBlockTreeCacheForTest(std::move(sets), config);
+
+    class ImmediateTransfer final : public PerRankBlockTransferEngine {
+    public:
+        explicit ImmediateTransfer(const std::vector<GroupSetPtr>& groups): PerRankBlockTransferEngine(groups, false) {}
+        std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+            ++transfers;
+            return std::make_shared<CompletedTransferAsyncContext>(ErrorInfo::OkStatus(), task.descriptors().size());
+        }
+        std::atomic<size_t> transfers{0};
+    };
+    auto transfer = std::make_shared<ImmediateTransfer>(cache->groupSets());
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+
+    // Step 1: Above watermark (free = 6/8 = 75% >= 25%) -> stay GPU-resident, zero D2H copy.
+    const auto host_initial = host->freeBlocksNum();
+    const CacheKeysType keys_prefix{201, 202};
+    std::vector<std::vector<GroupSetResource>> prefix_rows(2, std::vector<GroupSetResource>(3));
+    for (size_t pos = 0; pos < 2; ++pos) {
+        for (size_t id = 0; id < 3; ++id) {
+            auto blk = device_pools[id]->malloc(1);
+            ASSERT_TRUE(blk);
+            device_pools[id]->incRef(*blk);
+            prefix_rows[pos][id].device_blocks = *blk;
+        }
+    }
+    cache->insert(keys_prefix, prefix_rows, Tier::DEVICE);
+    for (const auto& row : prefix_rows) {
+        for (size_t id = 0; id < 3; ++id) {
+            device_pools[id]->decRef(row[id].device_blocks);
+        }
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(transfer->transfers.load(), 0u);
+    EXPECT_EQ(host->freeBlocksNum(), host_initial);
+
+    auto dev_match = cache->matchServingPrefix(keys_prefix);
+    ASSERT_TRUE(dev_match);
+    EXPECT_EQ(dev_match->matched_blocks, 2u);
+    EXPECT_FALSE(dev_match->hasHostPages());
+    ASSERT_TRUE(dev_match->groups[0].device);
+    EXPECT_EQ(dev_match->groups[0].device->node_blocks.size(), 2u);
+    EXPECT_TRUE(dev_match->groups[0].host.empty());
+    dev_match.reset();
+
+    // Step 2: Hold 4 pressure blocks (2 cached + 4 pressure + 1 new suffix = 7/8 used,
+    // free = 1/8 = 12.5% < 25%). Inserting suffix 203 seals 203 to Host (releasing its GPU
+    // block -> 6/8 used >= high_used=6, low_used=5 -> required=1 -> demotes leaf 202 to Host),
+    // producing a true mixed Device+Host prefix: col 0 (201) on Device, cols 1,2 (202,203) on Host!
+    auto pressure = device_pools[0]->malloc(4);
+    ASSERT_TRUE(pressure);
+    device_pools[0]->incRef(*pressure);
+
+    const CacheKeysType keys_full{201, 202, 203};
+    std::vector<std::vector<GroupSetResource>> full_rows(3, std::vector<GroupSetResource>(3));
+    for (size_t pos = 0; pos < 2; ++pos) {
+        for (size_t id = 0; id < 3; ++id) {
+            full_rows[pos][id].device_blocks = prefix_rows[pos][id].device_blocks;
+            device_pools[id]->incRef(full_rows[pos][id].device_blocks);
+        }
+    }
+    for (size_t id = 0; id < 3; ++id) {
+        auto blk = device_pools[id]->malloc(1);
+        ASSERT_TRUE(blk);
+        device_pools[id]->incRef(*blk);
+        full_rows[2][id].device_blocks = *blk;
+    }
+    EXPECT_FALSE(cache->groupSets()[0]->shouldKeepHostPrefixOnDevice());
+    cache->insert(keys_full, full_rows, Tier::DEVICE);
+    for (const auto& row : full_rows) {
+        for (size_t id = 0; id < 3; ++id) {
+            device_pools[id]->decRef(row[id].device_blocks);
+        }
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_GT(transfer->transfers.load(), 0u);
+    EXPECT_LT(host->freeBlocksNum(), host_initial);
+
+    // Mixed Device+Host (201 on Device; 202,203 on Host) must match seamlessly.
+    auto mixed_match = cache->matchServingPrefix(keys_full);
+    ASSERT_TRUE(mixed_match);
+    EXPECT_EQ(mixed_match->matched_blocks, 3u);
+    EXPECT_TRUE(mixed_match->hasHostPages());
+    ASSERT_TRUE(mixed_match->groups[0].device);
+    EXPECT_EQ(mixed_match->groups[0].device->node_blocks.size(), 1u);
+    EXPECT_EQ(mixed_match->groups[0].deviceColumn(0), 0u);
+    ASSERT_EQ(mixed_match->groups[0].host.size(), 2u);
+    EXPECT_EQ(mixed_match->groups[0].hostColumn(0), 1u);
+    EXPECT_EQ(mixed_match->groups[0].hostColumn(1), 2u);
+    mixed_match.reset();
+
+    // Step 3: Allocate 1 more pressure block (1 cached + 5 pressure = 6/8 used >= high_used=6)
+    // and trigger watermark check -> final GPU block 201 demotes to Host, preserving all 3 blocks!
+    auto extra_pressure = device_pools[0]->malloc(1);
+    ASSERT_TRUE(extra_pressure);
+    device_pools[0]->incRef(*extra_pressure);
+    const auto free_before_demote = device_pools[0]->freeBlocksNum();
+    cache->checkDeviceWatermark();
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_GT(device_pools[0]->freeBlocksNum(), free_before_demote);
+
+    auto post_demote = cache->matchServingPrefix(keys_full);
+    ASSERT_TRUE(post_demote);
+    EXPECT_EQ(post_demote->matched_blocks, 3u);
+    EXPECT_TRUE(post_demote->hasHostPages());
+    EXPECT_FALSE(post_demote->groups[0].device);
+    EXPECT_EQ(post_demote->groups[0].host.size(), 3u);
+    post_demote.reset();
+
+    device_pools[0]->decRef(*extra_pressure);
+    device_pools[0]->decRef(*pressure);
+}
+
+TEST_F(ServingPrefixTest, TightHostPoolDemotionClampsPreReclaimAndSealsHostPrefixMonotonically) {
+    // Tight Host pool (3 usable blocks < max_descriptors_per_transfer_batch=8) so an
+    // unclamped pre-reclaim loop would purge every Host block for a single GPU leaf.
+    auto host_config = std::make_shared<HostBlockPoolConfig>();
+    host_config->pool_type = BlockPoolType::HOST;
+    host_config->pool_name = "tight_watermark_host_test";
+    host_config->physical_block_count = 4;  // 3 usable Host blocks
+    auto host = std::make_shared<HostBlockPool>(std::move(host_config));
+    host->markInitialized();
+
+    std::vector<DeviceBlockPoolPtr> device_pools;
+    for (size_t i = 0; i < 3; ++i) {
+        auto pool_cfg = std::make_shared<DeviceBlockPoolConfig>(device_pools_[i]->config());
+        pool_cfg->physical_block_count = 9;  // 8 usable blocks
+        pool_cfg->memory_layouts[0].block_num = 9;
+        pool_cfg->memory_layouts[0].kv_block_pool_size_bytes = 9;
+        pool_cfg->memory_layouts[0].total_size_bytes = 9;
+        pool_cfg->total_size_bytes = 9;
+        auto pool = std::make_shared<DeviceBlockPool>(std::move(pool_cfg));
+        pool->markInitialized();
+        device_pools.push_back(std::move(pool));
+    }
+    std::vector<GroupSetPtr> sets{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[0]}, host, nullptr),
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[1]}, nullptr, nullptr),
+        std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools[2]}, nullptr, nullptr),
+    };
+    std::vector<block_transfer_engine_test::TestGroupConfig> groups;
+    for (size_t i = 0; i < sets.size(); ++i) {
+        auto policy = defaultCacheGroupPolicy(i == 2 ? CacheGroupType::LINEAR : CacheGroupType::FULL);
+        policy.host_prefix_source = i == 0;
+        if (i == 0) {
+            policy.device_keep_watermark_pct = 25;
+        }
+        groups.push_back(
+            block_transfer_engine_test::makeTestGroupBase(policy, {static_cast<int>(i)}, 1, 0, 128, 1));
+    }
+    auto topology = block_transfer_engine_test::makeTestTopology(std::move(groups));
+    for (size_t i = 0; i < sets.size(); ++i) {
+        sets[i]->initialize(i, topology, {topology->groupTags()[i]});
+    }
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+    config.max_descriptors_per_transfer_batch = 8;
+    auto cache = makeBlockTreeCacheForTest(std::move(sets), config);
+
+    class ImmediateTransfer final : public PerRankBlockTransferEngine {
+    public:
+        explicit ImmediateTransfer(const std::vector<GroupSetPtr>& groups): PerRankBlockTransferEngine(groups, false) {}
+        std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+            return std::make_shared<CompletedTransferAsyncContext>(ErrorInfo::OkStatus(), task.descriptors().size());
+        }
+    };
+    auto transfer = std::make_shared<ImmediateTransfer>(cache->groupSets());
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+
+    // 1) Monotonicity check: store N0 (HOST) -> N1 (DEVICE) while GPU is well ABOVE watermark.
+    //    N1 must STILL seal to Tier::HOST (never creating an inverted HOST -> DEVICE chain).
+    auto host_n0 = host->allocateLease();
+    ASSERT_TRUE(host_n0);
+    host->incTreeRef(host_n0->block(), BlockTreeRefType::STORE);
+    std::vector<std::vector<GroupSetResource>> chain_rows(2, std::vector<GroupSetResource>(3));
+    chain_rows[0][0].host_block = host_n0->block();
+    for (size_t id = 1; id < 3; ++id) {
+        auto b0 = device_pools[id]->malloc(1);
+        ASSERT_TRUE(b0);
+        device_pools[id]->incRef(*b0);
+        chain_rows[0][id].device_blocks = *b0;
+    }
+    for (size_t id = 0; id < 3; ++id) {
+        auto b1 = device_pools[id]->malloc(1);
+        ASSERT_TRUE(b1);
+        device_pools[id]->incRef(*b1);
+        chain_rows[1][id].device_blocks = *b1;
+    }
+    ASSERT_TRUE(cache->groupSets()[0]->shouldKeepHostPrefixOnDevice());
+    cache->insert({301, 302}, chain_rows, Tier::DEVICE);
+    host->decTreeRef(host_n0->block(), BlockTreeRefType::STORE);
+    host_n0.reset();
+    for (size_t id = 1; id < 3; ++id) {
+        device_pools[id]->decRef(chain_rows[0][id].device_blocks);
+    }
+    for (size_t id = 0; id < 3; ++id) {
+        device_pools[id]->decRef(chain_rows[1][id].device_blocks);
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+
+    auto chain_match = cache->matchServingPrefix({301, 302});
+    ASSERT_TRUE(chain_match);
+    EXPECT_EQ(chain_match->matched_blocks, 2u);
+    EXPECT_FALSE(chain_match->groups[0].device);
+    EXPECT_EQ(chain_match->groups[0].host.size(), 2u);
+    chain_match.reset();
+
+    // Also fill the 3rd (last) Host block with an unrelated key 401 so Host pool has 0/3 free.
+    auto host_401 = host->allocateLease();
+    ASSERT_TRUE(host_401);
+    host->incTreeRef(host_401->block(), BlockTreeRefType::STORE);
+    std::vector<std::vector<GroupSetResource>> h401_rows(1, std::vector<GroupSetResource>(3));
+    h401_rows[0][0].host_block = host_401->block();
+    for (size_t id = 1; id < 3; ++id) {
+        auto b = device_pools[id]->malloc(1);
+        ASSERT_TRUE(b);
+        device_pools[id]->incRef(*b);
+        h401_rows[0][id].device_blocks = *b;
+    }
+    cache->insert({401}, h401_rows, Tier::DEVICE);
+    host->decTreeRef(host_401->block(), BlockTreeRefType::STORE);
+    host_401.reset();
+    for (size_t id = 1; id < 3; ++id) {
+        device_pools[id]->decRef(h401_rows[0][id].device_blocks);
+    }
+    EXPECT_EQ(host->freeBlocksNum(), 0u);
+
+    // 2) Insert a single GPU-resident key 501 (above watermark), then apply pressure so ONLY
+    //    that 1 GPU leaf needs demotion to Host. Pre-reclaim must evict at most 1 Host block
+    //    (preserving the remaining 2 Host blocks instead of purging all 3!).
+    std::vector<std::vector<GroupSetResource>> gpu_rows(1, std::vector<GroupSetResource>(3));
+    for (size_t id = 0; id < 3; ++id) {
+        auto b = device_pools[id]->malloc(1);
+        ASSERT_TRUE(b);
+        device_pools[id]->incRef(*b);
+        gpu_rows[0][id].device_blocks = *b;
+    }
+    cache->insert({501}, gpu_rows, Tier::DEVICE);
+    for (size_t id = 0; id < 3; ++id) {
+        device_pools[id]->decRef(gpu_rows[0][id].device_blocks);
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+
+    auto pressure = device_pools[0]->malloc(5);  // 1 cached + 5 pressure = 6/8 >= high_used=6
+    ASSERT_TRUE(pressure);
+    device_pools[0]->incRef(*pressure);
+    cache->checkDeviceWatermark();
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+
+    // 501 demoted to Host, AND 2 of the 3 prior Host blocks survived (used == 3, not 1!).
+    EXPECT_EQ(host->usedBlocksNum(), 3u);
+    auto m501 = cache->matchServingPrefix({501});
+    ASSERT_TRUE(m501);
+    EXPECT_FALSE(m501->groups[0].device);
+    EXPECT_EQ(m501->groups[0].host.size(), 1u);
+    m501.reset();
+    // At least key 401 (MRU) or key 301 survived intact on Host.
+    EXPECT_TRUE(cache->matchServingPrefix({401}) != nullptr || cache->matchServingPrefix({301}) != nullptr);
+
+    device_pools[0]->decRef(*pressure);
+}
+
 INSTANTIATE_TEST_SUITE_P(MainIndexerLinear, ServingPrefixTest, ::testing::Values(0u, 1u, 2u));
 
 class ThreadCompletion {

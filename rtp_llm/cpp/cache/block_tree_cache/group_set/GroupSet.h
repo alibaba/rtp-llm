@@ -119,6 +119,33 @@ public:
     CacheGroupType groupType() const {
         return group(groupTags().front()).policy.group_type;
     }
+    // True when a host_prefix_source group set has device_keep_watermark_pct > 0
+    // and every GPU pool retains >= pct% free blocks after reserving extra_needed_blocks.
+    bool shouldKeepHostPrefixOnDevice(size_t extra_needed_blocks = 0) const {
+        if (group_tags_.empty() || !topology_ || device_pools_.empty()) {
+            return false;
+        }
+        const auto& policy = group(group_tags_.front()).policy;
+        if (!policy.host_prefix_source || policy.device_keep_watermark_pct <= 0) {
+            return false;
+        }
+        const unsigned __int128 pct = static_cast<unsigned __int128>(policy.device_keep_watermark_pct);
+        for (const auto& pool : device_pools_) {
+            if (!pool) {
+                return false;
+            }
+            const size_t total = pool->totalBlocksNum();
+            const size_t free  = pool->freeBlocksNum();
+            if (total == 0 || free < extra_needed_blocks) {
+                return false;
+            }
+            const unsigned __int128 projected_free = static_cast<unsigned __int128>(free - extra_needed_blocks);
+            if (projected_free * 100 < static_cast<unsigned __int128>(total) * pct) {
+                return false;
+            }
+        }
+        return true;
+    }
     virtual std::unique_ptr<MatchValidator> createMatchValidator() = 0;
 
     virtual size_t computeReuseBlockCount(size_t matched_block_count) const = 0;

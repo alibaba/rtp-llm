@@ -107,16 +107,18 @@ std::shared_ptr<const ServingPrefix> BlockTreeLoader::matchServingPrefixLocked(
     }
 
     const auto& sets = tree_->groupSets();
-    std::vector<Tier> serving_tiers;
+    std::vector<bool> host_source_flags;
     std::vector<std::vector<size_t>> last_unavailable;
     for (const auto& set : sets) {
-        const auto tier = set->group(set->groupTags().front()).policy.host_prefix_source ? Tier::HOST : Tier::DEVICE;
-        serving_tiers.push_back(tier);
+        const bool host_source = set->group(set->groupTags().front()).policy.host_prefix_source;
+        host_source_flags.push_back(host_source);
         auto& missing = last_unavailable.emplace_back(path.size() + 1, 0);
         for (size_t i = 0; i < path.size(); ++i) {
             const auto& resource = path[i]->group_set_resources[set->groupSetId()];
-            const bool ready = resource.isValidSteadyState() && !resource.transfer_detached
-                               && (tier == Tier::HOST ? resource.hasTier(Tier::HOST) : resource.hasCompleteDeviceValue());
+            const bool ready =
+                resource.isValidSteadyState() && !resource.transfer_detached
+                && (host_source ? (resource.hasCompleteDeviceValue() || resource.hasTier(Tier::HOST)) :
+                                  resource.hasCompleteDeviceValue());
             missing[i + 1] = ready ? missing[i] : i + 1;
         }
     }
@@ -146,13 +148,39 @@ std::shared_ptr<const ServingPrefix> BlockTreeLoader::matchServingPrefixLocked(
         for (size_t id = 0; id < sets.size(); ++id) {
             auto& group = match->groups.emplace_back();
             group.first_block = end - std::min(sets[id]->computeReuseBlockCount(end), end);
-            if (serving_tiers[id] == Tier::HOST) {
+            if (host_source_flags[id]) {
+                auto device_resources = std::make_unique<MultiNodeResource>();
+                device_resources->group_set_id = id;
+                std::vector<size_t> device_cols;
+                std::vector<size_t> host_cols;
                 for (size_t i = group.first_block; i < end; ++i) {
-                    auto lease = sets[id]->hostPool()->acquireLease(path[i]->group_set_resources[id].host_block);
-                    if (!lease) {
-                        return nullptr;
+                    const auto& resource = path[i]->group_set_resources[id];
+                    if (resource.hasCompleteDeviceValue()) {
+                        device_resources->node_blocks.emplace_back(nullptr, resource.device_blocks);
+                        device_cols.push_back(i);
+                    } else {
+                        auto lease = sets[id]->hostPool()->acquireLease(resource.host_block);
+                        if (!lease) {
+                            return nullptr;
+                        }
+                        group.host.push_back(std::move(*lease));
+                        host_cols.push_back(i);
                     }
-                    group.host.push_back(std::move(*lease));
+                }
+                const bool mixed = !device_resources->node_blocks.empty() && !group.host.empty();
+                if (!device_resources->node_blocks.empty()) {
+                    sets[id]->referenceBlocks(*device_resources);
+                    group.device = std::shared_ptr<const MultiNodeResource>(
+                        device_resources.release(), [set = sets[id]](const MultiNodeResource* resources) {
+                            set->unreferenceBlocks(*resources);
+                            delete resources;
+                        });
+                    if (mixed) {
+                        group.device_block_indices = std::move(device_cols);
+                    }
+                }
+                if (mixed) {
+                    group.host_block_indices = std::move(host_cols);
                 }
             } else {
                 auto resources = std::make_unique<MultiNodeResource>();

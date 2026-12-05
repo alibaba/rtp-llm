@@ -28,6 +28,7 @@ enum class CpPrefillSliceLayout : int8_t {
 struct CacheReusePolicyDesc {
     std::optional<bool> enable_prefix_reuse;
     std::optional<bool> host_prefix_source;
+    std::optional<int>  device_keep_watermark_pct;
 };
 
 struct CacheCapacityPolicyDesc {

@@ -1170,7 +1170,8 @@ bool GenerateStream::tryAcquireNormalDecodeLookahead() {
     if (!normal_async_state_.decode_lookahead.value_or(false) || isContextStream() || isFakeStream()
         || getStatus() != StreamState::RUNNING || hasErrorWithoutLock()
         || stream_cache_resource_->isResourceReleased()
-        || (stream_cache_resource_->usesHostMain() && !stream_cache_resource_->hasHostWriteReservation())) {
+        || (stream_cache_resource_->usesHostMain() && !stream_cache_resource_->hasHostWriteReservation()
+            && !stream_cache_resource_->keepsHostPrefixOnDevice())) {
         return false;
     }
     incPendingAsyncBookkeeping();

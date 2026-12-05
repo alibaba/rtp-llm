@@ -65,6 +65,7 @@ public:
     bool sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
     std::shared_ptr<HostSealStage> stageHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
     bool commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage);
+    bool shouldKeepHostPrefixOnDevice(size_t extra_needed_blocks = 0) const;
     std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);

@@ -142,6 +142,7 @@ public:
     // Directly reclaim up to num_blocks device blocks belonging to one group set
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     int evictForGroup(std::string_view group_tag, size_t num_blocks);
+    void checkDeviceWatermark();
     std::optional<std::vector<HostBlockPool::ExecutionLease>> reserveHostPages(std::string_view group_tag, size_t count);
     // Drain in-flight cache work behind a reversible fence and invalidate every
     // cached prefix block across all tiers/pools while keeping backing memory.

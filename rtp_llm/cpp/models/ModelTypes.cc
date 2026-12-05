@@ -27,7 +27,7 @@ torch::Tensor servingHostPagesForTp(const GptModelInputs& inputs) {
             for (size_t page = 0; page < group.host.size(); ++page) {
                 const auto& lease = group.host[page];
                 pages.push_back({static_cast<int64_t>(row), static_cast<int64_t>(set),
-                                 static_cast<int64_t>(group.first_block + page), lease.block(),
+                                 static_cast<int64_t>(group.hostColumn(page)), lease.block(),
                                  static_cast<int64_t>(lease.generation())});
             }
         }

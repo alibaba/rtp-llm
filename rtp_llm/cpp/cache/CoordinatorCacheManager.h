@@ -107,6 +107,7 @@ public:
     std::shared_ptr<HostSealStage> stageHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
     bool commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage);
     bool sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
+    bool shouldKeepHostPrefixOnDevice(size_t extra_needed_blocks = 0) const;
     std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
@@ -187,6 +188,7 @@ protected:
     virtual size_t reservableFreeBlocksNum() const;
     MallocStatus reserveHostWritePages(const MallocInfo& info,
                                        std::shared_ptr<const HostWriteReservation>& credit);
+    bool shouldCheckHostSourceDeviceWatermark() const;
     bool validateStagedHostWriteWindow(const HostSealStage& stage) const;
     MallocResult   initMalloc(const MallocInfo& malloc_info);
     // Classifies an init-malloc shortfall: a total-capacity shortfall is

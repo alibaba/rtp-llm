@@ -236,7 +236,8 @@ bool groupSetSemanticsCompatible(const CacheConfig& cache_config, std::string_vi
     const GroupBase& lhs = cache_config.topology().group(lhs_tag);
     const GroupBase& rhs = cache_config.topology().group(rhs_tag);
     if (lhs.policy.group_type != rhs.policy.group_type || lhs.seqSizePerBlock() != rhs.seqSizePerBlock()
-        || lhs.policy.cp_mapping != rhs.policy.cp_mapping) {
+        || lhs.policy.cp_mapping != rhs.policy.cp_mapping
+        || lhs.policy.device_keep_watermark_pct != rhs.policy.device_keep_watermark_pct) {
         return false;
     }
     if (lhs.policy.group_type == CacheGroupType::SWA) {

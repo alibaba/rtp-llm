@@ -299,17 +299,22 @@ MallocResult CoordinatorCacheManager::malloc(const MallocInfo& malloc_info) {
         return {false, 0};
     }
 
+    MallocResult result{false, 0};
     if (malloc_info.batch_kv_cache_resource->curBlocksNum() == 0) {
-        auto result = initMalloc(malloc_info);
+        result = initMalloc(malloc_info);
         lock.unlock();
         auto context = std::dynamic_pointer_cast<LoadAsyncContext>(result.async_context);
         if (result.success && context && context->needBackendMatch()) {
             context->startBackendMatch();
         }
-        return result;
     } else {
-        return incrMalloc(malloc_info);
+        result = incrMalloc(malloc_info);
+        lock.unlock();
     }
+    if (result.success && shouldCheckHostSourceDeviceWatermark()) {
+        block_tree_cache_->checkDeviceWatermark();
+    }
+    return result;
 }
 
 int CoordinatorCacheManager::estimateBatchPeakNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource,
@@ -357,6 +362,43 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
             return reclaimed > 0 ? static_cast<size_t>(reclaimed) : 0;
         });
     }
+}
+
+bool CoordinatorCacheManager::shouldKeepHostPrefixOnDevice(size_t extra_needed_blocks) const {
+    if (!block_tree_cache_) {
+        return false;
+    }
+    bool saw_host_source = false;
+    for (const auto& set : block_tree_cache_->groupSets()) {
+        if (set->groupTags().empty()) {
+            continue;
+        }
+        if (!set->group(set->groupTags().front()).policy.host_prefix_source) {
+            continue;
+        }
+        saw_host_source = true;
+        if (!set->shouldKeepHostPrefixOnDevice(extra_needed_blocks)) {
+            return false;
+        }
+    }
+    return saw_host_source;
+}
+
+bool CoordinatorCacheManager::shouldCheckHostSourceDeviceWatermark() const {
+    if (!block_tree_cache_) {
+        return false;
+    }
+    for (const auto& set : block_tree_cache_->groupSets()) {
+        if (set->groupTags().empty()) {
+            continue;
+        }
+        const auto& policy = set->group(set->groupTags().front()).policy;
+        if (policy.host_prefix_source && policy.device_keep_watermark_pct > 0
+            && !set->shouldKeepHostPrefixOnDevice()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 MallocStatus CoordinatorCacheManager::reserveHostWritePages(const MallocInfo& info,
@@ -479,16 +521,31 @@ std::shared_ptr<HostSealStage> CoordinatorCacheManager::stageHostWriteWindow(con
                     for (size_t group = 0; group < sets.size(); ++group) {
                         auto& dest = snapshot->groups[group];
                         const auto& origin = previous->groups.at(group);
-                        dest.first_block = origin.first_block;
-                        dest.device = origin.device;
+                        dest.first_block          = origin.first_block;
+                        dest.device               = origin.device;
+                        dest.device_block_indices = origin.device_block_indices;
+                        dest.host_block_indices   = origin.host_block_indices;
                         for (const auto& page : origin.host) {
                             dest.host.push_back(page.retain());
                         }
                     }
                 }
             }
-            auto& history = snapshot->groups[id].host;
-            RTP_LLM_CHECK(history.size() == begin);
+            auto& dest_group = snapshot->groups[id];
+            if (begin == 0 && dest_group.host.empty() && dest_group.device) {
+                // Transitioning an all-Device prefix + active suffix into an all-Host prefix.
+                dest_group.first_block = 0;
+                dest_group.device.reset();
+                dest_group.device_block_indices.clear();
+                dest_group.host_block_indices.clear();
+            }
+            auto& history = dest_group.host;
+            auto& history_indices = dest_group.host_block_indices;
+            if (history_indices.empty()) {
+                RTP_LLM_CHECK(dest_group.first_block + history.size() == begin);
+            } else {
+                RTP_LLM_CHECK(history_indices.size() == history.size());
+            }
             for (size_t member = 0; member < tags.size(); ++member) {
                 auto table = resource->groupBlockIds(row, tags[member]);
                 const auto& blocks = table->blocks();
@@ -510,6 +567,9 @@ std::shared_ptr<HostSealStage> CoordinatorCacheManager::stageHostWriteWindow(con
                 }
                 auto lease = span.pages[pos - begin].retain();
                 transfer.addDescriptor(TransferDescriptor::deviceToHost(id, std::move(ids), lease.block()));
+                if (!history_indices.empty()) {
+                    history_indices.push_back(pos);
+                }
                 history.push_back(std::move(lease));
             }
         }
@@ -879,18 +939,19 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
     if (serving) {
         for (size_t id = 0; id < serving->groups.size(); ++id) {
             const auto& group = serving->groups[id];
-            if (!group.host.empty()) {
-                RTP_LLM_LOG_DEBUG("[qsa-hisparse] host_prefix_hits=%zu matched_keys=%zu",
-                                  group.host.size(), serving->matched_blocks);
-                for (const auto& tag : group_sets[id]->groupTags()) {
-                    kv_resource.mutableBlockIds(0, tag).setHostPrefixBlocks(group.host.size());
-                }
-            } else if (group.device) {
+            if (group.device) {
                 // The ordinary block tables own a request ref. The serving
                 // snapshot owns a separate ref for an already submitted forward.
                 group_sets[id]->referenceBlocks(*group.device);
                 for (size_t i = 0; i < group.device->node_blocks.size(); ++i) {
-                    set_group_set_blocks(id, group.first_block + i, group.device->node_blocks[i].second);
+                    set_group_set_blocks(id, group.deviceColumn(i), group.device->node_blocks[i].second);
+                }
+            }
+            if (!group.host.empty()) {
+                RTP_LLM_LOG_DEBUG("[qsa-hisparse] host_prefix_hits=%zu matched_keys=%zu",
+                                  group.host.size(), serving->matched_blocks);
+                for (const auto& tag : group_sets[id]->groupTags()) {
+                    kv_resource.mutableBlockIds(0, tag).setHostPrefixBlocks(serving->matched_blocks);
                 }
             }
         }
@@ -958,8 +1019,9 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
         match_end_time_us  = currentTimeUs();
         match_cost_time_us = match_end_time_us - begin_us;
         load_attempted     = load_context != nullptr;
+        const auto serving_prefix = kv_resource->servingPrefix();
         kv_resource->cacheResource(0).setDeviceReuseBlockNum(
-            kv_resource->servingPrefix() ? 0 : prepared.matched_device_blocks);
+            serving_prefix && serving_prefix->hasHostPages() ? 0 : prepared.matched_device_blocks);
     }
 
     const auto rollback = [&]() -> MallocResult {
@@ -1419,8 +1481,12 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             }
             if (serving && !serving->groups[group_set_id].host.empty()) {
                 const auto& source = serving->groups[group_set_id];
-                for (size_t i = 0; i < source.host.size() && source.first_block + i < resources.size(); ++i) {
-                    auto& resource = resources[source.first_block + i][group_set_id];
+                for (size_t i = 0; i < source.host.size(); ++i) {
+                    const size_t col = source.hostColumn(i);
+                    if (col >= resources.size()) {
+                        continue;
+                    }
+                    auto& resource = resources[col][group_set_id];
                     resource.device_blocks.clear();
                     resource.host_block = source.host[i].block();
                 }

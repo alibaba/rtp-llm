@@ -350,6 +350,22 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
                 /*scheduled_count=*/scheduled_count};
     }
 
+    const auto& group_set = tree_->groupSets()[group_set_id];
+    if (source_tier == Tier::DEVICE && target_tier == Tier::HOST && !group_set->groupTags().empty()
+        && group_set->group(group_set->groupTags().front()).policy.host_prefix_source
+        && group_set->hostPool() != nullptr) {
+        const size_t target_free = std::min({max_victim_count,
+                                             candidateCount(group_set_id, Tier::DEVICE),
+                                             group_set->hostPool()->totalBlocksNum()});
+        // Reclaim LRU Host blocks before reserving Device victims so DEVICE -> HOST
+        // demotion can make progress even when general host watermarks are off.
+        while (group_set->hostPool()->freeBlocksNum() < target_free) {
+            if (!dropLocked(group_set_id, Tier::HOST, false, "watermark")) {
+                break;
+            }
+        }
+    }
+
     std::vector<TransferDescriptor>     descriptors;
     std::vector<EvictionTimingSnapshot> timings;
     for (size_t victim_count = 0; victim_count < max_victim_count; ++victim_count) {
@@ -578,8 +594,34 @@ size_t BlockTreeEvictor::watermarkLogicalBatchLimit(Tier source_tier, Tier targe
 }
 
 void BlockTreeEvictor::scheduleWatermarkEvictionsLocked(Tier tier, const TierWatermark& watermark) {
+    const auto effective_watermark_for = [&](const GroupSet& group_set) -> TierWatermark {
+        TierWatermark effective = watermark;
+        if (tier == Tier::DEVICE && !group_set.groupTags().empty()) {
+            const auto& policy = group_set.group(group_set.groupTags().front()).policy;
+            if (policy.host_prefix_source && policy.device_keep_watermark_pct > 0) {
+                const double keep_high =
+                    std::clamp(1.0 - static_cast<double>(policy.device_keep_watermark_pct) / 100.0, 0.01, 1.0);
+                const double keep_low = std::max(0.001, keep_high * 0.88);
+                if (!effective.enabled()) {
+                    effective = {keep_low, keep_high};
+                } else {
+                    effective.high_ratio = std::min(effective.high_ratio, keep_high);
+                    effective.low_ratio  = std::min(effective.low_ratio, keep_low);
+                    if (effective.low_ratio >= effective.high_ratio) {
+                        effective.low_ratio = std::max(0.001, effective.high_ratio * 0.88);
+                    }
+                }
+            }
+        }
+        return effective;
+    };
+
     for (const GroupSetPtr& group_set : tree_->groupSets()) {
-        const size_t initial_required_count = computeWatermarkEvictCount(*group_set, tier, watermark);
+        const TierWatermark effective_watermark = effective_watermark_for(*group_set);
+        if (!effective_watermark.enabled()) {
+            continue;
+        }
+        const size_t initial_required_count = computeWatermarkEvictCount(*group_set, tier, effective_watermark);
         auto&        round = heaps_[group_set->groupSetId()].watermark_rounds[static_cast<size_t>(tier)];
         if (round.required_count == 0) {
             round.required_count = initial_required_count;
@@ -599,7 +641,7 @@ void BlockTreeEvictor::scheduleWatermarkEvictionsLocked(Tier tier, const TierWat
                 break;
             }
 
-            const size_t remaining_count = computeWatermarkEvictCount(*group_set, tier, watermark);
+            const size_t remaining_count = computeWatermarkEvictCount(*group_set, tier, effective_watermark);
             if (remaining_count >= required_count) {
                 break;
             }

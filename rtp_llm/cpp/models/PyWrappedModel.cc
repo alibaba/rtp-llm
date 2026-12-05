@@ -717,13 +717,13 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                     continue;
                 }
                 const auto& group_prefix = inputs.serving_prefixes[row]->groups.at(location->group_set_id);
-                RTP_LLM_CHECK(group_prefix.first_block + group_prefix.host.size() <= columns);
                 for (size_t i = 0; i < group_prefix.host.size(); ++i) {
                     const auto& lease = group_prefix.host[i];
                     const auto mapped = lease.mappedBuffer();
                     const qsa::HostGatherPage page{static_cast<const uint8_t*>(mapped.addr), lease.generation(),
                                                    mapped.payload_bytes, static_cast<uint64_t>(generation)};
-                    const auto column = group_prefix.first_block + i;
+                    const auto column = group_prefix.hostColumn(i);
+                    RTP_LLM_CHECK(column < columns);
                     const auto offset = (row * columns + column) * record_bytes;
                     std::memcpy(record_data + offset, &page, record_bytes);
                 }

@@ -60,7 +60,13 @@ StorageWriteTask BlockTreeStorer::storeLocked(const CacheKeysType&              
         const bool seal_main =
             std::all_of(resources.begin(), resources.end(), [&](const auto& row) { return row.size() == sets.size(); })
             && std::any_of(sets.begin(), sets.end(), [&](const auto& set) {
-                return set->group(set->groupTags().front()).policy.host_prefix_source
+                if (!set->group(set->groupTags().front()).policy.host_prefix_source) {
+                    return false;
+                }
+                const bool has_host_prefix = std::any_of(resources.begin(), resources.end(), [&](const auto& row) {
+                    return row[set->groupSetId()].hasTier(Tier::HOST);
+                });
+                return (has_host_prefix || !set->shouldKeepHostPrefixOnDevice())
                        && std::any_of(resources.begin(), resources.end(), [&](const auto& row) {
                               return row[set->groupSetId()].hasCompleteDeviceValue();
                           });

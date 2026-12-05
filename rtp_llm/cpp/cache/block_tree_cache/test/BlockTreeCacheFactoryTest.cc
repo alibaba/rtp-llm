@@ -1511,6 +1511,102 @@ TEST(HostSourceAdmissionTest, LastLargeGrantKeepsPreviousPageRecoveryPoint) {
     owner->free({second.batch_kv_cache_resource, second.complete_token_ids});
 }
 
+TEST(HostSourceAdmissionTest, DeviceKeepWatermarkEndToEndCoordinatorTransition) {
+    auto config = makeCompatibleFullGroupsConfig();
+    auto groups = config.groups();
+    groups.front().policy.host_prefix_source = true;
+    groups.front().policy.device_keep_watermark_pct = 25;
+    config.setTopology(std::move(groups), config.topology().layers());
+    auto owner = makeCpuContractCoordinator(config);
+    KVCacheConfig kv_config;
+    kv_config.enable_crc = false;
+    kv_config.memory_cache_size_mb = 1;
+    kv_config.block_tree_device_evict_low_watermark_ratio = 0.0;
+    kv_config.block_tree_device_evict_high_watermark_ratio = 0.0;
+    auto cache = createBlockTreeCache(config, kv_config, owner);
+    ASSERT_TRUE(cache);
+    owner->attachBlockTreeCache(cache);
+
+    const auto device_pool = owner->groupBlockPools().front();
+    const auto host_pool = cache->groupSets().front()->hostPool();
+    const auto host_initial = host_pool->freeBlocksNum();
+
+    // Turn 0 (above watermark): store stays on GPU with zero Host pages used.
+    auto first = makeContractRequest(config, 9, {2001, 2002});
+    ASSERT_TRUE(owner->malloc(first).success);
+    EXPECT_TRUE(owner->shouldKeepHostPrefixOnDevice());
+    const auto blk0 = first.batch_kv_cache_resource->blocks(0, "group0").at(0);
+    const auto blk1 = first.batch_kv_cache_resource->blocks(0, "group0").at(1);
+    *static_cast<uint8_t*>(device_pool->convertIndexToAddr(0, blk0).kv_addr) = 0x42;
+    *static_cast<uint8_t*>(device_pool->convertIndexToAddr(0, blk1).kv_addr) = 0x43;
+    size_t resident = 0;
+    owner->insertIntoCache({first.batch_kv_cache_resource, first.complete_token_ids, false, Tier::DEVICE}, resident);
+    owner->free({first.batch_kv_cache_resource, first.complete_token_ids});
+    block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(host_pool->freeBlocksNum(), host_initial);
+
+    // Turn 1 (still above watermark): matches all-Device, zero Host leases!
+    auto second = makeContractRequest(config, 9, {2001, 2002});
+    const auto second_res = owner->malloc(second);
+    ASSERT_TRUE(second_res.success);
+    EXPECT_EQ(second_res.reuse_len, 8);
+    EXPECT_EQ(second.batch_kv_cache_resource->cacheResource(0).deviceReuseBlockNum(), 2u);
+    ASSERT_TRUE(second.batch_kv_cache_resource->servingPrefix());
+    EXPECT_FALSE(second.batch_kv_cache_resource->servingPrefix()->hasHostPages());
+    EXPECT_GT(second.batch_kv_cache_resource->blocks(0, "group0").at(0), 0);
+    EXPECT_GT(second.batch_kv_cache_resource->blocks(0, "group0").at(1), 0);
+    EXPECT_EQ(second.batch_kv_cache_resource->groupBlockIds(0, "group0")->hostPrefixBlocks(), 0u);
+    owner->free({second.batch_kv_cache_resource, second.complete_token_ids});
+
+    // Apply HBM pressure below 25% free and trigger watermark demotion to Host.
+    const size_t total = device_pool->totalBlocksNum();
+    const size_t free_now = device_pool->freeBlocksNum();
+    const size_t target_free = total / 5;  // 20% < 25%
+    ASSERT_GT(free_now, target_free);
+    auto pressure = device_pool->malloc(free_now - target_free);
+    ASSERT_TRUE(pressure);
+    device_pool->incRef(*pressure);
+    EXPECT_FALSE(owner->shouldKeepHostPrefixOnDevice());
+    cache->checkDeviceWatermark();
+    block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_LT(host_pool->freeBlocksNum(), host_initial);
+
+    // Release pressure and verify Turn 2 matches full 2-block prefix (Host or mixed Device+Host)
+    // and can rolling-seal a new suffix block (block 2) cleanly without errors or leaks.
+    device_pool->decRef(*pressure);
+    auto third = makeContractRequest(config, 13, {2001, 2002, 2003});
+    third.rolling_host_prefill = true;
+    const auto third_res = owner->malloc(third);
+    ASSERT_TRUE(third_res.success);
+    EXPECT_EQ(third_res.reuse_len, 8);
+    const auto prefix = third.batch_kv_cache_resource->servingPrefix();
+    ASSERT_TRUE(prefix);
+    EXPECT_TRUE(prefix->hasHostPages());
+    EXPECT_EQ(third.batch_kv_cache_resource->groupBlockIds(0, "group0")->hostPrefixBlocks(), 2u);
+
+    // Check payload byte preserved across Device->Host demotion.
+    const auto& g0 = prefix->groups.front();
+    for (size_t i = 0; i < g0.host.size(); ++i) {
+        const size_t col = g0.hostColumn(i);
+        const uint8_t expected = col == 0 ? 0x42 : 0x43;
+        EXPECT_EQ(*static_cast<const uint8_t*>(g0.host[i].buffer().addr), expected);
+    }
+
+    // Seal new suffix block 2 via rolling write window.
+    third.incr_seq_len_override = 12;
+    third.reserve_host_write = true;
+    ASSERT_TRUE(owner->malloc(third).success);
+    const auto blk2 = third.batch_kv_cache_resource->blocks(0, "group0").at(2);
+    ASSERT_GT(blk2, 0);
+    *static_cast<uint8_t*>(device_pool->convertIndexToAddr(0, blk2).kv_addr) = 0x44;
+    ASSERT_TRUE(owner->sealHostWriteWindow(third.batch_kv_cache_resource, 12));
+    const auto updated = third.batch_kv_cache_resource->servingPrefix(0);
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(*static_cast<const uint8_t*>(updated->groups.front().host.back().buffer().addr), 0x44);
+
+    owner->free({third.batch_kv_cache_resource, third.complete_token_ids});
+}
+
 TEST(BlockTreeCacheFactoryUtilityTest, ResolveDiskMountPathUsesLocalRankAndRejectsInvalidShape) {
     EXPECT_EQ(resolveDiskMountPath("/mnt/d0,/mnt/d1,/mnt/d2", 3, 0), "/mnt/d0");
     EXPECT_EQ(resolveDiskMountPath(" /mnt/d0 , /mnt/d1 ", 2, 1), "/mnt/d1");

@@ -475,6 +475,10 @@ bool KVCacheManager::commitStagedHostWriteWindow(const std::shared_ptr<HostSealS
     return coordinator_manager_->commitStagedHostWriteWindow(stage);
 }
 
+bool KVCacheManager::shouldKeepHostPrefixOnDevice(size_t extra_needed_blocks) const {
+    return coordinator_manager_ != nullptr && coordinator_manager_->shouldKeepHostPrefixOnDevice(extra_needed_blocks);
+}
+
 std::shared_ptr<void> KVCacheManager::retainForwardDevicePage(std::string_view tag, BlockIdxType block) const {
     return coordinator_manager_->retainForwardDevicePage(tag, block);
 }

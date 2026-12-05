@@ -9,6 +9,7 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "torch/all.h"
 #include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
@@ -586,7 +587,10 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
         }
 
         for (auto i = 0; i < current_batch_size; ++i) {
-            model_input.bindServingPrefix(ctx.batch_idx, stream->streamCacheResource().servingPrefix(i));
+            if (const auto serving = stream->streamCacheResource().servingPrefix(i);
+                serving && serving->hasHostPages()) {
+                model_input.bindServingPrefix(ctx.batch_idx, serving);
+            }
             model_input.bindServingRequestKey(
                 ctx.batch_idx, makeQsaServingRequestKey(stream->hotCacheStreamUid(), static_cast<uint32_t>(i)));
             model_input.trace_ids.push_back(stream->traceId());
@@ -738,7 +742,10 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
         }
 
         for (auto i = 0; i < current_batch_size; ++i) {
-            model_input.bindServingPrefix(ctx.batch_idx, stream->streamCacheResource().servingPrefix(i));
+            if (const auto serving = stream->streamCacheResource().servingPrefix(i);
+                serving && serving->hasHostPages()) {
+                model_input.bindServingPrefix(ctx.batch_idx, serving);
+            }
             model_input.bindServingRequestKey(
                 ctx.batch_idx, makeQsaServingRequestKey(stream->hotCacheStreamUid(), static_cast<uint32_t>(i)));
             const auto prefill_batch_idx = ctx.batch_idx - ctx.total_decode_batch_size;

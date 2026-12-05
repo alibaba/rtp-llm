@@ -78,6 +78,10 @@ CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
             policy.enable_prefix_reuse = *desc.reuse->enable_prefix_reuse;
         }
         policy.host_prefix_source = desc.reuse->host_prefix_source.value_or(false);
+        policy.device_keep_watermark_pct = desc.reuse->device_keep_watermark_pct.value_or(0);
+        RTP_LLM_CHECK_WITH_INFO(policy.device_keep_watermark_pct >= 0 && policy.device_keep_watermark_pct <= 100,
+                                "device_keep_watermark_pct must be in [0, 100], got %d",
+                                policy.device_keep_watermark_pct);
     }
     if (desc.capacity.has_value()) {
         if (desc.capacity->reservable.has_value()) {
