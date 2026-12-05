@@ -539,6 +539,20 @@ void registerBaseCudaBindings(py::module& rtp_ops_m) {
     registerBasicCudaOps(rtp_ops_m);
     registerSelectTopkOp(rtp_ops_m);
     registerGroupTopKOp(rtp_ops_m);
+    rtp_ops_m.def("fused_router_topk_and_pack",
+                  &fusedRouterTopkAndPack,
+                  py::arg("combined"),
+                  py::arg("correction_bias"),
+                  py::arg("shared_in"),
+                  py::arg("out_fp8"),
+                  py::arg("out_sf"),
+                  py::arg("out_indices"),
+                  py::arg("out_weights"),
+                  py::arg("shared_out"),
+                  py::arg("valid_mask")     = py::none(),
+                  py::arg("renormalize")    = true,
+                  py::arg("scaling_factor") = 1.0,
+                  py::arg("enable_pdl")     = true);
     // RtpProcessGroup is deprecated, use rtp_llm.distribute.collective_torch instead
     // registerRtpProcessGroup(rtp_ops_m);
     registerTrtFp8QuantOp(rtp_ops_m);

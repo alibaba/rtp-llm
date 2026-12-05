@@ -4,7 +4,6 @@ from unittest import mock
 import torch
 
 from rtp_llm.models_py.modules.base.cuda import select_topk
-from rtp_llm.models_py.modules.kimi_k3 import router as k3_router
 from rtp_llm.models_py.modules.kimi_k3.router import KimiK3Router
 from rtp_llm.models_py.triton_kernels.moe import sigmoid_topk
 
@@ -87,16 +86,22 @@ class K31DecodeTopKTest(unittest.TestCase):
         router = KimiK3Router(
             weight, bias, top_k=16, groups=1, top_groups=1, renormalize=True, scale=1.0
         )
-        with mock.patch.object(
-            sigmoid_topk, "sigmoid_topk", wraps=sigmoid_topk.sigmoid_topk
-        ) as triton_topk:
+        with (
+            mock.patch.object(
+                sigmoid_topk, "sigmoid_topk", wraps=sigmoid_topk.sigmoid_topk
+            ) as triton_topk,
+            mock.patch.object(
+                router.group_topk,
+                "forward_fused_sigmoid",
+                wraps=router.group_topk.forward_fused_sigmoid,
+            ) as cuda_topk,
+        ):
+            router._select_routes(logits[:4])
+            router._select_routes(logits[:32])
             router._select_routes(logits[:64])
-            triton_topk.assert_called_once()
             router._select_routes(logits)
-            with mock.patch.object(k3_router, "get_sm", return_value=(9, 0)) as sm:
-                router._select_routes(logits[:64])
-                sm.assert_called_once_with(logits.device)
-            triton_topk.assert_called_once()
+            triton_topk.assert_not_called()
+            self.assertEqual(cuda_topk.call_count, 4)
 
     def test_router_eager_and_graph(self):
         weight = torch.randn((7168, 896), device="cuda", dtype=torch.bfloat16) * 0.02

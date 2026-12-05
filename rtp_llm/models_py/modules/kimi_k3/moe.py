@@ -29,6 +29,9 @@ from rtp_llm.utils.model_weight import W
 from .router import KimiK3Router
 
 
+_FUSED_ROUTER_DOWN_MAX_TOKENS = 64
+
+
 class KimiK3LatentMoE(nn.Module):
     def __init__(
         self,
@@ -171,6 +174,93 @@ class KimiK3LatentMoE(nn.Module):
             self.experts = FusedMoeFactory().create_fused_moe(cfg, packed)
             self.expert_step = self._separate_expert_step
             self.mask_routes = self._mask_routes
+        self._fused_router_down_weight = None
+        self._splitk_fp32_mm = None
+        num_experts = int(self.router.correction.numel())
+        if (
+            fused_shared
+            and self.router.is_bf16_exact
+            and self.router.groups == 1
+            and self.router.top_groups == 1
+            and self.router.top_k > 0
+            and num_experts > 0
+            and self.router.weight.shape[1] == num_experts
+            and self.down.is_f16_linear
+            and self.down.bias is None
+            and self.down.weight.is_cuda
+            and self.down.weight.dtype == torch.bfloat16
+            and self.router.weight.is_cuda
+            and self.router.weight.dtype == torch.bfloat16
+            and self.down.weight.shape[0] % 128 == 0
+            and self.down.weight.shape[1] == 2 * self.down.weight.shape[0]
+            and self.down.weight.shape[1] == self.router.weight.shape[0]
+        ):
+            w_comb = torch.cat(
+                (self.router.weight.t().contiguous(), self.down.weight.contiguous()),
+                dim=0,
+            )
+            self._fused_router_down_weight = w_comb.t()
+            self.router.weight = w_comb[:num_experts].t()
+            self.down.weight = w_comb[num_experts:]
+            weights[K3W.MOE_GATE] = self.router.weight
+            weights[K3W.MOE_ROUTED_DOWN] = self.down.weight.t()
+            try:
+                from rtp_llm.models_py.kernels.cuda.dense_bf16_gemm_sm100_splitk import (
+                    prepare_splitk_bf16_mm_fp32,
+                )
+            except ImportError:
+                prepare_splitk_bf16_mm_fp32 = None
+            if prepare_splitk_bf16_mm_fp32 is not None:
+                self._splitk_fp32_mm = prepare_splitk_bf16_mm_fp32(
+                    self._fused_router_down_weight, pdl=True
+                )
+            self.warmup_fused_router_down()
+
+        self._splitk_up_mm = None
+        self._up_splitk_weight = None
+        self._up_rms_eps = None
+        if (
+            fused_shared
+            and self.norm is not None
+            and self.up.is_f16_linear
+            and self.up.bias is None
+            and self.up.weight.is_cuda
+            and self.up.weight.dtype == torch.bfloat16
+            and self.norm.weight.is_cuda
+            and self.norm.weight.dtype == torch.bfloat16
+            and self.up.weight.ndim == 2
+            and self.up.weight.shape[1] == self.norm.weight.numel()
+            and self.up.weight.shape[1] % 128 == 0
+            and self.up.weight.shape[0] >= 4096
+        ):
+            try:
+                from rtp_llm.models_py.kernels.cuda.dense_bf16_gemm_sm100_splitk import (
+                    prepare_splitk_bf16_mm,
+                )
+            except ImportError:
+                prepare_splitk_bf16_mm = None
+            if prepare_splitk_bf16_mm is not None:
+                rms_eps = float(self.norm.variance_epsilon)
+                up_mm = prepare_splitk_bf16_mm(
+                    self.up.weight.t(), pdl=True, rms_eps=rms_eps
+                )
+                if up_mm is not None:
+                    # Fold RMSNorm gamma into self.up.weight in-place once (0 extra VRAM)
+                    # and set self.norm.weight to ones so both the fused SM100/103 decode
+                    # GEMM (inv_rms * (x @ W_eff.T)) and any M > 32 fallback path
+                    # (RMSNorm(x, ones) @ W_eff.T) compute the identical transformation
+                    # and remain idempotent across Resident Weights reloads.
+                    w_eff = (
+                        self.up.weight.float() * self.norm.weight.float().unsqueeze(0)
+                    ).to(torch.bfloat16).contiguous()
+                    ones = torch.ones_like(self.norm.weight)
+                    self.up.weight = w_eff
+                    weights[K3W.MOE_ROUTED_UP] = w_eff.t()
+                    self.norm.weight = ones
+                    weights[K3W.MOE_ROUTED_NORM] = ones
+                    self._up_splitk_weight = w_eff.t()
+                    self._up_rms_eps = rms_eps
+                    self._splitk_up_mm = up_mm
 
     @staticmethod
     def _keep_routes(routing, ids, valid_mask):
@@ -210,17 +300,60 @@ class KimiK3LatentMoE(nn.Module):
         del shared_input
         return routed, shared
 
+    def warmup_fused_router_down(self) -> None:
+        if (
+            self._fused_router_down_weight is None
+            or not getattr(self.experts, "uses_fused_input_packer", False)
+        ):
+            return
+        from rtp_llm.models_py.triton_kernels.moe.k3_mega_moe_input_pack import (
+            warmup_fused_router_topk_and_pack_k3,
+        )
+
+        warmup_fused_router_topk_and_pack_k3(
+            int(self.router.correction.numel()),
+            int(self.down.weight.shape[0]),
+            int(self.router.top_k),
+            self._fused_router_down_weight.device,
+            renormalize=self.router.renormalize,
+            scaling_factor=self.router.scale,
+        )
+
     def forward(
         self, hidden, valid_mask=None, residual=None, *, defer_output_add=False
     ):
-        routing, ids = self.router(hidden)
-        routing, ids = self.mask_routes(routing, ids, valid_mask)
-        routed_input = self.down(hidden)
-        routed, shared = self.expert_step(
-            hidden, routed_input, routing, ids, valid_mask
-        )
-        if self.norm is not None:
-            routed = self.norm(routed.contiguous())
+        if (
+            self._fused_router_down_weight is not None
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and 0 < hidden.shape[0] <= _FUSED_ROUTER_DOWN_MAX_TOKENS
+            and self.experts.uses_fused_input_packer
+        ):
+            combined = (
+                self._splitk_fp32_mm(hidden, self._fused_router_down_weight, pdl=True)
+                if self._splitk_fp32_mm is not None
+                else None
+            )
+            if combined is None:
+                combined = torch.mm(
+                    hidden, self._fused_router_down_weight, out_dtype=torch.float32
+                )
+            routed, shared = self.experts.forward_fused_router_down(
+                hidden,
+                combined,
+                self.router.correction,
+                renormalize=self.router.renormalize,
+                scaling_factor=self.router.scale,
+                valid_mask=valid_mask,
+            )
+        else:
+            routing, ids = self.router(hidden)
+            routing, ids = self.mask_routes(routing, ids, valid_mask)
+            routed_input = self.down(hidden)
+            routed, shared = self.expert_step(
+                hidden, routed_input, routing, ids, valid_mask
+            )
         bf16_up = (
             self.up.is_f16_linear
             and self.up.weight.is_cuda
@@ -231,12 +364,27 @@ class KimiK3LatentMoE(nn.Module):
                 raise ValueError(
                     "MoE residual fusion requires the BF16 Decode shared expert"
                 )
-            from rtp_llm.models_py.triton_kernels.moe.output_add import add_moe_output
-
-            routed_up = self.up(routed)
+            routed_up = (
+                self._splitk_up_mm(
+                    routed.contiguous(),
+                    self._up_splitk_weight,
+                    pdl=True,
+                    rms_eps=self._up_rms_eps,
+                )
+                if self._splitk_up_mm is not None
+                else None
+            )
+            if routed_up is None:
+                if self.norm is not None:
+                    routed = self.norm(routed.contiguous())
+                routed_up = self.up(routed)
             if defer_output_add:
                 return routed_up, shared
+            from rtp_llm.models_py.triton_kernels.moe.output_add import add_moe_output
+
             return add_moe_output(routed_up, shared, residual)
+        if self.norm is not None:
+            routed = self.norm(routed.contiguous())
         if bf16_up:
             # Match native K3: combine the routed projection and shared
             # output in a single addmm GEMM call.

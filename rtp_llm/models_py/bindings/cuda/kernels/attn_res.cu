@@ -438,19 +438,25 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t* 
     const int ct_in_group = (comp_tid >= 0) ? (comp_tid & (CONSUMER_THREADS_PER_GROUP - 1)) : -1;
     const int k_local     = ct_in_group * VEC;
 
-    constexpr size_t  V_BYTES           = (size_t)NUM_BUFS * H * sizeof(bf16_t);
-    constexpr size_t  DELTA_BYTES       = (size_t)CHUNK_DEPTH * H * sizeof(bf16_t);
-    constexpr size_t  OUTPUT_NORM_BYTES = HAS_OUTPUT_NORM ? (size_t)H * sizeof(bf16_t) : 0;
+    constexpr size_t V_BYTES           = (size_t)NUM_BUFS * H * sizeof(bf16_t);
+    constexpr size_t DELTA_BYTES       = (size_t)CHUNK_DEPTH * H * sizeof(bf16_t);
+    constexpr size_t OUTPUT_NORM_BYTES = HAS_OUTPUT_NORM ? (size_t)H * sizeof(bf16_t) : 0;
+    constexpr size_t SHARED_DELTA_OFF =
+        (V_BYTES + DELTA_BYTES + OUTPUT_NORM_BYTES + sizeof(FwdSmemPlan<NC>) + 15) & ~size_t(15);
     extern __shared__ __align__(16) char smem_raw[];
     bf16_t*                              v_bufs          = reinterpret_cast<bf16_t*>(smem_raw);  // [NUM_BUFS][H]
     bf16_t*                              delta_bufs      = reinterpret_cast<bf16_t*>(smem_raw + V_BYTES);
     bf16_t*                              output_norm_buf = reinterpret_cast<bf16_t*>(smem_raw + V_BYTES + DELTA_BYTES);
     FwdSmemPlan<NC>& plan = *reinterpret_cast<FwdSmemPlan<NC>*>(smem_raw + V_BYTES + DELTA_BYTES + OUTPUT_NORM_BYTES);
+    bf16_t*          shared_delta_bufs = reinterpret_cast<bf16_t*>(smem_raw + SHARED_DELTA_OFF);
+    const bool       shared_tma =
+        has_delta && shared_delta != nullptr && (reinterpret_cast<uintptr_t>(shared_delta) & 15u) == 0;
 
-    auto slot_of       = [](long long gci, int n) { return (int)(gci % CHUNK_DEPTH) * N_CHUNK + n; };
-    auto phase_of      = [](long long gci) { return (int)((gci / CHUNK_DEPTH) & 1); };
-    auto buf_ptr       = [&](int slot) -> bf16_t* { return v_bufs + slot * H; };
-    auto delta_buf_ptr = [&](int chunk_slot) -> bf16_t* { return delta_bufs + chunk_slot * H; };
+    auto slot_of              = [](long long gci, int n) { return (int)(gci % CHUNK_DEPTH) * N_CHUNK + n; };
+    auto phase_of             = [](long long gci) { return (int)((gci / CHUNK_DEPTH) & 1); };
+    auto buf_ptr              = [&](int slot) -> bf16_t* { return v_bufs + slot * H; };
+    auto delta_buf_ptr        = [&](int chunk_slot) -> bf16_t* { return delta_bufs + chunk_slot * H; };
+    auto shared_delta_buf_ptr = [&](int chunk_slot) -> bf16_t* { return shared_delta_bufs + chunk_slot * H; };
 
     if (wid == 0 && elect_one_sync()) {
 #pragma unroll
@@ -535,7 +541,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t* 
                     if (has_delta) {
                         int prefix_n = N - 1 - ns;
                         if (prefix_n >= 0 && prefix_n < an) {
-                            transaction_bytes += H * (int)sizeof(bf16_t);
+                            transaction_bytes += (shared_tma ? 2 : 1) * H * (int)sizeof(bf16_t);
                         }
                     }
                     mbarrier_expect_tx(plan.bar_ready[chunk_slot], transaction_bytes);
@@ -563,6 +569,12 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t* 
                                           delta + (long long)tb * H,
                                           H * sizeof(bf16_t),
                                           plan.bar_ready[chunk_slot]);
+                            if (shared_tma) {
+                                cp_async_bulk(shared_delta_buf_ptr(chunk_slot),
+                                              shared_delta + (long long)tb * H,
+                                              H * sizeof(bf16_t),
+                                              plan.bar_ready[chunk_slot]);
+                            }
                         }
                     }
                 }
@@ -611,17 +623,28 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t* 
                                     int   prefix_n = N - 1 - ns;
                                     if (n == prefix_n && (has_delta || write_idx >= 0)) {
                                         if (has_delta) {
-                                            const bf16_t* delta_ptr = delta_buf_ptr(chunk_slot) + h_base;
+                                            int2  dp = *reinterpret_cast<const int2*>(delta_buf_ptr(chunk_slot) + h_base);
+                                            auto* d2 = reinterpret_cast<__nv_bfloat162*>(&dp);
+                                            if (shared_tma) {
+                                                int2 sp = *reinterpret_cast<const int2*>(
+                                                    shared_delta_buf_ptr(chunk_slot) + h_base);
+                                                auto* s2 = reinterpret_cast<__nv_bfloat162*>(&sp);
+#pragma unroll
+                                                for (int j = 0; j < 2; j++) {
+                                                    d2[j] = __hadd2(d2[j], s2[j]);
+                                                }
+                                            } else if (shared_row) {
+#pragma unroll
+                                                for (int j = 0; j < 2; j++) {
+                                                    d2[j] = __hadd2(
+                                                        d2[j],
+                                                        *reinterpret_cast<const __nv_bfloat162*>(
+                                                            shared_row + h_base + 2 * j));
+                                                }
+                                            }
 #pragma unroll
                                             for (int j = 0; j < 2; j++) {
-                                                auto delta2 =
-                                                    *reinterpret_cast<const __nv_bfloat162*>(delta_ptr + 2 * j);
-                                                if (shared_row) {
-                                                    delta2 = __hadd2(delta2,
-                                                                     *reinterpret_cast<const __nv_bfloat162*>(
-                                                                         shared_row + h_base + 2 * j));
-                                                }
-                                                v2[j] = __hadd2(v2[j], delta2);
+                                                v2[j] = __hadd2(v2[j], d2[j]);
                                             }
                                             *reinterpret_cast<int2*>(layer_res + (long long)tb * H + h_base) = vp;
                                         }
@@ -654,16 +677,27 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t* 
                             int   prefix_n = N - 1 - ns;
                             if (n == prefix_n && (has_delta || write_idx >= 0)) {
                                 if (has_delta) {
-                                    const bf16_t* delta_ptr = delta_buf_ptr(chunk_slot) + h_base;
+                                    int4  dp = *reinterpret_cast<const int4*>(delta_buf_ptr(chunk_slot) + h_base);
+                                    auto* d2 = reinterpret_cast<__nv_bfloat162*>(&dp);
+                                    if (shared_tma) {
+                                        int4 sp = *reinterpret_cast<const int4*>(
+                                            shared_delta_buf_ptr(chunk_slot) + h_base);
+                                        auto* s2 = reinterpret_cast<__nv_bfloat162*>(&sp);
 #pragma unroll
-                                    for (int j = 0; j < VEC / 2; j++) {
-                                        auto delta2 = *reinterpret_cast<const __nv_bfloat162*>(delta_ptr + 2 * j);
-                                        if (shared_row) {
-                                            delta2 = __hadd2(
-                                                delta2,
+                                        for (int j = 0; j < VEC / 2; j++) {
+                                            d2[j] = __hadd2(d2[j], s2[j]);
+                                        }
+                                    } else if (shared_row) {
+#pragma unroll
+                                        for (int j = 0; j < VEC / 2; j++) {
+                                            d2[j] = __hadd2(
+                                                d2[j],
                                                 *reinterpret_cast<const __nv_bfloat162*>(shared_row + h_base + 2 * j));
                                         }
-                                        v2[j] = __hadd2(v2[j], delta2);
+                                    }
+#pragma unroll
+                                    for (int j = 0; j < VEC / 2; j++) {
+                                        v2[j] = __hadd2(v2[j], d2[j]);
                                     }
                                     *reinterpret_cast<int4*>(layer_res + (long long)tb * H + h_base) = vp;
                                 }
@@ -1144,26 +1178,30 @@ static void launch_fwd(bf16_t*       block_residual,
                        float*        amax_partials      = nullptr,
                        uint8_t*      nvfp4_packet       = nullptr,
                        const bf16_t* shared_delta       = nullptr) {
-    constexpr size_t smem_size = ((size_t)(CHUNK_DEPTH * (NC + 1) + (HAS_OUTPUT_NORM ? 1 : 0)) * H * sizeof(bf16_t)
-                                  + sizeof(FwdSmemPlan<NC>) + 15)
-                                 & ~size_t(15);
-    auto        kernel    = &attn_res_fwd_online_v2_kernel<H,
-                                                           N,
-                                                           NC,
-                                                           1,
-                                                           RELEASE_TMEM,
-                                                           STATIC_COMMON_PATH,
-                                                           HAS_OUTPUT_NORM,
-                                                           STORE_FP8,
-                                                           STORE_NVFP4_AMAX,
-                                                           STORE_NVFP4_ROWS>;
-    if (smem_size > 48 * 1024) {
+    constexpr size_t base_smem_size =
+        ((size_t)(CHUNK_DEPTH * (NC + 1) + (HAS_OUTPUT_NORM ? 1 : 0)) * H * sizeof(bf16_t)
+         + sizeof(FwdSmemPlan<NC>) + 15)
+        & ~size_t(15);
+    constexpr size_t max_smem_size = base_smem_size + (size_t)CHUNK_DEPTH * H * sizeof(bf16_t);
+    static_assert(max_smem_size <= 228 * 1024, "AttnRes dynamic shared memory exceeds SM10x limit");
+    const size_t     smem_size     = (shared_delta != nullptr) ? max_smem_size : base_smem_size;
+    auto             kernel        = &attn_res_fwd_online_v2_kernel<H,
+                                                                    N,
+                                                                    NC,
+                                                                    1,
+                                                                    RELEASE_TMEM,
+                                                                    STATIC_COMMON_PATH,
+                                                                    HAS_OUTPUT_NORM,
+                                                                    STORE_FP8,
+                                                                    STORE_NVFP4_AMAX,
+                                                                    STORE_NVFP4_ROWS>;
+    if (max_smem_size > 48 * 1024) {
         static std::atomic<uint64_t> configured_devices{0};
         int                          device = 0;
         C10_CUDA_CHECK(cudaGetDevice(&device));
         const uint64_t bit = (device >= 0 && device < 64) ? (uint64_t{1} << device) : 0;
         if (bit == 0 || (configured_devices.load(std::memory_order_acquire) & bit) == 0) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem_size));
             if (bit != 0) {
                 configured_devices.fetch_or(bit, std::memory_order_release);
             }

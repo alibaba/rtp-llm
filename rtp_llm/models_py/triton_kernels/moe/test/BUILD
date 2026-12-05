@@ -205,3 +205,24 @@ models_py_test(
         ":small_moe_test_support",
     ],
 )
+
+cuda13_sm100_py_test(
+    name = "test_k3_fused_router_pack",
+    srcs = ["test_k3_fused_router_pack.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+        "//rtp_llm/models_py/triton_kernels:moe",
+    ],
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "test_fused_sigmoid_topk_perf",
+    srcs = ["test_fused_sigmoid_topk_perf.py"],
+    deps = [
+        "//rtp_llm:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    only_x86 = True,
+)

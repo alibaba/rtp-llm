@@ -172,23 +172,41 @@ def warmup_kimi_k3_kernel_jit(model, init_resource) -> None:
 
                 prepare_row_scale_gemm(attention.input.weight.device)
                 break
+        for layer in model.layers:
+            mlp = getattr(layer, "mlp", None)
+            warmup_fn = getattr(mlp, "warmup_fused_router_down", None)
+            if warmup_fn is not None:
+                warmup_fn()
+                break
+    parallelism = getattr(model, "parallelism_config", None)
+    role_type = getattr(parallelism, "role_type", None)
+    from rtp_llm.ops import RoleType
+
+    if is_decode_role or (role_type is not None and role_type != RoleType.PREFILL):
+        fp8_device = None
+        fp8_shapes = set()
         for module in model.modules():
             weight = getattr(module, "weight", None)
             if (
                 isinstance(weight, torch.Tensor)
+                and weight.ndim == 2
                 and weight.is_cuda
                 and weight.dtype == torch.float8_e4m3fn
                 and getattr(module, "scale_ue8m0", False)
             ):
-                from rtp_llm.models_py.utils.arch import is_sm10x
+                fp8_device = weight.device
+                fp8_shapes.add((int(weight.shape[0]), int(weight.shape[1])))
+        if fp8_device is not None and fp8_shapes:
+            from rtp_llm.models_py.utils.arch import is_sm10x
 
-                if is_sm10x(weight.device):
-                    from rtp_llm.models_py.kernels.cuda.fp8_gemm_sm103_splitk import (
-                        warmup_fp8_splitk,
-                    )
+            if is_sm10x(fp8_device):
+                from rtp_llm.models_py.kernels.cuda.fp8_gemm_sm103_splitk import (
+                    warmup_fp8_splitk,
+                )
 
-                    warmup_fp8_splitk(weight.device)
-                break
+                warmup_fp8_splitk(
+                    fp8_device, weight_shapes=tuple(sorted(fp8_shapes))
+                )
     if not model_warm_up_enabled() or not torch.cuda.is_available():
         return
     if torch.cuda.is_current_stream_capturing():

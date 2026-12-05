@@ -3,11 +3,8 @@
 import torch
 from torch import nn
 
-from rtp_llm.models_py.utils.arch import get_sm
-
 _K3_EXPERTS = 896
 _K3_TOP_K = 16
-_SM103_TRITON_MAX_ROWS = 64
 
 
 class KimiK3Router(nn.Module):
@@ -46,6 +43,10 @@ class KimiK3Router(nn.Module):
 
             self.group_topk = GroupTopK()
 
+    @property
+    def is_bf16_exact(self) -> bool:
+        return self._bf16_exact
+
     def _project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         if hidden.is_cuda and hidden.dtype == torch.bfloat16 and self._bf16_exact:
             # Write FP32 logits directly, without an intermediate BF16 output.
@@ -81,33 +82,20 @@ class KimiK3Router(nn.Module):
             (rows, self.top_k), dtype=torch.float32, device=logits.device
         )
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=logits.device)
-        # Keep Triton within the measured small-batch SM103 range.
-        if rows <= _SM103_TRITON_MAX_ROWS and get_sm(logits.device) == (10, 3):
-            from rtp_llm.models_py.triton_kernels.moe.sigmoid_topk import sigmoid_topk
+        group_topk = self.group_topk
+        if group_topk is None:
+            from rtp_llm.models_py.modules.base.cuda.select_topk import GroupTopK
 
-            sigmoid_topk(
-                logits,
-                bias,
-                weights,
-                ids,
-                self.renormalize,
-                self.scale,
-            )
-        else:
-            group_topk = self.group_topk
-            if group_topk is None:
-                from rtp_llm.models_py.modules.base.cuda.select_topk import GroupTopK
-
-                group_topk = GroupTopK()
-            group_topk.forward_fused_sigmoid(
-                weights,
-                ids,
-                logits,
-                bias,
-                self.top_k,
-                self.renormalize,
-                self.scale,
-            )
+            group_topk = GroupTopK()
+        group_topk.forward_fused_sigmoid(
+            weights,
+            ids,
+            logits,
+            bias,
+            self.top_k,
+            self.renormalize,
+            self.scale,
+        )
         return weights, ids
 
     def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

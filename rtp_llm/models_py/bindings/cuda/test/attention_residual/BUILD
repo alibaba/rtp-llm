@@ -7,3 +7,12 @@ cuda13_sm100_py_test(
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
 )
+
+cuda13_sm100_py_test(
+    name = "test_attn_res_perf",
+    srcs = ["test_attn_res_perf.py"],
+    only_x86 = True,
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)

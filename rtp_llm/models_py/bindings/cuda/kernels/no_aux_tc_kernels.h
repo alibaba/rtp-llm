@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace rtp_llm {
 
 template<typename T, typename IdxT>
@@ -45,5 +47,28 @@ void invokeFusedSigmoidTopk(float const*        router_logits,
                             bool                renormalize,
                             double const        routed_scaling_factor,
                             cudaStream_t const  stream = 0);
+
+void invokeFusedRouterTopkAndPack896_16(float const*        combined,
+                                        float const*        correction_bias,
+                                        void const*         shared_in,
+                                        uint8_t*            out_fp8,
+                                        int32_t*            out_sf,
+                                        float*              out_weights,
+                                        int64_t*            out_indices,
+                                        void*               shared_out,
+                                        bool const*         valid_mask,
+                                        int64_t             num_tokens,
+                                        int64_t             n_lat,
+                                        int64_t             stride_comb_m,
+                                        int64_t             stride_sh_in_m,
+                                        int64_t             stride_fp8_m,
+                                        int64_t             stride_sf_m,
+                                        int64_t             stride_out_w_m,
+                                        int64_t             stride_out_i_m,
+                                        int64_t             stride_sh_out_m,
+                                        bool                renormalize,
+                                        float               scaling_factor,
+                                        bool                enable_pdl,
+                                        cudaStream_t const  stream = 0);
 
 }  // namespace rtp_llm

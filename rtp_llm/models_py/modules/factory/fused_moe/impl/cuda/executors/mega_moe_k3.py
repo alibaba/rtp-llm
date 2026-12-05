@@ -41,6 +41,8 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.se_jit_warmup im
 )
 from rtp_llm.models_py.triton_kernels.moe.k3_mega_moe_input_pack import (
     fused_pack_k3_mega_moe_inputs,
+    fused_router_topk_and_pack_k3,
+    warmup_fused_router_topk_and_pack_k3,
 )
 
 from .mega_moe import _MEGA_INTERMEDIATE_ALIGNMENT, _MMA_TYPE, MegaMoeExecutor
@@ -358,6 +360,19 @@ class MegaMoeK3SEExecutor(MegaMoeK3Executor):
                     valid_mask,
                 )
                 torch.cuda.synchronize(device)
+        if (
+            self.uses_fused_input_packer
+            and self._shared_x.is_cuda
+            and self._shared_x.shape[1] == 2 * cfg.dim
+            and cfg.dim % 128 == 0
+        ):
+            warmup_fused_router_topk_and_pack_k3(
+                cfg.n_routed_experts,
+                cfg.dim,
+                cfg.n_activated_experts,
+                device,
+            )
+            torch.cuda.synchronize(device)
         dist.barrier()
 
     def _run_kernel(self, y: torch.Tensor, tokens: int) -> None:
@@ -418,6 +433,42 @@ class MegaMoeK3SEExecutor(MegaMoeK3Executor):
                 self._shared_x[:tokens].masked_fill_(~valid_mask[:, None], 0)
         y = self._mega_y[:tokens]
         self._launch(y, tokens, routed_input.device)
+        return y, self._shared_y[:tokens]
+
+    @property
+    def uses_fused_input_packer(self) -> bool:
+        return (
+            getattr(self, "_input_packer", None) is not None
+            and self._input_packer.name == "fused"
+        )
+
+    def forward_fused_router_down(
+        self,
+        hidden: torch.Tensor,
+        combined: torch.Tensor,
+        bias: torch.Tensor,
+        *,
+        renormalize: bool = True,
+        scaling_factor: float = 1.0,
+        valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = int(hidden.size(0))
+        self._validate_capacity(tokens)
+        fused_router_topk_and_pack_k3(
+            combined,
+            bias,
+            hidden,
+            self._mega_buf.x[:tokens],
+            self._mega_buf.x_sf[:tokens],
+            self._mega_buf.topk_idx[:tokens],
+            self._mega_buf.topk_weights[:tokens],
+            self._shared_x[:tokens],
+            renormalize=renormalize,
+            scaling_factor=scaling_factor,
+            valid_mask=valid_mask,
+        )
+        y = self._mega_y[:tokens]
+        self._launch(y, tokens, hidden.device)
         return y, self._shared_y[:tokens]
 
     def clone_for_cuda_graph(self, *, share_mega_buf: bool = False):

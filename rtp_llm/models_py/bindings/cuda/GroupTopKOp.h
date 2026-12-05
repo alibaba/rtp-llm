@@ -28,5 +28,18 @@ public:
                              double               routed_scaling_factor);
 };
 
+void fusedRouterTopkAndPack(const torch::Tensor&                combined,
+                            const torch::Tensor&                correction_bias,
+                            const torch::Tensor&                shared_in,
+                            torch::Tensor&                      out_fp8,
+                            torch::Tensor&                      out_sf,
+                            torch::Tensor&                      out_indices,
+                            torch::Tensor&                      out_weights,
+                            torch::Tensor&                      shared_out,
+                            const c10::optional<torch::Tensor>& valid_mask,
+                            bool                                renormalize,
+                            double                              scaling_factor,
+                            bool                                enable_pdl = true);
+
 void registerGroupTopKOp(const pybind11::module& m);
 }  // namespace rtp_llm

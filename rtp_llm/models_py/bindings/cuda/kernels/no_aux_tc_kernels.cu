@@ -22,6 +22,8 @@
 #include "no_aux_tc_kernels.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 namespace cg = cooperative_groups;
 
@@ -594,7 +596,201 @@ __global__ void group_idx_and_topk_idx_kernel(T*            scores,
 #endif
 }
 
-// Single-group sigmoid router, adapted from vLLM's 896-expert/top-16 tier.
+// Single-group sigmoid router (<=896 experts, <=16 top-k).
+// Fast path for the 896-expert / top-16 K3.1 tier: 1 warp per token (4 tokens
+// per 128-thread CTA, 0 __syncthreads(), 40 regs/thread, 0 spills).
+// Uses an exact pigeonhole threshold from a 32-element warp bitonic sort of
+// per-lane maximums: any expert worse than the 16th lane-max cannot be in the
+// top-16. Compacting the surviving candidates (typically 16..24 <= 32) takes
+// one second 32-element warp bitonic sort (30 shuffles total); tokens with >32
+// survivors (e.g. heavy ties) fall back to exact 16-iter warp argmax.
+__device__ __forceinline__ void warp_bitonic_sort_32_desc(float& val, int32_t& idx, int32_t lane) {
+#pragma unroll
+    for (int32_t k = 2; k <= 32; k <<= 1) {
+        bool const dir = ((lane & k) == 0);
+#pragma unroll
+        for (int32_t j = k >> 1; j > 0; j >>= 1) {
+            float const   ov           = __shfl_xor_sync(FULL_WARP_MASK, val, j);
+            int32_t const oi           = __shfl_xor_sync(FULL_WARP_MASK, idx, j);
+            bool const    is_hi        = (lane & j) != 0;
+            bool const    other_better = (ov > val) || (ov == val && oi < idx);
+            bool const    self_better  = (val > ov) || (val == ov && idx < oi);
+            bool const    swap         = (dir != is_hi) ? other_better : self_better;
+            if (swap) {
+                val = ov;
+                idx = oi;
+            }
+        }
+    }
+}
+
+template<typename IdxT>
+__global__ __launch_bounds__(128) void fused_sigmoid_topk_896_16_kernel(
+    float const* __restrict__ router_logits,
+    float const* __restrict__ correction_bias,
+    float* __restrict__       topk_values,
+    IdxT* __restrict__        topk_indices,
+    int64_t                   num_tokens,
+    bool                      renormalize,
+    float                     routed_scaling_factor) {
+    constexpr int32_t kWarpsPerBlock = 4;
+    constexpr int32_t kNumExperts    = 896;
+    constexpr int32_t kSlots         = kNumExperts / WARP_SIZE;  // 28
+    constexpr int32_t kTopK          = 16;
+
+    int32_t const warp_id = threadIdx.x / WARP_SIZE;
+    int32_t const lane_id = threadIdx.x % WARP_SIZE;
+    int64_t const token   = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp_id;
+    if (token >= num_tokens) {
+        return;
+    }
+
+    __shared__ float   s_sel[kWarpsPerBlock][kNumExperts];
+    __shared__ float   s_cval[kWarpsPerBlock][WARP_SIZE];
+    __shared__ int32_t s_cidx[kWarpsPerBlock][WARP_SIZE];
+
+    float*       w_sel        = s_sel[warp_id];
+    float const* token_logits = router_logits + token * kNumExperts;
+
+    uint32_t valid_mask = 0u;
+    float    lane_max   = -INFINITY;
+    int32_t  lane_midx  = INT_MAX;
+
+    // 7 batches of 4 coalesced 128B warp loads -> high memory ILP, 40 regs/thread.
+#pragma unroll 1
+    for (int32_t g = 0; g < kSlots; g += 4) {
+        float const ls[4] = {token_logits[(g + 0) * WARP_SIZE + lane_id],
+                             token_logits[(g + 1) * WARP_SIZE + lane_id],
+                             token_logits[(g + 2) * WARP_SIZE + lane_id],
+                             token_logits[(g + 3) * WARP_SIZE + lane_id]};
+        float const bs[4] = {__ldg(correction_bias + (g + 0) * WARP_SIZE + lane_id),
+                             __ldg(correction_bias + (g + 1) * WARP_SIZE + lane_id),
+                             __ldg(correction_bias + (g + 2) * WARP_SIZE + lane_id),
+                             __ldg(correction_bias + (g + 3) * WARP_SIZE + lane_id)};
+#pragma unroll
+        for (int32_t u_i = 0; u_i < 4; ++u_i) {
+            int32_t const s  = g + u_i;
+            int32_t const e  = s * WARP_SIZE + lane_id;
+            bool const    ok = isfinite(ls[u_i]) && isfinite(bs[u_i]);
+            float const   sf = ok ? ls[u_i] : 0.0f;
+            // Match torch.sigmoid bit-for-bit to preserve top-k boundary ordering.
+            float v  = ok ? (1.0f / (1.0f + expf(-sf)) + bs[u_i]) : -INFINITY;
+            v        = (v == 0.0f) ? 0.0f : v;
+            w_sel[e] = v;
+            if (ok) {
+                valid_mask |= (1u << s);
+                if (v > lane_max || (v == lane_max && e < lane_midx)) {
+                    lane_max  = v;
+                    lane_midx = e;
+                }
+            }
+        }
+    }
+
+    // Sort 32 lane-maximums descending; lane 15 is the exact pigeonhole lower bound.
+    float   smax = lane_max;
+    int32_t sidx = lane_midx;
+    warp_bitonic_sort_32_desc(smax, sidx, lane_id);
+    float const   thresh_val = __shfl_sync(FULL_WARP_MASK, smax, kTopK - 1);
+    int32_t const thresh_idx = __shfl_sync(FULL_WARP_MASK, sidx, kTopK - 1);
+
+    // Compact all valid experts >= (thresh_val, thresh_idx) in total order.
+    int32_t total_cand = 0;
+#pragma unroll 1
+    for (int32_t s = 0; s < kSlots; ++s) {
+        int32_t const  e    = s * WARP_SIZE + lane_id;
+        float const    v    = w_sel[e];
+        bool const     pass = ((valid_mask & (1u << s)) != 0u)
+                              && (v > thresh_val || (v == thresh_val && e <= thresh_idx));
+        uint32_t const mask = __ballot_sync(FULL_WARP_MASK, pass);
+        if (mask != 0u) {
+            int32_t const pos = total_cand + __popc(mask & ((1u << lane_id) - 1u));
+            total_cand += __popc(mask);
+            if (pass && pos < WARP_SIZE) {
+                s_cval[warp_id][pos] = v;
+                s_cidx[warp_id][pos] = e;
+            }
+            if (total_cand > WARP_SIZE) {
+                break;
+            }
+        }
+    }
+
+    // Vacant slots (when <16 experts are finite) fall back to expert 0 to match
+    // the legacy WarpSelect and Triton sigmoid_topk contract.
+    int32_t my_win = 0;
+    if (total_cand <= WARP_SIZE) {
+        float   cv = (lane_id < total_cand) ? s_cval[warp_id][lane_id] : -INFINITY;
+        int32_t ci = (lane_id < total_cand) ? s_cidx[warp_id][lane_id] : INT_MAX;
+        warp_bitonic_sort_32_desc(cv, ci, lane_id);
+        if (lane_id < kTopK) {
+            my_win = (ci < kNumExperts) ? ci : 0;
+        }
+    } else {
+        uint32_t active = valid_mask;
+        float    lv     = lane_max;
+        int32_t  li     = lane_midx;
+#pragma unroll 1
+        for (int32_t k = 0; k < kTopK; ++k) {
+            float   wv = lv;
+            int32_t wi = li;
+#pragma unroll
+            for (int32_t offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                float const   ov = __shfl_xor_sync(FULL_WARP_MASK, wv, offset);
+                int32_t const oi = __shfl_xor_sync(FULL_WARP_MASK, wi, offset);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane_id == k) {
+                my_win = (wi < kNumExperts) ? wi : 0;
+            }
+            if (k + 1 < kTopK && wi == li && wi < kNumExperts) {
+                active &= ~(1u << (wi / WARP_SIZE));
+                float   nv = -INFINITY;
+                int32_t ni = INT_MAX;
+#pragma unroll 1
+                for (int32_t s = 0; s < kSlots; ++s) {
+                    if (active & (1u << s)) {
+                        int32_t const e = s * WARP_SIZE + lane_id;
+                        float const   v = w_sel[e];
+                        if (v > nv || (v == nv && e < ni)) {
+                            nv = v;
+                            ni = e;
+                        }
+                    }
+                }
+                lv = nv;
+                li = ni;
+            }
+        }
+    }
+
+    float my_unbiased = 0.0f;
+    if (lane_id < kTopK) {
+        float const logit = token_logits[my_win];
+        float const bias  = __ldg(correction_bias + my_win);
+        if (isfinite(logit) && isfinite(bias)) {
+            my_unbiased = 1.0f / (1.0f + expf(-logit));
+        }
+    }
+    float sum = my_unbiased;
+#pragma unroll
+    for (int32_t offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(FULL_WARP_MASK, sum, offset);
+    }
+    if (lane_id < kTopK) {
+        float scale = routed_scaling_factor;
+        if (renormalize) {
+            scale /= sum + 1e-20f;
+        }
+        topk_values[token * kTopK + lane_id]  = my_unbiased * scale;
+        topk_indices[token * kTopK + lane_id] = static_cast<IdxT>(my_win);
+    }
+}
+
+// Generic fallback for any other (num_experts <= 896, topk <= 16) shape.
 template<typename IdxT>
 __global__ void fused_sigmoid_topk_kernel(float const* router_logits,
                                           float const* correction_bias,
@@ -631,8 +827,6 @@ __global__ void fused_sigmoid_topk_kernel(float const* router_logits,
             float const logit = token_logits[expert];
             float const bias  = correction_bias[expert];
             if (isfinite(logit) && isfinite(bias)) {
-                // Match torch.sigmoid exactly enough to preserve expert ordering at
-                // the top-k boundary; the tanh identity can differ by one FP32 ULP.
                 unbiased  = 1.0f / (1.0f + expf(-logit));
                 selection = unbiased + bias;
                 selection = selection == 0.0f ? 0.0f : selection;
@@ -685,8 +879,23 @@ void invokeFusedSigmoidTopk(float const*       router_logits,
                             bool               renormalize,
                             double const       routed_scaling_factor,
                             cudaStream_t const stream) {
-    // warp_topk::WarpSelect stages values and int32 indices in dynamic shared
-    // memory: 2 * (256 / 32) * 32 * sizeof(int32_t) = 2048 bytes.
+    if (num_tokens <= 0 || topk <= 0) {
+        return;
+    }
+    if (num_experts == 896 && topk == 16) {
+        constexpr int64_t kWarpsPerBlock = 4;
+        int64_t const     num_blocks     = (num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        fused_sigmoid_topk_896_16_kernel<IdxT><<<num_blocks, kWarpsPerBlock * WARP_SIZE, 0, stream>>>(
+            router_logits,
+            correction_bias,
+            topk_values,
+            topk_indices,
+            num_tokens,
+            renormalize,
+            static_cast<float>(routed_scaling_factor));
+        check_cuda_error();
+        return;
+    }
     fused_sigmoid_topk_kernel<IdxT><<<num_tokens, 256, 2048, stream>>>(router_logits,
                                                                        correction_bias,
                                                                        topk_values,
@@ -698,6 +907,8 @@ void invokeFusedSigmoidTopk(float const*       router_logits,
     check_cuda_error();
 }
 
+// Precondition when EnablePDL=true: shared_in, correction_bias, and valid_mask
+// must already be complete before the immediately preceding kernel on this stream.
 template<typename T, typename IdxT>
 void invokeNoAuxTc(T*                 scores,
                    T*                 group_scores,
@@ -769,6 +980,572 @@ void invokeNoAuxTc(T*                 scores,
 
 INSTANTIATE_NOAUX_TC(float, int32_t);
 INSTANTIATE_NOAUX_TC(float, int64_t);
+
+__device__ __forceinline__ void router_pack_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void router_pack_pdl_trigger() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ uint64_t make_router_topk_key(float score, int32_t expert, bool ok) {
+    score                   = (score == 0.0f) ? 0.0f : score;
+    uint32_t const bits     = __float_as_uint(score);
+    uint32_t const sortable = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    uint64_t const key      = (static_cast<uint64_t>(sortable) << 32) | static_cast<uint64_t>(896 - expert);
+    return ok ? key : 0ull;
+}
+
+__device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int32_t mask) {
+    uint32_t const lo = __shfl_xor_sync(FULL_WARP_MASK, static_cast<uint32_t>(v), mask);
+    uint32_t const hi = __shfl_xor_sync(FULL_WARP_MASK, static_cast<uint32_t>(v >> 32), mask);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+__device__ __forceinline__ uint64_t warp_bitonic_sort_32_u64(uint64_t k, int32_t lane) {
+#pragma unroll
+    for (int32_t step = 2; step <= 32; step <<= 1) {
+        bool const dir = ((lane & step) == 0);
+#pragma unroll
+        for (int32_t j = step >> 1; j > 0; j >>= 1) {
+            uint64_t const o        = shfl_xor_u64(k, j);
+            bool const     want_max = (dir != ((lane & j) != 0));
+            uint64_t const mx       = (k > o) ? k : o;
+            uint64_t const mn       = (k > o) ? o : k;
+            k                       = want_max ? mx : mn;
+        }
+    }
+    return k;
+}
+
+// Merge two descending 16-element sorted sequences packed as a 32-element bitonic sequence
+// (lanes 0..15 descending, lanes 16..31 ascending) into exact sorted Top-16 in lanes 0..15.
+__device__ __forceinline__ uint64_t warp_bitonic_merge_32_to_16_u64(uint64_t k, int32_t lane) {
+    {
+        uint64_t const o = shfl_xor_u64(k, 16);
+        k                = (k > o) ? k : o;
+    }
+#pragma unroll
+    for (int32_t j = 8; j > 0; j >>= 1) {
+        uint64_t const o        = shfl_xor_u64(k, j);
+        bool const     want_max = ((lane & j) == 0);
+        uint64_t const mx       = (k > o) ? k : o;
+        uint64_t const mn       = (k > o) ? o : k;
+        k                       = want_max ? mx : mn;
+    }
+    return k;
+}
+
+// Cold-path exact fallback for heavy ties (>32 survivors above pigeonhole threshold).
+// Kept __noinline__ so it adds zero I-cache footprint or register pressure to the hot path.
+__device__ __noinline__ void router_topk_896_16_heavy_ties_fallback(float const* __restrict__ token_logits,
+                                                                    float const* __restrict__ correction_bias,
+                                                                    float* __restrict__ out_weights_row,
+                                                                    int64_t* __restrict__ out_indices_row,
+                                                                    bool    renormalize,
+                                                                    float   scaling_factor,
+                                                                    int32_t tid,
+                                                                    int32_t warp_id,
+                                                                    int32_t lane_id) {
+    constexpr int32_t kBlockThreads  = 128;
+    constexpr int32_t kTopK          = 16;
+    constexpr int32_t kWarpsPerBlock = 4;
+    constexpr int32_t kPerThread     = 7;
+
+    __shared__ uint64_t s_bmax[kWarpsPerBlock];
+    __shared__ int32_t  s_wins[kTopK];
+    __shared__ uint64_t s_chosen;
+
+    uint64_t local_keys[kPerThread];
+    uint64_t cur_max = 0ull;
+#pragma unroll
+    for (int32_t i = 0; i < kPerThread; ++i) {
+        int32_t const  e  = tid + i * kBlockThreads;
+        float const    l  = token_logits[e];
+        float const    b  = __ldg(correction_bias + e);
+        bool const     ok = isfinite(l) && isfinite(b);
+        float const    s  = 1.0f / (1.0f + expf(-l)) + b;
+        uint64_t const ky = make_router_topk_key(s, e, ok);
+        local_keys[i]     = ky;
+        cur_max           = (ky > cur_max) ? ky : cur_max;
+    }
+
+#pragma unroll 1
+    for (int32_t k = 0; k < kTopK; ++k) {
+        uint64_t wv = cur_max;
+#pragma unroll
+        for (int32_t off = 16; off > 0; off >>= 1) {
+            uint64_t const ov = shfl_xor_u64(wv, off);
+            wv                = (ov > wv) ? ov : wv;
+        }
+        if (lane_id == 0) {
+            s_bmax[warp_id] = wv;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            uint64_t bv = (lane_id < kWarpsPerBlock) ? s_bmax[lane_id] : 0ull;
+#pragma unroll
+            for (int32_t off = kWarpsPerBlock / 2; off > 0; off >>= 1) {
+                uint64_t const ov = shfl_xor_u64(bv, off);
+                bv                = (ov > bv) ? ov : bv;
+            }
+            if (lane_id == 0) {
+                s_wins[k] = (bv != 0ull) ? (896 - static_cast<int32_t>(static_cast<uint32_t>(bv))) : 0;
+                s_chosen  = bv;
+            }
+        }
+        __syncthreads();
+        uint64_t const chosen = s_chosen;
+        if (k + 1 < kTopK && chosen != 0ull && cur_max == chosen) {
+            cur_max = 0ull;
+#pragma unroll
+            for (int32_t i = 0; i < kPerThread; ++i) {
+                if (local_keys[i] == chosen) {
+                    local_keys[i] = 0ull;
+                }
+                cur_max = (local_keys[i] > cur_max) ? local_keys[i] : cur_max;
+            }
+        }
+    }
+
+    if (warp_id == 0) {
+        int32_t const my_win      = (lane_id < kTopK) ? s_wins[lane_id] : 0;
+        float         my_unbiased = 0.0f;
+        if (lane_id < kTopK) {
+            float const logit = token_logits[my_win];
+            float const bias  = __ldg(correction_bias + my_win);
+            if (isfinite(logit) && isfinite(bias)) {
+                my_unbiased = 1.0f / (1.0f + expf(-logit));
+            }
+        }
+        float sum = my_unbiased;
+#pragma unroll
+        for (int32_t off = 8; off > 0; off >>= 1) {
+            sum += __shfl_xor_sync(FULL_WARP_MASK, sum, off);
+        }
+        if (lane_id < kTopK) {
+            float scale = scaling_factor;
+            if (renormalize) {
+                scale /= sum + 1e-20f;
+            }
+            out_weights_row[lane_id] = my_unbiased * scale;
+            out_indices_row[lane_id] = static_cast<int64_t>(my_win);
+        }
+    }
+}
+
+__device__ __forceinline__ float round_bf16_sanitize(float val) {
+    val = __bfloat162float(__float2bfloat16(val));
+    return isfinite(val) ? val : 0.0f;
+}
+
+// Single-grid PDL-enabled 128-thread (4-warp) CUDA kernel fusing:
+//   1. Branchless uint64 register-pigeonhole + bitonic-merge top-k (896 -> 16)
+//      on combined[:, :896] (exact 7 experts/thread, compact SASS).
+//   2. Zero-SMEM, zero-syncthreads float4/uint32 vectorized BF16->UE8M0 FP8 pack
+//      on combined[:, 896:896+n_lat] (sub-warp 3-step reduce per 32-elem group).
+//   3. Vectorized uint4 BF16 shared_in -> shared_out staging BEFORE PDL wait.
+__global__ __launch_bounds__(128) void fused_router_topk_and_pack_896_16_kernel(
+    float const* __restrict__         combined,
+    float const* __restrict__         correction_bias,
+    __nv_bfloat16 const* __restrict__ shared_in,
+    uint8_t* __restrict__             out_fp8,
+    int32_t* __restrict__             out_sf,
+    float* __restrict__               out_weights,
+    int64_t* __restrict__             out_indices,
+    __nv_bfloat16* __restrict__       shared_out,
+    bool const* __restrict__          valid_mask,
+    int64_t                           num_tokens,
+    int64_t                           n_lat,
+    int64_t                           stride_comb_m,
+    int64_t                           stride_sh_in_m,
+    int64_t                           stride_fp8_m,
+    int64_t                           stride_sf_m,
+    int64_t                           stride_out_w_m,
+    int64_t                           stride_out_i_m,
+    int64_t                           stride_sh_out_m,
+    int32_t                           topk_blocks,
+    int32_t                           row_iters,
+    bool                              renormalize,
+    float                             scaling_factor) {
+    constexpr int32_t kBlockThreads   = 128;
+    constexpr int32_t kWarpsPerBlock  = kBlockThreads / WARP_SIZE;  // 4
+    constexpr int32_t kRowsPerPackBlk = 4;
+    constexpr int32_t kNumExperts     = 896;
+    constexpr int32_t kTopK           = 16;
+    constexpr int32_t kPerThread      = kNumExperts / kBlockThreads;  // 7 exact
+
+    int32_t const bid     = static_cast<int32_t>(blockIdx.x);
+    int32_t const tid     = static_cast<int32_t>(threadIdx.x);
+    int32_t const warp_id = tid >> 5;
+    int32_t const lane_id = tid & 31;
+
+    if (bid < topk_blocks) {
+        int64_t const token = static_cast<int64_t>(bid);
+        bool const    row_valid =
+            (token < num_tokens) ? ((valid_mask == nullptr) ? true : valid_mask[token]) : false;
+
+        // Pre-load correction_bias into registers BEFORE PDL wait (overlaps with upstream GEMM!).
+        float bias_reg[kPerThread];
+        if (row_valid) {
+#pragma unroll
+            for (int32_t i = 0; i < kPerThread; ++i) {
+                bias_reg[i] = __ldg(correction_bias + tid + i * kBlockThreads);
+            }
+        }
+
+        router_pack_pdl_wait();
+
+        if (token < num_tokens) {
+            if (!row_valid) {
+                if (tid < kTopK) {
+                    out_weights[token * stride_out_w_m + tid] = 0.0f;
+                    out_indices[token * stride_out_i_m + tid] = -1;
+                }
+            } else {
+                __shared__ uint64_t s_w1[kWarpsPerBlock][kTopK];  // 512B
+                __shared__ uint64_t s_w2[2][kTopK];               // 256B
+                __shared__ uint64_t s_cand[WARP_SIZE];            // 256B
+                __shared__ uint64_t s_thresh;
+                __shared__ int32_t  s_count;
+
+                float const* token_logits = combined + token * stride_comb_m;
+                uint64_t     keys[kPerThread];
+                uint64_t     t_max = 0ull;
+
+#pragma unroll
+                for (int32_t i = 0; i < kPerThread; ++i) {
+                    int32_t const  e  = tid + i * kBlockThreads;
+                    float const    l  = token_logits[e];
+                    float const    b  = bias_reg[i];
+                    bool const     ok = isfinite(l) && isfinite(b);
+                    float const    s  = 1.0f / (1.0f + expf(-l)) + b;
+                    uint64_t const ky = make_router_topk_key(s, e, ok);
+                    keys[i]           = ky;
+                    t_max             = (ky > t_max) ? ky : t_max;
+                }
+
+                // Step 1: 4 warps sort 32 thread-maximums -> 4x16 descending sequences.
+                uint64_t w_sorted = warp_bitonic_sort_32_u64(t_max, lane_id);
+                if (lane_id < kTopK) {
+                    s_w1[warp_id][lane_id] = w_sorted;
+                }
+                if (tid == 0) {
+                    s_count = 0;
+                }
+                __syncthreads();
+
+                // Step 2: 2 warps bitonic-merge (4x16 -> 2x16) in 5 shfl steps.
+                if (warp_id < 2) {
+                    uint64_t k = (lane_id < kTopK) ? s_w1[warp_id * 2][lane_id]
+                                                   : s_w1[warp_id * 2 + 1][31 - lane_id];
+                    k          = warp_bitonic_merge_32_to_16_u64(k, lane_id);
+                    if (lane_id < kTopK) {
+                        s_w2[warp_id][lane_id] = k;
+                    }
+                }
+                __syncthreads();
+
+                // Step 3: Warp 0 bitonic-merges (2x16 -> 16th-largest thread-max) in 5 shfl steps.
+                if (warp_id == 0) {
+                    uint64_t k = (lane_id < kTopK) ? s_w2[0][lane_id] : s_w2[1][31 - lane_id];
+                    k          = warp_bitonic_merge_32_to_16_u64(k, lane_id);
+                    if (lane_id == kTopK - 1) {
+                        s_thresh = k;
+                    }
+                }
+                __syncthreads();
+
+                // Step 4: Filter all 896 keys in registers (1 warp scan + 1 atomicAdd per warp).
+                uint64_t const thresh    = s_thresh;
+                uint32_t       pass_bits = 0u;
+                int32_t        my_cnt    = 0;
+#pragma unroll
+                for (int32_t i = 0; i < kPerThread; ++i) {
+                    if (keys[i] != 0ull && keys[i] >= thresh) {
+                        pass_bits |= (1u << i);
+                        ++my_cnt;
+                    }
+                }
+                int32_t scan = my_cnt;
+#pragma unroll
+                for (int32_t off = 1; off < WARP_SIZE; off <<= 1) {
+                    int32_t const n = __shfl_up_sync(FULL_WARP_MASK, scan, off);
+                    if (lane_id >= off) {
+                        scan += n;
+                    }
+                }
+                int32_t const warp_total = __shfl_sync(FULL_WARP_MASK, scan, WARP_SIZE - 1);
+                if (warp_total > 0) {
+                    int32_t base = 0;
+                    if (lane_id == 0) {
+                        base = atomicAdd(&s_count, warp_total);
+                    }
+                    base = __shfl_sync(FULL_WARP_MASK, base, 0);
+                    if (pass_bits != 0u) {
+                        int32_t pos = base + scan - my_cnt;
+#pragma unroll
+                        for (int32_t i = 0; i < kPerThread; ++i) {
+                            if ((pass_bits & (1u << i)) != 0u) {
+                                if (pos < WARP_SIZE) {
+                                    s_cand[pos] = keys[i];
+                                }
+                                ++pos;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+
+                int32_t const total_cand = s_count;
+                if (total_cand <= WARP_SIZE) {
+                    if (warp_id == 0) {
+                        uint64_t ck = (lane_id < total_cand) ? s_cand[lane_id] : 0ull;
+                        ck          = warp_bitonic_sort_32_u64(ck, lane_id);
+                        int32_t const my_win =
+                            (lane_id < kTopK && ck != 0ull)
+                                ? (kNumExperts - static_cast<int32_t>(static_cast<uint32_t>(ck)))
+                                : 0;
+                        float my_unbiased = 0.0f;
+                        if (lane_id < kTopK) {
+                            float const logit = token_logits[my_win];
+                            float const bias  = __ldg(correction_bias + my_win);
+                            if (isfinite(logit) && isfinite(bias)) {
+                                my_unbiased = 1.0f / (1.0f + expf(-logit));
+                            }
+                        }
+                        float sum = my_unbiased;
+#pragma unroll
+                        for (int32_t off = 8; off > 0; off >>= 1) {
+                            sum += __shfl_xor_sync(FULL_WARP_MASK, sum, off);
+                        }
+                        if (lane_id < kTopK) {
+                            float scale = scaling_factor;
+                            if (renormalize) {
+                                scale /= sum + 1e-20f;
+                            }
+                            out_weights[token * stride_out_w_m + lane_id] = my_unbiased * scale;
+                            out_indices[token * stride_out_i_m + lane_id] = static_cast<int64_t>(my_win);
+                        }
+                    }
+                } else {
+                    router_topk_896_16_heavy_ties_fallback(token_logits,
+                                                           correction_bias,
+                                                           out_weights + token * stride_out_w_m,
+                                                           out_indices + token * stride_out_i_m,
+                                                           renormalize,
+                                                           scaling_factor,
+                                                           tid,
+                                                           warp_id,
+                                                           lane_id);
+                }
+            }
+        }
+        router_pack_pdl_trigger();
+        return;
+    }
+
+    // Pack blocks (128 threads = 4 warps = (4 * row_iters) rows x 128 FP8 cols
+    // + 256 BF16 shared cols). ZERO __syncthreads() and ZERO SMEM!
+    int32_t const p             = bid - topk_blocks;
+    int32_t const num_n_blks    = static_cast<int32_t>(n_lat >> 7);
+    int32_t const pid_m_blk     = p / num_n_blks;
+    int32_t const pid_blk       = p - pid_m_blk * num_n_blks;
+    int64_t const base_row      = static_cast<int64_t>(pid_m_blk) * (kRowsPerPackBlk * row_iters) + warp_id;
+
+    // Stage 1 (BEFORE PDL wait!): Each warp copies row_iters x 256 BF16 = 32 uint4/row.
+    for (int32_t ri = 0; ri < row_iters; ++ri) {
+        int64_t const row = base_row + static_cast<int64_t>(ri) * kRowsPerPackBlk;
+        if (row < num_tokens) {
+            bool const           row_valid = (valid_mask == nullptr) ? true : valid_mask[row];
+            __nv_bfloat16 const* src_row   = shared_in + row * stride_sh_in_m + static_cast<int64_t>(pid_blk) * 256;
+            __nv_bfloat16*       dst_row   = shared_out + row * stride_sh_out_m + static_cast<int64_t>(pid_blk) * 256;
+            if (((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0u) {
+                uint4 val = row_valid ? reinterpret_cast<uint4 const*>(src_row)[lane_id] : make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(dst_row)[lane_id] = val;
+            } else {
+                uint16_t const* s16 = reinterpret_cast<uint16_t const*>(src_row);
+                uint16_t*       d16 = reinterpret_cast<uint16_t*>(dst_row);
+#pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    int32_t const idx = lane_id * 8 + i;
+                    d16[idx]          = row_valid ? s16[idx] : static_cast<uint16_t>(0);
+                }
+            }
+        }
+    }
+
+    // Wait for upstream GEMM to finish writing combined[:, 896:].
+    router_pack_pdl_wait();
+
+    // Stage 2: Each warp processes row_iters rows x 128 cols (float4/lane, 8 lanes = 1 UE8M0 group of 32).
+    for (int32_t ri = 0; ri < row_iters; ++ri) {
+        int64_t const row = base_row + static_cast<int64_t>(ri) * kRowsPerPackBlk;
+        if (row < num_tokens) {
+            float const* src_row = combined + row * stride_comb_m + kNumExperts + static_cast<int64_t>(pid_blk) * 128;
+            uint8_t*     fp8_row = out_fp8 + row * stride_fp8_m + static_cast<int64_t>(pid_blk) * 128;
+
+            float4 v4;
+            if ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) {
+                v4 = reinterpret_cast<float4 const*>(src_row)[lane_id];
+            } else {
+                int32_t const c = lane_id * 4;
+                v4              = make_float4(src_row[c], src_row[c + 1], src_row[c + 2], src_row[c + 3]);
+            }
+
+            float const v0 = round_bf16_sanitize(v4.x);
+            float const v1 = round_bf16_sanitize(v4.y);
+            float const v2 = round_bf16_sanitize(v4.z);
+            float const v3 = round_bf16_sanitize(v4.w);
+
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            // 3-step sub-warp reduction across 8 lanes = 32-element UE8M0 group!
+            amax = fmaxf(amax, __shfl_xor_sync(FULL_WARP_MASK, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(FULL_WARP_MASK, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(FULL_WARP_MASK, amax, 1));
+
+            float const    scale_raw = fmaxf(amax, 1e-12f) / 448.0f;
+            uint32_t const bits      = __float_as_uint(scale_raw);
+            uint32_t       exp_u     = ((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0u);
+            exp_u                    = exp_u < 1u ? 1u : (exp_u > 254u ? 254u : exp_u);
+            float const    inv_scale = __frcp_rn(__uint_as_float(exp_u << 23));
+
+            uint32_t const q0 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v0 * inv_scale, __NV_SATFINITE, __NV_E4M3));
+            uint32_t const q1 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v1 * inv_scale, __NV_SATFINITE, __NV_E4M3));
+            uint32_t const q2 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v2 * inv_scale, __NV_SATFINITE, __NV_E4M3));
+            uint32_t const q3 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v3 * inv_scale, __NV_SATFINITE, __NV_E4M3));
+
+            if ((reinterpret_cast<uintptr_t>(fp8_row) & 3u) == 0u) {
+                reinterpret_cast<uint32_t*>(fp8_row)[lane_id] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            } else {
+                int32_t const c = lane_id * 4;
+                fp8_row[c]      = static_cast<uint8_t>(q0);
+                fp8_row[c + 1]  = static_cast<uint8_t>(q1);
+                fp8_row[c + 2]  = static_cast<uint8_t>(q2);
+                fp8_row[c + 3]  = static_cast<uint8_t>(q3);
+            }
+
+            uint32_t const e0 = __shfl_sync(FULL_WARP_MASK, exp_u, 0);
+            uint32_t const e1 = __shfl_sync(FULL_WARP_MASK, exp_u, 8);
+            uint32_t const e2 = __shfl_sync(FULL_WARP_MASK, exp_u, 16);
+            uint32_t const e3 = __shfl_sync(FULL_WARP_MASK, exp_u, 24);
+            if (lane_id == 0) {
+                out_sf[row * stride_sf_m + pid_blk] =
+                    static_cast<int32_t>(e0 | (e1 << 8) | (e2 << 16) | (e3 << 24));
+            }
+        }
+    }
+    router_pack_pdl_trigger();
+}
+
+void invokeFusedRouterTopkAndPack896_16(float const*       combined,
+                                        float const*       correction_bias,
+                                        void const*        shared_in,
+                                        uint8_t*           out_fp8,
+                                        int32_t*           out_sf,
+                                        float*             out_weights,
+                                        int64_t*           out_indices,
+                                        void*              shared_out,
+                                        bool const*        valid_mask,
+                                        int64_t            num_tokens,
+                                        int64_t            n_lat,
+                                        int64_t            stride_comb_m,
+                                        int64_t            stride_sh_in_m,
+                                        int64_t            stride_fp8_m,
+                                        int64_t            stride_sf_m,
+                                        int64_t            stride_out_w_m,
+                                        int64_t            stride_out_i_m,
+                                        int64_t            stride_sh_out_m,
+                                        bool               renormalize,
+                                        float              scaling_factor,
+                                        bool               enable_pdl,
+                                        cudaStream_t const stream) {
+    if (num_tokens <= 0) {
+        return;
+    }
+    // Keep 1 token/CTA for topk (zero-spill fast path) and scale rows per pack
+    // CTA so topk + pack fits in 1 wave (<=148 CTAs on SM103) for TP4 M_local=32/48/64.
+    int32_t const topk_blocks = static_cast<int32_t>(num_tokens);
+    int32_t const num_n_blks  = static_cast<int32_t>(n_lat / 128);
+    int32_t       row_iters   = 1;
+    if (num_tokens > 16) {
+        int32_t const target_m_blks = (num_tokens <= 32) ? 4 : ((num_tokens <= 64) ? 3 : 4);
+        int32_t const denom         = 4 * target_m_blks;
+        row_iters                   = static_cast<int32_t>((num_tokens + denom - 1) / denom);
+    }
+    int32_t const rows_per_pack = 4 * row_iters;
+    int32_t const m_blks        = static_cast<int32_t>((num_tokens + rows_per_pack - 1) / rows_per_pack);
+    int32_t const total_blocks  = topk_blocks + m_blks * num_n_blks;
+
+    auto const* sh_in_ptr  = static_cast<__nv_bfloat16 const*>(shared_in);
+    auto*       sh_out_ptr = static_cast<__nv_bfloat16*>(shared_out);
+
+    if (enable_pdl) {
+        cudaLaunchAttribute attribute{};
+        attribute.id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attribute.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t config{};
+        config.gridDim  = dim3(total_blocks);
+        config.blockDim = dim3(128);
+        config.stream   = stream;
+        config.attrs    = &attribute;
+        config.numAttrs = 1;
+        cudaLaunchKernelEx(&config,
+                           fused_router_topk_and_pack_896_16_kernel,
+                           combined,
+                           correction_bias,
+                           sh_in_ptr,
+                           out_fp8,
+                           out_sf,
+                           out_weights,
+                           out_indices,
+                           sh_out_ptr,
+                           valid_mask,
+                           num_tokens,
+                           n_lat,
+                           stride_comb_m,
+                           stride_sh_in_m,
+                           stride_fp8_m,
+                           stride_sf_m,
+                           stride_out_w_m,
+                           stride_out_i_m,
+                           stride_sh_out_m,
+                           topk_blocks,
+                           row_iters,
+                           renormalize,
+                           scaling_factor);
+    } else {
+        fused_router_topk_and_pack_896_16_kernel<<<total_blocks, 128, 0, stream>>>(combined,
+                                                                                   correction_bias,
+                                                                                   sh_in_ptr,
+                                                                                   out_fp8,
+                                                                                   out_sf,
+                                                                                   out_weights,
+                                                                                   out_indices,
+                                                                                   sh_out_ptr,
+                                                                                   valid_mask,
+                                                                                   num_tokens,
+                                                                                   n_lat,
+                                                                                   stride_comb_m,
+                                                                                   stride_sh_in_m,
+                                                                                   stride_fp8_m,
+                                                                                   stride_sf_m,
+                                                                                   stride_out_w_m,
+                                                                                   stride_out_i_m,
+                                                                                   stride_sh_out_m,
+                                                                                   topk_blocks,
+                                                                                   row_iters,
+                                                                                   renormalize,
+                                                                                   scaling_factor);
+    }
+    check_cuda_error();
+}
+
 template void invokeFusedSigmoidTopk<int32_t>(
     float const*, float const*, float*, int32_t*, int64_t, int64_t, int64_t, bool, double, cudaStream_t);
 template void invokeFusedSigmoidTopk<int64_t>(
