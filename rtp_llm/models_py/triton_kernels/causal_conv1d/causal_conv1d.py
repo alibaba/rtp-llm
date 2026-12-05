@@ -148,6 +148,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     stride_o_seq: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.constexpr,
+    req0_init_state_ptr,
+    stride_req0_dim: tl.constexpr,
+    stride_req0_token: tl.constexpr,
     # others
     pad_slot_id: tl.constexpr,
     # Meta-parameters
@@ -155,6 +158,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     KERNEL_WIDTH: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     HAS_CACHE: tl.constexpr,
+    HAS_REQ0_INIT_STATE: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     USE_PAD_SLOT: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
@@ -203,23 +207,31 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # 1. READ prior-block init-state data - [done by every Triton programs]
     # 2. update conv_state with new data [only by the Triton program handles chunk_offset=0]
     if chunk_offset == 0:
-        # read from conv_states
-        if HAS_CACHE and prefix_length > 0:
-            init_state_block_pos = (prefix_length - 1) // SEQ_SIZE_PER_BLOCK
-            init_state_block_idx = tl.load(
-                block_map_ptr + idx_seq * stride_block_map + init_state_block_pos
-            ).to(tl.int64)
-            tl.device_assert(
-                init_state_block_idx >= 0,
-                "causal_conv1d: init_state_block_idx must be non-negative",
-            )
-            conv_states_base = (
-                conv_states_ptr
-                + (init_state_block_idx * stride_conv_state_seq)
-                + (idx_feats * stride_conv_state_dim)
-            )  # [BLOCK_N,]
+        # read from dedicated req0 carry-over buffer or paged conv_states
+        use_req0_init = HAS_REQ0_INIT_STATE and idx_seq == 0
+        if use_req0_init or (HAS_CACHE and prefix_length > 0):
+            if use_req0_init:
+                conv_states_base = (
+                    req0_init_state_ptr + idx_feats * stride_req0_dim
+                )  # [BLOCK_N,]
+                init_tok_stride = tl.full([], stride_req0_token, tl.int64)
+            else:
+                init_state_block_pos = (prefix_length - 1) // SEQ_SIZE_PER_BLOCK
+                init_state_block_idx = tl.load(
+                    block_map_ptr + idx_seq * stride_block_map + init_state_block_pos
+                ).to(tl.int64)
+                tl.device_assert(
+                    init_state_block_idx >= 0,
+                    "causal_conv1d: init_state_block_idx must be non-negative",
+                )
+                conv_states_base = (
+                    conv_states_ptr
+                    + (init_state_block_idx * stride_conv_state_seq)
+                    + (idx_feats * stride_conv_state_dim)
+                )  # [BLOCK_N,]
+                init_tok_stride = tl.full([], stride_conv_state_tok, tl.int64)
+            prior_tokens = conv_states_base + (state_len - 1) * init_tok_stride
             # load from conv_states
-            prior_tokens = conv_states_base + (state_len - 1) * stride_conv_state_tok
             mask_w = idx_feats < dim
             if KERNEL_WIDTH == 2:
                 conv_states_ptrs = prior_tokens  # [BLOCK_N]
@@ -227,23 +239,23 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             if KERNEL_WIDTH == 3:
                 conv_states_ptrs = prior_tokens  # [BLOCK_N]
                 col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 1 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 1 * init_tok_stride  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
             if KERNEL_WIDTH == 4:
                 conv_states_ptrs = prior_tokens  # [BLOCK_N]
                 col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 1 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 1 * init_tok_stride  # [BLOCK_N]
                 col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 2 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 2 * init_tok_stride  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
             if KERNEL_WIDTH == 5:
                 conv_states_ptrs = prior_tokens  # [BLOCK_N]
                 col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 1 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 1 * init_tok_stride  # [BLOCK_N]
                 col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 2 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 2 * init_tok_stride  # [BLOCK_N]
                 col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 3 * stride_conv_state_tok  # [BLOCK_N]
+                conv_states_ptrs = prior_tokens - 3 * init_tok_stride  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
         else:
             # prior-tokens are zeros
@@ -533,6 +545,7 @@ def causal_conv1d_fn(
     validate_data=False,
     *,
     fused_qkv_heads: Optional[tuple[int, int]] = None,
+    req0_init_state: Optional[torch.Tensor] = None,
 ):
     """support varlen + continuous batching when x is 2D tensor
 
@@ -681,16 +694,28 @@ def causal_conv1d_fn(
         token_chunk_offset_ptr = token_chunk_offset_ptr.to(x.device)
 
     block_n = 512 if fused_qkv_heads is not None and hq % 4 == hv % 4 == 0 else BLOCK_N
+    conv_states_arg = (
+        torch.empty([0], device=x.device, dtype=x.dtype)
+        if conv_states is None
+        else conv_states
+    )
+    has_req0_init_state = req0_init_state is not None
+    if has_req0_init_state:
+        assert req0_init_state.dim() == 2
+        assert req0_init_state.shape[0] == dim and req0_init_state.shape[1] >= state_len
+        req0_init_arg = req0_init_state.to(conv_states_arg.dtype)
+        stride_req0_dim = req0_init_arg.stride(0)
+        stride_req0_token = req0_init_arg.stride(1)
+    else:
+        req0_init_arg = conv_states_arg
+        stride_req0_dim = 0
+        stride_req0_token = 0
     grid = (grid_x, triton.cdiv(dim, block_n))
     _causal_conv1d_fwd_kernel[grid](
         x,
         weight,
         bias,
-        (
-            torch.empty([0], device=x.device, dtype=x.dtype)
-            if conv_states is None
-            else conv_states
-        ),
+        conv_states_arg,
         (
             torch.empty([0], device=x.device, dtype=torch.int32)
             if block_map is None
@@ -723,6 +748,9 @@ def causal_conv1d_fn(
         stride_o_seq,
         stride_o_dim,
         stride_o_token,
+        req0_init_arg,
+        stride_req0_dim,
+        stride_req0_token,
         # others
         pad_slot_id,
         # META
@@ -730,6 +758,7 @@ def causal_conv1d_fn(
         KERNEL_WIDTH=width,
         SILU_ACTIVATION=activation in ["silu", "swish"],
         HAS_CACHE=block_map is not None and conv_states is not None,
+        HAS_REQ0_INIT_STATE=has_req0_init_state,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
         IS_CONTINUOUS_BATCHING=True,
         USE_PAD_SLOT=pad_slot_id is not None,

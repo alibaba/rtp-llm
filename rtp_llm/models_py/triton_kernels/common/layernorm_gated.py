@@ -189,7 +189,12 @@ class RmsNormGated(torch.nn.Module):
             self.weight.shape, self.group_size
         )
 
-    def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         assert (
             self.weight.shape[-1] == self.group_size
             or x.shape[-1] == self.weight.shape[-1]
@@ -203,7 +208,7 @@ class RmsNormGated(torch.nn.Module):
             self.bias,
             self.eps,
             z=gate,
-            out=None,
+            out=out,
             group_size=self.group_size,
             norm_before_gate=True,
             is_rms_norm=True,

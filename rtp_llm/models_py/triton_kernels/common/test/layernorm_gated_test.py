@@ -78,6 +78,19 @@ class TestLayerNormGated(unittest.TestCase):
             ).to(torch.bfloat16)
             torch.testing.assert_close(out[r : r + 1], ref, atol=1e-2, rtol=1e-2)
 
+    def test_rms_norm_gated_inplace_parity(self):
+        torch.manual_seed(7)
+        weight = torch.randn(128, dtype=torch.bfloat16, device="cuda")
+        norm = RmsNormGated(weight, eps=1e-6, group_size=128, activation="sigmoid")
+        x = torch.randn(512, 1024, dtype=torch.bfloat16, device="cuda")
+        gate = torch.randn(512, 1024, dtype=torch.bfloat16, device="cuda")
+
+        expected = norm(x, gate)
+        x_inplace = x.clone()
+        actual = norm(x_inplace, gate, out=x_inplace)
+        self.assertEqual(actual.data_ptr(), x_inplace.data_ptr())
+        torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

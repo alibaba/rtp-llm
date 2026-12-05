@@ -457,6 +457,13 @@ cuda13_sm100_py_test(
     deps = ["//rtp_llm:testlib"],
 )
 
+cuda13_sm100_py_test(
+    name = "gdn_chunked_prefill_test",
+    srcs = ["gdn/gdn_chunked_prefill_test.py"],
+    main = "gdn/gdn_chunked_prefill_test.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
 # Preserve the existing CI entrypoint while sharing component parity coverage.
 test_suite(
     name = "upstream_fixture_test",

@@ -1357,12 +1357,85 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
         return self._output_project(local_attn_out, z)
 
-    def _output_project(self, attn_output, gate):
+    def _output_project(
+        self, attn_output, gate, *, inplace_norm: bool = False
+    ) -> torch.Tensor:
         value = attn_output.reshape(-1, self.local_num_v_heads * self.head_v_dim)
         project = getattr(self.norm, "forward_project", None)
         if callable(project):
             return project(value, gate, self.out_proj)
-        return self.out_proj(self.norm(value, gate))
+        if (
+            inplace_norm
+            and type(self.norm) is RmsNormGated
+            and value.is_contiguous()
+            and not value.requires_grad
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            normed = self.norm(value, gate, out=value)
+        else:
+            normed = self.norm(value, gate)
+        return self.out_proj(normed)
+
+    def _forward_chunked_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: LayerKVCache,
+        attention_inputs: PyAttentionInputs,
+        chunk_plan,
+    ) -> torch.Tensor:
+        kv_cache_tensor = kv_cache.kv_cache_base.reshape(
+            kv_cache.kv_cache_base.shape[0], -1
+        )
+        output: Optional[torch.Tensor] = None
+        use_inplace_norm = (
+            type(self.norm) is RmsNormGated
+            and not hidden_states.requires_grad
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        carry_conv: Optional[torch.Tensor] = None
+        carry_ssm: Optional[torch.Tensor] = None
+        for spec in chunk_plan:
+            s, e = spec.tok_start, spec.tok_end
+            proj_qkvz, proj_ba = self._input_project(hidden_states[s:e])
+            mixed_qkv, z, b, a = self.fix_query_key_value_ordering(proj_qkvz, proj_ba)
+            attn_out, carry_conv, carry_ssm = self.prefill_gdn.forward_chunk(
+                mixed_qkv,
+                b,
+                a,
+                kv_cache_tensor,
+                spec,
+                carry_conv=carry_conv,
+                carry_ssm=carry_ssm,
+            )
+            value = attn_out.reshape(-1, self.local_num_v_heads * self.head_v_dim)
+            project = getattr(self.norm, "forward_project", None)
+            if callable(project):
+                chunk_out = project(value, z, self.out_proj)
+                del proj_qkvz, proj_ba, mixed_qkv, z, b, a, attn_out, value
+            else:
+                normed = (
+                    self.norm(value, z, out=value)
+                    if use_inplace_norm and value.is_contiguous()
+                    else self.norm(value, z)
+                )
+                del proj_qkvz, proj_ba, mixed_qkv, z, b, a, attn_out, value
+                chunk_out = self.out_proj(normed)
+                del normed
+            if output is None:
+                output = chunk_out.new_empty(
+                    (hidden_states.shape[0], chunk_out.shape[-1])
+                )
+            output[s:e].copy_(chunk_out)
+            del chunk_out
+        assert output is not None
+        cache_store_inputs = attention_inputs.cache_store_inputs
+        cache_store_writer = attention_inputs.cache_store_writer
+        if cache_store_inputs is not None and cache_store_writer is not None:
+            cache_store_writer.write(cache_store_inputs, kv_cache)
+        if self.parallelism_config.get_attn_tp_size() > 1:
+            reduce_output = getattr(self, "tp_all_reduce", all_reduce)
+            output = reduce_output(output, group=Group.TP)
+        return output
 
     def forward(
         self,
@@ -1379,6 +1452,21 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             or attn_meta.get_prefill_conv1d_meta() is not None
             or attn_meta.is_cp_linear_attn
         ), "prefill_conv1d_meta is required for prefill"
+        is_eager_prefill = (
+            attention_inputs.is_prefill
+            and not attn_meta.is_target_verify
+            and not attn_meta.is_cp_linear_attn
+        )
+        if is_eager_prefill:
+            get_chunk_plan = getattr(self.prefill_gdn, "get_chunk_plan", None)
+            if callable(get_chunk_plan):
+                chunk_plan = get_chunk_plan(
+                    hidden_states, attention_inputs, kv_cache, attn_meta
+                )
+                if chunk_plan is not None:
+                    return self._forward_chunked_prefill(
+                        hidden_states, kv_cache, attention_inputs, chunk_plan
+                    )
         projected_states_qkvz, projected_states_ba = self._input_project(hidden_states)
         mixed_qkv, z, b, a = self.fix_query_key_value_ordering(
             projected_states_qkvz, projected_states_ba
@@ -1391,6 +1479,43 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             attn_output = self.prefill_gdn(
                 mixed_qkv, b, a, attention_inputs, kv_cache, attn_meta
             )
+            value = attn_output.reshape(-1, self.local_num_v_heads * self.head_v_dim)
+            project = getattr(self.norm, "forward_project", None)
+            if callable(project):
+                attn_output = project(value, z, self.out_proj)
+                del (
+                    projected_states_qkvz,
+                    projected_states_ba,
+                    mixed_qkv,
+                    z,
+                    b,
+                    a,
+                    value,
+                )
+            else:
+                use_inplace_norm = (
+                    type(self.norm) is RmsNormGated
+                    and value.is_contiguous()
+                    and not value.requires_grad
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                normed = (
+                    self.norm(value, z, out=value)
+                    if use_inplace_norm
+                    else self.norm(value, z)
+                )
+                del (
+                    projected_states_qkvz,
+                    projected_states_ba,
+                    mixed_qkv,
+                    z,
+                    b,
+                    a,
+                    attn_output,
+                    value,
+                )
+                attn_output = self.out_proj(normed)
+                del normed
         else:
             attn_output = self.decode_gdn(
                 mixed_qkv,
@@ -1400,7 +1525,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 kv_cache,
                 attn_meta,
             )
-        attn_output = self._output_project(attn_output, z)
+            attn_output = self._output_project(attn_output, z)
         if self.parallelism_config.get_attn_tp_size() > 1:
             reduce_output = getattr(self, "tp_all_reduce", all_reduce)
             attn_output = reduce_output(attn_output, group=Group.TP)
