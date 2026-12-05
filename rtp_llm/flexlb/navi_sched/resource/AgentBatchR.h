@@ -278,7 +278,8 @@ public:
     {
         return _windowExecutionUtilization;
     }
-    void recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens) const;
+    void recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens,
+                              int64_t elapsedUs) const;
     const std::shared_ptr<std::atomic<double>> &getTokenCapacitySource() const
     {
         return _tokenCapacity;
@@ -288,6 +289,7 @@ public:
         return _tokenThroughput;
     }
 private:
+    mutable CompletedStepTokenCapacity _completedStepTokenCapacity;
     mutable uint64_t _pendingWindowInputTokens = 0;
     mutable uint64_t _pendingWindowOutputTokens = 0;
     mutable uint64_t _windowInputTokens = 0;

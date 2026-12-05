@@ -105,6 +105,34 @@ private:
     double _value = 0.0;
 };
 
+// Tokens and occupied slot time belong to the same completed physical steps.
+// Unfinished steps keep their previous capacity weight across timer boundaries.
+class CompletedStepTokenCapacity {
+public:
+    void add(uint64_t tokens, int64_t elapsedUs, size_t pipelineStages)
+    {
+        if (tokens == 0 || elapsedUs <= 0 || pipelineStages == 0) return;
+        _tokens += tokens;
+        _occupiedSlotUs += static_cast<long double>(elapsedUs) / pipelineStages;
+    }
+
+    double sample()
+    {
+        if (_tokens > 0 && _occupiedSlotUs > 0) {
+            const auto capacity = static_cast<double>(_tokens * 1e6L / _occupiedSlotUs);
+            if (std::isfinite(capacity) && capacity > 0) _capacity = capacity;
+        }
+        _tokens = 0;
+        _occupiedSlotUs = 0;
+        return _capacity;
+    }
+
+private:
+    long double _tokens = 0;
+    long double _occupiedSlotUs = 0;
+    double _capacity = -1.0;
+};
+
 class ExecutionUtilizationController {
 public:
     static constexpr double MIN_EXECUTION_CAPACITY = 5.0;

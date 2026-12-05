@@ -1688,11 +1688,16 @@ bool AgentBatchR::endBackendExecution(int64_t eventTimeUs)
     return true;
 }
 
-void AgentBatchR::recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens) const
+void AgentBatchR::recordExecutedTokens(int64_t prefillTokens, int64_t decodeTokens,
+                                     int64_t elapsedUs) const
 {
+    if (prefillTokens < 0 || decodeTokens < 0 || elapsedUs < 0) return;
     autil::ScopedLock lock(_backendExecutionLock);
     _pendingWindowInputTokens += static_cast<uint64_t>(prefillTokens);
     _pendingWindowOutputTokens += static_cast<uint64_t>(decodeTokens);
+    _completedStepTokenCapacity.add(
+        static_cast<uint64_t>(prefillTokens) + static_cast<uint64_t>(decodeTokens),
+        elapsedUs, _backendPipelineOccupancy.stages());
 }
 
 bool AgentBatchR::sampleBackendExecutionUtilization(int64_t nowMonoUs)
@@ -1714,13 +1719,8 @@ bool AgentBatchR::sampleBackendExecutionUtilization(int64_t nowMonoUs)
     if (tokens > 0 && elapsedUs > 0) {
         const auto throughput = tokens * 1e6 / elapsedUs;
         _tokenThroughput->store(throughput, std::memory_order_relaxed);
-        const auto windowBusyUs = _executionUtilizationWindow.busyUs();
-        if (windowBusyUs > 0) {
-            // throughput / (busy / elapsed), using only this window's counters.
-            _tokenCapacity->store(tokens * 1e6 / windowBusyUs,
-                                  std::memory_order_relaxed);
-        }
     }
+    _tokenCapacity->store(_completedStepTokenCapacity.sample(), std::memory_order_relaxed);
     _admissionExecutionUtilization->store(_admissionExecutionWindow.value(),
                                          std::memory_order_relaxed);
     _backendExecutionUtilization->store(_executionUtilizationWindow.value(),

@@ -1837,10 +1837,10 @@ bool NaviSchedAgentImpl::reportObservedExecutionStep(double elapsedMs,
         decodeTokens < 0) {
         return false;
     }
-    _agentBatchR->recordExecutedTokens(prefillTokens, decodeTokens);
+    const auto elapsedUs = static_cast<int64_t>(std::llround(elapsedMs * 1000.0));
+    _agentBatchR->recordExecutedTokens(prefillTokens, decodeTokens, elapsedUs);
     _agentBatchR->recordBackendExecutionStep(
-        {static_cast<int64_t>(std::llround(elapsedMs * 1000.0)),
-         prefillTokens == 0 && decodeTokens > 0});
+        {elapsedUs, prefillTokens == 0 && decodeTokens > 0});
     return true;
 }
 
