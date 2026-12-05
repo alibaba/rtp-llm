@@ -11,6 +11,8 @@ from functools import lru_cache
 
 import torch
 
+from rtp_llm.models_py.utils.arch import get_sm
+
 _HEADERS = (
     "fp4_gemm_cutlass.h",
     "fp4_gemm_cutlass_template.h",
@@ -225,23 +227,82 @@ def _runner(capability, row_scale):
 
 
 def prepare_row_scale_gemm(device: torch.device) -> None:
-    """Load the cached runner used by packed Decode activations."""
-    _runner(torch.cuda.get_device_capability(device), True)
+    """Load the cached runner and low-M split-K kernels used by Decode activations."""
+    capability = torch.cuda.get_device_capability(device)
+    _runner(capability, True)
+    if capability in ((10, 0), (10, 3)):
+        from rtp_llm.models_py.kernels.cuda.nvfp4_gemm_sm103_splitk import (
+            warmup_nvfp4_splitk,
+        )
+
+        warmup_nvfp4_splitk(device)
+
+
+_SM103_EXPECTED_TACTIC_COUNT = 63
+
+
+def _default_sm103_tactic(m: int, n: int, k: int, num_tactics: int) -> int:
+    """Select a fast SM103 CUTLASS fallback tactic when AutoTuner misses cache.
+
+    FlashInfer's SM103 tactic table (63 configs = 7 tiles x 9 clusters) places
+    an SM100 1SM tile (128x128x256B_1x4x1) at index 0, which is optimal for
+    small decode batches (M < 512) but leaves 1.28x-1.91x on the table for
+    prefill GEMMs that benefit from SM103 768B ultra-FP4 / 2-CTA tiles.
+    """
+    if num_tactics != _SM103_EXPECTED_TACTIC_COUNT or m <= 128:
+        return -1
+    if m <= 256:
+        # TP4 large decode batches (M=129..256) that exceed 1-wave SplitK:
+        # wide-N deep-K (e.g. TP4 KDA input 13312x7168) prefers tactic 2;
+        # other wide-N projections (e.g. TP4/TP8 DSA q_b) prefer tactic 25.
+        if k >= 4096 and n >= 8192:
+            return 2
+        if k >= 512 and n >= 1024:
+            return 25
+        return -1
+    if m < 512:
+        return -1
+    if m < 1536:
+        # 128x128x256B with 2x4 cluster when N is wide enough for 4-way N tiling.
+        return 25 if n >= 1024 else -1
+    if k < 768:
+        # 128x256x128B with 4x2 cluster when K is smaller than SM103's 768B tile.
+        return 18 if n >= 512 else -1
+    if n <= 1024:
+        # 128x192x768B SM103 ultra-FP4 with 4x1 cluster for narrow-N projections.
+        return 53
+    # 128x256x768B SM103 ultra-FP4 with 4x2 cluster for wide-N prefill GEMMs.
+    return 59
+
+
+@lru_cache(maxsize=8)
+def _tactic_count(capability, row_scale: bool) -> int:
+    return int(_module(capability, row_scale).fp4_gemm_tactic_num())
 
 
 def select_runner(inputs, *, row_scale=False):
     from flashinfer.gemm import gemm_base
 
-    runner = _runner(torch.cuda.get_device_capability(inputs[0].device), row_scale)
+    capability = get_sm(inputs[0].device)
+    runner = _runner(capability, row_scale)
     # Row scales must grow with the batch size selected by the autotuner.
     tuning_config = (
         gemm_base._MM_FP4_TUNING_CONFIG_128x4_PER_TOKEN_ALPHA
         if row_scale
         else gemm_base._MM_FP4_TUNING_CONFIG_128x4
     )
-    return gemm_base.AutoTuner.get().choose_one(
+    runner, tactic = gemm_base.AutoTuner.get().choose_one(
         "rtp_nvfp4_row_scale" if row_scale else "rtp_nvfp4_dual_scale",
         [runner],
         tuning_config,
         inputs,
     )
+    if tactic == -1 and capability == (10, 3):
+        a, b = inputs[0], inputs[1]
+        tactic = _default_sm103_tactic(
+            int(a.shape[0]),
+            int(b.shape[0]),
+            int(a.shape[1]) * 2,
+            _tactic_count(capability, row_scale),
+        )
+    return runner, tactic

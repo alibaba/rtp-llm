@@ -172,6 +172,23 @@ def warmup_kimi_k3_kernel_jit(model, init_resource) -> None:
 
                 prepare_row_scale_gemm(attention.input.weight.device)
                 break
+        for module in model.modules():
+            weight = getattr(module, "weight", None)
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.is_cuda
+                and weight.dtype == torch.float8_e4m3fn
+                and getattr(module, "scale_ue8m0", False)
+            ):
+                from rtp_llm.models_py.utils.arch import is_sm10x
+
+                if is_sm10x(weight.device):
+                    from rtp_llm.models_py.kernels.cuda.fp8_gemm_sm103_splitk import (
+                        warmup_fp8_splitk,
+                    )
+
+                    warmup_fp8_splitk(weight.device)
+                break
     if not model_warm_up_enabled() or not torch.cuda.is_available():
         return
     if torch.cuda.is_current_stream_capturing():

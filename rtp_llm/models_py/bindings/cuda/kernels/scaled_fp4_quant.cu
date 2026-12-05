@@ -119,6 +119,86 @@ __device__ __forceinline__ Nvfp4InputVec load_nvfp4_input_vec(const __nv_bfloat1
     return values;
 }
 
+template<int kPaddedRows>
+__global__ __launch_bounds__(1024, 1) void nvfp4_quantize_strided_single_cta_128_kernel(
+    const __nv_bfloat16* input,
+    int64_t              row_stride,
+    int                  rows,
+    uint32_t*            output,
+    uint8_t*             output_scale,
+    float*               global_scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    constexpr int kThreads       = 1024;
+    constexpr int kWarps         = kThreads / 32;  // 32
+    constexpr int kWidth         = 128;
+    constexpr int kVectorsPerRow = kWidth / CVT_FP4_ELTS_PER_THREAD;  // 16
+    constexpr int kIters         = (kPaddedRows * kVectorsPerRow) / kThreads;
+    __shared__ float s_warp_max[kWarps];
+
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release downstream PDL GEMM immediately so its static weight TMA loads
+    // overlap with this quantization pass; its activation warp still waits on
+    // griddepcontrol.wait until this kernel retires.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+    Nvfp4InputVec cached[kIters];
+    uint32_t      local_bits = 0;
+#pragma unroll
+    for (int j = 0; j < kIters; ++j) {
+        const int index      = threadIdx.x + j * kThreads;
+        const int row        = index >> 4;
+        const int vector_col = index & 15;
+        if (row < rows) {
+            const auto* src = input + int64_t(row) * row_stride + vector_col * CVT_FP4_ELTS_PER_THREAD;
+            cached[j]       = load_nvfp4_input_vec(src);
+#pragma unroll
+            for (int i = 0; i < CVT_FP4_ELTS_PER_THREAD / 2; ++i) {
+                local_bits = __vmaxu2(local_bits, reinterpret_cast<const uint32_t&>(cached[j].elts[i]) & 0x7fff7fff);
+            }
+        } else {
+            cached[j] = Nvfp4InputVec{};
+        }
+    }
+    float val = __uint_as_float(max(local_bits & 0xffffu, local_bits >> 16) << 16);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+    }
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    if (lane_id == 0) {
+        s_warp_max[warp_id] = val;
+    }
+    // Single CTA barrier: every warp independently reduces the 32 warp maxima
+    // in registers so inverse_scale is ready across all 1024 threads with no
+    // second __syncthreads().
+    __syncthreads();
+    float amax = s_warp_max[lane_id];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale         = fmaxf(amax, 1.0e-8f) * (1.0f / (6.0f * 448.0f));
+    const float inverse_scale = __frcp_rn(scale);
+    if (threadIdx.x == 0) {
+        *global_scale = scale;
+    }
+
+#pragma unroll
+    for (int j = 0; j < kIters; ++j) {
+        const int index      = threadIdx.x + j * kThreads;
+        const int row        = index >> 4;
+        const int vector_col = index & 15;
+        auto*     sf =
+            cvt_quant_to_fp4_get_sf_out_offset<uint8_t, kNvfp4ThreadsPerScale>(row, vector_col, kWidth, output_scale);
+        const auto packed = cvt_warp_fp16_to_fp4<__nv_bfloat16, false, true>(cached[j], inverse_scale, sf);
+        if (row < rows) {
+            output[index] = packed;
+        }
+    }
+#endif
+}
+
 template<int FixedWidth = 0>
 __global__ void nvfp4_quantize_strided_kernel(const __nv_bfloat16* input,
                                               int64_t              row_stride,
@@ -310,6 +390,28 @@ void nvfp4_quantize_strided_from_amax(const torch::Tensor& input,
                 "Strided NVFP4 quantization requires SM100 or SM103");
     // Keep F_b's narrow width specialized and avoid runtime division in the
     // wide projections used by K3.1. Other aligned widths share the generic path.
+    if (compute_amax && width == 128 && (padded_rows == 128 || padded_rows == 256)) {
+        cudaLaunchAttribute pdl_attr{};
+        pdl_attr.id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
+        pdl_attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t fast_cfg{};
+        fast_cfg.gridDim  = 1;
+        fast_cfg.blockDim = 1024;
+        fast_cfg.stream   = at::cuda::getCurrentCUDAStream(input.get_device());
+        fast_cfg.attrs    = &pdl_attr;
+        fast_cfg.numAttrs = 1;
+        auto* fast_kernel = padded_rows == 128 ? nvfp4_quantize_strided_single_cta_128_kernel<128>
+                                               : nvfp4_quantize_strided_single_cta_128_kernel<256>;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&fast_cfg,
+                                          fast_kernel,
+                                          reinterpret_cast<const __nv_bfloat16*>(input.data_ptr()),
+                                          input.stride(0),
+                                          static_cast<int>(rows),
+                                          reinterpret_cast<uint32_t*>(output.data_ptr()),
+                                          output_scale.data_ptr<uint8_t>(),
+                                          global_scale.data_ptr<float>()));
+        return;
+    }
     const auto    kernel         = width == 128  ? nvfp4_quantize_strided_kernel<128> :
                                    width == 1536 ? nvfp4_quantize_strided_kernel<1536> :
                                    width == 7168 ? nvfp4_quantize_strided_kernel<7168> :

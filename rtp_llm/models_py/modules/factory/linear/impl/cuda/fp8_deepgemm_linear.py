@@ -23,6 +23,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+_FP8_SPLITK_OPS = False  # Sentinel: False=uninitialized, None=unavailable
+
+
+def _get_fp8_splitk_ops():
+    global _FP8_SPLITK_OPS
+    if _FP8_SPLITK_OPS is False:
+        try:
+            from rtp_llm.models_py.kernels.cuda.fp8_gemm_sm103_splitk import (
+                can_run_fp8_splitk,
+                run_fp8_splitk_gemm,
+            )
+
+            _FP8_SPLITK_OPS = (can_run_fp8_splitk, run_fp8_splitk_gemm)
+        except Exception:
+            _FP8_SPLITK_OPS = None
+    return _FP8_SPLITK_OPS
+
+
 class CudaFp8DeepGEMMLinear(LinearBase):
     """CUDA FP8 DeepGEMM quantized Linear"""
 
@@ -310,13 +328,29 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             raise ValueError(error_msg)
         M, _ = self._validate_input(input_fp8)
         output = self._prepare_output(input_fp8, M, out)
-        fp8_gemm_nt(
-            (input_fp8, input_scales),
-            (self.weight, self.weight_scales),
-            output,
-            c=None,
-            disable_ue8m0_cast=not self.scale_ue8m0,
-        )
+        use_splitk = False
+        if self.scale_ue8m0 and input_fp8.is_cuda and M <= 128:
+            splitk_ops = _get_fp8_splitk_ops()
+            if splitk_ops is not None and splitk_ops[0](
+                input_fp8,
+                input_scales,
+                self.weight,
+                self.weight_scales,
+                output,
+                require_compiled=True,
+            ):
+                splitk_ops[1](
+                    input_fp8, input_scales, self.weight, self.weight_scales, output
+                )
+                use_splitk = True
+        if not use_splitk:
+            fp8_gemm_nt(
+                (input_fp8, input_scales),
+                (self.weight, self.weight_scales),
+                output,
+                c=None,
+                disable_ue8m0_cast=not self.scale_ue8m0,
+            )
         if apply_bias and self.bias is not None:
             if output.is_cuda:
                 from rtp_llm.ops.compute_ops import rtp_llm_ops

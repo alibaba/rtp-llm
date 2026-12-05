@@ -14,6 +14,7 @@ from rtp_llm.models_py.modules.factory.linear import LinearBase
 logger = logging.getLogger(__name__)
 
 from rtp_llm.models_py.kernels.cuda.fp4_kernel import cutlass_scaled_fp4_mm_wrapper
+from rtp_llm.models_py.utils.arch import get_sm
 from rtp_llm.ops import HWKernelConfig
 
 
@@ -28,7 +29,7 @@ def _uses_rtp_nvfp4(input: torch.Tensor) -> bool:
         input.is_cuda
         and torch.version.cuda is not None
         and int(torch.version.cuda.split(".")[0]) >= 13
-        and torch.cuda.get_device_capability(input.device) in ((10, 0), (10, 3))
+        and get_sm(input.device) in ((10, 0), (10, 3))
     )
 
 
@@ -146,6 +147,36 @@ class CudaFp4GEMMLinear(LinearBase):
             raise ValueError(
                 "Prepared NVFP4 GEMMs require a dynamic projection without bias"
             )
+        if _uses_rtp_nvfp4(activation.values):
+            from rtp_llm.models_py.kernels.cuda.nvfp4_gemm_sm103_splitk import (
+                can_run_nvfp4_splitk,
+                run_nvfp4_splitk_gemm,
+            )
+
+            if can_run_nvfp4_splitk(
+                activation.values,
+                self.weight,
+                activation.block_scales,
+                self.weight_scales,
+                activation.scale,
+                self.weight_scale_2,
+                out,
+            ):
+                def launch_splitk(a, target):
+                    res = run_nvfp4_splitk_gemm(
+                        a.values,
+                        self.weight,
+                        a.block_scales,
+                        self.weight_scales,
+                        a.scale,
+                        self.weight_scale_2,
+                        target,
+                    )
+                    if res is not None:
+                        return res
+                    return self._dynamic_gemm(a, target)
+
+                return tuple(launch_splitk for _ in range(num_streams))
         device = activation.values.device
         workspaces = [
             torch.empty(
@@ -228,6 +259,26 @@ class CudaFp4GEMMLinear(LinearBase):
 
         if out is None:
             out = values.new_empty(shape, dtype=torch.bfloat16)
+        if _uses_rtp_nvfp4(values):
+            from rtp_llm.models_py.kernels.cuda.nvfp4_gemm_sm103_splitk import (
+                run_nvfp4_splitk_gemm,
+            )
+
+            fast_out = run_nvfp4_splitk_gemm(
+                values,
+                self.weight,
+                block_scales,
+                self.weight_scales,
+                scale,
+                self.weight_scale_2,
+                out,
+            )
+            if fast_out is not None:
+                return (
+                    fast_out
+                    if self.bias is None
+                    else fast_out + self.bias.to(fast_out.dtype)
+                )
         workspace = _get_stream_cache_buf(
             "rtp_nvfp4_workspace", gemm_base.DEFAULT_WORKSPACE_SIZE, values.device
         )

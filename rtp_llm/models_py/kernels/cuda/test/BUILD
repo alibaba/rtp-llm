@@ -129,3 +129,38 @@ py_test(
     deps = py_test_deps,
 )
 
+cuda13_sm100_py_test(
+    name = "dense_bf16_gemm_sm100_splitk_test",
+    srcs = ["dense_bf16_gemm_sm100_splitk_test.py"],
+    deps = py_test_deps + ["//rtp_llm/models_py:kernels"],
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "nvfp4_strided_single_cta_test",
+    srcs = ["nvfp4_strided_single_cta_test.py"],
+    deps = py_test_deps,
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "fp8_gemm_sm103_splitk_test",
+    srcs = ["fp8_gemm_sm103_splitk_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:triton",
+    ],
+    only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "nvfp4_gemm_sm103_splitk_test",
+    srcs = ["nvfp4_gemm_sm103_splitk_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:flashinfer-cubin",
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:triton",
+    ],
+    only_x86 = True,
+)
