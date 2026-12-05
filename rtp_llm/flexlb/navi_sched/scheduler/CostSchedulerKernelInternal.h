@@ -42,16 +42,25 @@ public:
         }
         bool finishStep(double *weights, uint32_t *indexes, size_t nodeCount,
                         size_t targetCount, bool next, bool reserveFeedback);
+        bool finishCapacityStep(double *weights, uint32_t *indexes, size_t nodeCount,
+                                size_t targetCount, bool next, bool reserveFeedback,
+                                const NaviSchedScheduleContext &context);
+        void applyCapacity(double *weights, uint32_t *indexes, size_t nodeCount,
+                           size_t targetCount, const std::vector<size_t> &capacity);
         size_t target(size_t completed, size_t maximum, size_t minimum,
                       int64_t budget, int64_t elapsed, int64_t last, bool final) const;
         void apply(double *weights, uint32_t *indexes, size_t nodeCount, size_t target);
     private:
+        void applyImpl(double *weights, uint32_t *indexes, size_t nodeCount,
+                       size_t targetCount, const std::vector<size_t> *capacity);
         struct Candidate { size_t request; double weight; };
         std::vector<Candidate> candidates;
         std::vector<unsigned char> selected;
         std::vector<double> debt;
         std::vector<size_t> pendingDense;
     };
+
+    static bool repairAdmissionOverflow(const NaviSchedScheduleContext &context, uint32_t *indexes);
 
     struct NodeGradient {
         double cost = 0.0;

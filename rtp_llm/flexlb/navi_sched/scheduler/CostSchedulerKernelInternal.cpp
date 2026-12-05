@@ -474,6 +474,36 @@ bool CostSchedulerKernelInternal::projectWithLocks(
     return true;
 }
 
+bool CostSchedulerKernelInternal::repairAdmissionOverflow(
+    const NaviSchedScheduleContext &context, uint32_t *indexes)
+{
+    const auto requestCount = context.requestCount();
+    const auto nodeCount = context.nodeCount();
+    if (!indexes || nodeCount == 0) return false;
+    std::vector<size_t> slots(nodeCount), overflow;
+    for (size_t node = 0; node < nodeCount; ++node) {
+        slots[node] = static_cast<size_t>(std::max<int64_t>(
+            0, int64_t(NAVI_SCHED_MAX_INFLIGHT_REQUEST_COUNT) -
+                   context.getNode(node).getInflightRequests()));
+    }
+    // Preserve every feasible initial choice. Move only excess requests.
+    for (size_t request = 0; request < requestCount; ++request) {
+        const auto node = indexes[request];
+        if (node < nodeCount && slots[node] > 0) --slots[node];
+        else overflow.push_back(request);
+    }
+    size_t node = 0;
+    bool changed = false;
+    for (auto request : overflow) {
+        while (node < nodeCount && slots[node] == 0) ++node;
+        if (node == nodeCount) break;
+        indexes[request] = static_cast<uint32_t>(node);
+        --slots[node];
+        changed = true;
+    }
+    return changed;
+}
+
 size_t CostSchedulerKernelInternal::ProjectionLocks::target(
     size_t completed, size_t maximum, size_t minimum, int64_t budget,
     int64_t elapsed, int64_t last, bool final) const
@@ -512,9 +542,49 @@ bool CostSchedulerKernelInternal::ProjectionLocks::finishStep(
 void CostSchedulerKernelInternal::ProjectionLocks::apply(
     double *weights, uint32_t *indexes, size_t nodeCount, size_t target)
 {
+    applyImpl(weights, indexes, nodeCount, target, nullptr);
+}
+
+void CostSchedulerKernelInternal::ProjectionLocks::applyCapacity(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t target,
+    const std::vector<size_t> &capacity)
+{
+    if (capacity.size() != nodeCount) return;
+    applyImpl(weights, indexes, nodeCount, target, &capacity);
+}
+
+bool CostSchedulerKernelInternal::ProjectionLocks::finishCapacityStep(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t target,
+    bool next, bool reserveFeedback, const NaviSchedScheduleContext &context)
+{
+    std::vector<size_t> capacity(nodeCount);
+    for (size_t node = 0; node < nodeCount; ++node) {
+        capacity[node] = static_cast<size_t>(std::max<int64_t>(
+            0, int64_t(NAVI_SCHED_MAX_INFLIGHT_REQUEST_COUNT) -
+                   context.getNode(node).getInflightRequests()));
+    }
+    applyCapacity(weights, indexes, nodeCount, target, capacity);
+    if (!reserveFeedback) return next;
+    if (locked != 0) return true;
+    applyCapacity(weights, indexes, nodeCount, nodes.size(), capacity);
+    return false;
+}
+
+void CostSchedulerKernelInternal::ProjectionLocks::applyImpl(
+    double *weights, uint32_t *indexes, size_t nodeCount, size_t target, const std::vector<size_t> *capacity)
+{
     pendingDense.clear();
+    target = std::min(target, nodes.size());
     if (target <= locked) return;
     size_t requestCount = nodes.size();
+    std::vector<size_t> slots;
+    if (capacity) {
+        slots = *capacity;
+        for (auto node : nodes) if (node < nodeCount && slots[node] > 0) --slots[node];
+    }
+    const auto eligible = [&](uint32_t node) {
+        return node < nodeCount && (!capacity || slots[node] > 0);
+    };
     candidates.clear();
     selected.assign(requestCount, 0);
     const size_t take = target - locked;
@@ -538,6 +608,11 @@ void CostSchedulerKernelInternal::ProjectionLocks::apply(
             // The projection worker already selected this dense row by share.
             // Write it one-hot in node order at the next forward pass.
             auto pick = row.stratifiedNode == UINT32_MAX ? indexes[r] : row.stratifiedNode;
+            // A dense row can be retried by the next normal projection. Avoid
+            // a second node-by-request scan when its sampled destination is full.
+            if (!eligible(pick)) continue;
+            if (capacity) --slots[pick];
+            ++locked;
             nodes[r] = indexes[r] = pick;
             pendingDense.push_back(r);
             continue;
@@ -546,22 +621,28 @@ void CostSchedulerKernelInternal::ProjectionLocks::apply(
         double best = -std::numeric_limits<double>::infinity(), bestWeight = 0;
         auto visit = [&](uint32_t node) {
             double &w = weights[size_t(node) * requestCount + r];
-            if (w <= 0) return;
+            if (w <= 0 || !eligible(node)) return;
             debt[node] += w;
             if (debt[node] > best || (debt[node] == best && w > bestWeight)) {
                 pick = node;
                 best = debt[node];
                 bestWeight = w;
             }
-            w = 0;
         };
         for (uint32_t k = 0; k < row.count; ++k) visit(row.nodes[k]);
-        if (pick == UINT32_MAX) pick = indexes[r];
+        if (pick == UINT32_MAX) {
+            if (capacity) continue; // Preserve a deferred row, including its weights.
+            pick = indexes[r];
+        }
+        for (uint32_t k = 0; k < row.count; ++k)
+            weights[size_t(row.nodes[k]) * requestCount + r] = 0;
+        if (capacity) --slots[pick];
+        ++locked;
         weights[size_t(pick) * requestCount + r] = 1;
         nodes[r] = indexes[r] = pick;
         debt[pick] -= 1;
     }
-    locked = target;
+
 }
 
 void CostSchedulerKernelInternal::ProjectionLocks::materialize(
@@ -2472,6 +2553,23 @@ bool CostSchedulerKernelInternal::optimize(
         return false;
     }
     auto bestRejected = countRejectedRequests(context, discreteForwardWorkspace.requestWeightSums);
+    if (bestRejected > 0) {
+        candidateNodeIndexes = bestNodeIndexes;
+        if (repairAdmissionOverflow(context, candidateNodeIndexes.data())) {
+            const auto repairedLoss = forwardDiscrete(
+                context, costs, candidateNodeIndexes.data(), requestTokenCounts,
+                inverseRequestTokenCounts.data(), tokenNormalizationDenominator,
+                lambda, latencyWeightConcavity, discreteForwardWorkspace);
+            if (!std::isfinite(repairedLoss)) return false;
+            const auto rejected = countRejectedRequests(
+                context, discreteForwardWorkspace.requestWeightSums);
+            if (betterAssignment(repairedLoss, rejected, bestLoss, bestRejected)) {
+                bestLoss = repairedLoss;
+                bestRejected = rejected;
+                bestNodeIndexes.swap(candidateNodeIndexes);
+            }
+        }
+    }
     if (replayInfo && replayInfo->enabled) {
         const auto collectionBeginUs = autil::TimeUtility::monotonicTimeUs();
         replayInfo->beginRun(weights, weightCount);
@@ -2602,7 +2700,7 @@ bool CostSchedulerKernelInternal::optimize(
                 bestNodeIndexes = candidateNodeIndexes;
             }
         }
-        next = locks.finishStep(weights, candidateNodeIndexes.data(), nodeCount, target, next, reserve);
+        next = locks.finishCapacityStep(weights, candidateNodeIndexes.data(), nodeCount, target, next, reserve, context);
         if (replayInfo && replayInfo->enabled) {
             replayInfo->optimizationRuns.back().projectionLockCounts.push_back(locks.locked);
         }

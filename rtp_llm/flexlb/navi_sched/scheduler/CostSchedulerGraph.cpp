@@ -807,6 +807,18 @@ bool CostSchedulerGraphState::finishRow(size_t iteration)
             fail();
             return false;
         }
+        if (_bestRejectedRequests > 0) {
+            std::copy_n(_bestNodeIndexes.get(), _requestCount, _candidateNodeIndexes.get());
+            if (CostSchedulerKernelInternal::repairAdmissionOverflow(
+                    *_context, _candidateNodeIndexes.get())) {
+                const auto repairedLoss = CostSchedulerKernelInternal::forwardDiscrete(
+                    *_context, _costs.get(), _candidateNodeIndexes.get(),
+                    _requestTokenCounts.get(), _inverseRequestTokenCounts.get(),
+                    _tokenNormalizationDenominator, _config.lambda,
+                    _config.latencyWeightConcavity, _discreteForwardWorkspace);
+                if (!updateBestResult(repairedLoss)) { fail(); return false; }
+            }
+        }
     }
     _stepAlpha = CostSchedulerKernelInternal::getStepAlpha(
         _config.alpha, _config.alphaDecay, _config.minAlpha, iteration);
@@ -959,7 +971,7 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
                 std::copy_n(_candidateNodeIndexes.get(), _requestCount, _bestNodeIndexes.get());
             }
         }
-        next = _locks.finishStep(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target, next, reserve);
+        next = _locks.finishCapacityStep(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target, next, reserve, *_context);
         if (_replayInfo) {
             _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(_locks.locked);
             _locks.materialize(_weights.get(), 0, _nodeCount);
