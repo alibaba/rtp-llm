@@ -1510,6 +1510,7 @@ class ModelRpcClient(object):
         client_config,
         max_rpc_timeout_ms: int = 0,
         role_type: RoleType = RoleType.PDFUSION,
+        allow_local_prefill: bool = False,
     ):
         """Initialize ModelRpcClient with addresses.
 
@@ -1523,6 +1524,7 @@ class ModelRpcClient(object):
         self._addresses = addresses
         self._max_rpc_timeout_ms = max_rpc_timeout_ms
         self._role_type = role_type
+        self._allow_local_prefill = bool(allow_local_prefill)
         self._options = []
         for key, value in client_config.items():
             self._options.append((key, value))
@@ -1811,7 +1813,7 @@ class ModelRpcClient(object):
         explicit_target = self._get_explicit_target(input_py)
         if explicit_target is not None:
             selected_role = explicit_target.role
-        if selected_role == RoleType.PREFILL:
+        if selected_role == RoleType.PREFILL and not self._allow_local_prefill:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS,
                 "PD requests must enter Decode; Prefill local decode is unsupported",
@@ -1827,10 +1829,14 @@ class ModelRpcClient(object):
         rpc_deadline = None
 
         trace_state = CURRENT_TRACE_STATE.get()
-        pd_separation = _selected_pd_separation(
-            selected_role,
-            input_py.generate_config,
-            getattr(input_py, "enqueued_by_master", False),
+        pd_separation = (
+            False
+            if (selected_role == RoleType.PREFILL and self._allow_local_prefill)
+            else _selected_pd_separation(
+                selected_role,
+                input_py.generate_config,
+                getattr(input_py, "enqueued_by_master", False),
+            )
         )
         if pd_separation is not None and trace_state is not None:
             trace_state.set_attribute(trace_attrs.RTP_LLM_PD_SEP, pd_separation)
@@ -2124,7 +2130,7 @@ class ModelRpcClient(object):
 
         for role, inp in zip(selected_roles, inputs):
             effective_role = role if role is not None else self._role_type
-            if effective_role == RoleType.PREFILL:
+            if effective_role == RoleType.PREFILL and not self._allow_local_prefill:
                 raise FtRuntimeException(
                     ExceptionType.INVALID_PARAMS,
                     "PD batches must enter Decode; Prefill local decode is unsupported",

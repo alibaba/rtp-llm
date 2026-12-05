@@ -101,6 +101,7 @@ class BackendRPCServerVisitor:
         source_role: str = "frontend",
         mm_model_config=None,
         model_config=None,
+        allow_local_prefill: bool = False,
     ) -> None:
         """Initialize BackendRPCServerVisitor.
 
@@ -153,6 +154,7 @@ class BackendRPCServerVisitor:
             client_config=client_config,
             max_rpc_timeout_ms=max_rpc_timeout_ms,
             role_type=pd_sep_config.role_type,
+            allow_local_prefill=allow_local_prefill,
         )
 
         host_args = HostServiceArgs.create_from_env()
@@ -1428,6 +1430,9 @@ def create_backend_rpc_server_visitor(
         source_role=source_role,
         mm_model_config=getattr(model_config, "mm_model_config", None),
         model_config=model_config,
+        allow_local_prefill=bool(
+            getattr(engine_config.runtime_config, "use_batch_decode_scheduler", False)
+        ),
     )
 
     return visitor

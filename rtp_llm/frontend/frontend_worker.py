@@ -122,6 +122,13 @@ class FrontendWorker:
             master_config=py_env_configs.master_config,
             parallelism_config=engine_config.parallelism_config,
             prefill_cp_config=py_env_configs.prefill_cp_config,
+            allow_local_prefill=bool(
+                getattr(
+                    engine_config.runtime_config,
+                    "use_batch_decode_scheduler",
+                    False,
+                )
+            ),
         )
         self.backend_rpc_server_visitor = self.pipeline.backend_rpc_server_visitor
         self.generate_env_config = py_env_configs.generate_env_config

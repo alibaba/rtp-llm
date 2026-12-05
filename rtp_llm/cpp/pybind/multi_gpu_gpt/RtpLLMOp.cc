@@ -373,7 +373,9 @@ void RtpLLMOp::prepareRPCService(const EngineInitParams&                       m
         pybind11::gil_scoped_acquire acquire;
         auto role_type = maga_init_params.pd_sep_config.role_type;
         std::unique_ptr<RpcServiceImpl> rpc_service;
-        if (role_type == RoleType::PREFILL || role_type == RoleType::DECODE) {
+        bool use_batch_decode_scheduler =
+            maga_init_params.runtime_config.use_batch_decode_scheduler;
+        if ((role_type == RoleType::PREFILL || role_type == RoleType::DECODE) && !use_batch_decode_scheduler) {
             rpc_service = std::make_unique<RemoteRpcServiceImpl>();
         } else {
             rpc_service = std::make_unique<LocalRpcServiceImpl>();
