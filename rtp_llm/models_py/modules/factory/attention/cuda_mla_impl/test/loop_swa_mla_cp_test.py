@@ -430,6 +430,22 @@ def _selection(device):
 
 
 class LoopSwaCpTest(unittest.TestCase):
+    def test_sm103_history_wire_dispatch(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_cp_impl import (
+            SparseMlaCpImpl,
+        )
+
+        impl = object.__new__(SparseMlaCpImpl)
+        impl._cp_size = 8
+        impl._compact_history = True
+        self.assertFalse(impl._compact_history_fits(131_072 - 1))
+        self.assertTrue(impl._compact_history_fits(131_072))
+        self.assertTrue(impl._compact_history_fits(307200, fresh_local_rows=1920))
+        self.assertFalse(impl._compact_history_fits(614400, staged_swa_rows=30784))
+        self.assertFalse(impl._compact_history_fits(409600, fresh_local_rows=51200))
+        impl._compact_history = False
+        self.assertFalse(impl._compact_history_fits(307200))
+
     def test_joint_bf16_keeps_the_outer_query_tile_and_row_order(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
             flashmla_sparse_cp_impl as cp,
@@ -630,6 +646,24 @@ class LoopSwaCpTest(unittest.TestCase):
     "requires SM10x for the sharded CP BF16 sparse kernel",
 )
 class LoopSwaCpNativeTest(unittest.TestCase):
+    def test_packed_history_zeros_padding_without_reading_absent_pages(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+            pack_padded_history,
+        )
+
+        # Request 0 has no pages; the second request has a noncontiguous
+        # physical page mapping and ends in the middle of its second page.
+        backing = torch.randint(0, 256, (5, 64, 672), dtype=torch.uint8, device="cuda")
+        pages = backing[:, :, :656]
+        table = torch.tensor([[-1, -1], [3, 1]], dtype=torch.int32, device="cuda")
+        starts = torch.tensor([0, 64], dtype=torch.int32, device="cuda")
+        lengths = torch.tensor([0, 65], dtype=torch.int32, device="cuda")
+        actual = pack_padded_history(pages, table, starts, lengths, 192)
+        expected = torch.zeros_like(actual)
+        expected[64:128].copy_(pages[3])
+        expected[128].copy_(pages[1, 0])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_prefer_dense_loop_history_uses_shared_query_and_workspace_bounds(self):
         minimum = 4 * MAX_SELECTED_QUERY_ROWS
         mib = 1024**2

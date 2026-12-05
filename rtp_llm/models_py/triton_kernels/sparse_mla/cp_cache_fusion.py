@@ -164,6 +164,7 @@ def _gather_owned_rows(
     TABLE,
     STARTS,
     IDS,
+    LENS,
     OUT,
     N_ROWS,
     N_PAGES,
@@ -171,14 +172,18 @@ def _gather_owned_rows(
     ROW_STRIDE,
     TABLE_STRIDE,
     PAGE_SIZE: tl.constexpr,
-    ROW_BYTES: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
     REQUESTS: tl.constexpr,
     SEARCH_BITS: tl.constexpr,
+    DENSE: tl.constexpr,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-    owner = tl.load(IDS + rows, rows < N_ROWS, other=0).to(tl.int64)
+    if DENSE:
+        owner = rows
+    else:
+        owner = tl.load(IDS + rows, rows < N_ROWS, other=0).to(tl.int64)
     # Upper bound chooses the last equal start, skipping empty requests.
     req = tl.full((ROWS,), -1, tl.int32)
     for i in tl.static_range(SEARCH_BITS):
@@ -188,15 +193,20 @@ def _gather_owned_rows(
     valid = rows < N_ROWS
     start = tl.load(STARTS + req, valid, other=0)
     offset = owner - start
+    read = valid
+    if DENSE:
+        read = valid & (offset < tl.load(LENS + req, valid, other=0))
     page = tl.load(
-        TABLE + req.to(tl.int64) * TABLE_STRIDE + offset // PAGE_SIZE, valid, other=0
+        TABLE + req.to(tl.int64) * TABLE_STRIDE + offset // PAGE_SIZE, read, other=0
     ).to(tl.int64)
     page = tl.where(page < 0, page + N_PAGES, page)
     source = page * PAGE_STRIDE + (offset % PAGE_SIZE) * ROW_STRIDE
     cols = tl.arange(0, COLS)
-    mask = valid[:, None] & (cols[None, :] < ROW_BYTES)
-    packed = tl.load(PAGES + source[:, None] + cols[None, :], mask, other=0)
-    tl.store(OUT + rows[:, None] * ROW_BYTES + cols[None, :], packed, mask)
+    mask = valid[:, None] & (cols[None, :] < ROW_WIDTH)
+    packed = tl.load(
+        PAGES + source[:, None] + cols[None, :], mask & read[:, None], other=0
+    )
+    tl.store(OUT + rows[:, None] * ROW_WIDTH + cols[None, :], packed, mask)
 
 
 def try_gather_owned_packed_rows(pages, table, starts, owner):
@@ -227,6 +237,7 @@ def try_gather_owned_packed_rows(pages, table, starts, owner):
             table,
             starts,
             owner,
+            None,
             result,
             rows,
             pages.size(0),
@@ -237,11 +248,41 @@ def try_gather_owned_packed_rows(pages, table, starts, owner):
             pages.size(2),
             table.size(0),
             table.size(0).bit_length(),
+            False,
             8,
             1024,
             num_warps=4,
         )
     return result
+
+
+def pack_padded_history(pages, table, starts, lengths, rows):
+    """Copy actual rows in rank-major order and zero every padded output row."""
+    pages = pages.view(torch.int32)
+    payload = pages.new_empty((rows, pages.size(-1)))
+    if rows:
+        _gather_owned_rows[(tr.cdiv(rows, 8),)](
+            pages,
+            table,
+            starts,
+            None,
+            lengths,
+            payload,
+            rows,
+            pages.size(0),
+            pages.stride(0),
+            pages.stride(1),
+            table.stride(0),
+            pages.size(1),
+            pages.size(2),
+            table.size(0),
+            table.size(0).bit_length(),
+            True,
+            8,
+            tr.next_power_of_2(pages.size(2)),
+            num_warps=4,
+        )
+    return payload.view(torch.uint8)
 
 
 @tr.jit

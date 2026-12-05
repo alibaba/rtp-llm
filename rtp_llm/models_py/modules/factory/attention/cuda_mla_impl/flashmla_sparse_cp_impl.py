@@ -1395,6 +1395,14 @@ class SparseMlaCpImpl(SparseMlaImpl):
             parallelism_config=parallelism_config,
             fmha_impl=SparseMlaFp8CPOp,
         )
+        self._compact_history = (
+            self._cp_size == 8
+            and getattr(attn_configs, "glm54_indexer_source_semantics", False)
+            and not is_cuda_graph
+            and not getattr(attn_configs, "mla_fp8_glm54_packed_sparse", False)
+            and not getattr(attn_configs, "mla_fp8_glm54_v32_scales", False)
+            and torch.cuda.get_device_capability(self.fmha_impl.device) == (10, 3)
+        )
         self.fmha_impl.kv_cache_write_op = self.kv_cache_write_op
         self.fmha_impl.write_cache_store_impl = self.write_cache_store_impl
         # Defensive: create_params (called from super().__init__()) already set
@@ -1558,6 +1566,42 @@ class SparseMlaCpImpl(SparseMlaImpl):
         )
         return fused, ready, before_q
 
+    def _compact_history_fits(self, rows, *, fresh_local_rows=0, staged_swa_rows=0):
+        # The gather's wire shape and memory decision are identical on every
+        # rank (also on a rank without valid queries). Retain the old path if
+        # both wire buffers and the final BF16 attention banks exceed budget.
+        if not getattr(self, "_compact_history", False):
+            return False
+        cp = self._cp_size
+        packed_bytes = (rows + rows // cp) * 656
+        fresh_bytes = fresh_local_rows * (cp + 1) * 1152
+        workspace = rows * 1152 + packed_bytes + fresh_bytes + staged_swa_rows * (656 + 1152)
+        # On SM103 the extra full-bank read/write costs more than the reduced
+        # wire time for short banks. Rank-major rows are shared by every rank.
+        return rows >= 131_072 and workspace <= 896 * 1024**2
+
+    def _gather_compact_history(self, kv_cache, target):
+        from rtp_llm.models_py.distributed.pynccl_cp import all_gather_kv_overlap
+        from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+            pack_padded_history,
+        )
+
+        op = self.fmha_impl
+        pages = _as_uint8(kv_cache.kv_cache_base)
+        if pages.ndim == 4:
+            pages = pages.squeeze(2)
+        local = pack_padded_history(
+            pages,
+            op.block_table,
+            op.sharded_workspace_starts,
+            op.sharded_actual_local_kv_lens,
+            op.sharded_total_local_kv_len,
+        )
+        packed = all_gather_kv_overlap(local, Group.TP)
+        # All ranks receive the original bytes. Reuse precisely the native
+        # FP8->BF16 path used by the baseline, with one contiguous page.
+        upconvert_contiguous_mla_rows(packed.unsqueeze(0), target)
+
     @contextmanager
     def prefetch_resident_kv_projections(self, compressed_kv, k_pe, kv_cache):
         from rtp_llm.models_py.distributed.pynccl_cp import (
@@ -1579,10 +1623,18 @@ class SparseMlaCpImpl(SparseMlaImpl):
             )
         rows = compressed_kv.size(0)
         history_rows = op.sharded_total_local_kv_len
-        capacity = max(rows, history_rows)
+        use_compact = self._compact_history_fits(
+            history_rows * self._cp_size, fresh_local_rows=rows
+        )
+        capacity = rows if use_compact else max(rows, history_rows)
         width = compressed_kv.size(1) + key.size(1)
         local = compressed_kv.new_empty((capacity, width))
         received = local.new_empty((capacity * self._cp_size, width))
+        target = (
+            local.new_empty((history_rows * self._cp_size, width))
+            if use_compact
+            else None
+        )
         packed = torch.cat((compressed_kv, key), dim=-1, out=local[:rows])
         rope_width = key.size(-1)
         stream.wait_stream(compute)
@@ -1598,13 +1650,17 @@ class SparseMlaCpImpl(SparseMlaImpl):
                     kv_cache,
                     publish=False,
                 )
-                fused = op._gather_sharded_kv_cache(
-                    kv_cache,
-                    None,
-                    local=local[:history_rows],
-                    received=received[: history_rows * self._cp_size],
-                    rank_major=True,
-                )
+                if target is not None:
+                    self._gather_compact_history(kv_cache, target)
+                    fused = _RankMajorKv(target, op.sharded_kv_restore_indices)
+                else:
+                    fused = op._gather_sharded_kv_cache(
+                        kv_cache,
+                        None,
+                        local=local[:history_rows],
+                        received=received[: history_rows * self._cp_size],
+                        rank_major=True,
+                    )
                 ready = stream.record_event()
             self._prepared_kv = fused, ready, True
             yield
@@ -2157,7 +2213,13 @@ class SparseMlaCpImpl(SparseMlaImpl):
             else None
         )
         fused = self._gather_loop_cp_bf16(
-            pass1_cache, prefix_rows, swa_rows, stream=stream
+            pass1_cache,
+            prefix_rows,
+            swa_rows,
+            stream=stream,
+            compact=self._compact_history_fits(
+                prefix_rows, staged_swa_rows=extra_cache.size(0) * extra_cache.size(1)
+            ),
         )
         compute = torch.cuda.current_stream(q.device) if stream is not None else None
         # The two producers write disjoint ranges. Even an empty-query rank
@@ -2181,7 +2243,13 @@ class SparseMlaCpImpl(SparseMlaImpl):
         return self._apply_output_bmm(out, layer_id)
 
     def _gather_loop_cp_bf16(
-        self, pass1_cache: LayerKVCache, prefix_rows: int, swa_rows: int, *, stream=None
+        self,
+        pass1_cache: LayerKVCache,
+        prefix_rows: int,
+        swa_rows: int,
+        *,
+        stream=None,
+        compact=False,
     ) -> torch.Tensor:
         op = self.fmha_impl
         fused = torch.empty(
@@ -2198,9 +2266,12 @@ class SparseMlaCpImpl(SparseMlaImpl):
             stream.wait_stream(compute)
             try:
                 with torch.cuda.stream(stream):
-                    op._gather_sharded_kv_cache(
-                        pass1_cache, None, received=prefix, rank_major=True
-                    )
+                    if compact:
+                        self._gather_compact_history(pass1_cache, prefix)
+                    else:
+                        op._gather_sharded_kv_cache(
+                            pass1_cache, None, received=prefix, rank_major=True
+                        )
             except BaseException:
                 compute.wait_stream(stream)
                 raise
