@@ -52,6 +52,16 @@ void holdSamplerInputHostBuffers(TensorHolder& holder, const SamplerInputs& inpu
     holder.hold_host(inputs.cum_log_probs);
 }
 
+void syncCurrentStreamAndCheck() {
+    cuda_graph::graphGetCurrentStream().synchronize();
+#if USING_CUDA
+    check_cuda_value(cudaGetLastError());
+#elif USING_ROCM
+    const auto err = hipGetLastError();
+    RTP_LLM_CHECK_WITH_INFO(err == hipSuccess, "hipGetLastError() failed: %s", hipGetErrorString(err));
+#endif
+}
+
 }  // namespace
 
 NormalExecutor::ModelFactory NormalExecutor::test_model_factory = nullptr;
@@ -454,9 +464,15 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     }
 
     if (tp_rank_ > 0 || warm_up_ || streams.size() == 0) {
-        // Make all model streams quiescent before releasing borrowed buffers.
+        // Make the active compute stream quiescent before releasing borrowed buffers.
+        // Avoid device-wide cudaDeviceSynchronize() on steady-state non-root ranks so
+        // unrelated background KV transfer streams (H2D load / D2H eviction) can overlap.
         PrefillProgressScope::mark(PrefillPhase::GPU_WAIT);
-        cudaSyncAndCheck();
+        if (warm_up_) {
+            cudaSyncAndCheck();
+        } else {
+            syncCurrentStreamAndCheck();
+        }
         PrefillProgressScope::mark(PrefillPhase::GPU_DONE);
         if (writeback_step != 0) {
             cache_manager_->publishWritebackStep(writeback_step);
@@ -565,7 +581,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         int64_t      start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         absl::Status result;
         if (zero_token_batch) {
-            cudaSyncAndCheck();
+            syncCurrentStreamAndCheck();
             result = batch_stream_processor_->dispatchPrefillOnly(stream_groups,
                                                                   model_output.generation_prefill_cuda_graph_status);
         } else {
@@ -844,7 +860,7 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
         // next epoch before launching this round's worker, while host history
         // is still exclusively ours. A context reset must not reuse an old
         // snapshot length merely because the stream object survived.
-        const auto& prev_state = stream->getNormalAsyncDeviceState();
+        const auto& prev_state       = stream->getNormalAsyncDeviceState();
         const int   cur_real_seq_len = stream->seqLength();
 
         torch::Tensor cur_seq_len_gpu;
