@@ -33,11 +33,20 @@ from rtp_llm.model_loader.weight_module import (
     QuantWeight,
     WeightModule,
 )
-from rtp_llm.models_py.kernels.cuda.quant_layouts import FP4_BLOCK as MEGA_MOE_FP4_BLOCK
-from rtp_llm.models_py.kernels.cuda.quant_layouts import (
-    convert_fp8_moe_to_fp4_ue8m0,
-    quantize_moe_weight_to_fp4_ue8m0,
-)
+try:
+    from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+        FP4_BLOCK as MEGA_MOE_FP4_BLOCK,
+    )
+    from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+        convert_fp8_moe_to_fp4_ue8m0,
+        quantize_moe_weight_to_fp4_ue8m0,
+    )
+except ImportError:
+    # CPU-only frontend wheel omits rtp_llm.models_py.kernels; keep this
+    # module importable for ModelConfig resolution without GPU kernels.
+    MEGA_MOE_FP4_BLOCK = 32
+    convert_fp8_moe_to_fp4_ue8m0 = None
+    quantize_moe_weight_to_fp4_ue8m0 = None
 from rtp_llm.utils.model_weight import W, identity
 
 FLOAT4_E2M1_MAX = 6.0
@@ -489,6 +498,10 @@ class OnlineMegaMoeFp4Weight(CompositeWeight, QuantWeight):
             tensor_source, layer_id, device, load_config
         )
         weight = kernel_dict[self.kernel.name]
+        if quantize_moe_weight_to_fp4_ue8m0 is None:
+            raise RuntimeError(
+                "OnlineMegaMoeFp4Weight requires rtp_llm.models_py.kernels.cuda.quant_layouts"
+            )
         packed, sf = quantize_moe_weight_to_fp4_ue8m0(weight, self._block_size)
         del weight
         kernel_dict[self.kernel.name] = packed
@@ -605,6 +618,10 @@ class OnlineMegaMoeFp4FromFp8Weight(CompositeWeight, QuantWeight):
         weight_fp8 = kernel_dict[self.kernel.name]
         weight_scale = scale_dict[self.fp8_scale.name]
 
+        if convert_fp8_moe_to_fp4_ue8m0 is None:
+            raise RuntimeError(
+                "OnlineMegaMoeFp4FromFp8Weight requires rtp_llm.models_py.kernels.cuda.quant_layouts"
+            )
         packed, sf = convert_fp8_moe_to_fp4_ue8m0(
             weight_fp8, weight_scale, self._block_size
         )

@@ -8,8 +8,6 @@ from typing import Any, Dict, List, Set, Union
 
 import torch
 import torch.nn as nn
-from sentence_transformers.models import Normalize, Transformer
-from sentence_transformers.util import import_from_string
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
@@ -36,7 +34,16 @@ class DenseEmbeddingModule(CustomModule):
         super().__init__(config, tokenizer)
         self.renderer = DenseEmbeddingRenderer(config, tokenizer)
         if os.path.exists(os.path.join(self.config_.ckpt_path, "modules.json")):
-            self.handler = SentenceTransformerHandler(config)
+            try:
+                self.handler = SentenceTransformerHandler(config)
+            except ImportError:
+                if torch.cuda.is_available():
+                    raise
+                logging.warning(
+                    "sentence_transformers unavailable on CPU frontend; "
+                    "falling back to NormalHandler (renderer-only)"
+                )
+                self.handler = NormalHandler(config)
         else:
             self.handler = NormalHandler(config)
 
@@ -105,6 +112,9 @@ class SentenceTransformerHandler(CustomHandler):
         return [cls.arg_name_mapping.get(x, x) for x in lst]
 
     def __init__(self, config: ModelConfig):
+        from sentence_transformers.models import Normalize, Transformer
+        from sentence_transformers.util import import_from_string
+
         super().__init__(config)
         sys.path.append(config.ckpt_path)
         dtype = to_torch_dtype(config.data_type)
@@ -159,7 +169,7 @@ class SentenceTransformerHandler(CustomHandler):
                         f'unexpected module_args of module {module_idx}: "{module_args}", ignored'
                     )
 
-        self.model = nn.Sequential(modules).cuda().to(dtype)
+        self.model = nn.Sequential(modules).to(self.device).to(dtype)
         self.raw_extend_forward_args_list = [*extend_forward_args_list]
         self.extend_forward_args_list = self.rename_args(
             self.raw_extend_forward_args_list
