@@ -451,7 +451,14 @@ class _M3ProNVFP4Executor(Fp8Fp4ExecutorBase):
         rows, hidden = x.shape
         buf = self.buffer
         block_m = self._shared_block_m(rows)
-        if _FUSED_MEGA_SE_SHARED_INPUT and try_pack_mega_moe_se_shared_l1_input(
+        if (
+            (_FUSED_MEGA_SE_SHARED_INPUT and rows >= 4096)
+            or (
+                rows <= 128
+                and x.is_cuda
+                and torch.cuda.get_device_capability(x.device) == (10, 3)
+            )
+        ) and try_pack_mega_moe_se_shared_l1_input(
             x, buf.shared_l1_acts.view(torch.uint8), buf.shared_l1_acts_sf, block_m
         ):
             return
@@ -583,7 +590,7 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
         )
 
     def add_visual_overflow(
-        self, output, hidden, source_rows, weights, ids, alpha, limit
+        self, output, hidden, visual_rows, source_rows, weights, ids, max_rows, alpha, limit
     ):
         # Extra rows represent routed-only contributions. The first pass has
         # already evaluated the shared expert once for every original row.
@@ -591,18 +598,19 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
         # Keep the additional symmetric buffer bounded independently of text length.
         capacity = min(cfg.max_tokens_per_rank, 1024)
         rows = source_rows.numel()
-        max_rows = torch.tensor(rows, dtype=torch.int64, device=hidden.device)
-        group = _get_validated_world_ep_group(cfg, dist)
-        dist.all_reduce(max_rows, op=dist.ReduceOp.MAX, group=group)
-        max_rows = int(max_rows.item())
         if max_rows == 0:
             return output
 
-        accum = output.float()
+        # Only visual rows can receive overflow contributions. Retain the
+        # FP32 accumulation order without copying unrelated text rows.
+        accum = output[visual_rows].float() if rows else None
+        hidden_rows = visual_rows[source_rows]
         inter = cfg.moe_inter_dim // len(self.l1_weights)
         with torch.cuda.device(hidden.device):
             buffer = _nvfp4_buffer(cfg, inter, hidden.device, capacity=capacity)
-            destination = _get_or_create_mega_output(
+            # The primary result may be a view of the shared MegaMoE output
+            # cache. Its unrelated rows must stay intact during overflow.
+            destination = _get_or_create_partial_output(
                 _mega_output_capacity(buffer, capacity),
                 cfg.dim,
                 torch.bfloat16,
@@ -613,7 +621,7 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
                 end = min(start + capacity, rows)
                 if start < end:
                     sources = source_rows[start:end]
-                    packed = (hidden[sources], weights[start:end], ids[start:end])
+                    packed = (hidden[hidden_rows[start:end]], weights[start:end], ids[start:end])
                 else:
                     if dummy is None:
                         dummy = (
@@ -641,7 +649,9 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
                     )
                     if start < end:
                         accum.index_add_(0, sources, values.float())
-        return accum.to(output.dtype)
+        if accum is not None:
+            output[visual_rows] = accum.to(output.dtype)
+        return output
 
     @torch.inference_mode()
     def _maybe_warmup_jit_once(self, intermediate_hidden):
@@ -798,6 +808,7 @@ class M3ProMoeLayer(GenericMoeLayer):
             )
         ids, weights = self._route_from_logits(hidden_states, router_logits)
         if plan.visual is None:
+            visual_rows = ids.new_empty(0)
             overflow_rows = ids.new_empty(0)
             overflow_ids = ids[:0]
             overflow_weights = weights[:0]
@@ -812,11 +823,19 @@ class M3ProMoeLayer(GenericMoeLayer):
                 overflow_ids,
                 overflow_weights,
             ) = pack_visual_routes(gates, self.top_k)
-            local_rows = plan.visual.local_rows
-            ids[local_rows] = primary_ids
-            weights[local_rows] = primary_weights
-            overflow_rows = local_rows[overflow_rows]
+            visual_rows = plan.visual.local_rows
+            ids[visual_rows] = primary_ids
+            weights[visual_rows] = primary_weights
 
+        # Each EP rank must issue the same number of overflow launches.
+        # Start agreement while the main routed/shared expert pass can run.
+        overflow_count = torch.tensor(
+            overflow_rows.numel(), dtype=torch.int64, device=hidden_states.device
+        )
+        group = _get_validated_world_ep_group(executor.cfg, dist)
+        agreement = dist.all_reduce(
+            overflow_count, op=dist.ReduceOp.MAX, group=group, async_op=True
+        )
         activation, extra_expert_args = self._moe_activation_args()
         output = self._run_fused_moe(
             hidden_states,
@@ -826,12 +845,15 @@ class M3ProMoeLayer(GenericMoeLayer):
             extra_expert_args,
             self.use_unified_tp_allreduce,
         )
+        agreement.wait()
         output = executor.add_visual_overflow(
             output,
             hidden_states,
+            visual_rows,
             overflow_rows,
             overflow_weights,
             overflow_ids,
+            int(overflow_count.item()),
             self.config.swiglu_alpha,
             self.config.swiglu_limit,
         )

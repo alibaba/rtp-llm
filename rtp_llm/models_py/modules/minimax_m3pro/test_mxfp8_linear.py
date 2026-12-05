@@ -3,10 +3,92 @@ import unittest
 import torch
 
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
-from rtp_llm.models_py.modules.minimax_m3pro.mxfp8_linear import M3ProMXFP8Linear
+from rtp_llm.models_py.modules.minimax_m3pro.mxfp8_linear import (
+    M3ProMXFP8Linear,
+    _pack_activation_scales,
+    quantize_activation,
+)
 
 
 class M3ProMXFP8LinearTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_activation_scale_packing_matches_deepgemm_on_replay(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("requires SM103")
+        import deep_gemm
+
+        for rows, width in ((1, 128), (30, 7168), (48, 32768), (11904, 7168)):
+            with self.subTest(rows=rows, width=width):
+                raw = torch.randint(
+                    0, 256, (rows, width // 32), device="cuda", dtype=torch.uint8
+                )
+                raw[:, 0] = 0
+                _pack_activation_scales(raw.view(-1), rows, width // 128)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = _pack_activation_scales(raw.view(-1), rows, width // 128)
+                raw[:, -1] = 255
+                graph.replay()
+                fp32 = (raw.to(torch.int32).clamp_min(1) << 23).view(torch.float32)
+                expected = deep_gemm.transform_sf_into_required_layout(
+                    fp32, mn=rows, k=width, recipe=(1, 32)
+                )
+                self.assertEqual(actual.stride(), expected.stride())
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        import flashinfer
+
+        rows, width = 30, 7168
+        values = torch.randn((rows, width), dtype=torch.bfloat16, device="cuda")
+        values[0, :32] = 0
+        ref_payload, scale = flashinfer.mxfp8_quantize(
+            values, is_sf_swizzled_layout=False, alignment=32, backend="cute-dsl"
+        )
+        fp32 = (scale.reshape(rows, -1).to(torch.int32).clamp_min(1) << 23).view(
+            torch.float32
+        )
+        ref_packed = deep_gemm.transform_sf_into_required_layout(
+            fp32, mn=rows, k=width, recipe=(1, 32)
+        )
+        actual_payload, actual_packed = quantize_activation(values)
+        torch.testing.assert_close(
+            actual_payload.view(torch.uint8), ref_payload.view(torch.uint8)
+        )
+        torch.testing.assert_close(actual_packed, ref_packed, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_fused_activation_matches_flashinfer_on_replay(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("requires SM103")
+        import deep_gemm
+        import flashinfer
+
+        for rows, width in ((1, 128), (30, 7168), (48, 32768), (128, 7168)):
+            with self.subTest(rows=rows, width=width):
+                values = torch.randn((rows, width), dtype=torch.bfloat16, device="cuda")
+                quantize_activation(values)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual_payload, actual_packed = quantize_activation(values)
+                values[:, :32] = 0
+                values[:, -32:] = -448
+                graph.replay()
+
+                ref_payload, scale = flashinfer.mxfp8_quantize(
+                    values, is_sf_swizzled_layout=False, alignment=32, backend="cute-dsl"
+                )
+                fp32 = (scale.reshape(rows, -1).to(torch.int32).clamp_min(1) << 23).view(
+                    torch.float32
+                )
+                ref_packed = deep_gemm.transform_sf_into_required_layout(
+                    fp32, mn=rows, k=width, recipe=(1, 32)
+                )
+                self.assertEqual(actual_packed.stride(), ref_packed.stride())
+                torch.testing.assert_close(
+                    actual_payload.view(torch.uint8), ref_payload.view(torch.uint8), rtol=0, atol=0
+                )
+                torch.testing.assert_close(actual_packed, ref_packed, rtol=0, atol=0)
+
     def test_checkpoint_scale_and_shape(self):
         weight = torch.tensor([[1.0] * 128, [0.5] * 128]).to(torch.float8_e4m3fn)
         scales = torch.tensor(

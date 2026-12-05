@@ -129,9 +129,10 @@ bool PPScheduler::grantChunk(const GenerateStreamPtr& stream, int64_t& budget) {
         stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "invalid PP chunk window");
         return false;
     }
-    const auto grant = computeChunkGrant(budget, rows, remaining, block);
+    const bool require_complete = stream->requiresCompleteVisualPrefill();
+    const auto grant = computeChunkGrant(budget, rows, remaining, block, require_complete);
     if (grant <= 0) {
-        if (computeChunkGrant(prefill_chunk_size_, rows, remaining, block) <= 0) {
+        if (computeChunkGrant(prefill_chunk_size_, rows, remaining, block, require_complete) <= 0) {
             stream->reportError(ErrorCode::INVALID_PARAMS,
                                 "full prefill budget cannot produce a positive aligned grant");
         }

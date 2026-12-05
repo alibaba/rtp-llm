@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <memory>
 #include <string>
 #include <mutex>
@@ -10,14 +9,10 @@ namespace rtp_llm {
 namespace transfer {
 namespace barex_rdma {
 
-struct ConnectionSlot {
+struct ConnectionSelection {
     std::shared_ptr<RdmaConnection> connection;
-    size_t                          index;
-};
-
-struct ConnectionInstallResult {
-    std::shared_ptr<RdmaConnection> connection;
-    bool                            installed;
+    // Only the caller that reserved this slot may start the transport connection.
+    std::shared_ptr<RdmaConnection> to_start;
 };
 
 /// @brief 管理特定 host:port 的固定大小 RDMA 连接池（Round-Robin 复用，懒创建）
@@ -25,17 +20,18 @@ class RdmaHostConnectionPool {
 public:
     RdmaHostConnectionPool(const std::string& ip, uint32_t port, uint32_t pool_size);
 
-    /// @brief Round-Robin 获取下一个可用连接；若连接为空或已失败则返回 {nullptr, idx}
-    ConnectionSlot getNextConnection();
-
-    /// @brief 仅在 slot 为空或 FAILED 时安装 new_conn；返回实际使用的连接及本次是否安装成功
-    ConnectionInstallResult installOrGetExistingAt(size_t idx,
-                                                   const std::shared_ptr<RdmaConnection>& new_conn);
+    // Prefer a ready connection. Cold readers share one handshake, and an
+    // established pool grows by at most one connection at a time.
+    ConnectionSelection selectConnection(const std::shared_ptr<IRdmaMemoryManager>&        memory_manager,
+                                         const std::shared_ptr<kmonitor::MetricsReporter>& metrics_reporter);
 
     uint32_t getPoolSize() const { return pool_size_; }
 
     /// @brief Sweep expired pending requests on all connections in this pool.
     void sweepAllConnections();
+
+    // A queued re-dial may be dropped when the client shuts down.
+    void closeConnecting();
 
     const std::string& getIp() const { return ip_; }
 
@@ -46,7 +42,7 @@ private:
     uint32_t     port_;
     uint32_t     pool_size_;
 
-    std::atomic<size_t>                          round_robin_idx_{0};
+    size_t                                       round_robin_idx_{0};
     mutable std::mutex                           mutex_;
     std::vector<std::shared_ptr<RdmaConnection>> connections_;
 };

@@ -108,6 +108,7 @@ void RdmaTransferService::transfer(::google::protobuf::RpcController*           
         ctx->run(false, TransferErrorCode::TIMEOUT, "RDMA transfer expired before matching");
         return;
     }
+    RTP_LLM_LOG_DEBUG("RDMA metadata received, key=%s", ctx->getUniqueKey().c_str());
     {
         std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
         wait_tasks_.push_back(ctx);
@@ -189,6 +190,7 @@ uint64_t RdmaTransferService::matchWaitingTasks() {
             ctx->run(false, TransferErrorCode::CANCELLED, "matched RDMA transfer cancelled before worker enqueue");
             continue;
         }
+        RTP_LLM_LOG_DEBUG("RDMA metadata matched, key=%s", ctx->getUniqueKey().c_str());
         auto ret = worker_thread_pool_->pushTask([this, ctx]() { this->transferViaRdma(ctx); });
         if (ret != autil::ThreadPoolBase::ERROR_NONE) {
             ctx->run(false, TransferErrorCode::QUEUE_REJECTED, "push rdma task to thread pool failed");

@@ -248,7 +248,8 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
                                           int     batch_size,
                                           int     num_speculative_tokens,
                                           int     target_vocab_size,
-                                          bool    draft_probs_point_mass) {
+                                          bool    draft_probs_point_mass,
+                                          const int32_t* valid_draft_lengths) {
     const uint32_t bx = blockIdx.x, tx = threadIdx.x;
     const uint32_t row_idx = bx;
 
@@ -260,6 +261,8 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
     if (row_idx >= batch_size) {
         return;
     }
+    const int row_proposals = valid_draft_lengths ?
+        min(max(valid_draft_lengths[row_idx], 0), num_speculative_tokens) : num_speculative_tokens;
 
     // Accept loop is serial — only thread 0 performs it and broadcasts results via shared memory.
     __shared__ int  s_pos;
@@ -267,8 +270,8 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
 
     if (tx == 0) {
         bool direct_target_fallback = false;
-        int  pos                    = num_speculative_tokens;
-        for (int i = 0; i < num_speculative_tokens; ++i) {
+        int  pos                    = row_proposals;
+        for (int i = 0; i < row_proposals; ++i) {
             IdType draft_id  = draft_token_ids[row_idx * num_speculative_tokens + i];
             IdType target_id = target_token_ids[(row_idx * (num_speculative_tokens + 1) + i) * target_token_stride
                                                 + target_token_stride - 1];
@@ -301,7 +304,7 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
 
         output_accepted_token_num[row_idx] = pos + 1;
 
-        if (pos == num_speculative_tokens) {
+        if (pos == row_proposals) {
             IdType bonus_token_id =
                 target_token_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_token_stride
                                  + target_token_stride - 1];
@@ -309,7 +312,7 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
         }
 
         s_pos                    = pos;
-        s_skip_residual_sampling = direct_target_fallback || pos == num_speculative_tokens;
+        s_skip_residual_sampling = direct_target_fallback || pos == row_proposals;
     }
     __syncthreads();
 
@@ -636,7 +639,8 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                                     int          num_speculative_tokens,
                                     int          target_vocab_size,
                                     cudaStream_t stream,
-                                    bool         draft_probs_point_mass) {
+                                    bool         draft_probs_point_mass,
+                                    const int32_t* valid_draft_lengths) {
     if (batch_size == 0) {
         return cudaSuccess;
     }
@@ -660,7 +664,8 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                     &batch_size,
                     &num_speculative_tokens,
                     &target_vocab_size,
-                    &draft_probs_point_mass};
+                    &draft_probs_point_mass,
+                    &valid_draft_lengths};
 
     DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
         auto kernel = rejection_sampling_kernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE, false, DType, IdType>;
@@ -685,7 +690,8 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                                                  int          num_speculative_tokens,                                  \
                                                  int          target_vocab_size,                                       \
                                                  cudaStream_t stream,                                                  \
-                                                 bool         draft_probs_point_mass);
+                                                 bool         draft_probs_point_mass,                                 \
+                                                 const int32_t* valid_draft_lengths);
 
 INSTANTIATE_REJECTION_SAMPLING(float, int);
 }  // namespace rtp_llm

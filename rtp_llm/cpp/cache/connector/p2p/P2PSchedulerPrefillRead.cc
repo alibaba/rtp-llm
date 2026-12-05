@@ -34,6 +34,12 @@ std::shared_ptr<const PlanResult> P2PSchedulerPrefillRead::planFor(int          
         result = std::make_shared<const PlanResult>(
             planP2PPipelineTransfer(config_.pipeline_layout, decode_pipeline_layout, unique_key));
     } else {
+        const auto& tags = config_.topology->groupTags();
+        if (std::find(tags.begin(), tags.end(), kM3ProDSparkWindowCacheTag) != tags.end()) {
+            return std::make_shared<const PlanResult>(PlanResult{
+                {}, ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                              "DSpARK draft window requires a versioned Decode peer layout")});
+        }
         auto src_layout = ShardLayoutFactory::fromTopology(
             *config_.topology, config_.parallelism_config, RoleType::PREFILL, config_.cache_key_tokens_per_block);
         src_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;

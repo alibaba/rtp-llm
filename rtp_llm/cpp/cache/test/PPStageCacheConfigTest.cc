@@ -322,6 +322,41 @@ TEST(PPStageCacheConfigTest, DraftCacheExistsOnlyOnLastStageAndIsNotSliced) {
     }
 }
 
+TEST(PPStageCacheConfigTest, DSparkPrefillDeclaresTheDraftGroupOnEveryStage) {
+    const auto target = makeSingleModelConfig(8);
+    auto       draft  = makeSingleModelConfig(2);
+    for (auto& layer : draft.kv_cache_spec_descs) {
+        auto& desc = layer.front();
+        desc.tag = kM3ProDSparkWindowCacheTag;
+        desc.group_type = CacheGroupType::FULL;
+        desc.capacity.emplace();
+        desc.capacity->explicit_block_num = 256;
+        desc.capacity->charge_to_paged_budget = true;
+    }
+    auto first = makePpConfig(8, 2, 0);
+    first.tp_size = 2;
+    first.world_size = 4;
+    first.role_type = RoleType::PREFILL;
+    first.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
+    first.prefill_cp_config.kv_cache_sharded = true;
+    auto last = first;
+    last.pp_rank = 1;
+    SpeculativeExecutionConfig speculative;
+    speculative.type = SP_TYPE_DSPARK;
+    speculative.gen_num_per_cycle = 7;
+
+    const auto first_config = CacheConfigCreator::createConfig(target, first, {}, speculative, &draft);
+    const auto last_config = CacheConfigCreator::createConfig(target, last, {}, speculative, &draft);
+    EXPECT_EQ(first_config.groupTags(), last_config.groupTags());
+    EXPECT_TRUE(first_config.layerIdsForGroup(kM3ProDSparkWindowCacheTag).empty());
+    EXPECT_TRUE(first_config.mtp_sub_configs.empty());
+    EXPECT_EQ(first_config.group(kM3ProDSparkWindowCacheTag).policy.explicit_block_num, 256u);
+    EXPECT_EQ(last_config.layerIdsForGroup(kM3ProDSparkWindowCacheTag), (std::vector<int>{4, 5}));
+    ASSERT_EQ(last_config.mtp_sub_configs.size(), 1u);
+    EXPECT_EQ(last_config.mtp_sub_configs.front()->layerIdsForGroup(kM3ProDSparkWindowCacheTag),
+              (std::vector<int>{0, 1}));
+}
+
 TEST(PPStageCacheConfigTest, PerTagOverridesReachEveryDraftModule) {
     const auto                 target = makeSingleModelConfig(4);
     const auto                 draft  = makeSingleModelConfig(2);

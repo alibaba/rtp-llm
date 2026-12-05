@@ -8,6 +8,7 @@
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/cache/BlockInfo.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
+#include "aios/network/accl-barex/include/accl/barex/highlevel/xconnection_callback.h"
 
 #include <torch/torch.h>
 #include <c10/cuda/CUDAStream.h>
@@ -59,6 +60,138 @@ static bool syncRead(IRdmaConnection&                                           
 // ============================================================================
 
 class RdmaInitOnlyTest : public ::testing::Test {};
+
+namespace {
+using NativeConnection = ::accl::barex::XConnection;
+using NativeConnectCallback = ::accl::barex::XConnectionCallback;
+
+class FakeDialConnection final: public NativeConnection {
+public:
+    void Close() override {
+        ++close_count;
+        if (auto cb = callback.lock()) {
+            cb->OnConnectFailed(nullptr);
+        }
+    }
+    void Send(const ::accl::barex::XMessage&, ::accl::barex::DoneCallback, SendMode) override {}
+    ::accl::barex::XSimpleMempool* GetMempool() override { return nullptr; }
+    ::accl::barex::XChannel* GetChannel() override { return nullptr; }
+    std::pair<std::string, int> GetPeerAddrAndPort() override { return {"127.0.0.1", kTestPort}; }
+    std::pair<std::string, int> GetLocalAddrAndPort() override { return {"127.0.0.1", 0}; }
+
+    int close_count = 0;
+    std::weak_ptr<NativeConnectCallback> callback;
+};
+
+class FakeDialTransport final: public ::accl::barex::XClientTransport {
+public:
+    void Connect(::accl::barex::TcpProtoType,
+                 const std::string& ip,
+                 int port,
+                 const std::shared_ptr<NativeConnectCallback>& callback) override {
+        EXPECT_EQ(ip, "127.0.0.1");
+        EXPECT_EQ(port, kTestPort);
+        const int attempt = ++dials;
+        if (attempt == 1) {
+            first = callback;
+        } else if (attempt == 2) {
+            second.set_value(callback);
+        }
+    }
+    bool Disconnect(const std::shared_ptr<NativeConnection>&) override { return true; }
+
+    std::atomic<int> dials{0};
+    std::shared_ptr<NativeConnectCallback> first;
+    std::promise<std::shared_ptr<NativeConnectCallback>> second;
+};
+
+bool initFakeDialClient(RdmaClient& client, const std::shared_ptr<FakeDialTransport>& transport) {
+    client.client_ = transport;
+    client.connect_retry_pool_ = std::make_shared<autil::ThreadPool>(1, 8, nullptr, "RdmaConnectTest");
+    client.initialized_ = client.connect_retry_pool_->start();
+    return client.initialized_;
+}
+}  // namespace
+
+TEST_F(RdmaInitOnlyTest, ColdDialRetryKeepsPendingReadsAndIgnoresStaleCallbacks) {
+    const auto transport = std::make_shared<FakeDialTransport>();
+    const auto original = std::make_shared<FakeDialConnection>();
+    const auto replacement = std::make_shared<FakeDialConnection>();
+    std::vector<TransferErrorCode> completions;
+    RdmaClient client(nullptr);
+    ASSERT_TRUE(initFakeDialClient(client, transport));
+    auto second = transport->second.get_future();
+    const auto conn = std::dynamic_pointer_cast<RdmaConnection>(client.getConnection("127.0.0.1", kTestPort));
+    ASSERT_NE(conn, nullptr);
+    original->callback = transport->first;
+    conn->read({}, [&](TransferErrorCode code, const std::string&) { completions.push_back(code); },
+               currentTimeMs() + kDeadlineMs);
+    conn->read({}, [&](TransferErrorCode code, const std::string&) { completions.push_back(code); },
+               currentTimeMs() - 1);
+
+    transport->first->OnConnectFailed(original);
+    transport->first->OnConnectFailed(original);
+    transport->first->OnConnectSuccess(original);
+    EXPECT_EQ(original->close_count, 1);
+    EXPECT_EQ(conn->getState(), RdmaConnectionState::CONNECTING);
+    EXPECT_EQ(client.getConnection("127.0.0.1", kTestPort), conn);
+    EXPECT_TRUE(completions.empty());
+    conn->sweepExpiredPendingRequests();
+    EXPECT_EQ(completions, std::vector<TransferErrorCode>{TransferErrorCode::TIMEOUT});
+
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto retry = second.get();
+    retry->OnConnectSuccess(replacement);
+    EXPECT_EQ(conn->getState(), RdmaConnectionState::CONNECTED);
+    // The live waiter reaches dispatch once. The fake transport has no memory manager.
+    EXPECT_EQ(completions, (std::vector<TransferErrorCode>{TransferErrorCode::TIMEOUT, TransferErrorCode::UNKNOWN}));
+    transport->first->OnConnectFailed(original);
+    EXPECT_EQ(conn->getState(), RdmaConnectionState::CONNECTED);
+    retry->OnConnectFailed(replacement);
+    EXPECT_EQ(conn->getState(), RdmaConnectionState::FAILED);
+    EXPECT_EQ(transport->dials.load(), 2);
+}
+
+TEST_F(RdmaInitOnlyTest, ColdDialRetryExhaustionFailsPendingReadsOnce) {
+    const auto transport = std::make_shared<FakeDialTransport>();
+    const auto native = std::make_shared<FakeDialConnection>();
+    std::vector<TransferErrorCode> completions;
+    RdmaClient client(nullptr);
+    ASSERT_TRUE(initFakeDialClient(client, transport));
+    auto second = transport->second.get_future();
+    auto conn = client.getConnection("127.0.0.1", kTestPort);
+    conn->read({}, [&](TransferErrorCode code, const std::string&) { completions.push_back(code); },
+               currentTimeMs() + kDeadlineMs);
+
+    transport->first->OnConnectFailed(native);
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto retry = second.get();
+    retry->OnConnectFailed(native);
+    retry->OnConnectFailed(native);
+    EXPECT_EQ(completions, std::vector<TransferErrorCode>{TransferErrorCode::CONNECTION_FAILED});
+    EXPECT_EQ(transport->dials.load(), 2);
+}
+
+TEST_F(RdmaInitOnlyTest, ClientShutdownDrainsPendingRetryBeforeLateSuccess) {
+    const auto transport = std::make_shared<FakeDialTransport>();
+    const auto native = std::make_shared<FakeDialConnection>();
+    std::vector<TransferErrorCode> completions;
+    auto client = std::make_unique<RdmaClient>(nullptr);
+    ASSERT_TRUE(initFakeDialClient(*client, transport));
+    auto second = transport->second.get_future();
+    auto conn = client->getConnection("127.0.0.1", kTestPort);
+    conn->read({}, [&](TransferErrorCode code, const std::string&) { completions.push_back(code); },
+               currentTimeMs() + kDeadlineMs);
+
+    transport->first->OnConnectFailed(native);
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto retry = second.get();
+    client.reset();
+    retry->OnConnectSuccess(native);
+    EXPECT_EQ(completions, std::vector<TransferErrorCode>{TransferErrorCode::CONNECTION_FAILED});
+    EXPECT_EQ(native->close_count, 1);
+    EXPECT_EQ(transport->dials.load(), 2);
+}
 
 TEST_F(RdmaInitOnlyTest, C1_Server_NullMemoryManager_InitFails) {
     RdmaServer server(nullptr);
@@ -467,21 +600,20 @@ TEST_F(RdmaClientServerTest, E2_ConnectionPoolDoesNotExceedMaxConns) {
 
 // ─── Group F: concurrency ────────────────────────────────────────────────────
 
-TEST_F(RdmaInitOnlyTest, F0_ConcurrentSlotInstallHasSingleWinner) {
+TEST_F(RdmaInitOnlyTest, F0_ConcurrentColdReadersShareOneDialAcrossSlots) {
     constexpr size_t kThreadCount = 16;
-    RdmaHostConnectionPool pool("127.0.0.1", kTestPort, 1);
-    std::atomic<size_t> installed_count{0};
+    RdmaHostConnectionPool pool("127.0.0.1", kTestPort, 8);
+    std::atomic<size_t> reservations{0};
     std::vector<std::shared_ptr<RdmaConnection>> selected(kThreadCount);
     std::vector<std::thread> threads;
     threads.reserve(kThreadCount);
 
     for (size_t i = 0; i < kThreadCount; ++i) {
         threads.emplace_back([&, i]() {
-            auto candidate = std::make_shared<RdmaConnection>(nullptr, "127.0.0.1", kTestPort, nullptr);
-            auto result = pool.installOrGetExistingAt(0, candidate);
-            selected[i] = result.connection;
-            if (result.installed) {
-                installed_count.fetch_add(1, std::memory_order_relaxed);
+            auto [connection, to_start] = pool.selectConnection(nullptr, nullptr);
+            selected[i] = std::move(connection);
+            if (to_start) {
+                reservations.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
@@ -489,11 +621,59 @@ TEST_F(RdmaInitOnlyTest, F0_ConcurrentSlotInstallHasSingleWinner) {
         thread.join();
     }
 
-    ASSERT_EQ(installed_count.load(std::memory_order_relaxed), 1u);
+    ASSERT_EQ(reservations.load(std::memory_order_relaxed), 1u);
     ASSERT_NE(selected.front(), nullptr);
     for (const auto& connection : selected) {
         EXPECT_EQ(connection, selected.front());
     }
+}
+
+TEST_F(RdmaInitOnlyTest, F0_ReadyConnectionServesWhilePoolExpandsOneSlotAtATime) {
+    RdmaHostConnectionPool pool("127.0.0.1", kTestPort, 8);
+    auto first = pool.selectConnection(nullptr, nullptr);
+    ASSERT_NE(first.to_start, nullptr);
+    EXPECT_EQ(first.connection, first.to_start);
+    // These callbacks exercise slot selection without a native RDMA transport.
+    first.to_start->onConnectSuccess(nullptr);
+
+    auto second = pool.selectConnection(nullptr, nullptr);
+    ASSERT_NE(second.to_start, nullptr);
+    EXPECT_EQ(second.connection, first.connection);
+    for (int i = 0; i < 16; ++i) {
+        const auto selected = pool.selectConnection(nullptr, nullptr);
+        EXPECT_EQ(selected.connection, first.connection);
+        EXPECT_EQ(selected.to_start, nullptr);
+    }
+
+    second.to_start->onConnectSuccess(nullptr);
+    std::shared_ptr<RdmaConnection> third_attempt;
+    bool used_second = false;
+    for (int i = 0; i < 16; ++i) {
+        const auto selected = pool.selectConnection(nullptr, nullptr);
+        EXPECT_TRUE(selected.connection == first.connection || selected.connection == second.to_start);
+        used_second |= selected.connection == second.to_start;
+        if (selected.to_start) {
+            EXPECT_EQ(third_attempt, nullptr);
+            third_attempt = selected.to_start;
+        }
+    }
+    EXPECT_TRUE(used_second);
+    EXPECT_NE(third_attempt, nullptr);
+}
+
+TEST_F(RdmaInitOnlyTest, F0_FailedColdDialCanBeReplacedWithoutReusingFailedSlot) {
+    RdmaHostConnectionPool pool("127.0.0.1", kTestPort, 8);
+    const auto failed = pool.selectConnection(nullptr, nullptr);
+    ASSERT_NE(failed.to_start, nullptr);
+    failed.to_start->onConnectFailed(nullptr);
+
+    const auto replacement = pool.selectConnection(nullptr, nullptr);
+    ASSERT_NE(replacement.to_start, nullptr);
+    EXPECT_NE(replacement.connection, failed.connection);
+    EXPECT_EQ(replacement.connection, replacement.to_start);
+    const auto waiter = pool.selectConnection(nullptr, nullptr);
+    EXPECT_EQ(waiter.connection, replacement.connection);
+    EXPECT_EQ(waiter.to_start, nullptr);
 }
 
 TEST_F(RdmaClientServerTest, F1_ConcurrentReads_NoCrash) {

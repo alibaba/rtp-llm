@@ -1545,6 +1545,8 @@ class W:
     dspark_hidden_norm_gamma = "dspark_hidden_norm.gamma"
     dspark_markov_w1 = "dspark_markov_w1.weight"
     dspark_markov_w2 = "dspark_markov_w2.weight"
+    dspark_confidence_w = "dspark_confidence.weight"
+    dspark_confidence_b = "dspark_confidence.bias"
 
     gpt_style_tp_strategy: Dict[str, Any] = {
         embedding: sp_neg1,
@@ -1769,6 +1771,8 @@ class W:
         dspark_hidden_norm_gamma: sp_id,
         dspark_markov_w1: sp_id,
         dspark_markov_w2: sp_id,
+        dspark_confidence_w: sp_id,
+        dspark_confidence_b: sp_id,
     }
 
     weights_list = [

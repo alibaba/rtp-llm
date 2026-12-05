@@ -29,13 +29,40 @@ FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int 
     return output;
 }
 
+torch::Tensor SpeculativeSampler::allocateDSparkVerification(const torch::Tensor& confidence_logits,
+                                                              int64_t total_draft_budget) {
+    TORCH_CHECK(confidence_logits.dim() == 2 && confidence_logits.size(1) > 0
+                    && confidence_logits.scalar_type() == torch::kFloat32,
+                "DSpARK confidence logits must be FP32 [batch, proposal width]");
+    TORCH_CHECK(total_draft_budget >= 0 && total_draft_budget <= confidence_logits.numel(),
+                "DSpARK verify budget must be within the draft batch");
+    const auto batch_size = confidence_logits.size(0);
+    const auto width = confidence_logits.size(1);
+    const auto options = confidence_logits.options().dtype(torch::kInt32);
+    if (total_draft_budget == 0 || total_draft_budget == confidence_logits.numel()) {
+        return torch::full({batch_size}, total_draft_budget ? width : 0, options);
+    }
+    // A token contributes only if every preceding proposal survives. The sort
+    // keeps earlier positions ahead on ties, including underflow to zero, so
+    // every selected row is a prefix. Confidence for position i uses tokens
+    // strictly before i and cannot select after seeing the candidate at i.
+    auto confidence = confidence_logits.sigmoid().nan_to_num(0.0);
+    auto survival = confidence.cumprod(1).flatten();
+    auto order = std::get<1>(at::sort(survival, /*stable=*/true, /*dim=*/0, /*descending=*/true));
+    auto selected = torch::zeros({confidence_logits.numel()}, options);
+    selected.index_fill_(0, order.narrow(0, 0, total_draft_budget), 1);
+    return selected.view({batch_size, width}).sum(1, /*keepdim=*/false, torch::kInt32);
+}
+
 SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_logits,
                                                     const torch::Tensor& anchors,
                                                     const torch::Tensor& temperature,
                                                     const torch::Tensor& markov_w1,
                                                     const torch::Tensor& markov_w2,
                                                     size_t               draft_vocab_size,
-                                                    size_t               retained_proposals) const {
+                                                    size_t               retained_proposals,
+                                                    bool                 retain_probabilities,
+                                                    bool                 sample_all_proposals) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft");
     RTP_LLM_CHECK_WITH_INFO(temperature.defined() && temperature.is_cuda() && temperature.is_contiguous()
                                 && temperature.scalar_type() == torch::kFloat32 && temperature.dim() == 1,
@@ -54,9 +81,12 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                             "DSpARK retained proposals must fit the draft width");
     const auto probabilities_steps = static_cast<int64_t>(retained_proposals);
     auto previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
-    auto all_probabilities =
-        torch::empty({batch_size, probabilities_steps, static_cast<int64_t>(draft_vocab_size)},
-                     torch::TensorOptions().dtype(torch::kFloat32).device(base_logits.device()));
+    torch::Tensor all_probabilities;
+    if (retain_probabilities) {
+        all_probabilities =
+            torch::empty({batch_size, probabilities_steps, static_cast<int64_t>(draft_vocab_size)},
+                         torch::TensorOptions().dtype(torch::kFloat32).device(base_logits.device()));
+    }
     std::vector<torch::Tensor> token_columns;
     token_columns.reserve(propose_step_);
     // lm_head shards are padded to a TP alignment before gather. Sampling
@@ -66,8 +96,14 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
         base_logits.narrow(1, 0, draft_vocab_size)
             .view({batch_size, static_cast<int64_t>(propose_step_), static_cast<int64_t>(draft_vocab_size)});
     auto temperature_column = temperature.unsqueeze(1);
+#if USING_CUDA
+    const size_t sampled_proposals = sample_all_proposals ? propose_step_ : retained_proposals;
+#else
+    (void)sample_all_proposals;
+    const size_t sampled_proposals = propose_step_;
+#endif
 
-    for (int64_t step = 0; step < static_cast<int64_t>(propose_step_); ++step) {
+    for (int64_t step = 0; step < static_cast<int64_t>(sampled_proposals); ++step) {
         auto markov_embedding = markov_w1.index_select(0, previous_tokens);
         auto markov_bias      = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
         auto logits           = proposal_logits.select(1, step) + markov_bias;
@@ -82,17 +118,26 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
         if (d2t_map_.defined()) {
             sampled_target_tokens = d2t_map_.index_select(0, sampled_draft_tokens.to(torch::kLong)).to(torch::kInt32);
         }
-        if (step < probabilities_steps) {
+        if (retain_probabilities && step < probabilities_steps) {
             all_probabilities.select(1, step).copy_(sampling_probabilities);
         }
         token_columns.push_back(sampled_target_tokens);
         previous_tokens = sampled_target_tokens.to(torch::kLong);
     }
 
+#if USING_CUDA
+    if (sampled_proposals < propose_step_) {
+        // The static verifier reads only the retained prefix. Keep the usual
+        // output width and preserve the CUDA generator position for the next round.
+        execAdvanceProbabilitySamplingRng(base_logits, propose_step_ - sampled_proposals);
+        token_columns.resize(propose_step_, token_columns.back());
+    }
+#endif
     SamplerOutput output;
     output.token_ids                = torch::stack(token_columns, 1).contiguous();
     output.all_probs                = std::move(all_probabilities);
-    output.token_ids_are_point_mass = false;
+    // Greedy target verification uses the retained token IDs as a point mass.
+    output.token_ids_are_point_mass = !retain_probabilities;
     return output;
 }
 
@@ -336,6 +381,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
             output_accepted_token_num_d,
             do_sample_d,
             draft_probs_point_mass,
+            draft_sampler_output.valid_draft_lengths,
         });
     }
 
@@ -344,23 +390,31 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
     // forceSpAccept: override rejection sampling results for streams that requested
     // forced acceptance — accept all draft tokens plus the target bonus token.
     {
-        auto force_mask = params.force_accept.to(target_device).to(torch::kBool);
-        bool has_force  = force_mask.any().item<bool>();
-        if (has_force) {
+        const auto force_count = params.force_accept.numel();
+        const auto* force_rows = params.force_accept.data_ptr<bool>();
+        if (force_count > 0 && std::any_of(force_rows, force_rows + force_count, [](bool force) { return force; })) {
+            auto force_mask = params.force_accept.to(target_device);
             RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
             // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
             // Extract the bonus token at position propose_step for each batch item.
             int64_t token_stride = target_token_ids_d_t.size(1);
             auto    target_bonus_t =
                 target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
-            auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
+            auto valid_lengths = draft_sampler_output.valid_draft_lengths;
+            auto target_bonus = valid_lengths.defined()
+                ? target_bonus_t.select(2, token_stride - 1).gather(1, valid_lengths.to(torch::kLong).unsqueeze(1))
+                : target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
             // forced_tokens: draft tokens [0..propose_step-1] + target bonus
             auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
+            if (valid_lengths.defined()) {
+                forced_tokens.scatter_(1, valid_lengths.to(torch::kLong).unsqueeze(1), target_bonus);
+            }
             auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
             output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
             output_accepted_token_num_d =
                 torch::where(force_mask,
-                             torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
+                             valid_lengths.defined() ? valid_lengths + 1 :
+                                                       torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
                              output_accepted_token_num_d);
         }
     }

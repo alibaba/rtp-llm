@@ -27,7 +27,8 @@ cudaError_t invokeRejectionSampling(DType*       draft_probs,
                                     int          num_speculative_tokens,
                                     int          target_vocab_size,
                                     cudaStream_t stream,
-                                    bool         draft_probs_point_mass = false);
+                                    bool         draft_probs_point_mass = false,
+                                    const int32_t* valid_draft_lengths = nullptr);
 
 cudaError_t invokeSplitRejectionSampling(const float* draft_probs,
                                          const int*   draft_ids,

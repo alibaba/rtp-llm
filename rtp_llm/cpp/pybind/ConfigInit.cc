@@ -2159,6 +2159,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 return c;
             }));
 
+    m.attr("M3PRO_DSPARK_WINDOW_CACHE_TAG") = py::str(kM3ProDSparkWindowCacheTag);
+
     py::class_<CacheCpPolicyDesc>(m, "CacheCpPolicyDesc")
         .def(py::init<>())
         .def_readwrite("mapping", &CacheCpPolicyDesc::mapping)

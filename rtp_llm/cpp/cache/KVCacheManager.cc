@@ -169,7 +169,7 @@ std::shared_ptr<const CacheTopology> projectTopology(const CacheTopology&       
     // layouts still expose the independent DSpARK pool.
     groups.erase(std::remove_if(groups.begin(),
                                 groups.end(),
-                                [](const GroupBase& group) { return group.tag == "m3pro_dspark_window"; }),
+                                [](const GroupBase& group) { return group.tag == kM3ProDSparkWindowCacheTag; }),
                  groups.end());
 
     std::vector<LayerBase> layers;
@@ -251,6 +251,13 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
     warmup_(warmup),
     block_tree_layout_(std::move(block_tree_layout)),
     allocation_wait_state_(std::make_shared<KVCacheAllocationWaitState>()) {
+    if (cache_store_config_.p2p_writeback_enable
+        && (pd_sep_config_.role_type == RoleType::PREFILL || pd_sep_config_.role_type == RoleType::DECODE)) {
+        const auto& tags = config_.topology().groupTags();
+        RTP_LLM_CHECK_WITH_INFO(
+            std::find(tags.begin(), tags.end(), kM3ProDSparkWindowCacheTag) == tags.end(),
+            "P2P writeback is unsupported with the asymmetric M3Pro DSpARK draft window");
+    }
     if (cache_store_config_.p2p_writeback_enable && pd_sep_config_.role_type == RoleType::DECODE
         && parallelism_config_.tp_rank == 0 && parallelism_config_.pp_rank == 0) {
         writeback_source_budget_ = std::make_shared<WritebackSourceBudget>();
@@ -1074,7 +1081,7 @@ void KVCacheManager::failP2PPublication(int64_t            request_id,
     }
     p2p_connector_->rejectLayer(request_id, deadline_ms, 0, error);
     if (auto store = p2p_connector_->streamStore()) {
-        store->markTerminal(unique_key, deadline_ms, P2PConnectorResourceStore::TerminalReason::FAILED);
+        store->markTerminal(unique_key, deadline_ms, P2PConnectorResourceStore::TerminalReason::FAILED, &error);
     }
 }
 
@@ -1246,7 +1253,7 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncLoadCache(const KVCacheResour
         // Complete the handshake to receive side-channel data and release
         // Prefill. A private draft window still needs pages when target KV hits.
         const auto& tags = config_.topology().groupTags();
-        const bool transfer_draft = std::find(tags.begin(), tags.end(), "m3pro_dspark_window") != tags.end();
+        const bool transfer_draft = std::find(tags.begin(), tags.end(), kM3ProDSparkWindowCacheTag) != tags.end();
         return p2p_connector_->asyncRead(resource, meta, matched_blocks, transfer_draft ? -1 : 0);
     }
     return p2p_connector_->asyncRead(resource, meta, p2p_start_block, matched_blocks - p2p_start_block);

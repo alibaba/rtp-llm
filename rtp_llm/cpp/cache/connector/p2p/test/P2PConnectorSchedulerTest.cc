@@ -1174,6 +1174,57 @@ TEST_F(P2PConnectorSchedulerTest, DecodeCompactStateProjectsUsingPrefillCpSize) 
     EXPECT_EQ(layer.block_ids(1), 12);
 }
 
+TEST(P2PDecodeRouteProjectionTest, PrivateDraftSuffixSurvivesTargetPrefixHits) {
+    P2PConnectorSchedulerConfig config;
+    config.cache_key_tokens_per_block = 16;
+    const auto topology = test::makeTestCacheTopology(2, 2, {{0}, {1}}, 16,
+                                                     {CacheGroupType::FULL, CacheGroupType::SWA});
+    auto groups = topology->groups();
+    auto layers = topology->layers();
+    groups[1].tag = kM3ProDSparkWindowCacheTag;
+    auto draft_spec = groups[1].spec->clone();
+    draft_spec->tag = groups[1].tag;
+    groups[1].spec = std::move(draft_spec);
+    groups[1].policy.active_tail_blocks = 3;
+    groups[1].policy.cp_mapping = CpBlockMappingMode::NONE;
+    layers[1].group_tags = {groups[1].tag};
+    config.topology = CacheTopology::create(std::move(groups), std::move(layers));
+    config.parallelism_config.tp_size = 1;
+    P2PSchedulerDecodeRead scheduler(config, nullptr, nullptr);
+
+    KVCacheResource resource;
+    resource.initGroups(config.topology);
+    resource.cacheKeys() = {100, 101, 102, 103, 104};
+    resource.mutableBlockIds("group0").assign({10, 11, 12, 13, 14});
+    resource.mutableBlockIds(kM3ProDSparkWindowCacheTag).assign(
+        {NULL_BLOCK_IDX, NULL_BLOCK_IDX, 20, 21, 22});
+    TransferPlan plan;
+    TransferRoute target;
+    target.cache_tag = "group0";
+    plan.routes.push_back(target);
+    TransferRoute draft;
+    draft.route_id = 1;
+    draft.cache_tag = kM3ProDSparkWindowCacheTag;
+    draft.src_keys.logical_tail_count = 3;
+    draft.filter_prefill_keys = true;
+    plan.routes.push_back(draft);
+
+    for (const std::pair<int, int>& range : {std::pair{4, 1}, std::pair{5, -1}}) {
+        std::vector<PrefillRouteKeysPB> filters;
+        const auto projected = scheduler.buildDecodeRankRoutes(plan, resource, range, 1, filters);
+        ASSERT_TRUE(projected.ok()) << projected.status().ToString();
+        ASSERT_EQ(filters.size(), 1u);
+        const auto& keys = filters.front().cache_keys();
+        EXPECT_EQ((std::vector<int64_t>(keys.begin(), keys.end())), (std::vector<int64_t>{102, 103, 104}));
+        const auto& routes = projected.value().at(0);
+        EXPECT_EQ(routes.size(), range.first == 5 ? 1u : 2u);
+    }
+    std::vector<PrefillRouteKeysPB> filters;
+    EXPECT_FALSE(scheduler.buildDecodeRankRoutes(plan, resource, {2, 1}, 1, filters).ok());
+    resource.mutableBlockIds(kM3ProDSparkWindowCacheTag).setAt(2, NULL_BLOCK_IDX);
+    EXPECT_FALSE(scheduler.buildDecodeRankRoutes(plan, resource, {5, -1}, 1, filters).ok());
+}
+
 TEST(P2PDecodeRouteProjectionTest, CompactStateUsesGroupBlockSizeOnCp1Destination) {
     P2PConnectorSchedulerConfig config;
     config.cache_key_tokens_per_block = 1024;

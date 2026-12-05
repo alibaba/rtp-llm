@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <cstring>
 #include <thread>
@@ -1165,10 +1166,28 @@ bool StreamCacheResource::loadCacheDone() {
         if (p2p_load_context_->success()) {
             if (const auto p2p = std::dynamic_pointer_cast<P2PConnectorAsyncReadContext>(p2p_load_context_)) {
                 if (const auto* payload = p2p->sideChannelPayload()) {
+                    static const bool stall_probe_enabled = [] {
+                        const char* value = std::getenv("RTP_LLM_TRACE_DSPARK_STALL");
+                        return value && std::strcmp(value, "1") == 0;
+                    }();
+                    const bool trace_handoff = stall_probe_enabled && resource_context_.role_type == RoleType::DECODE;
+                    if (trace_handoff) {
+                        RTP_LLM_LOG_INFO("DSPARK_STALL request_id=%ld key=%s now_us=%ld handoff_ready_us=%ld "
+                                         "phase=apply_p2p_payload_begin",
+                                         stream_->streamId(),
+                                         stream_->uniqueKey().c_str(),
+                                         currentTimeUs(),
+                                         p2p->handoffReadyTimeUs());
+                    }
                     try {
                         applyP2PSideChannel(*payload, stream_);
                         if (!stream_->hasErrorWithoutLock()) {
                             stream_->p2p_handoff_ready_time_us_.store(p2p->handoffReadyTimeUs());
+                        }
+                        if (trace_handoff) {
+                            RTP_LLM_LOG_INFO("DSPARK_STALL request_id=%ld now_us=%ld phase=apply_p2p_payload_end",
+                                             stream_->streamId(),
+                                             currentTimeUs());
                         }
                     } catch (const std::exception& error) {
                         stream_->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,

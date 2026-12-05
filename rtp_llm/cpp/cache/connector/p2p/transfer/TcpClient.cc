@@ -129,7 +129,7 @@ std::shared_ptr<arpc::RPCChannelBase> TcpClient::openChannel(const std::string& 
     }
 
     return std::shared_ptr<arpc::RPCChannelBase>(
-        dynamic_cast<arpc::RPCChannelBase*>(rpc_channel_manager_->OpenChannel(spec, false, 1000ul)));
+        dynamic_cast<arpc::RPCChannelBase*>(rpc_channel_manager_->OpenChannel(spec, false, kChannelQueueLimit)));
 }
 
 }  // namespace transfer

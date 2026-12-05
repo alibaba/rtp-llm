@@ -335,6 +335,9 @@ private:
     size_t        draft_vocab_size_;
     torch::Tensor dspark_markov_w1_;
     torch::Tensor dspark_markov_w2_;
+    int64_t       dspark_verify_budget_ = -1;
+    torch::Tensor dspark_confidence_hidden_weight_;
+    torch::Tensor dspark_confidence_by_previous_token_;
     // The two wrappers keep stable runtime roles. Ordinary MTP uses decode and
     // post-verify prefill roles; DSpARK supplies propose and commit construction
     // parameters to the same two slots.
@@ -360,10 +363,7 @@ private:
     torch::Tensor d2t_map_;
 
     torch::Stream collect_metrics_stream_;
-    torch::Tensor metrics_accept_len_sum_gpu_;
-    torch::Tensor metrics_accept_len_sum_cpu_;
-    // Per-stream accept_len rows staged next to the scalar sum so priority
-    // buckets can be rebuilt on consume without an extra sync.
+    // Transfer the per-stream lengths once and aggregate both counters on the host.
     torch::Tensor                 metrics_accept_len_rows_gpu_;
     torch::Tensor                 metrics_accept_len_rows_cpu_;
     std::vector<int32_t>          metrics_accept_len_row_priorities_;
@@ -372,6 +372,8 @@ private:
     int64_t                       metrics_accept_len_propose_token_num_ = 0;
 
     AsyncRunner target_verify_prepare_runner_;
+    int64_t     stall_round_ = 0;
+    size_t      stall_batches_logged_ = 0;
     AsyncRunner draft_prefill_prepare_runner_;
     // True between the post-rejection prepare fork and runDraftPrefillForward:
     // the forked worker already prepared the final input, so the hooks-mode

@@ -8,9 +8,6 @@ from typing import Any
 
 import torch
 
-# VERIFYDBG: forward-mode probe counter (see M3PRO_VERIFY_DEBUG).
-_M3PRO_FWD_COUNT = 0
-_M3PRO_KV_COUNT = 0
 from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
@@ -411,81 +408,6 @@ class MiniMaxM3ProModel(GptModelBase):
         is_prefill = bool(main_inputs.is_prefill) and not is_target_verify
         if self._gc_decode and is_prefill:
             raise ValueError("M3Pro GC MoE requires a decode or target-verify forward")
-        if (
-            os.environ.get("M3PRO_VERIFY_DEBUG")
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            import sys as _sys
-
-            global _M3PRO_FWD_COUNT
-            _M3PRO_FWD_COUNT += 1
-            try:
-                _ids = (
-                    inputs.input_ids.detach().reshape(-1)[:12].cpu().tolist()
-                    if inputs.input_ids is not None
-                    else None
-                )
-                # fake-stream warmup ids start [0, 32, ...]; real requests do not
-                _nonfake = _ids is not None and len(_ids) > 1 and _ids[1] != 32
-                if _M3PRO_FWD_COUNT <= 40 or _nonfake:
-                    print(
-                        f"[M3PRO-VERIFYDBG] fwd#{_M3PRO_FWD_COUNT} is_prefill={bool(getattr(main_inputs, 'is_prefill', False))} "
-                        f"is_target_verify={bool(getattr(main_inputs, 'is_target_verify', False))} "
-                        f"ids_shape={tuple(inputs.input_ids.shape) if inputs.input_ids is not None else None} ids_head={_ids}",
-                        file=_sys.stderr,
-                        flush=True,
-                    )
-                # KV content probe: compare the verify's first table block with
-                # the null block 0 to detect an empty/misaligned P/D KV load
-                # under the merged (target+draft) cache layout.
-                global _M3PRO_KV_COUNT
-                _M3PRO_KV_COUNT += 1
-                if _nonfake or _M3PRO_KV_COUNT <= 2:
-                    try:
-                        from rtp_llm.models_py.model_desc.block_map import (
-                            get_layer_caches_for_groups,
-                        )
-
-                        _kv_stats = []
-                        _b = 0
-                        for _li in (0, min(30, self.layer_num - 1)):
-                            _caches = get_layer_caches_for_groups(
-                                self.kv_cache, _li, (MAIN_KV_TAG, INDEX_K_TAG, INDEX_TAIL_TAG)
-                            )
-                            _base = _caches[MAIN_KV_TAG].kv_cache_base
-                            _b = int(_base.shape[0])
-                            for _blk in (0, 1):
-                                _row = _base[_blk].view(torch.uint8).float()
-                                _nz = float((_row != 0).float().mean())
-                                _mu = float(_row.mean())
-                                _hex = (
-                                    _base[_blk]
-                                    .view(torch.uint8)[:24]
-                                    .cpu()
-                                    .numpy()
-                                    .tobytes()
-                                    .hex()
-                                )
-                                _kv_stats.append(
-                                    f"L{_li}b{_blk}:nz{_nz:.3f}m{_mu:.1f}h{_hex}"
-                                )
-                        print(
-                            f"[M3PRO-VERIFYDBG] verify KVPURE [{' '.join(_kv_stats)}] block_count={_b}",
-                            file=_sys.stderr,
-                            flush=True,
-                        )
-                    except Exception as _e:
-                        print(
-                            f"[M3PRO-VERIFYDBG] verify KVPURE logerr={_e}",
-                            file=_sys.stderr,
-                            flush=True,
-                        )
-            except Exception as _e:
-                print(
-                    f"[M3PRO-VERIFYDBG] fwd#{_M3PRO_FWD_COUNT} logerr={_e}",
-                    file=_sys.stderr,
-                    flush=True,
-                )
         # DSpARK: capture target layer boundaries into the shared MTP hidden
         # buffer. The factory wires capture ids on this config only when
         # sp_type=dspark; every other path keeps the zero-cost default.
@@ -572,37 +494,6 @@ class MiniMaxM3ProModel(GptModelBase):
             for consumer_id, activation in lookahead_spills.items():
                 intermediates[f"mtp_lookahead_hidden_{consumer_id}"] = activation
             outputs.pp_intermediates = intermediates
-        if (
-            os.environ.get("M3PRO_VERIFY_DEBUG")
-            and bool(getattr(main_inputs, "is_target_verify", False))
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            try:
-                import sys as _sys
-
-                _fields = []
-                for _name in dir(outputs):
-                    if _name.startswith("_"):
-                        continue
-                    try:
-                        _v = getattr(outputs, _name)
-                    except Exception:
-                        continue
-                    if torch.is_tensor(_v):
-                        _fields.append(
-                            f"{_name}={tuple(_v.shape)}mean{float(_v.abs().mean()) if _v.numel() else -1:.3f}"
-                        )
-                print(
-                    f"[M3PRO-VERIFYDBG] verify RETURN fields=[{'; '.join(_fields[:8])}]",
-                    file=_sys.stderr,
-                    flush=True,
-                )
-            except Exception as _e:
-                print(
-                    f"[M3PRO-VERIFYDBG] verify RETURN logerr={_e}",
-                    file=_sys.stderr,
-                    flush=True,
-                )
         return outputs
 
 

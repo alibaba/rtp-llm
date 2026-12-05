@@ -72,7 +72,11 @@ public:
     // Seal a request and retire any remaining resource. The explicit reason
     // distinguishes cancellation and timeout metrics from other terminal paths.
     // Late side-channel notifications and duplicate StartLoad calls are rejected.
-    void markTerminal(const std::string& unique_key, int64_t request_deadline_ms, TerminalReason reason);
+    void markTerminal(const std::string& unique_key,
+                      int64_t request_deadline_ms,
+                      TerminalReason reason,
+                      const ErrorInfo* failure = nullptr);
+    ErrorInfo terminalFailure(const std::string& unique_key) const;
 
     std::shared_ptr<P2PConnectorResourceEntry> waitAndStealResource(const std::string&    unique_key,
                                                                     int64_t               deadline_ms,
@@ -109,6 +113,7 @@ private:
         bool request_registered = false;
         bool consumed = false;
         bool terminal = false;
+        std::unique_ptr<ErrorInfo> failure{};
 
         int64_t deadlineMs() const {
             return load_deadline_ms > 0 ? load_deadline_ms : request_deadline_ms;

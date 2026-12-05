@@ -13,6 +13,16 @@ test_copts = [
 ] + copts()
 
 cc_test(
+    name = "rdma_control_rpc_window_test",
+    srcs = ["RdmaControlRpcWindowTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma:rdma_control_rpc_window",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "rdma_memory_manager_test",
     srcs = select({
         "//:using_rdma": [

@@ -340,7 +340,7 @@ TEST(PlannerPipeline, RejectsMissingDecodeDraftLayers) {
 }
 
 TEST(PlannerPipeline, CP8TransfersOnlyThePrivateDraftWindow) {
-    const std::string tag = "m3pro_dspark_window";
+    const std::string tag = kM3ProDSparkWindowCacheTag;
     auto full = makeMhaFullGroup();
     auto swa = full;
     swa.policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
@@ -376,10 +376,35 @@ TEST(PlannerPipeline, CP8TransfersOnlyThePrivateDraftWindow) {
     }
 }
 
+TEST(PlannerPipeline, RejectsUnshardedDraftSourceAndUnversionedPeer) {
+    const std::string tag = kM3ProDSparkWindowCacheTag;
+    auto swa = makeMhaFullGroup();
+    swa.policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    swa.policy.cp_mapping = CpBlockMappingMode::NONE;
+    swa.policy.active_tail_blocks = 11;
+    auto prefill = makeLayout(1, CPRotateMethod::DISABLED, false, {{tag, swa}});
+    auto decode = prefill;
+    prefill.pc.role_type = RoleType::PREFILL;
+    decode.pc.role_type = RoleType::DECODE;
+
+    const auto result = KVCacheTransferPlanner::plan(prefill, decode, {tag});
+    EXPECT_FALSE(result.ok());
+    EXPECT_NE(result.error.ToString().find("requires a sharded FULL source"), std::string::npos);
+
+    P2PShardLayoutPB payload;
+    encodeP2PShardLayout(decode, &payload);
+    ASSERT_EQ(payload.groups_size(), 1);
+    ShardLayout parsed;
+    ASSERT_TRUE(decodeP2PShardLayout(payload, RoleType::DECODE, parsed));
+    payload.mutable_groups(0)->clear_draft_window_protocol_version();
+    ShardLayout old_peer;
+    EXPECT_FALSE(decodeP2PShardLayout(payload, RoleType::DECODE, old_peer));
+}
+
 TEST(PlannerPipeline, WireHandoffRequiresMainIndexAndDraftPools) {
     const std::string main_tag   = "m3pro_kv";
     const std::string index_tag  = "m3pro_index_k";
-    const std::string window_tag = "m3pro_dspark_window";
+    const std::string window_tag = kM3ProDSparkWindowCacheTag;
     const auto        group      = makeMlaFullGroup();
     auto make_payload = [&](const std::vector<int>&         cuts,
                             int                             tp_size,

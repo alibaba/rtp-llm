@@ -881,6 +881,7 @@ message P2PShardLayoutPB {
         uint64 linear_k_row_bytes = 14;
         uint64 linear_v_row_bytes = 15;
         uint32 linear_history_rows = 16;
+        uint32 draft_window_protocol_version = 17;
     }
     int32 tp_size = 1;
     int32 cp_method = 2;

@@ -2,6 +2,7 @@
 
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/IKVCacheSender.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TcpClient.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/RdmaControlRpcWindow.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/RdmaInterface.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferMetric.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/proto/rdma_service.pb.h"
@@ -28,7 +29,8 @@ public:
     }
 
     /// @brief 初始化 TCP client 及 RDMA server
-    bool init(int tcp_io_thread_count,
+    bool init(int64_t rdma_listen_port,
+              int tcp_io_thread_count,
               int rdma_io_thread_count,
               int rdma_worker_thread_count);
 
@@ -52,18 +54,18 @@ private:
                             int64_t cache_key,
                             const BlockInfo& block_info);
 
-    void loadToRemote(const std::string&                                                             ip,
-                      uint32_t                                                                       port,
-                      const std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>&        transfer_request,
-                      std::function<void(TransferErrorCode, const std::string&)>          callback,
-                      int64_t                                                                        deadline_ms,
-                      const std::function<bool()>&                                                   is_cancelled);
+    void loadToRemote(const SendRequest&                                                       request,
+                      const std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>&   transfer_request,
+                      std::function<void(TransferErrorCode, const std::string&)>               callback,
+                      RdmaControlRpcWindow::Permit                                           permit);
 
 private:
     std::shared_ptr<TcpClient>   tcp_client_;
     std::shared_ptr<IRdmaServer>           rdma_server_;
     std::shared_ptr<IRdmaMemoryManager>    rdma_memory_manager_;
     kmonitor::MetricsReporterPtr           metrics_reporter_;
+    // Keep a margin under ANet's nonblocking per-channel POST limit.
+    RdmaControlRpcWindow                  control_rpc_window_{TcpClient::kChannelQueueLimit * 3 / 4};
 };
 
 }  // namespace barex_rdma

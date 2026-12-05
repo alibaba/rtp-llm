@@ -151,6 +151,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     if (!input->fake_query && chunk_size > 0
         && (resource_context.role_type == RoleType::PREFILL || resource_context.role_type == RoleType::PDFUSION)) {
         const auto& config = *generateConfig();
+        const bool  unsupported_multimodal = !requiresCompleteVisualPrefill() && multimodalFeaturesLength() != 0;
         const char* reason = isGroup()                                       ? "force_batch" :
                              hasNumBeams()                                   ? "num_beams" :
                              returnLogits()                                  ? "return_logits" :
@@ -160,11 +161,18 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                              config.return_all_hidden_states                 ? "return_all_hidden_states" :
                              getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
                              input->custom_output_token_position >= 0        ? "custom_output" :
-                             multimodalFeaturesLength() != 0                 ? "multimodal" :
+                             unsupported_multimodal                         ? "multimodal" :
                                                                                nullptr;
         if (reason != nullptr) {
             reportEvent(
                 StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: " + std::string(reason));
+            return;
+        }
+        if (requiresCompleteVisualPrefill()
+            && (init_batch_size == 0 || inputLength() > chunk_size / static_cast<int64_t>(init_batch_size))) {
+            reportEvent(StreamEvents::Error,
+                        ErrorCode::INVALID_PARAMS,
+                        "M4 visual prefill requires the complete prompt to fit prefill_chunk_size");
             return;
         }
         setChunkSize(static_cast<int>(chunk_size));

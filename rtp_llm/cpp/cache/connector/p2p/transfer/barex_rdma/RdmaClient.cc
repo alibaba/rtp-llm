@@ -11,6 +11,9 @@
 
 #include "rtp_llm/cpp/utils/Logger.h"
 
+#include <atomic>
+#include <functional>
+#include <utility>
 #include <unistd.h>
 
 namespace rtp_llm {
@@ -20,8 +23,9 @@ namespace barex_rdma {
 // 连接回调类，用于处理连接建立成功/失败
 class RdmaClientConnectionCallback: public ::accl::barex::XConnectionCallback {
 public:
-    RdmaClientConnectionCallback(const std::shared_ptr<RdmaConnection>& rdma_connection):
-        rdma_connection_(rdma_connection) {}
+    RdmaClientConnectionCallback(const std::shared_ptr<RdmaConnection>& rdma_connection,
+                                 std::function<bool()>                  retry = {}):
+        rdma_connection_(rdma_connection), retry_(std::move(retry)) {}
 
     void OnRecvCall(const std::shared_ptr<::accl::barex::XConnection>& conn,
                     const ::accl::barex::XMessage&                     msgs) override {
@@ -29,26 +33,39 @@ public:
     }
 
     void OnConnectSuccess(const std::shared_ptr<::accl::barex::XConnection>& conn) override {
-        if (auto rdma_conn = rdma_connection_.lock()) {
-            rdma_conn->onConnectSuccess(conn);
-        } else {
-            RTP_LLM_LOG_ERROR("rdma connection callback on connect success, but rdma connection is nullptr");
-            if (conn) {
-                conn->Close();
+        auto expected = AttemptState::PENDING;
+        if (state_.compare_exchange_strong(expected, AttemptState::CONNECTED)) {
+            if (auto rdma_conn = rdma_connection_.lock()) {
+                rdma_conn->onConnectSuccess(conn);
+                return;
             }
+            expected = AttemptState::FAILED;
+        }
+        if (expected == AttemptState::FAILED && conn) {
+            // Close can invoke OnConnectFailed inline. The attempt is already terminal.
+            conn->Close();
         }
     }
 
     void OnConnectFailed(const std::shared_ptr<::accl::barex::XConnection>& conn) override {
+        const auto previous = state_.exchange(AttemptState::FAILED);
+        if (previous == AttemptState::FAILED) {
+            return;
+        }
         if (auto rdma_conn = rdma_connection_.lock()) {
+            if (previous == AttemptState::PENDING && conn && retry_
+                && rdma_conn->getState() == RdmaConnectionState::CONNECTING && retry_()) {
+                return;
+            }
             rdma_conn->onConnectFailed(conn);
-        } else {
-            RTP_LLM_LOG_ERROR("rdma connection callback on connect failed, but rdma connection is nullptr");
         }
     }
 
 private:
+    enum class AttemptState { PENDING, CONNECTED, FAILED };
+    std::atomic<AttemptState>     state_{AttemptState::PENDING};
     std::weak_ptr<RdmaConnection> rdma_connection_;
+    std::function<bool()>        retry_;
 };
 
 RdmaClient::RdmaClient(const std::shared_ptr<IRdmaMemoryManager>&        memory_manager,
@@ -59,14 +76,20 @@ RdmaClient::RdmaClient(const std::shared_ptr<IRdmaMemoryManager>&        memory_
     memory_manager_(memory_manager) {}
 
 RdmaClient::~RdmaClient() {
+    if (connect_retry_pool_) {
+        connect_retry_pool_->stop(autil::ThreadPoolBase::STOP_AND_CLEAR_QUEUE_IGNORE_EXCEPTION);
+    }
     stopMetricsReporter();
     if (deadline_sweep_thread_) {
         deadline_sweep_thread_->stop();
     }
-    // 清理所有连接池
+    decltype(host_connection_pools_) pools;
     {
         std::unique_lock<std::shared_mutex> lock(host_connections_mutex_);
-        host_connection_pools_.clear();
+        pools.swap(host_connection_pools_);
+    }
+    for (auto& entry : pools) {
+        entry.second->closeConnecting();
     }
     // RdmaMempoolFactory 的 Shutdown 会在全局析构时调用，这里不需要手动调用
 }
@@ -116,6 +139,12 @@ bool RdmaClient::init(int io_thread_count, int worker_thread_count) {
         return false;
     }
 
+    connect_retry_pool_ = std::make_shared<autil::ThreadPool>(1, 32, nullptr, "RdmaConnectRetry");
+    if (!connect_retry_pool_->start()) {
+        RTP_LLM_LOG_WARNING("rdma client failed to start connect retry worker");
+        connect_retry_pool_.reset();
+    }
+
     initialized_ = true;
     RTP_LLM_LOG_INFO(
         "rdma client init success, io thread count %d, worker thread count %d",
@@ -139,40 +168,53 @@ std::shared_ptr<IRdmaConnection> RdmaClient::getConnection(const std::string& ip
         return nullptr;
     }
 
-    auto pool           = getOrCreateConnectionPool(ip, port);
-    auto [conn, idx]    = pool->getNextConnection();
-    if (conn) {
-        return conn;
+    const auto pool = getOrCreateConnectionPool(ip, port);
+    auto [connection, to_start] = pool->selectConnection(memory_manager_, metrics_reporter_);
+    if (to_start) {
+        startConnection(to_start, ip, port, connection == to_start);
     }
-
-    auto new_conn = makeConnection(ip, port);
-    if (!new_conn) {
-        return nullptr;
-    }
-    auto install_result = pool->installOrGetExistingAt(idx, new_conn);
-    if (!install_result.installed) {
-        return install_result.connection;
-    }
-
-    startConnection(new_conn, ip, port);
-    return new_conn;
-}
-
-std::shared_ptr<RdmaConnection> RdmaClient::makeConnection(const std::string& ip, uint32_t port) {
-    if (!memory_manager_) {
-        RTP_LLM_LOG_WARNING("rdma client create connection failed, memory manager is nullptr");
-        return nullptr;
-    }
-
-    return std::make_shared<RdmaConnection>(memory_manager_, ip, port, metrics_reporter_);
+    return connection;
 }
 
 void RdmaClient::startConnection(const std::shared_ptr<RdmaConnection>& connection,
                                  const std::string&                     ip,
-                                 uint32_t                               port) {
-    auto callback = std::make_shared<RdmaClientConnectionCallback>(connection);
-
-    client_->Connect(::accl::barex::TCP_V4, ip, port, callback);
+                                 uint32_t                               port,
+                                 bool                                   cold) {
+    std::function<bool()> retry;
+    if (cold && connect_retry_pool_) {
+        retry = [pool = std::weak_ptr<autil::ThreadPool>(connect_retry_pool_),
+                 transport = std::weak_ptr<::accl::barex::XClientTransport>(client_),
+                 pending = std::weak_ptr<RdmaConnection>(connection),
+                 ip,
+                 port]() {
+            const auto worker = pool.lock();
+            if (!worker) {
+                return false;
+            }
+            // Connect can call back inline and may block on TCP. Never call it
+            // on Barex's callback thread or wait for queue space there.
+            auto redial = [transport, pending, ip, port]() {
+                auto connection = pending.lock();
+                if (!connection || connection->getState() != RdmaConnectionState::CONNECTING) {
+                    return;
+                }
+                if (const auto client = transport.lock()) {
+                    RTP_LLM_LOG_INFO("redialing cold rdma connection to %s:%u", ip.c_str(), port);
+                    client->Connect(::accl::barex::TCP_V4,
+                                    ip,
+                                    port,
+                                    std::make_shared<RdmaClientConnectionCallback>(connection));
+                } else {
+                    connection->onConnectFailed(nullptr);
+                }
+            };
+            return worker->pushTask(std::move(redial), /*isBlocked=*/false) == autil::ThreadPoolBase::ERROR_NONE;
+        };
+    }
+    client_->Connect(::accl::barex::TCP_V4,
+                     ip,
+                     port,
+                     std::make_shared<RdmaClientConnectionCallback>(connection, std::move(retry)));
 }
 
 std::shared_ptr<RdmaHostConnectionPool> RdmaClient::getOrCreateConnectionPool(const std::string& ip, uint32_t port) {

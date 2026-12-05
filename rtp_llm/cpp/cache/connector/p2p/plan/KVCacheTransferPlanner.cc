@@ -34,7 +34,7 @@ bool supportsAsymmetricPageRR(const ShardLayout& src, const ShardLayout& dst, co
 }
 
 bool transfersDraftWindow(const ShardLayout& src, const ShardLayout& dst, const std::string& tag) {
-    if (tag != "m3pro_dspark_window") {
+    if (tag != kM3ProDSparkWindowCacheTag) {
         return false;
     }
     const auto& from = src.group(tag);
@@ -186,6 +186,9 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
     const auto& dg = dst.group(tag);
 
     const bool draft_window = transfersDraftWindow(src, dst, tag);
+    if (tag == kM3ProDSparkWindowCacheTag && !draft_window) {
+        return planError("M3Pro DSpARK draft window requires a sharded FULL source and a private SWA destination");
+    }
     if (sg.policy.group_type != dg.policy.group_type && !draft_window) {
         return planError(std::string("group_type mismatch for tag '") + tag + "': src="
                          + cacheGroupTypeName(sg.policy.group_type) + " dst=" + cacheGroupTypeName(dg.policy.group_type));
@@ -985,6 +988,7 @@ uint64_t TransferPlan::digest() const {
         mix(static_cast<uint64_t>(r.src_keys.replica_split_count));
         mix(static_cast<uint64_t>(r.src_keys.replica_split_index));
         if (r.src_keys.logical_tail_count != 0) {
+            mix(kM3ProDSparkWindowProtocolVersion);
             mix(static_cast<uint64_t>(r.src_keys.logical_tail_count));
         }
         mix(static_cast<uint64_t>(r.src_partition.count));

@@ -15,13 +15,17 @@
 using namespace std;
 namespace rtp_llm {
 
-int64_t computeChunkGrant(int64_t budget, int64_t rows, int64_t remaining, int64_t block_size) {
+int64_t computeChunkGrant(
+    int64_t budget, int64_t rows, int64_t remaining, int64_t block_size, bool require_complete) {
     if (budget <= 0 || rows <= 0 || remaining <= 0 || block_size <= 0) {
         return 0;
     }
 
     const int64_t max_len = budget / rows;
-    return remaining <= max_len ? remaining : (max_len / block_size) * block_size;
+    if (remaining <= max_len) {
+        return remaining;
+    }
+    return require_complete ? 0 : (max_len / block_size) * block_size;
 }
 
 FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runtime_config,
@@ -287,7 +291,8 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
             continue;
         }
 
-        const int64_t grant = computeChunkGrant(budget_left, rows, remaining, block_size);
+        const int64_t grant =
+            computeChunkGrant(budget_left, rows, remaining, block_size, stream->requiresCompleteVisualPrefill());
 
         if (grant <= 0) {
             if (!selected.empty()) {

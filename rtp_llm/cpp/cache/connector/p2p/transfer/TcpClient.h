@@ -16,6 +16,8 @@ namespace transfer {
 
 class TcpClient {
 public:
+    static constexpr size_t kChannelQueueLimit = 1000;
+
     TcpClient() = default;
     ~TcpClient();
 

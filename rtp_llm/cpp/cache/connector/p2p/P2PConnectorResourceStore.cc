@@ -249,7 +249,8 @@ void P2PConnectorResourceStore::markCancelled(const std::string& unique_key, int
 
 void P2PConnectorResourceStore::markTerminal(const std::string& unique_key,
                                              int64_t request_deadline_ms,
-                                             TerminalReason reason) {
+                                             TerminalReason reason,
+                                             const ErrorInfo* failure) {
     std::optional<int64_t>                                    request_id;
     std::optional<PrefillResultStore::SideChannelData> retired;
     {
@@ -269,6 +270,9 @@ void P2PConnectorResourceStore::markTerminal(const std::string& unique_key,
             }
         }
         if (!it->second.terminal) {
+            if (reason == TerminalReason::FAILED && failure && failure->hasError()) {
+                it->second.failure = std::make_unique<ErrorInfo>(*failure);
+            }
             it->second.terminal = true;
             it->second.terminal_expire_at_ms = currentTimeMs() + kTombstoneRetentionMs;
         }
@@ -290,6 +294,15 @@ void P2PConnectorResourceStore::markTerminal(const std::string& unique_key,
     if (request_id.has_value()) {
         notifyRequestReleased(*request_id, request_deadline_ms);
     }
+}
+
+ErrorInfo P2PConnectorResourceStore::terminalFailure(const std::string& unique_key) const {
+    std::lock_guard<std::mutex> lock(resource_map_mutex_);
+    const auto it = request_states_.find(unique_key);
+    if (it != request_states_.end() && it->second.failure) {
+        return *it->second.failure;
+    }
+    return ErrorInfo::OkStatus();
 }
 
 std::shared_ptr<P2PConnectorResourceEntry> P2PConnectorResourceStore::waitAndStealResource(

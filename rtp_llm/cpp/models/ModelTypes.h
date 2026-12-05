@@ -85,6 +85,9 @@ struct GptModelInitParams {
 
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
+    // Packed DSpARK verify keeps a fixed total row budget for the graph while
+    // cumulative query lengths describe the variable per-request distribution.
+    int64_t dspark_verify_graph_rows_per_request = 0;
 };
 
 enum GptModelInputIndex : size_t {

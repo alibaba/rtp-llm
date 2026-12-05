@@ -1,6 +1,6 @@
 """Checkpoint configuration for MiniMax-M3Pro."""
 
-import os
+import logging
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models.minimax_m3pro_kv_cache import build_m3pro_kv_cache_descs
@@ -47,17 +47,7 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
     layers = int(text["num_hidden_layers"])
     freq = text["moe_layer_freq"]
     sparse_freq = sparse["sparse_attention_freq"]
-    # Debug-only bring-up hook: truncate the layer stack so P/D+DSpark
-    # protocol bugs iterate in ~1 min instead of ~10 min per cycle.
-    # Both roles must set the same value or the KV shapes mismatch.
-    _layers_override = os.environ.get("M3PRO_NUM_LAYERS_OVERRIDE")
-    if _layers_override:
-        _requested = int(_layers_override)
-        if 0 < _requested < layers:
-            layers = _requested
-            freq = freq[:layers]
-            sparse_freq = sparse_freq[:layers]
-    if len(freq) != layers or len(sparse_freq) != layers or not all(sparse_freq):
+    if layers != 68 or len(freq) != layers or len(sparse_freq) != layers or not all(sparse_freq):
         raise ValueError("MiniMax-M3Pro requires all layers and sparse attention")
     if freq[:4] != [0] * 4 or freq[4:] != [1] * (layers - 4):
         raise ValueError("MiniMax-M3Pro requires four dense layers followed by MoE")
@@ -69,6 +59,10 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
         or int(text["num_key_value_heads"]) != 1
         or int(text["num_attention_heads"]) != 128
         or int(text["head_dim"]) != 256
+        or int(text["hidden_size"]) != 7168
+        or int(text["num_local_experts"]) != 384
+        or int(text["num_experts_per_tok"]) != 4
+        or int(text["n_shared_experts"]) != 1
     ):
         raise ValueError("MiniMax-M3Pro attention or routing contract is unsupported")
     if (
@@ -180,6 +174,10 @@ def finalize_m3pro_kv_cache(config: ModelConfig) -> None:
     physical = int(attn.tokens_per_block)
     kernel = int(attn.kernel_tokens_per_block)
     if (physical, kernel) in ((8, 0), (64, 64)):
+        logging.getLogger(__name__).info(
+            "MiniMax M4 replaces framework KV page defaults (%d, %d) with (16, 16)",
+            physical, kernel,
+        )
         attn.tokens_per_block = 16
         attn.kernel_tokens_per_block = 16
     elif physical != 16 or kernel != 16:

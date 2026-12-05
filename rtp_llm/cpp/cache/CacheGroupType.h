@@ -9,6 +9,9 @@
 
 namespace rtp_llm {
 
+// Used by the cache topology, P/D protocol and Python model configuration.
+inline constexpr char kM3ProDSparkWindowCacheTag[] = "m3pro_dspark_window";
+
 // Cache group type for hybrid KV-cache:
 // - LINEAR: linear attention group (PD cache-store transfer keeps the last block)
 // - FULL: full attention group (all blocks are needed for cache-store transfer)

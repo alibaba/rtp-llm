@@ -73,6 +73,7 @@ cc_library(
             "//rtp_llm/cpp/utils:time_util",
             "//rtp_llm/cpp/metrics:metrics",
             "@havenask//aios/autil:log",
+            "@havenask//aios/autil:thread",
             "@havenask//aios/network/arpc:arpc",
             "//aios/network/rdma:accl_rdma",
             "@alibaba_rdma//aios/network/accl-barex:accl-barex",
@@ -86,6 +87,7 @@ cc_library(
             "//rtp_llm/cpp/utils:time_util",
             "//rtp_llm/cpp/metrics:metrics",
             "@havenask//aios/autil:log",
+            "@havenask//aios/autil:thread",
             "@havenask//aios/network/arpc:arpc",
             "//aios/network/rdma:accl_rdma",
             "@alibaba_rdma//aios/network/accl-barex:accl-barex",
@@ -99,6 +101,7 @@ cc_library(
             "//rtp_llm/cpp/utils:time_util",
             "//rtp_llm/cpp/metrics:metrics",
             "@havenask//aios/autil:log",
+            "@havenask//aios/autil:thread",
             "@havenask//aios/network/arpc:arpc",
             "//aios/network/rdma:accl_rdma",
             "@alibaba_rdma//aios/network/accl-barex:accl-barex",
@@ -144,6 +147,11 @@ cc_library(
 )
 
 cc_library(
+    name = "rdma_control_rpc_window",
+    hdrs = ["RdmaControlRpcWindow.h"],
+)
+
+cc_library(
     name = "rdma_backend",
     hdrs = [
         "RdmaKVCacheSender.h",
@@ -159,6 +167,7 @@ cc_library(
     deps = select({
         "//:using_rdma": [
             "//rtp_llm/cpp/cache/connector/p2p/transfer:transfer_metric",
+            ":rdma_control_rpc_window",
             ":rdma_transfer_service",
             ":transfer_rdma_impl",
             "//rtp_llm/cpp/cache/connector/p2p/transfer:basic_types",

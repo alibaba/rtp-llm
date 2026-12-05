@@ -146,6 +146,7 @@ ErrorInfo P2PWorkerDecodeWrite::write(const std::string&        unique_key,
             }
             send_request.timeout_ms  = std::min<int64_t>(remaining_ms, std::numeric_limits<int32_t>::max());
             send_request.deadline_ms = currentTimeMs() + std::max<int64_t>(0, remaining_ms);
+            send_request.is_cancelled = [task] { return task->isCancelled(); };
             try {
                 // All copies of a retained backend callback share one releasable source reference.
                 auto source_hold = std::make_shared<KVCacheResourcePtr>(source);

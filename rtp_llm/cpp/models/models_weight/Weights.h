@@ -136,6 +136,8 @@ struct Weights {
     // Replicated low-rank transition weights used by the C++ DSpARK sampler.
     torch::Tensor dspark_markov_w1;
     torch::Tensor dspark_markov_w2;
+    torch::Tensor dspark_confidence_w;
+    torch::Tensor dspark_confidence_b;
 };
 
 using WeightsPtr = std::shared_ptr<const Weights>;

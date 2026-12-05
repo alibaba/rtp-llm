@@ -90,8 +90,8 @@ ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>& input,
                           RoleType                        role,
                           grpc::ServerContext*            server_context,
                           const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& span) {
-    input->generate_config->pd_separation        = true;
-    input->generate_config->force_disable_sp_run = !is_mtp_eagle;
+    input->generate_config->pd_separation = true;
+    input->generate_config->force_disable_sp_run = input->generate_config->force_disable_sp_run || !is_mtp_eagle;
     if (role == RoleType::DECODE) {
         // Remote ViT uses the frontend layout. With LOCAL ViT, both engines
         // expand the original request independently before using its KV keys.

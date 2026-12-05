@@ -19,7 +19,8 @@
 
 namespace rtp_llm {
 
-int64_t computeChunkGrant(int64_t budget, int64_t rows, int64_t remaining, int64_t block_size);
+int64_t computeChunkGrant(
+    int64_t budget, int64_t rows, int64_t remaining, int64_t block_size, bool require_complete = false);
 
 class FIFOSchedulerBase: public SchedulerBase {
 public:

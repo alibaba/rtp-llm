@@ -563,6 +563,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         } else {
             graph_params.num_tokens_per_bs = 1;
         }
+        if (params.dspark_verify_graph_rows_per_request > 0 && dspark_model_role_ != DSparkModelRole::PROPOSE) {
+            graph_params.num_tokens_per_bs = params.dspark_verify_graph_rows_per_request;
+        }
         // Target-model decode with SP enabled is the multi-token verify path.
         // NormalExecutor::decodeWarmUp does not set use_spec_decoding, so infer
         // this graph role from the model/config identity as well; otherwise the

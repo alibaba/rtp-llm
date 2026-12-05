@@ -267,6 +267,15 @@ class ModelFactory:
             if not is_last_stage(
                 parallelism_config.pp_rank, parallelism_config.pp_size
             ):
+                if target_model is not None and model_type == "minimax_m3pro_dspark":
+                    model_cls = ModelFactory.get_model_cls(model_type)
+                    if model_cls._configure_sharded_prefill_cache(
+                        propose_model_config,
+                        engine_config.kv_cache_config,
+                        parallelism_config,
+                    ):
+                        # Earlier stages allocate logical block IDs without loading draft weights.
+                        target_model._pp_draft_cache_config = propose_model_config
                 return None
 
             load_method = engine_config.load_config.load_method

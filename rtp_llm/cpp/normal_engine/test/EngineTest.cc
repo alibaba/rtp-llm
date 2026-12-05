@@ -1316,9 +1316,19 @@ TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsMultiSequenceEvenWhenDra
     fake->fake_query = true;
     EXPECT_FALSE(engine->makeStream(fake)->hasError());
 
-    auto single                                   = make_query(0, true);
+    auto single                                   = make_query(0, false);
     single->generate_config->num_return_sequences = 1;
     EXPECT_FALSE(engine->makeStream(single)->hasError());
+
+    single->generate_config->force_disable_sp_run = true;
+    auto rejected = engine->makeStream(single);
+    EXPECT_EQ(rejected->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(rejected->curBlocksNum(), 0);
+    auto [accepted, rejected_streams] = engine->enqueueMultiple({single});
+    EXPECT_EQ(accepted, std::vector<bool>{false});
+    ASSERT_EQ(rejected_streams.size(), 1);
+    EXPECT_EQ(rejected_streams[0]->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
 
     engine->parallelism_config.pp_size          = 2;
     engine->sp_config.type                      = SP_TYPE_EAGLE;

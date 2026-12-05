@@ -336,6 +336,9 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
                                 weight_manager,
                                 py_eplb);
         params.grammar_config   = grammar_config;
+        if (py::hasattr(model, "_pp_draft_cache_config")) {
+            params.pp_draft_cache_config = model.attr("_pp_draft_cache_config").cast<ModelConfig>();
+        }
         params.nccl_comm_config = engine_config.attr("nccl_comm_config").cast<NcclCommConfig>();
         params.server_config    = engine_config.attr("server_config");
         params.grammar_config   = engine_config.attr("grammar_config").cast<GrammarConfig>();

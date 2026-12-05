@@ -58,6 +58,9 @@ inline void encodeP2PShardLayout(const ShardLayout& layout, P2PShardLayoutPB* pb
         g->set_linear_k_row_bytes(group.linear_k_row_bytes);
         g->set_linear_v_row_bytes(group.linear_v_row_bytes);
         g->set_linear_history_rows(group.linear_history_rows);
+        if (tag == kM3ProDSparkWindowCacheTag) {
+            g->set_draft_window_protocol_version(kM3ProDSparkWindowProtocolVersion);
+        }
     }
 }
 
@@ -81,6 +84,10 @@ inline bool decodeP2PShardLayout(const P2PShardLayoutPB& pb, RoleType role, Shar
             || g.spec_type() < 0 || g.spec_type() > KVCacheSpecType::OpaqueState || g.cp_mapping() < 0
             || g.cp_mapping() > static_cast<int>(CpBlockMappingMode::COMPACT_LAST_RANK) || g.cp_slice() < 0
             || g.cp_slice() > static_cast<int>(CpBlockSliceMode::PAYLOAD_BYTES)) {
+            return false;
+        }
+        if (g.tag() == kM3ProDSparkWindowCacheTag
+            && g.draft_window_protocol_version() != kM3ProDSparkWindowProtocolVersion) {
             return false;
         }
         ShardLayout::GroupLayout group;
@@ -139,7 +146,7 @@ inline PlanResult planP2PPipelineTransfer(const std::string& prefill_payload,
     if (!prefill || !decode) {
         return {{},
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
-                          "missing or invalid P2P PP peer layout")};
+                          "missing, invalid, or incompatible P2P peer layout")};
     }
     // Decode proposals may read the transferred draft KV before the first
     // commit. Reject layouts without a matching source for every Decode tag.

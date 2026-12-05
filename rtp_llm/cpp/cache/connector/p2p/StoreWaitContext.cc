@@ -3,10 +3,23 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 
 namespace rtp_llm {
+
+namespace {
+
+bool tracePrefillPublication() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RTP_LLM_TRACE_PREFILL_PUBLICATION");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 StoreWaitContextChecker::StoreWaitContextChecker(
     const kmonitor::MetricsReporterPtr&                   metrics_reporter,
@@ -16,6 +29,11 @@ StoreWaitContextChecker::StoreWaitContextChecker(
 StoreWaitContextChecker::~StoreWaitContextChecker() {}
 
 void StoreWaitContextChecker::addContext(StoreWaitContext context) {
+    if (tracePrefillPublication()) {
+        RTP_LLM_LOG_INFO("M4_PREFILL_PUBLICATION phase=registered request_id=%ld buffer=%s chunk=%d now_us=%ld",
+                         context.request_id, context.layer_cache_buffer->bufferKey().c_str(),
+                         context.layer_cache_buffer->chunkId(), currentTimeUs());
+    }
     std::lock_guard<std::mutex> lock(contexts_mutex_);
     // The model writer normally synchronizes this event before publishing the
     // layer. Publish already-ready data now instead of waiting for the next tick.
@@ -43,6 +61,10 @@ void StoreWaitContextChecker::sealReadyPublications() {
         }
         if (auto buffer = computed_buffers_->addBuffer(request_id, nullptr, deadline_ms)) {
             buffer->seal();
+            if (tracePrefillPublication()) {
+                RTP_LLM_LOG_INFO("M4_PREFILL_PUBLICATION phase=sealed request_id=%ld now_us=%ld",
+                                 request_id, currentTimeUs());
+            }
         }
         seal = pending_seals_.erase(seal);
     }
@@ -137,6 +159,11 @@ bool StoreWaitContextChecker::checkContext(StoreWaitContext& context) {
     if (event_ready) {
         if (computed_buffers_) {
             computed_buffers_->addBuffer(context.request_id, context.layer_cache_buffer, context.request_deadline_ms);
+            if (tracePrefillPublication()) {
+                RTP_LLM_LOG_INFO("M4_PREFILL_PUBLICATION phase=event_ready request_id=%ld buffer=%s chunk=%d now_us=%ld",
+                                 context.request_id, context.layer_cache_buffer->bufferKey().c_str(),
+                                 context.layer_cache_buffer->chunkId(), currentTimeUs());
+            }
         }
         if (context.collector) {
             context.collector->prefill_worker_store_store_wait_done_time_us =

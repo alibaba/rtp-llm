@@ -150,6 +150,7 @@ try:
         KVCacheConfig,
         KvCacheDataType,
         KVCacheSpecDesc,
+        M3PRO_DSPARK_WINDOW_CACHE_TAG,
         KVCacheSpecType,
         LinearAttentionConfig,
         MiscellaneousConfig,

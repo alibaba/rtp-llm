@@ -203,6 +203,12 @@ py_test(
 )
 
 py_test(
+    name = "minimax_m3pro_vision_graph_cache_test",
+    srcs = ["minimax_m3pro_vision_graph_cache_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "qwen3_vl_embedding_test",
     srcs = ["qwen3_vl_embedding_test.py"],
     deps = ["//rtp_llm:testlib"],

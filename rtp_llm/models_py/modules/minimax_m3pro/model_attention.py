@@ -75,9 +75,6 @@ if TYPE_CHECKING:
 
 
 _CP_FUSED_MAIN_Q = os.environ.get("M3PRO_CP_FUSED_MAIN_Q") == "1"
-_CP_PREFILL_PAIR_QUERY_ORDER = (
-    os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER") == "1"
-)
 _DECODE_FUSED_MAIN_Q = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_Q") == "1"
 _DECODE_FUSED_MAIN_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_K") == "1"
 _DECODE_HEAD_TILE_16_ENABLED = (
@@ -647,11 +644,5 @@ class M3ProModelAttention(nn.Module):
                 **attention_kwargs,
                 enable_decode_head_tile_16=head_tile_16,
                 prefetch_decode_page_ids=_DECODE_PREFETCH_PAGE_IDS,
-                enable_prefill_pair_query_order=(
-                    _CP_PREFILL_PAIR_QUERY_ORDER
-                    and not meta.is_decode
-                    and cp is not None
-                    and cp.cp_size == 8
-                ),
             )
         return context

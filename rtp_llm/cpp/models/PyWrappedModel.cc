@@ -1161,7 +1161,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                     graph_state.generation_prefill_status;
         }
         if (can_run_graph) {
-            py::gil_scoped_acquire gil;
+            // The runner acquires the GIL only while calling Python. Its
+            // metadata fences and graph dispatch can run without the GIL.
             RTP_LLM_PROFILE_SCOPE("py_model.forward(cuda_graph)");
             RTP_LLM_LOG_DEBUG(
                 "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
@@ -1228,24 +1229,19 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             /** Non-tail stages may return only boundary tensors; leave their layout intact for the next stage. */
             return with_generation_prefill_cuda_graph_status(attach_model_outputs(GptModelOutputs{}));
         }
+        if (dspark_model_role_ == DSparkModelRole::COMMIT) {
+            // Draft commit publishes KV only. The row-aligned Python output is
+            // retained by the graph runner, but neither executor consumes it.
+            return with_generation_prefill_cuda_graph_status(attach_model_outputs(GptModelOutputs{}));
+        }
+
         /** Capture consumes the packed Python output directly; ordinary outputs retain their owned clone. */
         auto hidden_states =
             capture_hidden_states ? py_model_outputs.hidden_states : py_model_outputs.hidden_states.clone();
-        if (dspark_model_role_ != DSparkModelRole::NONE) {
-            if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
-                // Python returns normalized [B*gamma, hidden_dim]. Reuse the
-                // regular C++ lm_head and TP logits gather for every proposal
-                // row; the speculative executor owns only Markov sampling.
-                return with_generation_prefill_cuda_graph_status(
-                    attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
-            }
-            // Commit only updates the draft KV cache and has no logits
-            // consumer. Preserve its row-aligned hidden output for the common
-            // CUDA graph contract without running lm_head.
-            GptModelOutputs outputs;
-            outputs.hidden_states     = hidden_states;
-            outputs.all_hidden_states = hidden_states;
-            return with_generation_prefill_cuda_graph_status(attach_model_outputs(std::move(outputs)));
+        if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
+            // Reuse the regular C++ LM head and TP gather for every proposal row.
+            return with_generation_prefill_cuda_graph_status(
+                attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
         }
         if (capture_hidden_states) {
             auto        capture_input_lengths  = inputs.input_lengths;

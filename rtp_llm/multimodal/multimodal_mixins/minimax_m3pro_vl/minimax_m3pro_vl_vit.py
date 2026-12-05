@@ -21,6 +21,8 @@
 import logging
 import os
 import sys
+import threading
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -129,9 +131,12 @@ def _select_attention_backend(tensor: torch.Tensor) -> str:
     if not tensor.is_cuda:
         return "sdpa"
     capability = torch.cuda.get_device_capability(tensor.device)
-    # FA4's CuTe varlen kernel supports SM103 and avoids the FlashInfer
-    # CuTe DSL path used as the fallback.
-    fa4_capabilities = ((9, 0), (10, 0), (10, 3), (11, 0))
+    # The first CuTe compilation on SM103 can hold the shared worker GIL
+    # past the vision scheduler's deadline and stall Decode EP peers.
+    # PyTorch SDPA uses the installed CUDA kernels for these BF16 shapes.
+    if capability == (10, 3):
+        return "sdpa"
+    fa4_capabilities = ((9, 0), (10, 0), (11, 0))
     if _FA4_VARLEN_FUNC is not None and capability in fa4_capabilities:
         return "fa4"
     if _FLASH_ATTN_VARLEN_FUNC is not None and capability[0] in (8, 9):
@@ -549,8 +554,8 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
         # NOTE: typo `pre_layrnorm` preserved to match HF ckpt key.
         self.pre_layrnorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps)
         self.encoder = CLIPEncoder(config)
-        self._flashinfer_workspace: Optional[torch.Tensor] = None
-        self._flashinfer_wrapper: Optional[Any] = None
+        self._eager_flashinfer_lock = threading.Lock()
+        self._idle_eager_flashinfer_plans = []
 
         assert (
             config.position_embedding_type == "rope"
@@ -678,11 +683,36 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
             tuple(segment_offsets),
         )
 
+    @contextmanager
+    def _lease_eager_flashinfer_plan(self, device):
+        stream = torch.cuda.current_stream(device)
+        plan = None
+        with self._eager_flashinfer_lock:
+            for index, cached in enumerate(self._idle_eager_flashinfer_plans):
+                if cached[0] == stream:
+                    plan = self._idle_eager_flashinfer_plans.pop(index)
+                    break
+        if plan is None:
+            workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+            wrapper = _FLASHINFER_RAGGED_WRAPPER(
+                workspace, kv_layout="NHD", backend="cute-dsl"
+            )
+            plan = (stream, workspace, wrapper)
+        try:
+            yield plan[2]
+        finally:
+            # Reuse only on the same stream: all operations enqueued by the
+            # previous forward must precede the next mutation of its buffers.
+            with self._eager_flashinfer_lock:
+                if len(self._idle_eager_flashinfer_plans) < 4:
+                    self._idle_eager_flashinfer_plans.append(plan)
+
+    @contextmanager
     def _prepare_attention_context(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-    ) -> PackedAttentionContext:
+    ):
         backend = _select_attention_backend(hidden_states)
         if backend != "flashinfer":
             fallback_reason = None
@@ -694,67 +724,55 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
                 fallback_reason = (
                     f"FlashInfer import failed: {_FLASHINFER_IMPORT_ERROR}"
                 )
-            return PackedAttentionContext(
+            yield PackedAttentionContext(
                 backend=backend,
                 fallback_reason=fallback_reason,
             )
+            return
 
-        try:
-            if self._flashinfer_workspace is None or (
-                self._flashinfer_workspace.device != hidden_states.device
-            ):
-                self._flashinfer_workspace = torch.empty(
-                    128 * 1024 * 1024,
-                    dtype=torch.uint8,
-                    device=hidden_states.device,
+        with ExitStack() as stack:
+            try:
+                wrapper = stack.enter_context(
+                    self._lease_eager_flashinfer_plan(hidden_states.device)
                 )
-                self._flashinfer_wrapper = None
-            if self._flashinfer_wrapper is None:
-                self._flashinfer_wrapper = _FLASHINFER_RAGGED_WRAPPER(
-                    self._flashinfer_workspace,
-                    kv_layout="NHD",
-                    backend="cute-dsl",
+                head_dim = self.config.hidden_size // self.config.num_attention_heads
+                wrapper.plan(
+                    cu_seqlens,
+                    cu_seqlens,
+                    self.config.num_attention_heads,
+                    self.config.num_attention_heads,
+                    head_dim,
+                    head_dim,
+                    causal=False,
+                    sm_scale=head_dim**-0.5,
+                    q_data_type=hidden_states.dtype,
+                    kv_data_type=hidden_states.dtype,
+                    o_data_type=hidden_states.dtype,
                 )
-
-            assert self._flashinfer_wrapper is not None
-            head_dim = self.config.hidden_size // self.config.num_attention_heads
-            self._flashinfer_wrapper.plan(
-                cu_seqlens,
-                cu_seqlens,
-                self.config.num_attention_heads,
-                self.config.num_attention_heads,
-                head_dim,
-                head_dim,
-                causal=False,
-                sm_scale=head_dim**-0.5,
-                q_data_type=hidden_states.dtype,
-                kv_data_type=hidden_states.dtype,
-                o_data_type=hidden_states.dtype,
-            )
-            return PackedAttentionContext(
-                backend=backend,
-                flashinfer_wrapper=self._flashinfer_wrapper,
-            )
-        except (
-            AssertionError,
-            AttributeError,
-            ImportError,
-            RuntimeError,
-            ValueError,
-        ) as error:
-            if "out of memory" in str(error).lower():
-                raise
-            logger.warning(
-                "Failed to plan FlashInfer vision attention; "
-                "falling back to segmented SDPA: %s",
-                error,
-            )
-            return PackedAttentionContext(
-                backend="sdpa",
-                fallback_reason=(
-                    f"FlashInfer plan failed: {type(error).__name__}: {error}"
-                ),
-            )
+                context = PackedAttentionContext(
+                    backend=backend, flashinfer_wrapper=wrapper
+                )
+            except (
+                AssertionError,
+                AttributeError,
+                ImportError,
+                RuntimeError,
+                ValueError,
+            ) as error:
+                if "out of memory" in str(error).lower():
+                    raise
+                logger.warning(
+                    "Failed to plan FlashInfer vision attention; "
+                    "falling back to segmented SDPA: %s",
+                    error,
+                )
+                context = PackedAttentionContext(
+                    backend="sdpa",
+                    fallback_reason=(
+                        f"FlashInfer plan failed: {type(error).__name__}: {error}"
+                    ),
+                )
+            yield context
 
     def prepare_cuda_graph_attention_context(
         self,
@@ -855,40 +873,41 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
         rotary_freqs = self._get_rope_embed_3d(grid_thw_list, self.spatial_merge_size)
         assert rotary_freqs.device == hidden_states.device
         position_embeddings = self._prepare_cos_sin(rotary_freqs)
-        if attention_context is None:
-            attention_context = self._prepare_attention_context(
-                hidden_states, cu_seqlens
-            )
-
-        try:
-            hidden_states = self.encoder(
-                hidden_states,
-                cu_seqlens,
-                position_embeddings,
-                max_seqlen,
-                segment_offsets,
-                attention_context,
-            )
-        except Exception:
-            logger.exception(
-                "MiniMax M3ProVL vision forward failed: backend=%s segments=%d "
-                "total_patches=%d max_seqlen=%d segment_lengths=%s",
+        context_scope = (
+            self._prepare_attention_context(hidden_states, cu_seqlens)
+            if attention_context is None
+            else nullcontext(attention_context)
+        )
+        with context_scope as attention_context:
+            try:
+                hidden_states = self.encoder(
+                    hidden_states,
+                    cu_seqlens,
+                    position_embeddings,
+                    max_seqlen,
+                    segment_offsets,
+                    attention_context,
+                )
+            except Exception:
+                logger.exception(
+                    "MiniMax M3ProVL vision forward failed: backend=%s segments=%d "
+                    "total_patches=%d max_seqlen=%d segment_lengths=%s",
+                    attention_context.backend,
+                    len(segment_offsets) - 1,
+                    segment_offsets[-1],
+                    max_seqlen,
+                    tuple(
+                        end - start
+                        for start, end in zip(segment_offsets, segment_offsets[1:])
+                    ),
+                )
+                raise
+            logger.debug(
+                "MiniMax M3ProVL vision attention backend=%s segments=%d max_seqlen=%d",
                 attention_context.backend,
                 len(segment_offsets) - 1,
-                segment_offsets[-1],
                 max_seqlen,
-                tuple(
-                    end - start
-                    for start, end in zip(segment_offsets, segment_offsets[1:])
-                ),
             )
-            raise
-        logger.debug(
-            "MiniMax M3ProVL vision attention backend=%s segments=%d max_seqlen=%d",
-            self.encoder.layers[0].self_attn.last_backend,
-            len(segment_offsets) - 1,
-            max_seqlen,
-        )
         return hidden_states
 
 

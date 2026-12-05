@@ -12,6 +12,13 @@ namespace rtp_llm {
 struct DecodeWindowTraceKey {
     int64_t schedule_us = 0;
     int64_t dp_rank = 0;
+    int64_t stall_round = 0;
+    int64_t stall_schedule_us = 0;
+    int64_t stall_request_id = 0;
+    int     stall_tp_rank = 0;
+    size_t  stall_batch = 0;
+
+    void logStall(const char* phase) const;
 };
 
 class MtpBatchStreamProcessor: public NormalBatchStreamProcessor {
@@ -189,7 +196,8 @@ protected:
                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                      const MergedOutput&                          draft_prefill_output,
                                      MtpTargetLogprobs&                           target_logprobs,
-                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const;
+                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+                                     const DecodeWindowTraceKey&                 trace_key = {}) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 

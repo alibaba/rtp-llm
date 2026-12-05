@@ -33,13 +33,14 @@ from rtp_llm.ops import (
     DataType,
     KVCacheSpecDesc,
     KVCacheSpecType,
+    M3PRO_DSPARK_WINDOW_CACHE_TAG,
     RoleType,
 )
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 
 DSPARK_HIDDEN_NORM = "minimax_m3pro_dspark.hidden_norm"
 DSPARK_FINAL_NORM = "minimax_m3pro_dspark.final_norm"
-DSPARK_WINDOW_KV_TAG = "m3pro_dspark_window"
+DSPARK_WINDOW_KV_TAG = M3PRO_DSPARK_WINDOW_CACHE_TAG
 PREFIX = "language_model.model.dspark."
 
 
@@ -182,6 +183,21 @@ class MiniMaxM3ProDSparkWeight(MiniMaxM3ProWeight):
                     disable_quantization=True,
                 )
             )
+        if self.role_type == RoleType.DECODE and os.environ.get(
+            "RTP_LLM_M4_DSPARK_VERIFY_BUDGET"
+        ):
+            globals_.extend(
+                CustomAtomicWeight(
+                    name,
+                    [CkptWeightInfo(PREFIX + "confidence_head.proj." + suffix, identity)],
+                    identity,
+                    disable_quantization=True,
+                )
+                for name, suffix in (
+                    (W.dspark_confidence_w, "weight"),
+                    (W.dspark_confidence_b, "bias"),
+                )
+            )
         return ModelWeightInfo(
             weights=globals_,
             layer_weights=[
@@ -214,45 +230,59 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
         if pool_blocks:
             window = int(attn.sliding_window)
             window_pages = (window + 30) // 16
-            if window <= 0 or pool_blocks <= window_pages:
-                raise ValueError("DSpARK SWA pool must hold a complete sliding window")
+            if pool_blocks < 0 or window <= 0:
+                raise ValueError("DSpARK window requires a positive pool size and window")
             desc.tag = DSPARK_WINDOW_KV_TAG
+            reuse = CacheReusePolicyDesc()
+            capacity = CacheCapacityPolicyDesc()
+            capacity.explicit_block_num = pool_blocks
+            capacity.charge_to_paged_budget = True
+            desc.capacity = capacity
             if sharded_prefill:
-                # CP Prefill commits to rank-owned full-history pages. The
-                # common tag lets Decode request its tail from those pages.
+                # A Prefill reuse hit requires target and draft pages together.
+                # The per-rank pool backs FULL history, not just the transfer tail.
                 desc.group_type = CacheGroupType.FULL
+                reuse.enable_prefix_reuse = True
             else:
                 desc.group_type = CacheGroupType.SWA
-                reuse = CacheReusePolicyDesc()
                 reuse.enable_prefix_reuse = False
-                desc.reuse = reuse
-                capacity = CacheCapacityPolicyDesc()
-                capacity.explicit_block_num = pool_blocks
-                capacity.charge_to_paged_budget = True
-                desc.capacity = capacity
                 tail = CacheTailPolicyDesc()
                 tail.active_tail_blocks = window_pages
                 desc.tail = tail
                 cp = CacheCpPolicyDesc()
                 cp.mapping = CpBlockMappingMode.NONE
                 desc.cp = cp
+            desc.reuse = reuse
         model_config.kv_cache_spec_descs = [
             [desc] for _ in range(model_config.num_layers)
         ]
 
+    @classmethod
+    def _configure_sharded_prefill_cache(cls, model_config, kv_cache_config, parallelism):
+        desc = model_config.kv_cache_spec_descs[0][0]
+        if desc.tag != DSPARK_WINDOW_KV_TAG or parallelism.role_type != RoleType.PREFILL:
+            return False
+        cp = parallelism.prefill_cp_config
+        if not (cp.is_enabled() and cp.kv_cache_sharded and parallelism.tp_size > 1):
+            raise ValueError("DSpARK P/D draft window requires sharded CP Prefill")
+        cls._apply_kv_cache_config(model_config, kv_cache_config, sharded_prefill=True)
+        return True
+
     def load(self, skip_python_model: bool = False):
         parallelism = self.parallelism_config
-        cp = parallelism.prefill_cp_config
-        if (
-            parallelism.role_type != RoleType.DECODE
-            and cp.is_enabled()
-            and cp.kv_cache_sharded
-            and parallelism.tp_size > 1
-            and self.model_config.kv_cache_spec_descs[0][0].tag == DSPARK_WINDOW_KV_TAG
+        if os.environ.get("RTP_LLM_M4_DSPARK_VERIFY_BUDGET") and (
+            parallelism.role_type == RoleType.DECODE
+            and (parallelism.pp_size != 1 or parallelism.tp_size != 1)
         ):
-            self._apply_kv_cache_config(
-                self.model_config, self.kv_cache_config, sharded_prefill=True
-            )
+            raise ValueError("M4 confidence verification requires PP1/TP1 Decode")
+        if not self._configure_sharded_prefill_cache(
+            self.model_config, self.kv_cache_config, parallelism
+        ):
+            desc = self.model_config.kv_cache_spec_descs[0][0]
+            if desc.tag == DSPARK_WINDOW_KV_TAG and (
+                desc.capacity.explicit_block_num <= desc.tail.active_tail_blocks
+            ):
+                raise ValueError("DSpARK SWA pool must hold a complete sliding window")
         return super().load(skip_python_model=skip_python_model)
 
     @classmethod
@@ -318,14 +348,6 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
         config.dspark_target_layer_ids = [
             int(layer_id) - 1 for layer_id in text["dspark_target_layer_ids"]
         ]
-        # Debug-only bring-up hook: when the target is truncated via
-        # M3PRO_NUM_LAYERS_OVERRIDE, clamp the five capture boundaries into
-        # the truncated range (count stays 5 so aux_feature_dim is intact).
-        _target_layers = os.environ.get("M3PRO_NUM_LAYERS_OVERRIDE")
-        if _target_layers:
-            _n = int(_target_layers)
-            if max(config.dspark_target_layer_ids) >= _n:
-                config.dspark_target_layer_ids = [_n - 5 + i for i in range(5)]
         config.dspark_markov_rank = int(text["dspark_markov_rank"])
         config.attn_config.sliding_window = int(text["sliding_window"])
         config.is_mtp = True

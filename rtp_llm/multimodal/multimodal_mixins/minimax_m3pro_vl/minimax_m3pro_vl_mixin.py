@@ -25,7 +25,6 @@ import logging
 import math
 import os
 import threading
-from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -98,6 +97,7 @@ class _MiniMaxM3ProVLVisionGraphEntry:
         self.static_input = static_input
         self.static_output = static_output
         self.attention_context = attention_context
+        self.lock = threading.Lock()
         self.ready_event = torch.cuda.Event()
         self.has_pending_output = False
 
@@ -126,7 +126,8 @@ class _MiniMaxM3ProVLVisionGraphCache:
         self._capture_after = capture_after
         self._max_graph_patches = max_graph_patches
         self._enabled = True
-        self._entries = OrderedDict()
+        self._entries = {}
+        self._capturing = set()
         self._seen = {}
         self._disabled = set()
         self._lock = threading.Lock()
@@ -161,7 +162,8 @@ class _MiniMaxM3ProVLVisionGraphCache:
         return self._visual(pixel_values, grid_thw)
 
     def _fallback(self, pixel_values, grid_thw):
-        self._stats["fallback"] += 1
+        with self._lock:
+            self._stats["fallback"] += 1
         return self._eager(pixel_values, grid_thw)
 
     @cuda_graph_gate.capture()
@@ -208,22 +210,79 @@ class _MiniMaxM3ProVLVisionGraphCache:
     @staticmethod
     @cuda_graph_gate.operation()
     def _replay(entry, pixel_values):
-        stream = torch.cuda.current_stream(pixel_values.device)
-        if entry.has_pending_output:
-            stream.wait_event(entry.ready_event)
-        entry.static_input.copy_(pixel_values)
-        entry.graph.replay()
-        output = entry.static_output.clone()
-        entry.ready_event.record(stream)
-        entry.has_pending_output = True
-        return output
+        with entry.lock:
+            stream = torch.cuda.current_stream(pixel_values.device)
+            if entry.has_pending_output:
+                stream.wait_event(entry.ready_event)
+            entry.static_input.copy_(pixel_values)
+            entry.graph.replay()
+            output = entry.static_output.clone()
+            entry.ready_event.record(stream)
+            entry.has_pending_output = True
+            return output
+
+    def _lookup_or_reserve(self, signature):
+        with self._lock:
+            entry = self._entries.get(signature)
+            if entry is not None:
+                self._stats["hit"] += 1
+                return entry, False
+            self._stats["miss"] += 1
+            if signature in self._disabled or signature in self._capturing:
+                return None, False
+            # Count reservations against the cache limit while capture runs
+            # outside the metadata lock.
+            if len(self._entries) + len(self._capturing) >= self._max_entries:
+                self._stats["fallback"] += 1
+                return None, False
+            seen = self._seen.get(signature, 0) + 1
+            self._seen[signature] = seen
+            if seen < self._capture_after:
+                return None, False
+            self._capturing.add(signature)
+            return None, True
+
+    def _capture_reserved(self, signature, pixel_values, grid_thw):
+        entry = None
+        try:
+            entry = self._capture(pixel_values, grid_thw)
+        except (
+            RuntimeError,
+            AssertionError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ImportError,
+        ) as error:
+            with self._lock:
+                self._disabled.add(signature)
+                self._stats["fallback"] += 1
+            logger.warning(
+                "M3ProVL vision CUDA Graph capture failed; using eager: %s",
+                error,
+            )
+        finally:
+            with self._lock:
+                self._capturing.remove(signature)
+                self._seen.pop(signature, None)
+                if entry is not None:
+                    self._entries[signature] = entry
+                    self._stats["capture"] += 1
+                    cache_size = len(self._entries)
+        if entry is not None:
+            logger.info(
+                "captured M3ProVL vision CUDA Graph shape=%s grids=%s cache_size=%d",
+                tuple(pixel_values.shape),
+                signature[-1],
+                cache_size,
+            )
+        return entry
 
     def run(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
         if not self._enabled:
             return self._eager(pixel_values, grid_thw)
         # Packed batches have data-dependent segment counts and graph I/O copies
-        # outweighed launch savings in profiling. Keep them eager until Stage 6
-        # has a padding scheme that preserves segment-level attention isolation.
+        # outweighed launch savings in profiling.
         if grid_thw.ndim != 2 or grid_thw.shape[0] != 1:
             return self._eager(pixel_values, grid_thw)
         if (
@@ -232,60 +291,17 @@ class _MiniMaxM3ProVLVisionGraphCache:
             or torch.cuda.is_current_stream_capturing()
             or _select_attention_backend(pixel_values) not in self._GRAPH_BACKENDS
         ):
-            with self._lock:
-                return self._fallback(pixel_values, grid_thw)
+            return self._fallback(pixel_values, grid_thw)
 
         signature = self._signature(pixel_values, grid_thw)
-        with self._lock:
-            entry = self._entries.get(signature)
-            if entry is not None:
-                self._entries.move_to_end(signature)
-                self._stats["hit"] += 1
-                return self._replay(entry, pixel_values)
-
-            self._stats["miss"] += 1
-            if signature in self._disabled:
-                return self._eager(pixel_values, grid_thw)
-            # Keep captured shapes stable; run unseen shapes eagerly once full.
-            if len(self._entries) >= self._max_entries:
-                return self._fallback(pixel_values, grid_thw)
-
-            seen = self._seen.get(signature, 0) + 1
-            self._seen[signature] = seen
-            if seen < self._capture_after:
-                return self._eager(pixel_values, grid_thw)
-
-            try:
-                entry = self._capture(pixel_values, grid_thw)
-            except (
-                RuntimeError,
-                AssertionError,
-                ValueError,
-                TypeError,
-                AttributeError,
-                ImportError,
-            ) as error:
-                self._disabled.add(signature)
-                self._stats["fallback"] += 1
-                logger.warning(
-                    "M3ProVL vision CUDA Graph capture failed; using eager: %s",
-                    error,
-                )
-                return self._eager(pixel_values, grid_thw)
-
-            self._entries[signature] = entry
-            self._seen.pop(signature, None)
-            # Capture records the work but some graph-safe kernels do not leave
-            # their captured output buffer in a consumable state. Replay once so
-            # the request that triggered capture observes the same result as hits.
-            self._stats["capture"] += 1
-            logger.info(
-                "captured M3ProVL vision CUDA Graph shape=%s grids=%s cache_size=%d",
-                tuple(pixel_values.shape),
-                signature[-1],
-                len(self._entries),
-            )
-            return self._replay(entry, pixel_values)
+        entry, should_capture = self._lookup_or_reserve(signature)
+        if should_capture:
+            entry = self._capture_reserved(signature, pixel_values, grid_thw)
+        if entry is None:
+            return self._eager(pixel_values, grid_thw)
+        # Replay even after capture so the triggering request consumes the
+        # same static output path as cache hits.
+        return self._replay(entry, pixel_values)
 
 
 class MiniMaxM3ProVLImageEmbedding(MultiModalEmbeddingInterface):

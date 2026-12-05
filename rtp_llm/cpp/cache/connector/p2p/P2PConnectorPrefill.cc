@@ -298,6 +298,18 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
         prepared_plan.emplace(std::move(plan.value()));
     }
 
+    const auto reply_resource_failure = [&](const ErrorInfo& fallback) {
+        // StartLoad and the Prefill output RPC race to report failures. A
+        // rejected Prefill stream has no resource to transfer, but its error
+        // is more specific than the resource wait ending.
+        const auto failure = fallback.code() == ErrorCode::CANCELLED ?
+            ErrorInfo::OkStatus() : stream_store_->terminalFailure(unique_key);
+        const auto& error = failure.hasError() ? failure : fallback;
+        response.set_error_code(transErrorCodeToRPC(error.code()));
+        response.set_error_message(error.ToString());
+        report_process_metrics();
+    };
+
     const int64_t request_deadline_ms =
         stream_store_->waitForRequestDeadline(unique_key, transfer_deadline_ms, is_cancelled);
     const bool cancelled = is_cancelled && is_cancelled();
@@ -309,10 +321,9 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
                                     request_deadline_ms,
                                     cancelled ? P2PConnectorResourceStore::TerminalReason::CANCELLED :
                                                 P2PConnectorResourceStore::TerminalReason::TIMED_OUT);
-        response.set_error_code(transErrorCodeToRPC(cancelled ? ErrorCode::CANCELLED : ErrorCode::GENERATE_TIMEOUT));
-        response.set_error_message(cancelled ? "request registration wait cancelled" :
-                                               "request registration or load deadline expired");
-        report_process_metrics();
+        reply_resource_failure({cancelled ? ErrorCode::CANCELLED : ErrorCode::GENERATE_TIMEOUT,
+                                cancelled ? "request registration wait cancelled" :
+                                            "request registration or load deadline expired"});
         return;
     }
 
@@ -338,9 +349,7 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
         } else if (wait_status.error_code() == grpc::StatusCode::CANCELLED) {
             error_code = ErrorCode::CANCELLED;
         }
-        response.set_error_code(transErrorCodeToRPC(error_code));
-        response.set_error_message("waitForResourceEntry failed: " + wait_status.error_message());
-        report_process_metrics();
+        reply_resource_failure({error_code, "waitForResourceEntry failed: " + wait_status.error_message()});
         return;
     }
 

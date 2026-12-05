@@ -1462,6 +1462,7 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
                                                ready,
                                                ready,
                                                nullptr,
+                                               {},
                                                {})
                         .ok());
     } else {
@@ -1476,6 +1477,7 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
                                               rounds,
                                               ready,
                                               ready,
+                                              {},
                                               {})
                         .ok());
     }
@@ -2183,7 +2185,7 @@ TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
         MtpMetricsCollector metrics;
         // Real non-root ranks have no streams; metadata must come from their
         // local gather configuration and survive proposal-input construction.
-        EXPECT_THROW(executor->decodeStep({}, metrics), TpProposalReached);
+        EXPECT_THROW(executor->decodeStep({}, metrics, {}), TpProposalReached);
         EXPECT_TRUE(reached_proposal);
     }
 }
@@ -3831,7 +3833,7 @@ TEST_F(MtpExecutorTest, testDSparkDraftZeroTemperatureUsesClampedFullSoftmaxQ) {
     EXPECT_TRUE(torch::equal(output.token_ids.cpu(), expected_q.argmax(-1).to(torch::kInt32).cpu()));
 }
 
-TEST_F(MtpExecutorTest, testDSparkDraftGreedyRequestsCollapseQToArgmaxOneHot) {
+TEST_F(MtpExecutorTest, testDSparkDraftGreedyRequestsKeepIdsWithoutDenseQ) {
     constexpr int32_t gamma      = 3;
     constexpr int32_t vocab_size = 4;
 
@@ -3860,7 +3862,8 @@ TEST_F(MtpExecutorTest, testDSparkDraftGreedyRequestsCollapseQToArgmaxOneHot) {
 
         auto output =
             components.executor->sampleDSparkDraft(stream_groups, base_logits.reshape({gamma, vocab_size}), anchors);
-        EXPECT_TRUE(torch::allclose(output.all_probs, expected_q));
+        EXPECT_TRUE(output.token_ids_are_point_mass);
+        EXPECT_FALSE(output.all_probs.defined());
         EXPECT_TRUE(torch::equal(output.token_ids.cpu(), expected_q.argmax(-1).to(torch::kInt32).cpu()));
     }
 
@@ -3875,7 +3878,8 @@ TEST_F(MtpExecutorTest, testDSparkDraftGreedyRequestsCollapseQToArgmaxOneHot) {
 
         auto output =
             components.executor->sampleDSparkDraft(stream_groups, base_logits.reshape({gamma, vocab_size}), anchors);
-        EXPECT_TRUE(torch::allclose(output.all_probs, expected_q));
+        EXPECT_TRUE(output.token_ids_are_point_mass);
+        EXPECT_FALSE(output.all_probs.defined());
         EXPECT_TRUE(torch::equal(output.token_ids.cpu(), expected_q.argmax(-1).to(torch::kInt32).cpu()));
     }
 }
@@ -4035,6 +4039,37 @@ TEST_F(MtpExecutorTest, testDSparkReducedVocabFeedsMappedTargetTokenIntoMarkovCh
     auto expected_second_q = torch::softmax(torch::tensor({-100.0f, 0.0f, 100.0f}), -1);
     EXPECT_TRUE(torch::allclose(output.all_probs[0][1].cpu(), expected_second_q));
 }
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, testDSparkStaticVerifySkipsSuffixAndPreservesRng) {
+    constexpr size_t draft_width = 7;
+    constexpr size_t verified_proposals = 4;
+    constexpr size_t vocab = 32;
+    constexpr int64_t batch = 6;
+    const auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto logits = torch::randn({batch * draft_width, vocab}, options);
+    auto w1 = torch::randn({vocab, 8}, options);
+    auto w2 = torch::randn({vocab, 8}, options);
+    auto temperature = torch::ones({batch}, options);
+    auto anchors = torch::arange(batch, options.dtype(torch::kInt32));
+    auto follow_probs = torch::full({batch, vocab}, 1.0 / vocab, options);
+    spec::SpeculativeSampler sampler(torch::Tensor{}, draft_width);
+
+    torch::manual_seed(67);
+    auto full = sampler.sampleDSparkDraft(logits, anchors, temperature, w1, w2, vocab, verified_proposals);
+    auto full_follow = execSampleFromProbs(follow_probs);
+    torch::manual_seed(67);
+    auto trimmed = sampler.sampleDSparkDraft(
+        logits, anchors, temperature, w1, w2, vocab, verified_proposals, true, false);
+    auto trimmed_follow = execSampleFromProbs(follow_probs);
+
+    ASSERT_EQ(trimmed.token_ids.size(1), draft_width);
+    EXPECT_TRUE(torch::equal(full.token_ids.narrow(1, 0, verified_proposals),
+                             trimmed.token_ids.narrow(1, 0, verified_proposals)));
+    EXPECT_TRUE(torch::equal(full.all_probs, trimmed.all_probs));
+    EXPECT_TRUE(torch::equal(full_follow, trimmed_follow));
+}
+#endif
 
 TEST_F(MtpExecutorTest, testDecodeOneStepSpecLogitsCapReplacesInvalidDraftWithTargetToken) {
     size_t propose_step = 1;

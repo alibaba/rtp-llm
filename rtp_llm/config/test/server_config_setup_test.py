@@ -1179,6 +1179,9 @@ class GenerateConfigTest(TestCase):
             distribute_config,
         )
 
+        self.assertEqual(
+            py_env_configs.pd_separation_config.cache_store_rdma_listen_port, 20030
+        )
         self.assertEqual(server_config.server_port, 20026)
         self.assertEqual(distribute_config.remote_rpc_server_port, 30027)
         self.assertEqual(py_env_configs.pd_separation_config.worker_port_offset, 13)
@@ -1192,6 +1195,21 @@ class GenerateConfigTest(TestCase):
             py_env_configs.pd_separation_config.cache_store_rdma_connect_port,
             30030,
         )
+
+    def test_rdma_port_must_be_inside_worker_port_block(self):
+        configs = PyEnvConfigs()
+        configs.server_config.start_port = 20000
+        configs.server_config.worker_info_port_num = 4
+        configs.pd_separation_config.role_type = RoleType.PREFILL
+        configs.cache_store_config.cache_store_rdma_mode = True
+
+        with self.assertRaisesRegex(ValueError, "outside the valid worker reserved port block"):
+            setup_pd_sep_config(
+                configs.pd_separation_config,
+                configs.cache_store_config,
+                configs.server_config,
+                configs.distribute_config,
+            )
 
     def setUp(self):
         # clear=True below removes CUDA_VISIBLE_DEVICES after torch is imported;

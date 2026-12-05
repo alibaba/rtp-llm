@@ -498,7 +498,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     const size_t graph_idx =
         is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
     auto&      py_model_inputs_ = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
-    auto       attn_pyobj         = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
+    const auto& attn_pyobj         = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
     const bool skip_host_bt_mirror = graph_instances_[graph_idx].mem_hold_.skip_host_block_table_mirror_d2h_;
     const bool has_tagged_cache   = !inputs.attention_inputs_by_tag.empty();
     const int  selected_graph_batch_size =

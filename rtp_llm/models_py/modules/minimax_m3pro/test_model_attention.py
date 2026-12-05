@@ -28,6 +28,35 @@ from rtp_llm.models_py.modules.minimax_m3pro.layer_stack import (
 from rtp_llm.models_py.modules.minimax_m3pro.lookahead import (
     EagerLookaheadSelectionRing,
 )
+from rtp_llm.models_py.modules.minimax_m3pro.model_metadata import build_query_metadata
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class M3ProQueryMetadataTest(unittest.TestCase):
+    def test_shared_metadata_handles_padded_rows_and_distinct_cache_tables_in_graph(self):
+        device = "cuda"
+        cu_query = torch.tensor([0, 0, 2, 4], dtype=torch.int32, device=device)
+        positions = torch.tensor([0, 16, 15, 32, -1], dtype=torch.int64, device=device)
+        lengths = torch.tensor([1, 40, 48], dtype=torch.int32, device=device)
+        main = torch.tensor([[2, 3, 4], [5, 6, 7], [8, 9, 10]], device=device)
+        index = main[:, ::2].to(torch.int32)
+
+        def run():
+            return build_query_metadata(main, index, cu_query, positions, lengths, PAGE_SIZE)
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = run()
+        graph.replay()
+        self.assertEqual(result.batch_ids.tolist(), [1, 1, 2, 2, 2])
+        self.assertEqual(result.main_slots.tolist(), [80, 96, 143, 160, -1])
+        self.assertEqual(result.index_slots.tolist(), [80, 112, 143, -1, -1])
+        cu_query[1] = 1
+        graph.replay()
+        self.assertEqual(result.batch_ids.tolist(), [0, 1, 2, 2, 2])
+        self.assertEqual(result.main_slots[0].item(), 32)
+        self.assertEqual(result.index_slots[0].item(), 32)
 
 
 class _Projection(nn.Module):

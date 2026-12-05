@@ -51,7 +51,7 @@ private:
 struct SpeculativeSamplingParams {
     /** CPU bool [B]: stochastic() is do_sample && !top1(), so greedy requests bypass residual sampling. */
     torch::Tensor              do_sample;
-    torch::Tensor              force_accept;  // CPU bool [B].
+    torch::Tensor              force_accept;  // Contiguous CPU bool [B].
     std::vector<at::Generator> generators;
 };
 
@@ -73,7 +73,12 @@ public:
                                     const torch::Tensor& markov_w1,
                                     const torch::Tensor& markov_w2,
                                     size_t               draft_vocab_size,
-                                    size_t               retained_proposals) const;
+                                    size_t               retained_proposals,
+                                    bool                 retain_probabilities = true,
+                                    bool                 sample_all_proposals = true) const;
+
+    static torch::Tensor allocateDSparkVerification(const torch::Tensor& confidence_logits,
+                                                     int64_t total_draft_budget);
 
     SamplerOutput sampleDFlashDraft(const torch::Tensor&                base_logits,
                                     const std::list<GenerateStreamPtr>& streams,

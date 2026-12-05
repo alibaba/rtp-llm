@@ -114,6 +114,12 @@ std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int           
         result = std::make_shared<const PlanResult>(
             planP2PPipelineTransfer(prefill_pipeline_layout, config_.pipeline_layout, unique_key));
     } else {
+        const auto& tags = config_.topology->groupTags();
+        if (std::find(tags.begin(), tags.end(), kM3ProDSparkWindowCacheTag) != tags.end()) {
+            return std::make_shared<const PlanResult>(PlanResult{
+                {}, ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                              "DSpARK draft window requires a versioned Prefill peer layout")});
+        }
         auto dst_layout = ShardLayoutFactory::fromTopology(
             *config_.topology, config_.parallelism_config, RoleType::DECODE, config_.cache_key_tokens_per_block);
         dst_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
@@ -157,9 +163,8 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                              "decode route projection: missing transfer topology");
         }
-        // The request resource may carry coordinator-only pools (e.g. the DSpARK
-        // draft window) that no route targets; require every transfer tag to be
-        // present instead of demanding an exact group-count match.
+        // StreamCacheResource initializes all coordinator rows, including the
+        // draft pool, independently of the request's speculation flag.
         for (const auto& tag : config_.topology->groupTags()) {
             (void)groups.blockIds(tag);
         }
@@ -194,12 +199,16 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                              "Decode route has no destination worker or shared cache tag=" + route.cache_tag);
         }
+        if (route.src_keys.logical_tail_count != 0 && window_end != logical_count) {
+            return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                             "DSpARK draft window requires a read through the end of the prompt");
+        }
     }
     for (size_t worker_rank = 0; worker_rank < worker_num; ++worker_rank) {
         for (const auto* route : plan.forDecodeRank(static_cast<int>(worker_rank))) {
             auto positions = KVCacheTransferPlanner::resolveKeys(route->src_keys, logical_count);
-            // Draft pages are private to this request even when Decode reuses
-            // target-model pages through the tree cache.
+            // Target hits advance the range start. The private draft suffix
+            // must still be transferred through the end of the prompt.
             if (route->src_keys.logical_tail_count == 0) {
                 positions.erase(std::remove_if(positions.begin(),
                                                positions.end(),

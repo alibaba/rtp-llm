@@ -242,7 +242,7 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
         const auto& tag              = propose_group.tag;
         const bool  has_exact_target = std::any_of(
             target_groups.begin(), target_groups.end(), [&tag](const auto& group) { return group.tag == tag; });
-        if (!has_exact_target && tag == "m3pro_dspark_window"
+        if (!has_exact_target && tag == kM3ProDSparkWindowCacheTag
             && ((propose_group.policy.group_type == CacheGroupType::SWA
                  && propose_group.policy.sliding_window_size > 0)
                 || (local_kv_cache_sharded && propose_group.policy.group_type == CacheGroupType::FULL))) {

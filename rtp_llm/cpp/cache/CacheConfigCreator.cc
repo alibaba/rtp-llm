@@ -484,17 +484,28 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
     auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
     if (draft_model_config != nullptr) {
         const auto layout = RankLayout::fromParallelismConfig(parallelism_config);
-        RTP_LLM_CHECK_WITH_INFO(layout.isLastStage(), "draft cache configuration is only valid on the last PP stage");
         const StageLayerRange draft_range{0, static_cast<uint32_t>(draft_model_config->num_layers)};
         auto                  draft =
             createBasicConfig(*draft_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, draft_range);
-        // DSpARK/DFlash are single multi-layer block-draft models; gamma is
-        // the proposal width, not a count of independent one-layer modules.
-        int num_mtp_modules = is_mtp && !is_eagle && !isBlockDraftType(sp_config->type) ? gen_num_per_cycle : 1;
-        RTP_LLM_CHECK_WITH_INFO(num_mtp_modules > 0, "draft cache configuration requires at least one module");
-        config.mtp_sub_configs.reserve(static_cast<size_t>(num_mtp_modules));
-        for (int module = 0; module < num_mtp_modules; ++module) {
-            config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, module, config.layer_num));
+        if (layout.isLastStage()) {
+            // DSpARK/DFlash are single multi-layer block-draft models; gamma is
+            // the proposal width, not a count of independent one-layer modules.
+            const int num_mtp_modules = is_mtp && !is_eagle && !isBlockDraftType(sp_config->type) ? gen_num_per_cycle : 1;
+            RTP_LLM_CHECK_WITH_INFO(num_mtp_modules > 0, "draft cache configuration requires at least one module");
+            config.mtp_sub_configs.reserve(static_cast<size_t>(num_mtp_modules));
+            for (int module = 0; module < num_mtp_modules; ++module) {
+                config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, module, config.layer_num));
+            }
+        } else {
+            const auto& groups = draft.topology().groups();
+            RTP_LLM_CHECK_WITH_INFO(
+                sp_config->type == SP_TYPE_DSPARK && config.local_kv_cache_sharded && groups.size() == 1
+                    && groups.front().tag == kM3ProDSparkWindowCacheTag
+                    && groups.front().policy.group_type == CacheGroupType::FULL,
+                "draft cache configuration is only valid on the last PP stage or for an unbacked DSpARK Prefill pool");
+            auto logical_groups = config.topology().groups();
+            logical_groups.push_back(groups.front());
+            config.setTopology(std::move(logical_groups), config.topology().layers());
         }
     }
     resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights, parallelism_config.pp_size);

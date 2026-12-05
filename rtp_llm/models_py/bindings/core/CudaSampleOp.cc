@@ -80,6 +80,12 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
     const int64_t num_speculative_tokens = params.draft_token_ids_d.size(1);
     const int64_t target_vocab_size      = params.target_probs_d.size(2);
     const int64_t target_token_stride    = params.target_token_ids_d.size(1);
+    if (params.valid_draft_lengths.defined()) {
+        checkRejectionSamplingTensor(params.valid_draft_lengths, "valid_draft_lengths", torch::kInt32, 1);
+        checkSameDevice(params.valid_draft_lengths, "valid_draft_lengths", device);
+        RTP_LLM_CHECK_WITH_INFO(params.valid_draft_lengths.numel() == batch_size,
+                                "valid_draft_lengths must contain one value per request");
+    }
 
     RTP_LLM_CHECK_WITH_INFO(target_vocab_size > 0, "target_vocab_size must be positive");
     RTP_LLM_CHECK_WITH_INFO(target_token_stride > 0, "target_token_ids_d stride dimension must be positive");
@@ -490,13 +496,22 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     return output;
 }
 
+namespace {
+constexpr uint64_t kProbabilitySampleRngIncrement = 4;
+}
+
+void execAdvanceProbabilitySamplingRng(const torch::Tensor& device_reference, size_t skipped_draws) {
+    at::cuda::CUDAGuard device_guard(device_reference.device());
+    (void)get_seed_and_offset(kProbabilitySampleRngIncrement * skipped_draws);
+}
+
 torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
     RTP_LLM_CHECK_WITH_INFO(probabilities.defined() && probabilities.is_cuda() && probabilities.dim() == 2
                                 && probabilities.scalar_type() == torch::kFloat32 && probabilities.is_contiguous(),
                             "probability sampling expects contiguous CUDA FP32 [batch,vocab] probabilities");
     const auto          batch_size = probabilities.size(0);
     at::cuda::CUDAGuard device_guard(probabilities.device());
-    auto [seed, offset] = get_seed_and_offset(/*increment_size=*/4);
+    auto [seed, offset] = get_seed_and_offset(kProbabilitySampleRngIncrement);
 
     auto token_ids =
         torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).device(probabilities.device()));
@@ -916,6 +931,7 @@ namespace rtp_llm {
 void rejectionSampling(const RejectionSamplingParams& params) {
     auto config = validateRejectionSamplingParams(params);
     auto stream = at::hip::getCurrentHIPStream().stream();
+    RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths.defined(), "bounded rejection sampling requires CUDA");
 
     // A point-mass draft distribution passes no draft_probs buffer at all; the
     // kernel substitutes q(draft_token) == 1.

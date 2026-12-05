@@ -15,6 +15,9 @@ except Exception:
     tl = None
 
 if triton is not None:
+    from rtp_llm.models_py.triton_kernels.moe.mega_moe_se_input_pack import (
+        quantize_shared_mxfp8_groups,
+    )
 
     @triton.jit
     def _u8_scale_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
@@ -27,6 +30,69 @@ if triton is not None:
         bits = (v << 23).to(tl.uint32)
         out = bits.to(tl.float32, bitcast=True)
         tl.store(dst_ptr + offs, out, mask=mask)
+
+    @triton.jit
+    def _pack_activation_scales_kernel(
+        source,
+        packed,
+        rows,
+        aligned_rows,
+        groups: tl.constexpr,
+        block_rows: tl.constexpr,
+        block_groups: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * block_rows + tl.arange(0, block_rows)
+        group = tl.program_id(1) * block_groups + tl.arange(0, block_groups)
+        offset = (row[:, None] * groups + group[None, :]) * 4
+        live = (row[:, None] < rows) & (group[None, :] < groups)
+        word = tl.full((block_rows, block_groups), 0, tl.uint32)
+        for byte in tl.static_range(4):
+            code = tl.load(source + offset + byte, mask=live, other=1).to(tl.uint32)
+            word |= tl.maximum(code, 1) << (8 * byte)
+        tl.store(
+            packed + group[None, :] * aligned_rows + row[:, None],
+            tl.where(row[:, None] < rows, word, 0),
+            mask=(row[:, None] < aligned_rows) & (group[None, :] < groups),
+        )
+
+    @triton.jit(do_not_specialize=["rows", "width", "aligned_rows"])
+    def _quantize_packed_activation_kernel(
+        source,
+        payload,
+        packed,
+        rows,
+        width,
+        aligned_rows,
+        tile_rows: tl.constexpr,
+        tile_groups: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * tile_rows + tl.arange(0, tile_rows)
+        groups = tl.program_id(1) * tile_groups + tl.arange(0, tile_groups)
+        column = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+        offset = row[:, None, None] * width + column[None, :, :]
+        live = (row[:, None, None] < rows) & (column[None, :, :] < width)
+        values = tl.load(source + offset, mask=live, other=0).to(tl.float32)
+        quantized, exponent = quantize_shared_mxfp8_groups(
+            values, tl.max(tl.abs(values), axis=2)
+        )
+        tl.store(payload + offset, quantized, mask=live)
+        words = tl.sum(
+            tl.reshape(
+                exponent.to(tl.uint32) << ((groups % 4) * 8)[None, :],
+                (tile_rows, tile_groups // 4, 4),
+            ),
+            axis=2,
+        )
+        packed_col = tl.program_id(1) * (tile_groups // 4) + tl.arange(
+            0, tile_groups // 4
+        )
+        tl.store(
+            packed + packed_col[None, :] * aligned_rows + row[:, None],
+            tl.where(row[:, None] < rows, words, 0),
+            mask=(row[:, None] < aligned_rows)
+            & (packed_col[None, :] < width // 128),
+        )
+
 
 _SCALE_LUT_CACHE = {}
 
@@ -125,9 +191,21 @@ def mxfp8_gemm(
 def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare one non-empty, contiguous BF16 CUDA activation for MXFP8 GEMMs."""
     import deep_gemm
+    m, k = x.shape
+    if (
+        triton is not None
+        and 0 < m <= 128
+        and k > 0
+        and k % 128 == 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        return _quantize_packed_activation(x, m, k)
+
     import flashinfer
 
-    m, k = x.shape
     q, scale_u8 = flashinfer.mxfp8_quantize(
         x,
         is_sf_swizzled_layout=False,
@@ -136,6 +214,15 @@ def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     )
     # Clamp the zero code from all-zero blocks before the scale transform.
     scale_flat = scale_u8.reshape(-1)
+    if (
+        m > 0
+        and k > 0
+        and k % 128 == 0
+        and scale_u8.dtype == torch.uint8
+        and scale_flat.numel() == m * (k // 32)
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        return q, _pack_activation_scales(scale_flat, m, k // 128)
     n = scale_flat.numel()
     scale = torch.empty((m, k // 32), dtype=torch.float32, device=q.device)
     _u8_scale_kernel[(triton.cdiv(n, 1024),)](scale_flat, scale, n, BLOCK=1024)
@@ -144,3 +231,44 @@ def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             scale, mn=m, k=k, recipe=(1, 32)
         )
     return q, packed
+
+
+def _pack_activation_scales(
+    scale_flat: torch.Tensor, rows: int, groups: int
+) -> torch.Tensor:
+    """Pack four UE8M0 bytes per column in DeepGEMM's 16-byte aligned layout."""
+    aligned_rows = triton.cdiv(rows, 4) * 4
+    backing = torch.empty(
+        (groups, aligned_rows), dtype=torch.int32, device=scale_flat.device
+    )
+    grid = (triton.cdiv(aligned_rows, 16), triton.cdiv(groups, 8))
+    _pack_activation_scales_kernel[grid](
+        scale_flat, backing, rows, aligned_rows, groups, 16, 8
+    )
+    return backing.T[:rows]
+
+
+def _quantize_packed_activation(
+    x: torch.Tensor, rows: int, width: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Emit the FP8 payload and DeepGEMM scales in one shape-polymorphic launch."""
+    aligned_rows = triton.cdiv(rows, 4) * 4
+    payload = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    backing = torch.empty(
+        (width // 128, aligned_rows), dtype=torch.int32, device=x.device
+    )
+    tile_rows, tile_groups = 4, 16
+    grid = (triton.cdiv(aligned_rows, tile_rows), triton.cdiv(width, tile_groups * 32))
+    _quantize_packed_activation_kernel[grid](
+        x,
+        payload.view(torch.uint8),
+        backing,
+        rows,
+        width,
+        aligned_rows,
+        tile_rows,
+        tile_groups,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return payload, backing.T[:rows]

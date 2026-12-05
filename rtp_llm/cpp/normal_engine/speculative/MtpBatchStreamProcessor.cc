@@ -964,6 +964,22 @@ absl::Status MtpBatchStreamProcessor::dispatchPrefill(const StreamGroups&      s
     return absl::OkStatus();
 }
 
+void DecodeWindowTraceKey::logStall(const char* phase) const {
+    if (stall_batch == 0) {
+        return;
+    }
+    RTP_LLM_LOG_INFO("DSPARK_STALL round=%ld dp_rank=%ld tp_rank=%d schedule_us=%ld now_us=%ld "
+                     "batch=%zu first_request_id=%ld phase=%s",
+                     stall_round,
+                     dp_rank,
+                     stall_tp_rank,
+                     stall_schedule_us,
+                     autil::TimeUtility::currentTimeInMicroSeconds(),
+                     stall_batch,
+                     stall_request_id,
+                     phase);
+}
+
 bool MtpBatchStreamProcessor::decodeWindowTraceEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("RTP_LLM_TRACE_DECODE_WINDOW");
@@ -982,7 +998,7 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
     std::vector<StreamSpecUpdateInfo> spec_update_infos;
 
     prepareDecodeSpecUpdateInfo(
-        stream_groups, spec_decode_output, draft_prefill_output, target_logprobs, spec_update_infos);
+        stream_groups, spec_decode_output, draft_prefill_output, target_logprobs, spec_update_infos, trace_key);
 
     if (target_logprobs.defined()) {
         stageMtpLogprobsToCpu(spec_update_infos);
@@ -1007,7 +1023,9 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
                && stream->forceSpAccept() == force_accept;
     });
     StreamGroups::SpeculativeCommitCounts commits;
+    trace_key.logStall("publish_begin");
     stream_groups.updateStreams(spec_update_infos, draft_prefill_output.recorded_batch, trace_commit ? &commits : nullptr);
+    trace_key.logStall("publish_end");
     if (trace_commit) {
         RTP_LLM_LOG_INFO(
             "M3PRO_DECODE_COMMIT rank=%ld schedule_us=%ld commit_us=%ld batch=%zu input=%d device_reuse=%d forced=%d "
@@ -1847,18 +1865,16 @@ void MtpBatchStreamProcessor::expandDSparkTargetVerifyPositionIdsFromProposal(Gp
 void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
                                                                 const torch::Tensor& target_features,
                                                                 size_t               batch_size) {
-    const int64_t verify_width = target_verify_width_;
     RTP_LLM_CHECK_WITH_INFO(target_features.defined(),
                             "dspark decode tail: target MTP hidden buffer did not provide aux features");
-    RTP_LLM_CHECK_WITH_INFO(target_features.size(0) == static_cast<int64_t>(batch_size) * verify_width,
-                            "dspark decode tail: aux rows %ld != batch*verify_width %ld",
+    RTP_LLM_CHECK_WITH_INFO(model_input.input_lengths.numel() == static_cast<int64_t>(batch_size)
+                                && target_features.size(0) == model_input.combo_tokens.numel(),
+                            "dspark decode tail: aux rows %ld != verify input rows %ld",
                             target_features.size(0),
-                            static_cast<int64_t>(batch_size) * verify_width);
+                            model_input.combo_tokens.numel());
 
-    /** Dense decode COMMIT reuses the target verify geometry verbatim: combo_tokens remains
-     * [anchor, p1, ..., p_gamma], independent of rejection, and later rounds overwrite rows beyond
-     * the accepted prefix. Restore the decode flag cleared after target forward and bind the
-     * rank-local features. */
+    // COMMIT uses the target geometry, including any packed query rows. Later
+    // rounds overwrite tentative rows beyond the accepted prefix.
     model_input.is_target_verify   = true;
     model_input.last_hidden_states = target_features;
 }
@@ -2053,9 +2069,12 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
     const speculative::SpeculativeSamplerOutput& spec_decode_output,
     const MergedOutput&                          draft_prefill_output,
     MtpTargetLogprobs&                           target_logprobs,
-    std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const {
+    std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+    const DecodeWindowTraceKey&                 trace_key) const {
     finalizeDecodeTargetLogprobs(stream_groups, spec_decode_output, target_logprobs);
+    trace_key.logStall("accept_cpu_begin");
     const auto  accepted      = mtp::getHostAcceptedTokens(spec_decode_output);
+    trace_key.logStall("accept_cpu_end");
     const auto& accept_len    = accepted.lengths;
     const auto& accept_tokens = accepted.token_ids;
 

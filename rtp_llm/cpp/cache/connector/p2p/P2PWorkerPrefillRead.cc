@@ -10,6 +10,7 @@
 #include "autil/LockFreeThreadPool.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <set>
@@ -18,6 +19,14 @@
 namespace rtp_llm {
 
 namespace {
+
+bool tracePrefillPublication() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RTP_LLM_TRACE_PREFILL_PUBLICATION");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 std::string describeRoutes(const P2PWorkerRoutePlan& worker_plan) {
     std::string result = "[";
@@ -370,8 +379,18 @@ int P2PWorkerPrefillRead::dispatchPendingLayerTransfers(
             if (buffer->blockIdMap().empty()) {
                 continue;
             }
+            if (tracePrefillPublication()) {
+                RTP_LLM_LOG_INFO("M4_PREFILL_PUBLICATION phase=send_begin key=%s rank=%d buffer=%s chunk=%d now_us=%ld",
+                                 unique_key.c_str(), static_cast<int>(config_.tp_rank), buffer_key.c_str(),
+                                 buffer->chunkId(), currentTimeUs());
+            }
             const auto count = sendLayerToPartitions(
                 buffer, worker_plan, unique_key, return_deadline_ms, cancel_flag, transfer_result);
+            if (tracePrefillPublication()) {
+                RTP_LLM_LOG_INFO("M4_PREFILL_PUBLICATION phase=send_end key=%s rank=%d buffer=%s chunk=%d count=%d now_us=%ld",
+                                 unique_key.c_str(), static_cast<int>(config_.tp_rank), buffer_key.c_str(),
+                                 buffer->chunkId(), count, currentTimeUs());
+            }
             if (count > 0) {
                 const auto ready_us = currentTimeUs();
                 if (transfer_result->first_buffer_ready_us < 0) {

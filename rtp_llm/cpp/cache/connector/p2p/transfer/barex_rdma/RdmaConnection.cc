@@ -392,10 +392,22 @@ void RdmaConnection::sendReadRequest(
         return;
     }
 
+    std::string trace_key;
+    if (!local_remote_buffers.empty() && Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
+        trace_key = local_remote_buffers.front().second->partition_layer_key;
+    }
     auto rdma_callback =
-        [callback, collector, ip = ip_, port = port_, num_mems = mems.size()](::accl::barex::Status status) {
+        [callback, collector, ip = ip_, port = port_, num_mems = mems.size(), trace_key](::accl::barex::Status status) {
             collector->write_done_time_us = currentTimeUs();
             int64_t rdma_latency_us = collector->write_done_time_us - collector->pending_done_time_us;
+            if (!trace_key.empty()) {
+                RTP_LLM_LOG_DEBUG("RDMA native READ complete, key=%s op=%p started_us=%ld observed_us=%ld success=%d",
+                                  trace_key.c_str(),
+                                  static_cast<const void*>(collector.get()),
+                                  collector->pending_done_time_us,
+                                  collector->write_done_time_us,
+                                  status.IsOk());
+            }
             if (!status.IsOk()) {
                 RTP_LLM_LOG_WARNING("rdma connection %s:%u ReadBatch callback failed, mems=%zu, "
                                     "rdma_latency_us=%ld, err=%s",
@@ -417,11 +429,6 @@ void RdmaConnection::sendReadRequest(
             callback(TransferErrorCode::OK, "");
         };
 
-    RTP_LLM_LOG_DEBUG("rdma connection %s:%u posting ReadBatch, mems=%zu, deadline_ms=%lu",
-                      ip_.c_str(),
-                      port_,
-                      mems.size(),
-                      deadline_ms);
     auto* channel = conn->GetChannel();
     if (!channel) {
         callback(TransferErrorCode::CONNECTION_FAILED, readContext() + "channel is unavailable");
@@ -437,7 +444,20 @@ void RdmaConnection::sendReadRequest(
         callback(TransferErrorCode::TIMEOUT, readContext() + "RDMA read deadline expired before submission");
         return;
     }
+    RTP_LLM_LOG_DEBUG("RDMA native READ begin, key=%s op=%p started_us=%ld peer=%s:%u mems=%zu",
+                      trace_key.c_str(),
+                      static_cast<const void*>(collector.get()),
+                      collector->pending_done_time_us,
+                      ip_.c_str(),
+                      port_,
+                      mems.size());
     const auto result = channel->ReadBatch(mems, rdma_callback, false);
+    RTP_LLM_LOG_DEBUG("RDMA native READ return, key=%s op=%p started_us=%ld observed_us=%ld accepted=%d",
+                      trace_key.c_str(),
+                      static_cast<const void*>(collector.get()),
+                      collector->pending_done_time_us,
+                      currentTimeUs(),
+                      result == ::accl::barex::BAREX_SUCCESS);
     if (result != ::accl::barex::BAREX_SUCCESS) {
         callback(TransferErrorCode::RDMA_FAILED,
                  readContext() + "RDMA ReadBatch submission failed, error=" + std::to_string(result));

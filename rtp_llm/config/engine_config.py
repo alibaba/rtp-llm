@@ -416,6 +416,15 @@ def setup_pd_sep_config(
 
     if pd_sep_config.role_type in (RoleType.PREFILL, RoleType.DECODE):
         pd_sep_config.cache_store_rdma_mode = cache_store_config.cache_store_rdma_mode
+        if pd_sep_config.cache_store_rdma_mode:
+            start = server_config.server_port
+            end = start + server_config.worker_info_port_num
+            port = pd_sep_config.cache_store_rdma_listen_port
+            if not _valid_tcp_port(port) or not start <= port < end:
+                raise ValueError(
+                    f"cache_store_rdma_listen_port={port} is outside the valid "
+                    f"worker reserved port block [{start}, {end})"
+                )
 
 
 

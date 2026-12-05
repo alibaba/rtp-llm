@@ -436,47 +436,7 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         return self.run_commit_step(inputs, self.feature_projection.device)
 
     def forward_propose(self, inputs, fmha_impl=None):
-        out = self.run_propose_step(inputs, fmha_impl, self.feature_projection.device)
-        import os as _os
-
-        if (
-            _os.environ.get("M3PRO_VERIFY_DEBUG")
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            import sys as _sys
-
-            try:
-                _t = None
-                _field = None
-                for _f in ("output", "logits", "hidden_states"):
-                    _cand = getattr(out, _f, None)
-                    if torch.is_tensor(_cand):
-                        _t = _cand
-                        _field = _f
-                        break
-                print(
-                    "[M3PRO-VERIFYDBG] draft propose out_type=%s field=%s shape=%s mean_abs=%s head=%s"
-                    % (
-                        type(out).__name__,
-                        _field,
-                        tuple(_t.shape) if _t is not None else None,
-                        float(_t.abs().mean()) if _t is not None else None,
-                        (
-                            _t.reshape(-1)[:6].detach().float().cpu().tolist()
-                            if _t is not None
-                            else None
-                        ),
-                    ),
-                    file=_sys.stderr,
-                    flush=True,
-                )
-            except Exception as _e:  # pragma: no cover
-                print(
-                    f"[M3PRO-VERIFYDBG] draft propose logerr={_e}",
-                    file=_sys.stderr,
-                    flush=True,
-                )
-        return out
+        return self.run_propose_step(inputs, fmha_impl, self.feature_projection.device)
 
     def forward(self, inputs, fmha_impl=None):
         raise RuntimeError(

@@ -116,15 +116,35 @@ class MiniMaxM3ProKVCacheTest(unittest.TestCase):
                     self.assertEqual(config.attn_config.tokens_per_block, 16)
                     if role == RoleType.PREFILL:
                         self.assertEqual(desc.group_type, CacheGroupType.FULL)
-                        self.assertIsNone(desc.capacity)
+                        self.assertEqual(desc.capacity.explicit_block_num, 512)
                         self.assertIsNone(desc.cp)
-                        self.assertIsNone(desc.reuse)
+                        self.assertTrue(desc.reuse.enable_prefix_reuse)
                     else:
                         self.assertEqual(desc.group_type, CacheGroupType.SWA)
                         self.assertEqual(desc.capacity.explicit_block_num, 512)
                         self.assertEqual(desc.cp.mapping, CpBlockMappingMode.NONE)
                         self.assertFalse(desc.reuse.enable_prefix_reuse)
                         self.assertEqual(desc.tail.active_tail_blocks, 65)
+
+    def test_dspark_window_rejects_unsharded_prefill_before_loading(self):
+        model = MiniMaxM3ProDSpark.__new__(MiniMaxM3ProDSpark)
+        model.model_config = ModelConfig()
+        model.model_config.num_layers = 1
+        model.model_config.attn_config.sliding_window = 1024
+        model.kv_cache_config = None
+        model.parallelism_config = SimpleNamespace(
+            role_type=RoleType.PREFILL,
+            tp_size=1,
+            prefill_cp_config=SimpleNamespace(
+                is_enabled=lambda: False, kv_cache_sharded=False
+            ),
+        )
+        with patch.dict(os.environ, {"RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS": "512"}):
+            model._apply_kv_cache_config(model.model_config, model.kv_cache_config)
+            with patch.object(MiniMaxM3Pro, "load") as load:
+                with self.assertRaisesRegex(ValueError, "requires sharded CP Prefill"):
+                    model.load()
+                load.assert_not_called()
 
     def test_rejects_invalid_geometry(self):
         for dims in (

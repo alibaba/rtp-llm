@@ -1349,6 +1349,45 @@ TEST_F(PPSchedulerTest, ChunkGrantDefersRemainderButRejectsAnImpossibleFullBudge
     EXPECT_EQ(remainder, 1);
 }
 
+TEST_F(PPSchedulerTest, M4VisualPrefillReceivesTheCompletePromptOrDefers) {
+    constexpr int prompt_length = 9;
+    auto scheduler = createScheduler(100, RoleType::PREFILL, SP_TYPE_NONE, false, prompt_length);
+    auto input = std::make_shared<GenerateInput>();
+    input->request_id = next_request_id_++;
+    input->input_ids = torch::ones({prompt_length}, torch::kInt32);
+    input->generate_config = std::make_shared<GenerateConfig>();
+    input->multimodal_features = std::vector<torch::Tensor>{torch::zeros({4, 8})};
+
+    ModelConfig model;
+    model.model_type = "minimax_m3pro_vl";
+    model.max_seq_len = 64;
+    model.vocab_size = 128;
+    RuntimeConfig runtime;
+    ResourceContext resources;
+    resources.cache_manager = cache_manager_;
+    resources.role_type = RoleType::PREFILL;
+
+    runtime.fifo_scheduler_config.prefill_chunk_size = prompt_length - 1;
+    auto oversized = std::make_shared<NormalGenerateStream>(input, model, runtime, resources, nullptr);
+    ASSERT_TRUE(oversized->hasError());
+    EXPECT_EQ(oversized->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(oversized->curBlocksNum(), 0u);
+
+    runtime.fifo_scheduler_config.prefill_chunk_size = prompt_length;
+    auto stream = std::make_shared<NormalGenerateStream>(input, model, runtime, resources, nullptr);
+    ASSERT_FALSE(stream->hasError());
+    ASSERT_TRUE(stream->requiresCompleteVisualPrefill());
+    ASSERT_TRUE(stream->chunkedPrefillEnabled());
+    int64_t remaining_budget = prompt_length - 1;
+    EXPECT_FALSE(scheduler->grantChunk(stream, remaining_budget));
+    EXPECT_FALSE(stream->hasError());
+    EXPECT_EQ(remaining_budget, prompt_length - 1);
+    remaining_budget = prompt_length;
+    EXPECT_TRUE(scheduler->grantChunk(stream, remaining_budget));
+    EXPECT_EQ(stream->currentChunkLen(), prompt_length);
+    EXPECT_EQ(remaining_budget, 0);
+}
+
 TEST_F(PPSchedulerTest, WaitingChunkIsGrantedAfterCacheReuseFinalizes) {
     installReadinessAllocator([&](const MallocInfo&) { return std::shared_ptr<LoadAsyncContext>{}; });
     ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))

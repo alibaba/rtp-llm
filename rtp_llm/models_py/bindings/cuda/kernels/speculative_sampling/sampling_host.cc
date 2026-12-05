@@ -15,7 +15,7 @@ cudaError_t dispatchRejectionSampling(const RejectionSamplingParams&       param
                                       const RejectionSamplingLaunchConfig& config,
                                       cudaStream_t                         stream) {
     float* draft_probs = params.draft_probs_point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
-    if (canUseSplitRejectionSampling(config)) {
+    if (!params.valid_draft_lengths.defined() && canUseSplitRejectionSampling(config)) {
         const int tiles     = (config.target_vocab_size + 4095) / 4096;
         auto      sums      = torch::empty({config.batch_size, tiles}, params.target_probs_d.options());
         auto      positions = torch::empty({config.batch_size}, params.draft_token_ids_d.options());
@@ -49,6 +49,8 @@ cudaError_t dispatchRejectionSampling(const RejectionSamplingParams&       param
                                    config.num_speculative_tokens,
                                    config.target_vocab_size,
                                    stream,
-                                   params.draft_probs_point_mass);
+                                   params.draft_probs_point_mass,
+                                   params.valid_draft_lengths.defined() ?
+                                       params.valid_draft_lengths.data_ptr<int32_t>() : nullptr);
 }
 }  // namespace rtp_llm

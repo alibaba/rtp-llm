@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import torch
 
@@ -150,6 +151,17 @@ class M3ProIndexerTest(unittest.TestCase):
         self.assertEqual(selection.block_indices[7].sort().values.tolist(), [0, 1])
         self.assertEqual(selection.all_block_scores[7, :2].tolist(), [65504, 65472])
         self.assertEqual(selection.block_indices[8].tolist(), [-1, -1])
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.minimax_m3pro.indexer._MAX_SCORE_SCRATCH_BYTES",
+            2 * pages * 5,
+        ):
+            tiled = index_score_topk_shared(*inputs, topk=2, init_blocks=1, local_blocks=1)
+        torch.testing.assert_close(tiled.block_scores.sort(dim=-1).values,
+                                   selection.block_scores.sort(dim=-1).values, rtol=0, atol=0)
+        for row in (0, 7, 8):
+            torch.testing.assert_close(tiled.block_indices[row].sort().values,
+                                       selection.block_indices[row].sort().values, rtol=0, atol=0)
 
 
     def test_fp16_topk_high_ids_and_padding(self):

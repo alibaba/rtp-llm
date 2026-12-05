@@ -36,6 +36,9 @@ _INDEX_WINDOWS = tl.constexpr(INDEX_WINDOWS)
 _PAGE_SIZE = tl.constexpr(PAGE_SIZE)
 _WINDOW_SIZE = tl.constexpr(WINDOW_SIZE)
 
+# Bound eager long-context scratch while keeping the common 80K forward whole.
+_MAX_SCORE_SCRATCH_BYTES = 128 * 1024 * 1024
+
 
 class IndexSelection(NamedTuple):
     block_indices: torch.Tensor
@@ -171,6 +174,98 @@ def _compressed_block_scores_kernel(
 
 
 @triton.jit
+def _score_paired_request(
+    q_payload, q_scales, index_cache, block_table, out, query_ids, query_batches,
+    sequence_lengths, query_positions, batch, table_stride_batch, table_stride_page,
+    score_stride, num_pages, num_blocks, score_columns, query_count,
+    init_blocks: tl.constexpr, local_blocks: tl.constexpr, tile: tl.constexpr,
+):
+    active = (query_ids < query_count) & (query_batches == batch)
+    positions = tl.load(query_positions + query_ids, mask=active, other=-1).to(tl.int64)
+    length = tl.load(sequence_lengths + batch).to(tl.int64)
+    visible = tl.maximum(tl.minimum(positions + 1, length), 0)
+    visible_blocks = tl.cdiv(visible, _PAGE_SIZE)
+    block_start = tl.program_id(1) * tile
+    blocks = block_start + tl.arange(0, tile)
+    scores = tl.full((tile, 2), -float("inf"), tl.float32)
+    max_visible = tl.max(visible_blocks, axis=0)
+    if block_start < tl.minimum(max_visible, num_blocks):
+        physical = tl.load(
+            block_table + batch * table_stride_batch + blocks * table_stride_page,
+            mask=(blocks < num_blocks) & (blocks < max_visible), other=-1,
+        ).to(tl.int64)
+        valid_physical = (physical >= 0) & (physical < num_pages)
+        visible_pages = valid_physical[:, None] & (blocks[:, None] < visible_blocks[None, :])
+        sink = visible_pages & (blocks[:, None] < init_blocks)
+        local = visible_pages & (blocks[:, None] >= tl.maximum(visible_blocks[None, :] - local_blocks, 0))
+        ranked = visible_pages & ~(sink | local)
+        if tl.sum(tl.sum(ranked.to(tl.int32), axis=0), axis=0) > 0:
+            cols = tl.arange(0, 2 * _INDEX_HEADS)
+            selected_query = tl.program_id(0).to(tl.int64) * 2 + cols // _INDEX_HEADS
+            heads = selected_query * _INDEX_HEADS + cols % _INDEX_HEADS
+            # The other query may belong to a different request at a boundary.
+            active_head = tl.gather(active, cols // _INDEX_HEADS, axis=0)
+            channels = tl.arange(0, _INDEX_PAYLOAD_BYTES)
+            groups = tl.arange(0, _INDEX_SCALE_BYTES)
+            q = tl.load(q_payload + heads[None, :] * _INDEX_PAYLOAD_BYTES + channels[:, None],
+                        mask=active_head[None, :], other=0)
+            qs = tl.load(q_scales + heads[:, None] * _INDEX_SCALE_BYTES + groups[None, :],
+                         mask=active_head[:, None], other=0).to(tl.float8e4nv, bitcast=True)
+            rows = tl.arange(0, tile * _INDEX_WINDOWS)
+            window = rows % _INDEX_WINDOWS
+            physical_by_window = tl.broadcast_to(physical[:, None], (tile, _INDEX_WINDOWS)).reshape((tile * _INDEX_WINDOWS,))
+            window_end = (block_start + rows // _INDEX_WINDOWS) * _PAGE_SIZE + (window + 1) * _WINDOW_SIZE
+            ranked_windows = tl.broadcast_to(ranked[:, None, :], (tile, _INDEX_WINDOWS, 2)).reshape((tile * _INDEX_WINDOWS, 2))
+            score_window = ranked_windows & (window_end[:, None] <= visible[None, :])
+            load = tl.sum(score_window.to(tl.int32), axis=1) > 0
+            offsets = tl.maximum(physical_by_window, 0) * (_INDEX_WINDOWS * _INDEX_ENTRY_BYTES)
+            k = tl.load(index_cache + offsets[:, None] + window[:, None] * _INDEX_PAYLOAD_BYTES + channels[None, :],
+                        mask=load[:, None], other=0)
+            ks = tl.load(index_cache + offsets[:, None] + _INDEX_WINDOWS * _INDEX_PAYLOAD_BYTES
+                         + window[:, None] * _INDEX_SCALE_BYTES + groups[None, :],
+                         mask=load[:, None], other=0).to(tl.float8e4nv, bitcast=True)
+            dots = tl.dot_scaled(k, ks, "e2m1", q, qs, "e2m1", out_dtype=tl.float32)
+            reduced = tl.max(dots.reshape((tile * _INDEX_WINDOWS, 2, _INDEX_HEADS)), axis=2) * (_INDEX_DIM**-0.5)
+            window_scores = tl.where(score_window, reduced, -float("inf"))
+            scores = tl.max(window_scores.reshape((tile, _INDEX_WINDOWS, 2)), axis=1)
+            scores = tl.where(scores > -float("inf"), tl.minimum(tl.maximum(scores, -65504.0), 65440.0), scores)
+        scores = tl.where(sink, 65504.0, tl.where(local, 65472.0, scores))
+    tl.store(out + query_ids[None, :] * score_stride + blocks[:, None], scores,
+             mask=active[None, :] & (blocks[:, None] < score_columns))
+
+
+@triton.jit
+def _paired_index_block_scores_kernel(
+    q_payload, q_scales, index_cache, block_table, query_batch_ids, query_positions,
+    sequence_lengths, out, table_stride_batch, table_stride_page, score_stride,
+    num_requests, num_pages, num_blocks, score_columns, query_count,
+    init_blocks: tl.constexpr, local_blocks: tl.constexpr, tile: tl.constexpr,
+):
+    query_ids = tl.program_id(0).to(tl.int64) * 2 + tl.arange(0, 2)
+    batches = tl.load(query_batch_ids + query_ids, mask=query_ids < query_count, other=-1).to(tl.int64)
+    valid = (batches >= 0) & (batches < num_requests)
+    first = tl.min(tl.where(valid, batches, num_requests), axis=0)
+    last = tl.max(tl.where(valid, batches, -1), axis=0)
+    blocks = tl.program_id(1) * tile + tl.arange(0, tile)
+    tl.store(out + query_ids[None, :] * score_stride + blocks[:, None], -float("inf"),
+             mask=(query_ids[None, :] < query_count) & ~valid[None, :] & (blocks[:, None] < score_columns))
+    if first < num_requests:
+        _score_paired_request(
+            q_payload, q_scales, index_cache, block_table, out, query_ids, batches,
+            sequence_lengths, query_positions, first, table_stride_batch, table_stride_page,
+            score_stride, num_pages, num_blocks, score_columns, query_count,
+            init_blocks, local_blocks, tile,
+        )
+        if last != first:
+            _score_paired_request(
+                q_payload, q_scales, index_cache, block_table, out, query_ids, batches,
+                sequence_lengths, query_positions, last, table_stride_batch, table_stride_page,
+                score_stride, num_pages, num_blocks, score_columns, query_count,
+                init_blocks, local_blocks, tile,
+            )
+
+
+@triton.jit
 def _sanitize_topk_kernel(values, indices, topk: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, tile)
@@ -285,6 +380,22 @@ def index_block_scores_out(
 
     if out.numel():
         blocks_per_tile = 32
+        if blocks >= 1024 and torch.cuda.get_device_capability(q_payload.device) == (10, 3):
+            if queries >= 256 and blocks >= 2048:
+                tile = 64
+                _paired_index_block_scores_kernel[(triton.cdiv(queries, 2), triton.cdiv(out.shape[1], tile))](
+                    q_payload, q_scales, index_cache, block_table, query_batch_ids, query_positions,
+                    sequence_lengths, out, *block_table.stride(), out.stride(0), requests,
+                    index_cache.shape[0], blocks, out.shape[1], queries, init_blocks, local_blocks,
+                    tile, num_warps=4,
+                )
+                return out
+            # Wide rows amortize query reads. Keep the short-context and
+            # single-row launches on the lower-register tile.
+            if queries >= 16:
+                blocks_per_tile = 128
+            elif queries >= 5 and blocks >= 2048:
+                blocks_per_tile = 64
         _compressed_block_scores_kernel[(queries, triton.cdiv(out.shape[1], blocks_per_tile))](
             q_payload,
             q_scales,
@@ -375,23 +486,20 @@ def index_score_topk_shared(
         raise ValueError("topk must be positive")
     queries = q_payload.shape[0]
     blocks = block_table.shape[1]
-    scores = torch.empty((queries, max(blocks, topk)), dtype=torch.float16, device=q_payload.device)
+    width = max(blocks, topk)
+    rows_per_tile = max(1, _MAX_SCORE_SCRATCH_BYTES // (2 * width))
+    scratch_rows = queries if return_all_scores else min(queries, rows_per_tile)
+    scores = torch.empty((scratch_rows, width), dtype=torch.float16, device=q_payload.device)
     values = torch.empty((queries, topk), dtype=torch.float16, device=q_payload.device)
     indices = torch.empty((queries, topk), dtype=torch.int64, device=q_payload.device)
-    index_score_topk_shared_out(
-        q_payload,
-        q_scales,
-        index_cache,
-        block_table,
-        query_batch_ids,
-        query_positions,
-        sequence_lengths,
-        scores,
-        values,
-        indices,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
-    )
+    for start in range(0, queries, max(1, scratch_rows)):
+        end = min(start + scratch_rows, queries)
+        index_score_topk_shared_out(
+            q_payload[start:end], q_scales[start:end], index_cache, block_table,
+            query_batch_ids[start:end], query_positions[start:end], sequence_lengths,
+            scores[:end - start], values[start:end], indices[start:end],
+            init_blocks=init_blocks, local_blocks=local_blocks,
+        )
     return IndexSelection(
         indices.to(torch.int32), values, scores[:, :blocks] if return_all_scores else None
     )

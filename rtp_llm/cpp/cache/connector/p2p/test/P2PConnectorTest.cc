@@ -364,6 +364,32 @@ TEST_F(P2PConnectorTest, HandleRead_ReturnGenerateTimeout_WhenWaitResourceEntryT
     EXPECT_EQ(response.error_code(), transErrorCodeToRPC(ErrorCode::GENERATE_TIMEOUT));
 }
 
+TEST_F(P2PConnectorTest, StartLoadPreservesPrefillAdmissionFailure) {
+    const ErrorInfo failure(ErrorCode::INVALID_PARAMS,
+                            "M4 visual prefill requires the complete prompt to fit prefill_chunk_size");
+    for (bool start_load_waiting : {false, true}) {
+        const std::string key = start_load_waiting ? "admission-failure-while-waiting" : "admission-failure-before-load";
+        const auto deadline = connector_->streamStore()->requestDeadline(key, 5000);
+        auto request = createValidStartLoadRequest(key, deadline);
+        request.set_no_transfer(true);
+        const auto start_load = [&] {
+            P2PConnectorStartLoadResponsePB response;
+            connector_->handleRead(request, response);
+            return response;
+        };
+        std::future<P2PConnectorStartLoadResponsePB> pending;
+        if (start_load_waiting) {
+            pending = std::async(std::launch::async, start_load);
+            EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+        }
+        connector_->streamStore()->markTerminal(
+            key, deadline, P2PConnectorResourceStore::TerminalReason::FAILED, &failure);
+        const auto response = start_load_waiting ? pending.get() : start_load();
+        EXPECT_EQ(response.error_code(), transErrorCodeToRPC(ErrorCode::INVALID_PARAMS));
+        EXPECT_EQ(response.error_message(), failure.ToString());
+    }
+}
+
 TEST_F(P2PConnectorTest, StartLoadWaitsForGenerateStreamRegistration) {
     const std::string key     = "start-load-before-generate";
     auto              request = createValidStartLoadRequest(key, currentTimeMs() + 5000);

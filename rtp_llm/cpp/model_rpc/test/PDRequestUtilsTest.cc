@@ -159,6 +159,16 @@ TEST(PDRequestUtilsTest, TextPreprocessingPreservesRequestAndAppliesSameSpPolicy
     EXPECT_EQ(request.token_ids_size(), 3);
 }
 
+TEST(PDRequestUtilsTest, PreservesExplicitSpeculativeDisableInBothRoles) {
+    auto request = makeRequest();
+    request.mutable_generate_config()->set_force_disable_sp_run(true);
+    for (auto role : {RoleType::PREFILL, RoleType::DECODE}) {
+        auto input = QueryConverter::transQuery(&request);
+        ASSERT_TRUE(preprocessForPD(input, nullptr, true, role, nullptr, {}).ok());
+        EXPECT_TRUE(input->generate_config->force_disable_sp_run);
+    }
+}
+
 TEST(PDRequestUtilsTest, DecodeAndPrefillLocalExpansionAgreeAcrossWireRoundTrip) {
     const auto              request = makeMMRequest();
     auto                    decode  = QueryConverter::transQuery(&request);

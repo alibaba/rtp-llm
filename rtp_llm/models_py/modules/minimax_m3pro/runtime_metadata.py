@@ -154,63 +154,6 @@ def build_runtime_metadata(
     if main_table.shape[0] != index_table.shape[0]:
         raise RuntimeError("M3Pro main/index block tables disagree on batch size")
 
-    import os as _os
-    if _os.environ.get("M3PRO_VERIFY_DEBUG") and bool(
-        getattr(main_inputs, "is_target_verify", False)
-    ) and not torch.cuda.is_current_stream_capturing():
-        try:
-            import sys as _sys
-
-            _pos = positions[:10].detach().cpu().tolist()
-            _cu = cu_query[:6].detach().cpu().tolist() if cu_query is not None and cu_query.numel() else None
-            _sl = sequence_lengths[:6].detach().cpu().tolist()
-            _t0 = main_table[0][:8].detach().cpu().tolist() if main_table.numel() else []
-            _it0 = index_table[0][:8].detach().cpu().tolist() if index_table.numel() else []
-            _phys = getattr(main_inputs, "kv_cache_block_id", None)
-            _phys_s = (
-                f"{tuple(_phys.shape)} r0={_phys[0][:6].detach().cpu().tolist()}"
-                if _phys is not None and _phys.numel()
-                else "None"
-            )
-            _iphys = getattr(index_inputs, "kv_cache_block_id", None)
-            _iphys_s = (
-                f"{tuple(_iphys.shape)} r0={_iphys[0][:6].detach().cpu().tolist()}"
-                if _iphys is not None and _iphys.numel()
-                else "None"
-            )
-            _blk_s = ""
-            try:
-                from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
-
-                for _bidx in (int(_t0[0]), int(_t0[1]) if len(_t0) > 1 else 0):
-                    _c = get_layer_caches_for_groups(kv_cache, 0, (MAIN_KV_TAG, INDEX_K_TAG))
-                    _base = _c[MAIN_KV_TAG].kv_cache_base
-                    if 0 <= _bidx < int(_base.shape[0]):
-                        _row = _base[_bidx].view(torch.uint8).float()
-                        _nz = float((_row != 0).float().mean())
-                        _b = _base[_bidx].view(torch.uint8)
-                        _h0 = _b[0:64].cpu().numpy().tobytes().hex()
-                        _h64 = _b[64:96].cpu().numpy().tobytes().hex()
-                        _h256 = _b[256:288].cpu().numpy().tobytes().hex()
-                        _blk_s += f" B{_bidx}:nz{_nz:.3f}h0={_h0[:48]}h64={_h64[:16]}h256={_h256[:16]}"
-            except Exception as _e:
-                _blk_s = f" blkerr={_e}"
-            print(
-                f"[M3PRO-VERIFYDBG] verify META rows={int(positions.numel())} pos_head={_pos} "
-                f"cu_query={_cu} seqlens={_sl} kernel_table={tuple(main_table.shape)} "
-                f"table0={_t0} phys_table={_phys_s} idx_ktable={tuple(index_table.shape)} "
-                f"idx_table0={_it0} idx_phys={_iphys_s} KVBLK:{_blk_s} "
-                f"RAW_SL={sequence_lengths[:4].detach().cpu().tolist()} "
-                f"RAW_CUQ={cu_query[:6].detach().cpu().tolist() if cu_query is not None and cu_query.numel() else None} "
-                f"RAW_POS={positions[:12].detach().cpu().tolist()}",
-                file=_sys.stderr,
-                flush=True,
-            )
-        except Exception as _e:
-            import sys as _sys
-
-            print(f"[M3PRO-VERIFYDBG] verify META logerr={_e}", file=_sys.stderr, flush=True)
-
     cp_context = None
     sharded_cache = None
     cp_sharded = bool(
@@ -280,28 +223,27 @@ def build_runtime_metadata(
             )
             main_slots, index_slots = sharded_cache.main_slots, sharded_cache.index_slots
         else:
-            main_slots = build_query_metadata(
-                main_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
-            ).slot_mapping
-            index_slots = build_query_metadata(
-                index_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
-            ).slot_mapping
+            query = build_query_metadata(
+                main_table, index_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
+            )
+            main_slots, index_slots = query.main_slots, query.index_slots
         write_positions, write_requests = full_positions, full_requests
         write_starts, write_row_starts = prefixes, full_cu[:-1]
         local_batch_ids = cp_context.req_id_per_token.to(torch.int32)
         local_positions = cp_context.global_positions.to(torch.int32)
     else:
-        main_query = build_query_metadata(
-            main_table, cu_query, positions, sequence_lengths, PAGE_SIZE
+        query = build_query_metadata(
+            main_table, index_table, cu_query, positions, sequence_lengths, PAGE_SIZE
         )
-        index_query = build_query_metadata(
-            index_table, cu_query, positions, sequence_lengths, PAGE_SIZE
-        )
-        local_batch_ids = main_query.batch_ids
-        local_positions = main_query.positions
+        local_batch_ids = query.batch_ids
+        local_positions = query.positions
         write_positions, write_requests = local_positions, local_batch_ids
-        main_slots, index_slots = main_query.slot_mapping, index_query.slot_mapping
-        sequence_lengths = main_query.sequence_lengths
+        main_slots, index_slots = query.main_slots, query.index_slots
+        sequence_lengths = query.sequence_lengths
+    write_positions = write_positions.contiguous()
+    write_requests = write_requests.contiguous()
+    write_starts = write_starts.contiguous()
+    write_row_starts = write_row_starts.contiguous()
     result = []
     for layer_id in layer_ids:
         caches = get_m3pro_layer_caches(kv_cache, layer_id)
@@ -327,10 +269,10 @@ def build_runtime_metadata(
                 index_tail=tail_data,
                 tail_block_table=tail_table,
                 tail_tokens_per_block=tail.seq_size_per_block,
-                write_positions=write_positions.contiguous(),
-                write_requests=write_requests.contiguous(),
-                write_starts=write_starts.contiguous(),
-                write_row_starts=write_row_starts.contiguous(),
+                write_positions=write_positions,
+                write_requests=write_requests,
+                write_starts=write_starts,
+                write_row_starts=write_row_starts,
                 cp_context=cp_context,
                 sharded_cache=sharded_cache,
                 is_decode=(

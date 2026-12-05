@@ -141,11 +141,11 @@ if triton is not None:
 def try_pack_mega_moe_se_shared_l1_input(
     x: torch.Tensor, payload: torch.Tensor, scales: torch.Tensor, block_m: int
 ) -> bool:
-    """Quantize the validated Prefill layout directly into the SE buffer."""
+    """Quantize the required layout directly into the SE buffer."""
     rows, hidden = x.shape
     if (
         triton is None
-        or rows < 4096
+        or rows <= 0
         or hidden != 7168
         or x.dtype != torch.bfloat16
         or not x.is_cuda

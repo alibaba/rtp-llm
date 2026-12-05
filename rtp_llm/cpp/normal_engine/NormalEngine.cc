@@ -317,7 +317,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
         dynamic_decode_gate_enabled_ = gate_result.value();
     }
-    initCacheManager(warm_up_result);
+    initCacheManager(warm_up_result, params.pp_draft_cache_config);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -1042,7 +1042,8 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
+void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result,
+                                    const std::optional<ModelConfig>& pp_draft_cache_config) {
     normalizeSystemPromptCacheConfig();
 #if USING_CUDA
     const char* release_unused = std::getenv("RTP_LLM_M3PRO_DSPARK_TRIM_BEFORE_KV");
@@ -1059,8 +1060,9 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
     const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
                                                   &propose_params_->getEngineInitParams().model_config_ :
                                                   nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
-        model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+    const auto* cache_draft_config = pp_draft_cache_config ? &*pp_draft_cache_config : draft_model_config;
+    auto config = CacheConfigCreator::createConfig(
+        model_config_, parallelism_config, kv_cache_config, sp_config, cache_draft_config, isMTPEagle(), isEagle());
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
@@ -1234,6 +1236,11 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
         && stream->maxBatchSize() > 1) {
         stream->reportError(ErrorCode::INVALID_PARAMS,
                             "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
+        return false;
+    }
+    if (sp_config.type == SP_TYPE_DSPARK && !stream->generateInput()->fake_query
+        && !stream->generateConfig()->isPrefillOnly() && stream->forceDisableSpRun()) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "DSpARK does not support disabling speculative decode per request");
         return false;
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {

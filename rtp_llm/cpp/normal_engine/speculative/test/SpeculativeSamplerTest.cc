@@ -11,6 +11,42 @@ namespace rtp_llm {
 namespace speculative {
 namespace {
 
+TEST(DSparkConfidenceVerifyTest, ChoosesPrefixesUnderGlobalBudget) {
+    auto logits = torch::tensor({{8.0f, 8.0f, -8.0f}, {0.0f, 8.0f, 8.0f}});
+    EXPECT_TRUE(torch::equal(SpeculativeSampler::allocateDSparkVerification(logits, 3),
+                             torch::tensor({2, 1}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(SpeculativeSampler::allocateDSparkVerification(logits, 0),
+                             torch::tensor({0, 0}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(SpeculativeSampler::allocateDSparkVerification(logits, 6),
+                             torch::tensor({3, 3}, torch::kInt32)));
+    EXPECT_THROW(SpeculativeSampler::allocateDSparkVerification(logits, 7), c10::Error);
+}
+
+TEST(DSparkConfidenceVerifyTest, ZeroSurvivalTiesStillAllocateOnlyPrefixes) {
+    auto logits = torch::full({2, 3}, -std::numeric_limits<float>::infinity());
+    logits[0][0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_TRUE(torch::equal(SpeculativeSampler::allocateDSparkVerification(logits, 4),
+                             torch::tensor({3, 1}, torch::kInt32)));
+}
+
+TEST(ExecRejectionSamplingTest, BoundedPrefixUsesItsOwnBonusToken) {
+    auto i32 = torch::TensorOptions(torch::kInt32).device(torch::kCUDA);
+    auto f32 = torch::TensorOptions(torch::kFloat32).device(torch::kCUDA);
+    auto drafts = torch::ones({3, 3}, i32);
+    auto targets = torch::tensor({2, 1, 1, 0, 1, 3, 0, 0, 1, 1, 2, 0}, i32).view({12, 1});
+    auto probabilities = torch::zeros({3, 4, 4}, f32)
+                             .scatter_(2, targets.view({3, 4, 1}).to(torch::kLong), 1.0);
+    auto uniforms = torch::full({3, 4}, 0.5, f32);
+    auto stochastic = torch::tensor({false, true, true}, i32.dtype(torch::kBool));
+    auto valid = torch::tensor({0, 1, 2}, i32);
+    auto emitted = torch::zeros({3, 4}, i32);
+    auto lengths = torch::zeros({3}, i32);
+    execRejectionSampling({{}, drafts, uniforms, probabilities, targets, emitted, lengths, stochastic, true, valid});
+    EXPECT_TRUE(torch::equal(lengths.cpu(), torch::tensor({1, 2, 3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(emitted.cpu(),
+                             torch::tensor({{2, 0, 0, 0}, {1, 3, 0, 0}, {1, 1, 2, 0}}, torch::kInt32)));
+}
+
 TEST(FastTopKSamplerTest, TopKOneReturnsArgmaxWithPointMassProbability) {
     FastTopKSampler sampler;
     auto            logits = torch::tensor({{1.0f, 2.0f, 5.0f, 3.0f}});

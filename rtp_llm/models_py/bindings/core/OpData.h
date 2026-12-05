@@ -418,6 +418,7 @@ struct RejectionSamplingParams {
      * false so verification uses the actual proposal distribution.
      */
     bool draft_probs_point_mass = false;
+    torch::Tensor valid_draft_lengths;
 };
 
 struct RejectionSamplingLaunchConfig {

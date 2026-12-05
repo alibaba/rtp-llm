@@ -4912,6 +4912,33 @@ TEST_F(BlockTreeCacheTest, EventPublicationTracksInsertDuplicateAndRealEviction)
     EXPECT_EQ(publisher->events[3].type, KVCacheEventType::BLOCK_DELETE);
 }
 
+TEST_F(BlockTreeCacheTest, TargetOnlyPagesCannotMatchAReusableFullDraftGroup) {
+    const auto pools = makeStructuralDevicePools(2, "target_and_draft");
+    std::vector<GroupSetPtr> groups{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pools[0]}, nullptr, nullptr),
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pools[1]}, nullptr, nullptr)};
+    initializeSingleMemberGroupSets(groups, pools);
+    auto cache = makeBlockTreeCacheForTest(std::move(groups));
+    std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(2));
+    for (auto& per_key : resources) {
+        per_key[0].device_blocks = {pools[0]->malloc().value()};
+    }
+    cache->insert({100, 200}, resources, Tier::DEVICE);
+    EXPECT_EQ(cache->match({100, 200}).matched_device_blocks, 0u);
+
+    resources[0][1].device_blocks = {pools[1]->malloc().value()};
+    cache->insert({100, 200}, resources, Tier::DEVICE);
+    auto partial = cache->match({100, 200});
+    EXPECT_EQ(partial.matched_device_blocks, 1u);
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, partial.matched_device_resources);
+
+    resources[1][1].device_blocks = {pools[1]->malloc().value()};
+    cache->insert({100, 200}, resources, Tier::DEVICE);
+    auto complete = cache->match({100, 200});
+    EXPECT_EQ(complete.matched_device_blocks, 2u);
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, complete.matched_device_resources);
+}
+
 TEST_F(BlockTreeCacheTest, EventPublicationTracksComponentsIndependently) {
     auto pools = std::vector<DeviceBlockPoolPtr>{makeStructuralDevicePool(0), makeStructuralDevicePool(1)};
     std::vector<GroupSetPtr> groups{

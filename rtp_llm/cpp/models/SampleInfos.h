@@ -84,6 +84,9 @@ public:
     bool          token_ids_are_point_mass = false;
     torch::Tensor raw_logprobs_logits;
     torch::Tensor raw_logprobs_row_indices;
+    // Optional per-request DSpARK proposal cap. The target row at this offset
+    // supplies the bonus when the selected prefix is fully accepted.
+    torch::Tensor valid_draft_lengths;
 };
 
 struct MergedOutput {

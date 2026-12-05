@@ -6,6 +6,7 @@
 #include "aios/network/rdma/accl/RdmaMempool.h"
 #include "aios/network/accl-barex/include/accl/barex/highlevel/xclient_transport.h"
 #include "autil/LoopThread.h"
+#include "autil/ThreadPool.h"
 #include <memory>
 #include <string>
 #include <shared_mutex>
@@ -37,8 +38,7 @@ public:
 
 private:
     std::shared_ptr<RdmaHostConnectionPool> getOrCreateConnectionPool(const std::string& ip, uint32_t port);
-    std::shared_ptr<RdmaConnection> makeConnection(const std::string& ip, uint32_t port);
-    void startConnection(const std::shared_ptr<RdmaConnection>& connection, const std::string& ip, uint32_t port);
+    void startConnection(const std::shared_ptr<RdmaConnection>& connection, const std::string& ip, uint32_t port, bool cold);
     void sweepExpiredPendingRequests();
 
 private:
@@ -58,7 +58,8 @@ private:
     std::shared_ptr<IRdmaMemoryManager> memory_manager_;
 
     // Periodic sweep of expired pending requests across all connections
-    autil::LoopThreadPtr deadline_sweep_thread_;
+    autil::LoopThreadPtr               deadline_sweep_thread_;
+    std::shared_ptr<autil::ThreadPool> connect_retry_pool_;
 
     // 初始化标志
     bool initialized_ = false;

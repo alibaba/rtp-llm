@@ -10,6 +10,9 @@
 
 namespace rtp_llm {
 
+// Only draft-window peers need to agree on this protocol revision.
+inline constexpr uint32_t kM3ProDSparkWindowProtocolVersion = 1;
+
 /// @brief head 维切分参数，直接喂给 LayerBlockConverter::convertIndexToBuffer。
 struct PartitionSpec {
     int count = 1;
@@ -59,7 +62,8 @@ struct KeyShardSpec {
     int replica_split_count = 1;
     int replica_split_index = 0;
 
-    // Limit the logical request suffix before applying the CP ownership rule.
+    // A private draft pool reads the logical suffix before applying CP ownership.
+    // Decode target-prefix reuse cannot satisfy this independent suffix.
     size_t logical_tail_count = 0;
 
     bool operator==(const KeyShardSpec& o) const {

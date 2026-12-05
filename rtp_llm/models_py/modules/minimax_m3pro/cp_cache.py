@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -20,56 +21,52 @@ from rtp_llm.models_py.modules.minimax_m3pro.host_main_kv import gather_host_mai
 def _plan_pages(prefixes, lengths, main_table, index_table, cp_size, cp_rank):
     """Plan one set of rendezvous rows for both cache groups.
 
-    TP broadcasts the compact allocation tables from rank zero. A full CP
-    stripe can therefore be shared by requests with the same pair of block
-    IDs. Keep the last incomplete stripe private: its last page can receive
-    fresh rows, and ranks past the end of the prefix have nothing to send.
+    Identical fully cached stripes share a reader entry across requests.
+    Partial stripes stay private because they may also hold current tokens.
     """
-    prefix_rows = []
-    shared_stripes = {}
-    history = []
-    tail_pages = 0
-    reader_rows = []
-    for req, (prefix, length) in enumerate(zip(prefixes, lengths)):
-        prefix_pages = (prefix + PAGE_SIZE - 1) // PAGE_SIZE
-        total_pages = (prefix + length + PAGE_SIZE - 1) // PAGE_SIZE
-        row = []
-        prefix_stripes = (prefix_pages + cp_size - 1) // cp_size
-        if min(len(main_table[req]), len(index_table[req])) < prefix_stripes:
-            raise RuntimeError("M3Pro sharded prefill has an incomplete prefix table")
-        for block in range(prefix_stripes):
-            main_id = main_table[req][block]
-            index_id = index_table[req][block]
-            if min(main_id, index_id) <= 0:
-                raise RuntimeError("M3Pro sharded prefill has an unallocated prefix block")
-            fully_cached = (block + 1) * cp_size * PAGE_SIZE <= prefix
-            key = (main_id, index_id)
-            stripe = shared_stripes.get(key) if fully_cached else None
-            if stripe is None:
-                stripe = len(history)
-                owner_has_prefix = block * cp_size + cp_rank < prefix_pages
-                history.append(key if owner_has_prefix else (0, 0))
-                if fully_cached:
-                    shared_stripes[key] = stripe
-            row.append(stripe)
-        reader_rows.append((row, prefix_pages, total_pages))
-        prefix_rows.append(tail_pages)
-        tail_pages += total_pages - prefix_pages
+    prefix_pages = (np.asarray(prefixes, dtype=np.int64) + PAGE_SIZE - 1) // PAGE_SIZE
+    total_pages = (np.asarray(prefixes, dtype=np.int64) + lengths + PAGE_SIZE - 1) // PAGE_SIZE
+    stripes = (prefix_pages + cp_size - 1) // cp_size
+    stripe_columns = np.arange(int(stripes.max()))
+    if min(main_table.shape[1], index_table.shape[1]) < stripe_columns.size:
+        raise RuntimeError("M3Pro sharded prefill has an incomplete prefix table")
+    rows, columns = np.nonzero(stripe_columns[None, :] < stripes[:, None])
+    main_ids = main_table[rows, columns]
+    index_ids = index_table[rows, columns]
+    if np.any(main_ids <= 0) or np.any(index_ids <= 0):
+        raise RuntimeError("M3Pro sharded prefill has an unallocated prefix block")
 
-    history_count = len(history)
-    history_pages = history_count * cp_size
-    width = max(total_pages for _, _, total_pages in reader_rows)
-    table = []
-    for (stripes, prefix_pages, total_pages), tail_start in zip(reader_rows, prefix_rows):
-        cached = [
-            (page % cp_size) * history_count + stripes[page // cp_size]
-            for page in range(prefix_pages)
-        ]
-        start = history_pages + tail_start
-        table.extend(cached)
-        table.extend(range(start, start + total_pages - prefix_pages))
-        table.extend([-1] * (width - total_pages))
-    return table, width, history, history_pages + tail_pages
+    complete = (columns + 1) * cp_size * PAGE_SIZE <= np.asarray(prefixes)[rows]
+    # A unique third key prevents aliasing incomplete stripes. Preserve
+    # first-occurrence ordering so all ranks agree on the gather layout.
+    private_key = np.where(complete, 0, np.arange(rows.size) + 1)
+    keys = np.stack((main_ids, index_ids, private_key), axis=-1)
+    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    first = first[order]
+    stripe_ids = np.empty_like(order)
+    stripe_ids[order] = np.arange(order.size)
+    offsets = np.empty((len(lengths), stripe_columns.size), dtype=np.int32)
+    offsets[rows, columns] = stripe_ids[inverse.reshape(-1)]
+
+    local_pages = first.size
+    history_pages = local_pages * cp_size
+    owner_has_prefix = columns[first] * cp_size + cp_rank < prefix_pages[rows[first]]
+    history = np.stack(
+        (np.where(owner_has_prefix, main_ids[first], 0),
+         np.where(owner_has_prefix, index_ids[first], 0))
+    )
+    width = int(total_pages.max())
+    table = np.full((len(lengths), width), -1, dtype=np.int32)
+    all_columns = np.arange(width)
+    tail_start = history_pages
+    for req, (prefix, total) in enumerate(zip(prefix_pages, total_pages)):
+        cached = all_columns[:prefix]
+        table[req, :prefix] = (cached % cp_size) * local_pages + offsets[req, cached // cp_size]
+        tail_count = int(total - prefix)
+        table[req, prefix:total] = tail_start + all_columns[:tail_count]
+        tail_start += tail_count
+    return table, history, tail_start
 
 
 @triton.jit
@@ -130,22 +127,26 @@ class M3ProShardedPrefillCache:
             or index.stride(1) != 1
         ):
             raise RuntimeError("M3Pro sharded prefill requires compact CP block tables")
-        # Device-input mode can publish the compact page tables on CUDA.
-        # Keep the existing CPU tables on the host and copy only when needed.
-        table, width, history, pages = _plan_pages(
-            prefixes, lengths, main_host.cpu().tolist(), index_host.cpu().tolist(),
+        # Only read the compact prefix columns. The engine normally supplies
+        # these tables on CPU; device-input mode needs one bounded copy per group.
+        stripe_tokens = cp.cp_size * PAGE_SIZE
+        prefix_columns = (max(prefixes) + stripe_tokens - 1) // stripe_tokens
+        table, history, pages = _plan_pages(
+            prefixes, lengths,
+            main_host[:, :prefix_columns].cpu().numpy(),
+            index_host[:, :prefix_columns].cpu().numpy(),
             cp.cp_size, cp.cp_rank,
         )
-        local_pages = len(history)
+        local_pages = history.shape[1]
         history_pages = local_pages * cp.cp_size
-        # One pinned upload for the logical reader table and both packing lists.
-        cpu_plan = torch.tensor(
-            table + [b[0] for b in history] + [b[1] for b in history],
-            dtype=torch.int32, pin_memory=True,
-        )
+        width = table.shape[1]
+        # Put the reader table and both packing lists in one pinned upload.
+        cpu_plan = torch.empty(table.size + history.size, dtype=torch.int32, pin_memory=True)
+        cpu_plan[:table.size].view(table.shape).copy_(torch.from_numpy(table))
+        cpu_plan[table.size:].view(history.shape).copy_(torch.from_numpy(history))
         plan = cpu_plan.to(positions.device, non_blocking=True)
-        block_table = plan[: batch * width].view(batch, width)
-        history_ids = plan[batch * width :].view(2, local_pages)
+        block_table = plan[:table.size].view(batch, width)
+        history_ids = plan[table.size:].view(2, local_pages)
         main_slots = torch.empty_like(positions, dtype=torch.int64)
         index_slots = torch.empty_like(main_slots)
         reader_slots = torch.empty_like(main_slots)
