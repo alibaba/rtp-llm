@@ -5,18 +5,57 @@ load("//bazel:arch_select.bzl", "no_block_copy_link_deps", "torch_deps")
 # IBlockPool lifecycle. Keeping this target below allocator/group targets avoids
 # a cycle with the full block_tree_cache library.
 cc_library(
-    name = "device_block_pool",
-    srcs = [
-        "block_pool/DeviceBlockPool.cc",
-        "block_pool/IBlockPool.cc",
+    name = "i_block_pool",
+    srcs = ["block_pool/IBlockPool.cc"],
+    hdrs = ["block_pool/IBlockPool.h"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rtp_llm/cpp/cache:cache_types",
+        "//rtp_llm/cpp/utils:core_utils",
     ],
+)
+
+cc_library(
+    name = "host_block_pool",
+    srcs = [
+        "block_pool/AlignedHostMemory.cc",
+        "block_pool/HostBlockPool.cc",
+    ] + select({
+        "@//:using_cuda": ["block_pool/CudaHostMemoryRegistration.cc"],
+        "//conditions:default": ["block_pool/UnsupportedHostMemoryRegistration.cc"],
+    }),
     hdrs = [
-        "block_pool/DeviceBlockPool.h",
-        "block_pool/IBlockPool.h",
+        "block_pool/AlignedHostMemory.h",
+        "block_pool/HostBlockPool.h",
+        "block_pool/HostMemoryRegistration.h",
     ],
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
+        ":i_block_pool",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps() + select({
+        "@//:using_cuda": [
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "device_block_pool",
+    srcs = [
+        "block_pool/DeviceBlockPool.cc",
+    ],
+    hdrs = [
+        "block_pool/DeviceBlockPool.h",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":i_block_pool",
         "//rtp_llm/cpp/cache:block_info",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache:memory_layout_strategy",
@@ -96,13 +135,8 @@ cc_library(
         "block_pool/DiskBlockIO.cc",
         "block_pool/DiskBlockPool.cc",
         "block_pool/DiskMountGuard.cc",
-        "block_pool/AlignedHostMemory.cc",
-        "block_pool/HostBlockPool.cc",
         "block_pool/HostStagingBlockPool.cc",
-    ] + select({
-        "@//:using_cuda": ["block_pool/CudaHostMemoryRegistration.cc"],
-        "//conditions:default": ["block_pool/UnsupportedHostMemoryRegistration.cc"],
-    }),
+    ],
     hdrs = [
         "BlockTree.h",
         "BlockTreeCache.h",
@@ -146,10 +180,7 @@ cc_library(
         "block_pool/DiskBlockIO.h",
         "block_pool/DiskBlockPool.h",
         "block_pool/DiskMountGuard.h",
-        "block_pool/AlignedHostMemory.h",
-        "block_pool/HostBlockPool.h",
         "block_pool/HostStagingBlockPool.h",
-        "block_pool/HostMemoryRegistration.h",
     ],
     copts = copts(),
     visibility = ["//visibility:public"],
@@ -158,6 +189,7 @@ cc_library(
         ":block_tree_task_pool",
         ":crc_dump_writer",
         ":device_block_pool",
+        ":host_block_pool",
         "//rtp_llm/cpp/cache:batch_kv_cache_resource",
         "//rtp_llm/cpp/cache:cache_capacity_negotiator",
         "//rtp_llm/cpp/cache:cache_group_type",

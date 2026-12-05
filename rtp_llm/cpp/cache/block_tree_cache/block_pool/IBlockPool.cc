@@ -16,6 +16,8 @@ IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): confi
         typed_refcounts.assign(config_->physical_block_count, 0);
     }
     free_blocks_.reserve(config_->physical_block_count - 1);
+    // Returning an allocated block must remain possible under memory pressure.
+    released_blocks_.reserve(config_->physical_block_count - 1);
     for (BlockIdxType block = 1; block < static_cast<BlockIdxType>(config_->physical_block_count); ++block) {
         free_blocks_.push_back(block);
     }
@@ -23,8 +25,9 @@ IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): confi
 }
 
 void IBlockPool::setCapacityChangeCallback(std::function<void()> callback) {
+    auto owned = callback ? std::make_shared<const std::function<void()>>(std::move(callback)) : nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
-    capacity_change_callback_ = std::move(callback);
+    capacity_change_callback_ = std::move(owned);
 }
 
 const std::string& IBlockPool::poolName() const {
@@ -86,6 +89,7 @@ std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
         for (std::vector<uint32_t>& typed_refcounts : tree_refcounts_by_type_) {
             typed_refcounts[block] = 0;
         }
+        onAllocateNoLock(block);
         updateAvailableBlocksNumNoLock(block, was_available);
     }
     return result;
@@ -144,6 +148,14 @@ void IBlockPool::decTreeRef(BlockIdxType block, BlockTreeRefType ref_type) {
 }
 
 void IBlockPool::decTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type) {
+    decTreeRefImpl(blocks, ref_type, false);
+}
+
+void IBlockPool::decSortedTreeRefs(const BlockIdList& blocks, BlockTreeRefType ref_type) {
+    decTreeRefImpl(blocks, ref_type, true);
+}
+
+void IBlockPool::decTreeRefImpl(const BlockIdList& blocks, BlockTreeRefType ref_type, bool sorted) {
     RTP_LLM_CHECK(ref_type != BlockTreeRefType::FROZEN);
     const size_t ref_type_index = treeRefTypeIndex(ref_type);
     mutateAllocatedBlocks(
@@ -172,7 +184,8 @@ void IBlockPool::decTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type
             }
             updateActiveBlocksNumNoLock(block, was_active);
             updateAvailableBlocksNumNoLock(block, was_available);
-        });
+        },
+        sorted);
 }
 
 uint32_t IBlockPool::treeRefCount(BlockIdxType block) const {
@@ -200,10 +213,16 @@ bool IBlockPool::validBlock(BlockIdxType block) const {
 
 bool IBlockPool::isAllocated(BlockIdxType block) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!validBlockNoLock(block)) {
-        return false;
-    }
-    return allocated_[block] != 0;
+    return isAllocatedNoLock(block);
+}
+
+bool IBlockPool::isAllocatedNoLock(BlockIdxType block) const {
+    return validBlockNoLock(block) && allocated_[block] != 0;
+}
+
+bool IBlockPool::isReclaimableCacheBlock(BlockIdxType block) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return isAllocatedNoLock(block) && isAvailableNoLock(block);
 }
 
 size_t IBlockPool::totalBlocksNum() const {
@@ -253,6 +272,9 @@ void IBlockPool::checkAllocatedNoLock(BlockIdxType block) const {
 }
 
 void IBlockPool::checkUniqueBlocksNoLock(const BlockIdList& blocks) const {
+    if (blocks.size() < 2) {
+        return;
+    }
     BlockIdList sorted_blocks(blocks.begin(), blocks.end());
     std::sort(sorted_blocks.begin(), sorted_blocks.end());
     RTP_LLM_CHECK_WITH_INFO(std::adjacent_find(sorted_blocks.begin(), sorted_blocks.end()) == sorted_blocks.end(),

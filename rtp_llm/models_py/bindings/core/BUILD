@@ -2,6 +2,12 @@ load("//:def.bzl", "rpm_library", "copts")
 load("@arch_config//:arch_select.bzl", "torch_deps")
 
 cc_library(
+    name = "qsa_host_page_record",
+    hdrs = ["QsaHostPageRecord.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "gpu_block_copy",
     srcs = ["GpuBlockCopy.cc"],
     hdrs = ["GpuBlockCopy.h"],

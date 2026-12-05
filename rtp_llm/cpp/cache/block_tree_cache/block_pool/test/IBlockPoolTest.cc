@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <optional>
 #include <thread>
 
@@ -245,6 +246,33 @@ TEST(IBlockPoolTest, MultipleTreeRefsReleaseOnlyAtLastHolder) {
     EXPECT_FALSE(pool->isAllocated(*block));
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), 0u);
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+}
+
+TEST(IBlockPoolTest, PreparedStoreReleaseDoesNotCopyTheCapacityCallback) {
+    struct Notify {
+        bool& reject_copy;
+        size_t& calls;
+        Notify(bool& reject, size_t& count): reject_copy(reject), calls(count) {}
+        Notify(const Notify& other): reject_copy(other.reject_copy), calls(other.calls) {
+            if (reject_copy) {
+                throw std::bad_alloc();
+            }
+        }
+        void operator()() const { ++calls; }
+    };
+
+    auto pool = makeInitializedPool(4);
+    auto blocks = pool->malloc(3);
+    ASSERT_TRUE(blocks);
+    pool->incTreeRef(*blocks, BlockTreeRefType::STORE);
+    bool reject_copy = false;
+    size_t calls = 0;
+    pool->setCapacityChangeCallback(Notify(reject_copy, calls));
+    reject_copy = true;
+    EXPECT_NO_THROW(pool->decSortedTreeRefs(*blocks, BlockTreeRefType::STORE));
+    EXPECT_EQ(pool->freeBlocksNum(), 3u);
+    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::STORE), 0u);
+    EXPECT_EQ(calls, 1u);
 }
 
 TEST(IBlockPoolTest, FreezeDeduplicatesOperationsAndSurvivesOrdinaryReferenceRelease) {

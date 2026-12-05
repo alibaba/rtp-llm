@@ -27,6 +27,15 @@ py_library(
     ],
 )
 
+# Narrow deps on purpose: the replay entry validates cache metadata only, so
+# this runs on a CPU host without the native engine runfiles.
+py_test(
+    name = "draft_host_prefix_test",
+    srcs = ["draft_host_prefix_test.py"],
+    main = "draft_host_prefix_test.py",
+    deps = ["//rtp_llm/models_py:qsa_draft_replay_contract"],
+)
+
 models_py_test(
     name = "mtp_test",
     src = "mtp_test.py",
@@ -114,6 +123,7 @@ models_py_test(
 test_suite(
     name = "qwen4_runtime",
     tests = [
+        ":draft_host_prefix_test",
         ":mtp_test",
         ":ple_cache_test",
         ":ple_graph_test",

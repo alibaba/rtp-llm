@@ -11,6 +11,7 @@
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/LinearCacheManager.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
@@ -27,20 +28,39 @@
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 
 namespace rtp_llm {
-namespace {
-
-struct DecodePageLease {
-    DecodePageLease(DeviceBlockPoolPtr pool, BlockIndicesType pages): pool(std::move(pool)), pages(std::move(pages)) {
+struct DevicePageLease {
+    DevicePageLease(DeviceBlockPoolPtr pool, BlockIndicesType pages): pool(std::move(pool)), pages(std::move(pages)) {
         this->pool->incRef(this->pages);
     }
 
-    ~DecodePageLease() {
+    ~DevicePageLease() {
         pool->decRef(pages);
     }
 
     DeviceBlockPoolPtr pool;
     BlockIndicesType   pages;
 };
+
+// A Main Host seal whose D2H copy settled but whose publication is pending.
+// Destroying the stage without committing rolls the seal back: the request
+// keeps its Device pages and host_prefix_blocks, and the staged Host pages and
+// transfer holds are released with the snapshots.
+struct HostSealStage {
+    struct Source {
+        int                              row;
+        std::string_view                 tag;
+        std::shared_ptr<BlockIds>        table;
+        size_t                           begin;
+        size_t                           end;
+        std::shared_ptr<DevicePageLease> hold;
+    };
+
+    BatchKVCacheResourcePtr                     resource;
+    std::vector<std::shared_ptr<ServingPrefix>> snapshots;
+    std::vector<Source>                         sources;
+};
+
+namespace {
 
 // CP shard helpers: when mapper is null/passthrough, all helpers no-op.
 inline CacheKeysType cpCanonicalCacheKeys(const std::shared_ptr<CPSlotMapper>& mapper, const CacheKeysType& full) {
@@ -65,6 +85,33 @@ inline int cpEffectiveSeqLenForReserve(const std::shared_ptr<CPSlotMapper>& mapp
                                        std::string_view                     tag,
                                        int                                  seq_len) {
     return (mapper && mapper->isSharded()) ? mapper->effectiveSeqLenForAlloc(config, tag, seq_len) : seq_len;
+}
+
+int hostPrefillAllocationEnd(const MallocInfo& request, const GroupBase& group, int effective_tokens) {
+    if (!request.rolling_host_prefill || !group.policy.host_prefix_source || request.incr_seq_len_override >= 0) {
+        return effective_tokens;
+    }
+    // Initial admission keeps the matched prefix and space for one page. The
+    // scheduler charges the actual subsequent grant against the shared budget.
+    const auto& row = request.batch_kv_cache_resource->cacheResource(0);
+    const auto prefix = std::max(row.blockIds(group.tag).hostPrefixBlocks(), row.deviceReuseBlockNum());
+    const auto first_window = (static_cast<int64_t>(prefix) + 1) * static_cast<int64_t>(group.seqSizePerBlock());
+    return static_cast<int>(std::min<int64_t>(effective_tokens, first_window));
+}
+
+int privateLinearInitialBlocks(const MallocInfo& request, const GroupBase& group, size_t key_tokens, int tail_blocks) {
+    const auto& bound_groups = request.private_linear_chunk_groups;
+    if (request.batch_kv_cache_resource->linearChunkStates().count(group.tag) != 0
+        || std::find(bound_groups.begin(), bound_groups.end(), group.tag) == bound_groups.end()) {
+        return 0;
+    }
+    const auto checkpoints =
+        request.reuse_cache
+            ? LinearChunkState::checkpointLimit(
+                  request.complete_token_ids->seqLength(), request.max_total_tokens, key_tokens, tail_blocks)
+            : 0;
+    const int banks = static_cast<int>(LinearChunkState::reservedPages(checkpoints));
+    return banks * request.batch_kv_cache_resource->batchSize();
 }
 
 RequiredPositions chunkCachePositions(const MallocInfo& malloc_info, const GroupBase& group) {
@@ -175,6 +222,7 @@ MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo& malloc_info) 
         std::shared_ptr<AsyncContext> pending_async_context = std::move(init_result.async_context);
         auto                          prefill_info          = malloc_info;
         prefill_info.enable_remove_skipped_blocks           = false;
+        prefill_info.rolling_host_prefill &= !load_context;
         MallocResult incr_result                            = incrMalloc(prefill_info);
         if (!incr_result.success) {
             if (load_context != nullptr) {
@@ -311,6 +359,239 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     }
 }
 
+MallocStatus CoordinatorCacheManager::reserveHostWritePages(const MallocInfo& info,
+                                                             std::shared_ptr<const HostWriteReservation>& credit) {
+    if (!block_tree_cache_) {
+        return MallocStatus::INTERNAL_ERROR;
+    }
+    const auto& sets = block_tree_cache_->groupSets();
+    const auto& resource = *info.batch_kv_cache_resource;
+    const auto previous = resource.hostWriteReservation();
+    // Decode can verify more tokens than it accepts. Reserve for the maximum
+    // write frontier, then release credits outside the accepted frontier.
+    const int64_t tokens = static_cast<int64_t>(info.incrSeqLen())
+                           + (info.rolling_host_prefill ? 0 : info.complete_token_ids->getReserveStep());
+    RTP_LLM_CHECK(tokens >= 0 && tokens <= std::numeric_limits<int>::max());
+    auto reservation = std::make_shared<HostWriteReservation>();
+    reservation->rows.resize(resource.batchSize());
+    for (int row = 0; row < resource.batchSize(); ++row) {
+        auto& spans = reservation->rows[row];
+        spans.resize(sets.size());
+        for (const auto& set : sets) {
+            const auto id = set->groupSetId();
+            const auto& main = set->group(set->groupTags().front());
+            if (!main.policy.host_prefix_source) {
+                continue;
+            }
+            auto& span = spans[id];
+            span.first_block = resource.groupBlockIds(row, main.tag)->hostPrefixBlocks();
+            const auto end = static_cast<size_t>(
+                cpEffectiveSeqLenForGroup(cp_slot_mapper_, config_, main.tag, static_cast<int>(tokens)))
+                / main.seqSizePerBlock();
+            if (end > set->hostPool()->totalBlocksNum()) {
+                return MallocStatus::PERMANENT_RESOURCE_EXHAUSTED;
+            }
+            if (end <= span.first_block) {
+                continue;
+            }
+            const auto needed = end - span.first_block;
+            if (previous && static_cast<size_t>(row) < previous->rows.size()) {
+                const auto& old = previous->rows[row].at(id);
+                if (old.first_block == span.first_block) {
+                    const auto reusable = std::min(needed, old.pages.size());
+                    span.pages.reserve(needed);
+                    for (size_t i = 0; i < reusable; ++i) {
+                        span.pages.push_back(old.pages[i].retain());
+                    }
+                }
+            }
+            if (span.pages.size() < needed) {
+                auto additional = block_tree_cache_->reserveHostPages(main.tag, needed - span.pages.size());
+                if (!additional) {
+                    return MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+                }
+                std::move(additional->begin(), additional->end(), std::back_inserter(span.pages));
+            }
+        }
+    }
+    size_t held_pages = 0;
+    for (const auto& row : reservation->rows) {
+        for (const auto& span : row) {
+            held_pages += span.pages.size();
+        }
+    }
+    // Paired with main_pages_in_flight= at seal time: together they bound the
+    // Device Main write window and the Host credit this request holds, which is
+    // what the chunked-prefill acceptance arm records.
+    RTP_LLM_LOG_DEBUG("[qsa-hisparse] request=%ld host_credit_pages=%zu rows=%zu",
+                      info.request_id, held_pages, reservation->rows.size());
+    credit = std::move(reservation);
+    return MallocStatus::NONE;
+}
+
+std::shared_ptr<HostSealStage> CoordinatorCacheManager::stageHostWriteWindow(const BatchKVCacheResourcePtr& resource,
+                                                                            int committed_tokens) {
+    // The executor has fenced the producer stream. Retain each transfer's
+    // source independently of the request table until the copy is settled.
+    // Nothing here mutates the request's page table or publishes a snapshot:
+    // the caller commits only once every request in its transaction staged.
+    std::lock_guard<std::mutex> lock(malloc_mutex_);
+    if (!block_tree_cache_ || !resource || committed_tokens < 0) {
+        return nullptr;
+    }
+    const auto& sets = block_tree_cache_->groupSets();
+    const auto reservation = resource->hostWriteReservation();
+    if (!reservation || reservation->rows.size() != static_cast<size_t>(resource->batchSize())) {
+        return nullptr;
+    }
+    auto stage = std::make_shared<HostSealStage>();
+    stage->resource = resource;
+    auto& snapshots = stage->snapshots;
+    auto& sources = stage->sources;
+    snapshots.resize(resource->batchSize());
+    TransferTask transfer({}, std::chrono::milliseconds(block_tree_cache_->config().host_cache_sync_timeout_ms));
+    for (int row = 0; row < resource->batchSize(); ++row) {
+        const auto previous = resource->servingPrefix(row);
+        for (size_t id = 0; id < sets.size(); ++id) {
+            const auto& set = sets[id];
+            const auto& tags = set->groupTags();
+            if (!set->group(tags.front()).policy.host_prefix_source) {
+                continue;
+            }
+            const auto& main = set->group(tags.front());
+            const int local_tokens = cpEffectiveSeqLenForGroup(cp_slot_mapper_, config_, main.tag, committed_tokens);
+            const auto end = static_cast<size_t>(local_tokens) / main.seqSizePerBlock();
+            const auto begin = resource->groupBlockIds(row, main.tag)->hostPrefixBlocks();
+            if (end <= begin) {
+                continue;
+            }
+            const auto& span = reservation->rows[row].at(id);
+            if (span.first_block != begin || span.pages.size() < end - begin) {
+                return nullptr;
+            }
+            auto& snapshot = snapshots[row];
+            if (!snapshot) {
+                snapshot = std::make_shared<ServingPrefix>();
+                snapshot->groups.resize(sets.size());
+                if (previous) {
+                    snapshot->matched_blocks = previous->matched_blocks;
+                    snapshot->route_pages = previous->route_pages;
+                    for (size_t group = 0; group < sets.size(); ++group) {
+                        auto& dest = snapshot->groups[group];
+                        const auto& origin = previous->groups.at(group);
+                        dest.first_block = origin.first_block;
+                        dest.device = origin.device;
+                        for (const auto& page : origin.host) {
+                            dest.host.push_back(page.retain());
+                        }
+                    }
+                }
+            }
+            auto& history = snapshot->groups[id].host;
+            RTP_LLM_CHECK(history.size() == begin);
+            for (size_t member = 0; member < tags.size(); ++member) {
+                auto table = resource->groupBlockIds(row, tags[member]);
+                const auto& blocks = table->blocks();
+                if (table->hostPrefixBlocks() != begin || blocks.size() < end) {
+                    return nullptr;
+                }
+                BlockIndicesType pages(blocks.begin() + begin, blocks.begin() + end);
+                if (std::any_of(pages.begin(), pages.end(), [](BlockIdxType page) { return page <= 0; })) {
+                    return nullptr;
+                }
+                sources.push_back({row, tags[member], std::move(table), begin, end,
+                    std::make_shared<DevicePageLease>(set->devicePools()[member], std::move(pages))});
+            }
+            for (size_t pos = begin; pos < end; ++pos) {
+                BlockIndicesType ids;
+                ids.reserve(tags.size());
+                for (const auto& tag : tags) {
+                    ids.push_back(resource->blocks(row, tag)[pos]);
+                }
+                auto lease = span.pages[pos - begin].retain();
+                transfer.addDescriptor(TransferDescriptor::deviceToHost(id, std::move(ids), lease.block()));
+                history.push_back(std::move(lease));
+            }
+        }
+    }
+    resource->setHostWriteReservation(nullptr);
+    if (transfer.descriptors().empty()) {
+        return stage;
+    }
+    // Save the targets in the snapshots while the synchronous dispatcher owns
+    // the transfer. Unknown completion cannot return either end to the pools.
+    const auto descriptors = transfer.descriptors();
+    RTP_LLM_LOG_DEBUG("[qsa-hisparse] main_pages_in_flight=%zu", descriptors.size());
+    const auto quarantine = [&] {
+        for (const auto& descriptor : descriptors) {
+            sets[descriptor.group_set_id]->hostPool()->freezeBlock(descriptor.singleBlockAt(Tier::HOST));
+        }
+        for (const auto& source : sources) {
+            for (const auto id : source.hold->pages) {
+                source.hold->pool->freezeBlock(id);
+            }
+        }
+    };
+    TransferResult result;
+    try {
+        result = block_tree_cache_->executeServingTransfer(std::move(transfer));
+    } catch (...) {
+        quarantine();
+        throw;
+    }
+    if (!result.ok()) {
+        if (result.status.code() == ErrorCode::TRANSFER_COMPLETION_UNKNOWN) {
+            quarantine();
+        }
+        return nullptr;
+    }
+    return validateStagedHostWriteWindow(*stage) ? stage : nullptr;
+}
+
+bool CoordinatorCacheManager::validateStagedHostWriteWindow(const HostSealStage& stage) const {
+    const auto& resource = stage.resource;
+    for (const auto& source : stage.sources) {
+        const auto& blocks = source.table->blocks();
+        if (resource->batchSize() != static_cast<int>(stage.snapshots.size())
+            || source.table != resource->groupBlockIds(source.row, source.tag)
+            || source.table->hostPrefixBlocks() != source.begin || blocks.size() < source.end
+            || !std::equal(source.hold->pages.begin(), source.hold->pages.end(), blocks.begin() + source.begin)) {
+            return false; // This request detached or changed its page table during the copy.
+        }
+    }
+    return true;
+}
+
+bool CoordinatorCacheManager::commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage) {
+    std::lock_guard<std::mutex> lock(malloc_mutex_);
+    if (!stage || !stage->resource || !validateStagedHostWriteWindow(*stage)) {
+        return false;
+    }
+    auto& resource = stage->resource;
+    for (auto& source : stage->sources) {
+        for (size_t pos = source.begin; pos < source.end; ++pos) {
+            source.table->setAt(pos, NULL_BLOCK_IDX);
+        }
+        source.table->setHostPrefixBlocks(source.end);
+        source.hold->pool->decRef(source.hold->pages); // Drop the request refs before the transfer hold.
+    }
+    for (int row = 0; row < resource->batchSize(); ++row) {
+        if (stage->snapshots[row]) {
+            resource->cacheResource(row).setActiveHostPrefix(std::move(stage->snapshots[row]));
+        }
+    }
+    return true;
+}
+
+bool CoordinatorCacheManager::sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens) {
+    auto stage = stageHostWriteWindow(resource, committed_tokens);
+    return stage != nullptr && commitStagedHostWriteWindow(stage);
+}
+
+std::shared_ptr<void> CoordinatorCacheManager::retainForwardDevicePage(std::string_view tag, BlockIdxType block) const {
+    return std::make_shared<DevicePageLease>(group_block_pools_[groupIdForTag(tag)], BlockIndicesType{block});
+}
+
 bool CoordinatorCacheManager::abortPendingLoad(const std::shared_ptr<AsyncContext>& context) {
     return block_tree_cache_ != nullptr && block_tree_cache_->abortPendingLoad(context);
 }
@@ -319,6 +600,35 @@ bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheR
                                                              int                            device_ready_reuse_length) {
     std::lock_guard<std::mutex> lock(malloc_mutex_);
     RTP_LLM_CHECK(resource != nullptr && device_ready_reuse_length >= 0);
+
+    // The candidate tail of an unsuccessful async load is not readable.
+    // Keep the admitted work/checkpoint banks, but rebind their initial state
+    // to the same device-ready boundary used by the recompute block tables.
+    const auto& mapper = cp_slot_mapper_;
+    const int reuse_unit = mapper ? mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+    const int cp_scale = mapper && mapper->isSharded() ? mapper->cpSize() : 1;
+    std::vector<std::pair<std::shared_ptr<LinearChunkState>, std::optional<LinearChunkState::Checkpoint>>> seeds;
+    for (const auto& [tag, states] : resource->linearChunkStates()) {
+        const auto& linear = static_cast<const LinearCacheManager&>(*kv_cache_groups_[groupIdForTag(tag)]);
+        for (size_t batch = 0; batch < states.size(); ++batch) {
+            if (states[batch]->committedTokens() == static_cast<size_t>(device_ready_reuse_length)) {
+                continue;
+            }
+            if (!states[batch]->awaitingFirstChunk() || device_ready_reuse_length % reuse_unit != 0) {
+                return false;
+            }
+            std::optional<LinearChunkState::Checkpoint> seed;
+            if (device_ready_reuse_length > 0) {
+                const auto pos = loadTargetPosition(device_ready_reuse_length / reuse_unit - 1, tag, mapper, cp_scale);
+                const auto& blocks = resource->blocks(batch, tag);
+                if (pos >= blocks.size() || isNullBlockIdx(blocks[pos])) {
+                    return false;
+                }
+                seed = linear.retainChunkCheckpoint(device_ready_reuse_length, blocks[pos]);
+            }
+            seeds.emplace_back(states[batch], std::move(seed));
+        }
+    }
 
     const auto groups    = cacheGroups();
     using BlockLocations = std::map<BlockIdxType, std::vector<std::pair<BlockIds*, size_t>>>;
@@ -384,6 +694,9 @@ bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheR
                 pool->decRef(old_block);
             }
         }
+    }
+    for (auto& [state, seed] : seeds) {
+        state->reseed(std::move(seed));
     }
     rollback.dismiss();
     return true;
@@ -504,7 +817,12 @@ size_t CoordinatorCacheManager::loadTargetPosition(size_t                       
                                                    const std::string&                   tag,
                                                    const std::shared_ptr<CPSlotMapper>& mapper,
                                                    int                                  cp_scale) const {
-    const CacheGroupType type = config_.topology().group(tag).policy.group_type;
+    const auto& group = config_.topology().group(tag);
+    const auto type = group.policy.group_type;
+    if (group.policy.supportsPrivateLinearChunks()) {
+        const size_t key_tokens = mapper ? mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+        return ((path_index + 1) * key_tokens - 1) / group.seqSizePerBlock();
+    }
     return type == CacheGroupType::LINEAR || (type == CacheGroupType::SWA && !cpCompactSwaGroup(tag, mapper)) ?
                (path_index + 1) * static_cast<size_t>(cp_scale) - 1 :
                path_index;
@@ -520,13 +838,23 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
         return nullptr;
     }
     const int                         cp_scale     = (cp_mapper && cp_mapper->isSharded()) ? cp_mapper->cpSize() : 1;
-    BlockTreeMatchResult              match_result = block_tree_cache_->match(cache_keys, valid_prefix);
+    const auto& group_sets = block_tree_cache_->groupSets();
+    const bool host_source = std::any_of(group_sets.begin(), group_sets.end(), [](const auto& set) {
+        return set->group(set->groupTags().front()).policy.host_prefix_source;
+    });
+    auto serving = host_source ? block_tree_cache_->matchServingPrefix(cache_keys, valid_prefix) : nullptr;
+    BlockTreeMatchResult match_result;
+    if (serving) {
+        match_result.matched_device_blocks = serving->matched_blocks;
+        match_result.matched_route_pages = serving->route_pages;
+    } else {
+        match_result = block_tree_cache_->match(cache_keys, valid_prefix);
+    }
     std::shared_ptr<LoadAsyncContext> load_context = std::move(match_result.async_context);
     prepared.matched_device_blocks                 = match_result.matched_device_blocks;
     prepared.matched_route_pages                   = std::move(match_result.matched_route_pages);
     prepared.total_logical_blocks =
         load_context ? load_context->localMatchedBlocks() : match_result.matched_device_blocks;
-    const auto& group_sets = block_tree_cache_->groupSets();
     if (prepared.total_logical_blocks > 0) {
         for (const auto& group_set : group_sets) {
             for (const auto& tag : group_set->groupTags()) {
@@ -547,6 +875,27 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
             prepared.referenced_blocks[group_id].push_back(blocks[member_group_id]);
         }
     };
+
+    if (serving) {
+        for (size_t id = 0; id < serving->groups.size(); ++id) {
+            const auto& group = serving->groups[id];
+            if (!group.host.empty()) {
+                RTP_LLM_LOG_DEBUG("[qsa-hisparse] host_prefix_hits=%zu matched_keys=%zu",
+                                  group.host.size(), serving->matched_blocks);
+                for (const auto& tag : group_sets[id]->groupTags()) {
+                    kv_resource.mutableBlockIds(0, tag).setHostPrefixBlocks(group.host.size());
+                }
+            } else if (group.device) {
+                // The ordinary block tables own a request ref. The serving
+                // snapshot owns a separate ref for an already submitted forward.
+                group_sets[id]->referenceBlocks(*group.device);
+                for (size_t i = 0; i < group.device->node_blocks.size(); ++i) {
+                    set_group_set_blocks(id, group.first_block + i, group.device->node_blocks[i].second);
+                }
+            }
+        }
+        kv_resource.setServingPrefix(std::move(serving));
+    }
 
     for (const auto& resource : match_result.matched_device_resources) {
         const size_t canonical_start = match_result.matched_device_blocks - resource.node_blocks.size();
@@ -609,7 +958,8 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
         match_end_time_us  = currentTimeUs();
         match_cost_time_us = match_end_time_us - begin_us;
         load_attempted     = load_context != nullptr;
-        kv_resource->cacheResource(0).setDeviceReuseBlockNum(prepared.matched_device_blocks);
+        kv_resource->cacheResource(0).setDeviceReuseBlockNum(
+            kv_resource->servingPrefix() ? 0 : prepared.matched_device_blocks);
     }
 
     const auto rollback = [&]() -> MallocResult {
@@ -667,6 +1017,8 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
                                                        LoadAsyncContext* context,
                                                        size_t            matched_blocks) {
     auto&       kv_resource = *malloc_info.batch_kv_cache_resource;
+    auto allocation_info = malloc_info;
+    allocation_info.rolling_host_prefill &= context == nullptr;
     const auto& cp_mapper   = cp_slot_mapper_;
     const int   cp_scale    = cp_mapper && cp_mapper->isSharded() ? cp_mapper->cpSize() : 1;
     prepared.required_positions.assign(kv_cache_groups_.size(), {});
@@ -714,7 +1066,7 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
         }
     }
     prepared.materialize_status =
-        evaluatePreparedInitCapacity(malloc_info, reserveBlocksNum(), prepared, context != nullptr);
+        evaluatePreparedInitCapacity(allocation_info, reserveBlocksNum(), prepared, context != nullptr);
     if (prepared.materialize_status != MallocStatus::NONE) {
         return false;
     }
@@ -724,7 +1076,8 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
         std::vector<size_t> backfilled_positions;
         if (!kv_cache_groups_[static_cast<size_t>(group_id)]->malloc(
                 block_ids,
-                cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, common_seq_len),
+                hostPrefillAllocationEnd(allocation_info, config_.group(tag),
+                    cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, common_seq_len)),
                 malloc_info.reuse_cache,
                 0,
                 &backfilled_positions,
@@ -762,13 +1115,45 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
             }
         }
     }
+    BatchKVCacheResource::LinearChunkStates linear_states;
+    const size_t key_tokens = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
+    const size_t seed_tokens = matched_blocks * key_tokens;
+    for (const auto& tag : malloc_info.private_linear_chunk_groups) {
+        auto* linear = dynamic_cast<LinearCacheManager*>(kv_cache_groups_[groupIdForTag(tag)].get());
+        if (!linear || !config_.group(tag).policy.supportsPrivateLinearChunks()) {
+            return false;
+        }
+        auto& states = linear_states[tag];
+        for (int batch = 0; batch < kv_resource.batchSize(); ++batch) {
+            std::optional<LinearChunkState::Checkpoint> seed;
+            const auto& blocks = kv_resource.blocks(0, tag);
+            if (seed_tokens > 0) {
+                const auto pos = loadTargetPosition(matched_blocks - 1, tag, cp_mapper, cp_scale);
+                if (pos >= blocks.size() || isNullBlockIdx(blocks[pos])) {
+                    return false;
+                }
+                seed = linear->retainChunkCheckpoint(seed_tokens, blocks[pos]);
+            }
+            const auto checkpoints = malloc_info.reuse_cache
+                ? LinearChunkState::checkpointLimit(seq_len, malloc_info.max_total_tokens, key_tokens,
+                                                    config_.reuse_cache_tail_blocks) : 0;
+            auto state = linear->createChunkState(checkpoints, std::move(seed));
+            if (!state) {
+                prepared.materialize_status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+                return false;
+            }
+            states.push_back(std::shared_ptr<LinearChunkState>(std::move(state)));
+        }
+    }
     for (int batch = 1; batch < kv_resource.batchSize(); ++batch) {
         for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
             const auto& tag = config_.groupTags()[static_cast<size_t>(group_id)];
-            kv_cache_groups_[static_cast<size_t>(group_id)]->reference(kv_resource.mutableBlockIds(batch, tag),
-                                                                       kv_resource.blocks(0, tag));
+            auto& blocks = kv_resource.mutableBlockIds(batch, tag);
+            kv_cache_groups_[static_cast<size_t>(group_id)]->reference(blocks, kv_resource.blocks(0, tag));
+            blocks.setHostPrefixBlocks(kv_resource.cacheResource(0).groupBlockIds(tag)->hostPrefixBlocks());
         }
     }
+    kv_resource.setLinearChunkStates(std::move(linear_states));
     return true;
 }
 
@@ -781,6 +1166,7 @@ bool CoordinatorCacheManager::finishDeferredMalloc(const MallocInfo& malloc_info
     if (success) {
         auto prefill_info                         = malloc_info;
         prefill_info.enable_remove_skipped_blocks = false;
+        prefill_info.rolling_host_prefill = false;
         const auto incr_result                    = incrMalloc(prefill_info);
         success                = incr_result.success;
         if (!success) {
@@ -805,6 +1191,14 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
     const int   raw_seq_len  = malloc_info.incrSeqLen();
     const int   reserve_step = malloc_info.complete_token_ids->getReserveStep();
 
+    std::shared_ptr<const HostWriteReservation> host_credit;
+    if (malloc_info.reserve_host_write) {
+        const auto status = reserveHostWritePages(malloc_info, host_credit);
+        if (status != MallocStatus::NONE) {
+            return {false, 0, 0, status};
+        }
+    }
+
     std::vector<std::vector<size_t>>              original_sizes(static_cast<size_t>(batch_size));
     std::vector<std::vector<std::vector<size_t>>> backfilled_positions(static_cast<size_t>(batch_size));
     for (int b = 0; b < batch_size; ++b) {
@@ -824,7 +1218,8 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
         for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
             const auto& tag              = config_.groupTags()[static_cast<size_t>(group_id)];
             auto&       block_ids        = kv_resource->mutableBlockIds(b, tag);
-            const int   group_seq_len    = cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, raw_seq_len);
+            const int   group_seq_len    = hostPrefillAllocationEnd(
+                malloc_info, config_.group(tag), cpEffectiveSeqLenForGroup(cp_mapper, config_, tag, raw_seq_len));
             auto&       filled_positions = backfilled_positions[static_cast<size_t>(b)][static_cast<size_t>(group_id)];
             const auto  required_positions = chunkCachePositions(malloc_info, config_.group(tag));
             auto&       group              = kv_cache_groups_[static_cast<size_t>(group_id)];
@@ -851,6 +1246,9 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
     }
 
     if (all_success) {
+        if (host_credit) {
+            kv_resource->setHostWriteReservation(std::move(host_credit));
+        }
         if (!malloc_info.enable_remove_skipped_blocks) {
             return {true, 0};
         }
@@ -870,7 +1268,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     }
                     if (!pages.empty()) {
                         malloc_info.previous_decode_pages->push_back(
-                            std::make_shared<DecodePageLease>(group_block_pools_[group_index], std::move(pages)));
+                            std::make_shared<DevicePageLease>(group_block_pools_[group_index], std::move(pages)));
                     }
                 }
                 group->removeSkippedBlocks(block_ids, malloc_info.reuse_cache, reserve_step);
@@ -911,7 +1309,8 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
         }
     }
     RTP_LLM_LOG_WARNING("Hybrid incrMalloc failed at batch=%d group=%d", failed_batch, failed_group);
-    return {false, 0};
+    return {false, 0, 0, malloc_info.rolling_host_prefill ? MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED :
+                                                         MallocStatus::INTERNAL_ERROR};
 }
 
 void CoordinatorCacheManager::free(const FreeInfo& free_info) {
@@ -987,6 +1386,8 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
 
     const auto& cp_mapper = cp_slot_mapper_;
     const bool  cp_active = cp_mapper && cp_mapper->isSharded();
+    const int cp_scale = cp_active ? cp_mapper->cpSize() : 1;
+    const size_t key_tokens = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
     // Preserve the single-group publication contract: only batch zero becomes
     // reusable. Multi-group requests retain their per-batch publication semantics.
     const int batch_size =
@@ -1005,6 +1406,7 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         std::vector<std::vector<GroupSetResource>> resources(insert_keys.size(),
                                                              std::vector<GroupSetResource>(group_sets.size()));
         bool                                       mapping_valid = true;
+        const auto serving = kv_cache_resource->servingPrefix(batch_id);
         for (size_t group_set_id = 0; group_set_id < group_sets.size(); ++group_set_id) {
             const auto& group_set = group_sets[group_set_id];
             if (!group_set || group_set->groupSetId() != group_set_id || group_set->groupTags().empty()
@@ -1015,6 +1417,14 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             for (auto& per_key_resources : resources) {
                 per_key_resources[group_set_id].device_blocks.assign(group_set->devicePools().size(), NULL_BLOCK_IDX);
             }
+            if (serving && !serving->groups[group_set_id].host.empty()) {
+                const auto& source = serving->groups[group_set_id];
+                for (size_t i = 0; i < source.host.size() && source.first_block + i < resources.size(); ++i) {
+                    auto& resource = resources[source.first_block + i][group_set_id];
+                    resource.device_blocks.clear();
+                    resource.host_block = source.host[i].block();
+                }
+            }
             for (size_t member_group_id = 0; member_group_id < group_set->groupTags().size(); ++member_group_id) {
                 const auto& tag      = group_set->groupTags()[member_group_id];
                 const int   group_id = static_cast<int>(groupIdForTag(tag));
@@ -1022,13 +1432,25 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
                     mapping_valid = false;
                     break;
                 }
-                const auto type           = config_.group(tag).policy.group_type;
-                const bool sparse_logical = cp_active
-                                            && (type == CacheGroupType::LINEAR
-                                                || (type == CacheGroupType::SWA && !cpCompactSwaGroup(tag, cp_mapper)));
                 const auto& blocks = kv_cache_resource->blocks(batch_id, tag);
+                const auto state_it = kv_cache_resource->linearChunkStates().find(tag);
                 for (size_t i = 0; i < insert_keys.size(); ++i) {
-                    const size_t position = sparse_logical ? (i + 1) * static_cast<size_t>(cp_mapper->cpSize()) - 1 : i;
+                    if (resources[i][group_set_id].hasTier(Tier::HOST)) {
+                        continue;
+                    }
+                    const size_t position = loadTargetPosition(i, tag, cp_mapper, cp_scale);
+                    if (state_it != kv_cache_resource->linearChunkStates().end()
+                        && static_cast<size_t>(batch_id) < state_it->second.size()) {
+                        const auto& state = state_it->second[batch_id];
+                        const auto endpoint = (i + 1) * key_tokens;
+                        if (endpoint <= state->committedTokens()) {
+                            const auto checkpoint = state->checkpointAtOrBefore(endpoint);
+                            if (checkpoint && checkpoint->tokens == endpoint) {
+                                resources[i][group_set_id].device_blocks[member_group_id] = *checkpoint->block;
+                            }
+                            continue;
+                        }
+                    }
                     if (position >= blocks.size() || isNullBlockIdx(blocks[position])) {
                         continue;
                     }
@@ -1049,7 +1471,12 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             bool key_valid    = true;
             bool key_has_data = false;
             for (size_t group_set_id = 0; group_set_id < group_sets.size(); ++group_set_id) {
-                auto&       device_blocks = resources[i][group_set_id].device_blocks;
+                auto&       resource = resources[i][group_set_id];
+                if (resource.hasTier(Tier::HOST)) {
+                    key_has_data = true;
+                    continue;
+                }
+                auto&       device_blocks = resource.device_blocks;
                 const auto& group_set     = group_sets[group_set_id];
                 const auto  valid_blocks  = static_cast<size_t>(
                     std::count_if(device_blocks.begin(), device_blocks.end(), [](BlockIdxType block) {
@@ -1507,6 +1934,7 @@ void CoordinatorCacheManager::rollbackInitMalloc(BatchKVCacheResource&          
         block_ids.resize(0);
     }
     kv_resource.cacheResource(0).setDeviceReuseBlockNum(0);
+    kv_resource.setServingPrefix(nullptr);
 }
 
 MemoryType CoordinatorCacheManager::memoryTypeForGroup(int group_id) const {
@@ -1540,7 +1968,9 @@ int CoordinatorCacheManager::getNeedBlocks(const MallocInfo& malloc_info) const 
                                                reuse_blocks_len,
                                                reuse_enabled,
                                                required_positions);
-        common_blocks_total += need.common_blocks;
+        common_blocks_total +=
+            need.common_blocks + privateLinearInitialBlocks(malloc_info, config_.group(tag),
+                cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock(), config_.reuse_cache_tail_blocks);
         extra_blocks_total += need.extra_blocks;
     }
     return common_blocks_total + batch_size * extra_blocks_total;
@@ -2004,7 +2434,9 @@ size_t CoordinatorCacheManager::availableBlocksNum() const {
     return total;
 }
 
-size_t CoordinatorCacheManager::minTokenCapacity(bool use_available_blocks, bool full_groups_only) const {
+
+size_t CoordinatorCacheManager::minTokenCapacity(
+    bool use_available_blocks, bool full_groups_only, bool host_backed_main) const {
     if (group_block_pools_.empty()) {
         return 0;
     }
@@ -2021,8 +2453,16 @@ size_t CoordinatorCacheManager::minTokenCapacity(bool use_available_blocks, bool
                 continue;
             }
             saw_group        = true;
-            const auto block = use_available_blocks ? group_block_pools_[group_id]->availableBlocksNum() :
-                                                      group_block_pools_[group_id]->totalBlocksNum();
+            const IBlockPool* pool = group_block_pools_[group_id].get();
+            if (host_backed_main && groups[group_id].policy.host_prefix_source && block_tree_cache_) {
+                const auto* location = block_tree_cache_->tree()->reusableGroupLocation(groups[group_id].tag);
+                if (!location) {
+                    return std::make_pair(true, size_t{0});
+                }
+                pool = block_tree_cache_->groupSets()[location->group_set_id]->hostPool().get();
+            }
+            const auto block = pool == nullptr ? 0 :
+                use_available_blocks ? pool->availableBlocksNum() : pool->totalBlocksNum();
             min_tokens       = std::min(min_tokens, block * logicalSeqSizePerBlockForCapacity(groups[group_id].tag));
         }
         return std::make_pair(saw_group, min_tokens);
@@ -2057,6 +2497,10 @@ size_t CoordinatorCacheManager::totalBlocksNum() const {
 
 size_t CoordinatorCacheManager::maxAvailableTokensNum() const {
     return minTokenCapacity(/*use_available_blocks=*/false, /*full_groups_only=*/true);
+}
+
+size_t CoordinatorCacheManager::maxHostBackedPromptTokens() const {
+    return minTokenCapacity(false, true, true);
 }
 
 KVCacheTokenCapacity CoordinatorCacheManager::tokenCapacity(size_t default_seq_size_per_block) const {
@@ -2166,8 +2610,11 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
     for (int group_id = 0; group_id < static_cast<int>(kv_cache_groups_.size()); ++group_id) {
         const size_t group_index            = static_cast<size_t>(group_id);
         const auto&  tag                    = topology_groups[group_index].tag;
-        const int    group_common_seq       = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_common_seq_len);
-        const int    group_seq_len          = cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_seq_len);
+        const auto& spec = topology_groups[group_index];
+        const int group_common_seq = hostPrefillAllocationEnd(
+            malloc_info, spec, cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_common_seq_len));
+        const int group_seq_len = hostPrefillAllocationEnd(
+            malloc_info, spec, cpEffectiveSeqLenForReserve(cp_mapper, config_, tag, raw_seq_len));
         const int    group_reuse_blocks_len = malloc_info.batch_kv_cache_resource->blocksNum(0, tag);
         const auto& base_required_positions =
             required_positions == nullptr ? no_required_positions : (*required_positions)[group_index];
@@ -2179,7 +2626,11 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
                                                                        group_reuse_blocks_len,
                                                                        malloc_info.reuse_cache,
                                                                        group_required_positions);
-        const int    need_blocks    = need.common_blocks + batch_size * need.extra_blocks;
+        const int    need_blocks    = need.common_blocks + batch_size * need.extra_blocks
+                                   + privateLinearInitialBlocks(
+                                         malloc_info, topology_groups[group_index],
+                                         cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock(),
+                                         config_.reuse_cache_tail_blocks);
         const size_t planned_blocks = static_cast<size_t>(std::max(need_blocks, 0));
 
         const auto&  pool         = group_block_pools_[group_index];
@@ -2251,7 +2702,7 @@ MallocStatus CoordinatorCacheManager::evaluatePreparedInitCapacity(const MallocI
                                                                    size_t                 reserve_blocks,
                                                                    const PreparedKVCache& prepared,
                                                                    bool                   has_load_context) const {
-    if (reserve_blocks == 0 && !has_load_context) {
+    if (reserve_blocks == 0 && !has_load_context && malloc_info.private_linear_chunk_groups.empty()) {
         return MallocStatus::NONE;
     }
     if (!has_load_context) {

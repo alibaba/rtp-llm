@@ -74,6 +74,8 @@ public:
         input_embedding_scalar_(graph_params.input_embedding_scalar),
         model_data_type_(graph_params.model_data_type),
         kv_cache_group_tags_(graph_params.kv_cache_group_tags),
+        qsa_host_page_columns_(graph_params.qsa_host_page_columns),
+        private_linear_tags_(graph_params.private_linear_tags),
         position_id_len_factor_(graph_params.position_id_len_factor),
         metrics_reporter_(std::move(metrics_reporter)),
         generation_prefill_cuda_graph_max_requests_(graph_params.generation_prefill_cuda_graph_max_requests),
@@ -286,6 +288,8 @@ private:
     cuda_graph::GraphPoolHandle            shared_graph_pool_{};
 
     std::vector<std::string>                   kv_cache_group_tags_;
+    std::unordered_map<std::string, int64_t>    qsa_host_page_columns_;
+    std::vector<std::string> private_linear_tags_;
     int                                        position_id_len_factor_ = 0;  // 0 = model has no combo_position_ids
     std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter_;
     int                                        engram_window_size_{0};

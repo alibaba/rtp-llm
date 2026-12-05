@@ -18,6 +18,7 @@
 #include <type_traits>
 
 namespace rtp_llm {
+struct ServingPrefix;
 
 enum class ParallelMode {
     TP = 0,
@@ -44,6 +45,21 @@ struct GptModelInputs {
         std::vector<int32_t> kv_tokens_before;
     };
     std::optional<RecordedLengths> record_lengths;
+    // Present only when this batch has a serving-prefix owner. When present,
+    // indices match the cache-table rows, including rows without a prefix.
+    std::vector<std::shared_ptr<const ServingPrefix>> serving_prefixes;
+    // TP transports page identities, never rank-local mapped pointers.
+    torch::Tensor serving_host_page_ids; // CPU int64 [record, {row,set,column,block,generation}].
+    void bindServingPrefix(size_t row, const std::shared_ptr<const ServingPrefix>& prefix) {
+        if (!prefix) {
+            return;
+        }
+        const auto batch = static_cast<size_t>(input_lengths.size(0));
+        if (serving_prefixes.empty()) {
+            serving_prefixes.resize(batch);
+        }
+        serving_prefixes.at(row) = prefix;
+    }
     int64_t                        record_execution_id = 0;
     torch::Tensor engram_token_windows;
     torch::Tensor mm_features_spans;
@@ -81,6 +97,7 @@ struct GptModelInputs {
     std::vector<std::string> kv_cache_group_tags;      // Local payload row -> group identity; not transmitted by TP.
     torch::Tensor            kv_cache_group_types;     // [group_num], int32, Convention: 0 -> LINEAR, 1 -> FULL.
     torch::Tensor            kv_cache_update_mapping;  // [block_copy_num, 3]: payload row, src/dst physical block IDs
+    std::map<std::string, torch::Tensor> linear_work_banks; // [batch, 2], tagged physical read/write banks.
     torch::Tensor            kv_cache_copy_token_lengths;  // CPU int32 [copy count]; zero means full copy.
 
     std::optional<std::vector<torch::Tensor>> multimodal_features;  // all features in gathered stream stored here
@@ -154,6 +171,7 @@ struct GptModelOutputs {
     // real graph-instance output from the ordinary decoder hidden tensor.
     torch::Tensor mtp_target_hidden_states;
     torch::Tensor routed_experts;
+    torch::Tensor qsa_host_row_errors;
 
     // A single request-visible status. `REPLAYED` means this forward actually
     // executed a captured generation-prefill CUDA Graph; every other non-default value is

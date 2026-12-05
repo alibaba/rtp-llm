@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 
 #include <algorithm>
+#include <future>
 #include <sstream>
 #include <unordered_set>
 #include <utility>
@@ -145,6 +146,15 @@ TransferResult BlockTreeCache::executeTransfer(TransferTask task) {
     return result;
 }
 
+TransferResult BlockTreeCache::executeServingTransfer(TransferTask task) {
+    auto completion = std::make_shared<std::promise<TransferResult>>();
+    auto result = completion->get_future();
+    transfer_dispatcher_->runTransfer(std::move(task), [completion](TransferResult result) {
+        completion->set_value(std::move(result));
+    });
+    return result.get();
+}
+
 BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               cache_keys,
                                            const std::function<bool(size_t)>& valid_prefix) {
     BlockTreeMatchResult result;
@@ -156,6 +166,21 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
         result = loader_.matchLocked(cache_keys, valid_prefix);
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics_snapshots);
+    return result;
+}
+
+std::shared_ptr<const ServingPrefix> BlockTreeCache::matchServingPrefix(
+    const CacheKeysType& cache_keys, const std::function<bool(size_t)>& valid_prefix) {
+    std::shared_ptr<const ServingPrefix> result;
+    std::vector<BlockTreeCacheReuseTimeMetricsSnapshot> snapshots;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (commit_fenced_) {
+            return nullptr;
+        }
+        result = loader_.matchServingPrefixLocked(cache_keys, valid_prefix, snapshots);
+    }
+    metrics_reporter_->reportCacheReuseTimeMetrics(snapshots);
     return result;
 }
 
@@ -370,6 +395,16 @@ bool BlockTreeCache::clearAll(std::string* error_message) {
     loader_.resumeAdmission();
     task_pool_->resumeAdmission();
     return true;
+}
+
+std::optional<std::vector<HostBlockPool::ExecutionLease>>
+BlockTreeCache::reserveHostPages(std::string_view group_tag, size_t count) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto* location = tree_->reusableGroupLocation(group_tag);
+    if (commit_fenced_ || location == nullptr) {
+        return std::nullopt;
+    }
+    return evictor_.reserveHostPagesLocked(location->group_set_id, count);
 }
 
 int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {

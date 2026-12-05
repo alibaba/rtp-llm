@@ -69,7 +69,7 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
     std::vector<size_t> positions_to_backfill;
     const auto&         existing_blocks = block_ids.blocks();
     const size_t        existing_scan   = std::min(existing_blocks.size(), static_cast<size_t>(total_slots));
-    for (size_t i = 0; i < existing_scan; ++i) {
+    for (size_t i = block_ids.hostPrefixBlocks(); i < existing_scan; ++i) {
         if (isNullBlockIdx(existing_blocks[i])) {
             positions_to_backfill.push_back(i);
         }

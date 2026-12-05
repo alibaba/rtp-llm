@@ -77,6 +77,8 @@ public:
     // state and must run under BlockTreeCache's mutex. Task execution is lock-free.
     bool
     dropLocked(size_t group_set_id, Tier source_tier, bool notify_settled, const char* trigger_type = "force_drop");
+    std::optional<std::vector<HostBlockPool::ExecutionLease>> reserveHostPagesLocked(size_t group_set_id,
+                                                                                   size_t count);
     void   scheduleWatermarkEvictionsLocked(Tier tier, const TierWatermark& watermark);
     size_t computeWatermarkEvictCount(const GroupSet& group_set, Tier tier, const TierWatermark& watermark);
     // Release a detached operation's source CACHE reference after it settles, without publishing its target.
@@ -131,7 +133,7 @@ private:
     bool   batchDropLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count, size_t& scheduled_count);
     bool   submitEvictionTask(std::vector<TransferDescriptor> descriptors, std::vector<EvictionTimingSnapshot> timings);
     void   finishWatermarkRoundLocked(size_t group_set_id, Tier source_tier);
-    Tier   watermarkTargetTier(Tier source_tier) const;
+    Tier   watermarkTargetTier(const GroupSet& group_set, Tier source_tier) const;
     size_t watermarkLogicalBatchLimit(Tier source_tier, Tier target_tier) const;
     void   runEvictionTask(std::shared_ptr<const EvictionTransferTask> task) noexcept;
     void   completeEvictionTask(std::shared_ptr<const EvictionTransferTask> task, ErrorInfo error) noexcept;

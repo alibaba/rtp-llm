@@ -462,6 +462,23 @@ void KVCacheManager::free(const FreeInfo& free_info) {
     reportCacheOperation(metrics_reporter_, RtpLLMCacheOperationMetricsCollector::OpType::FREE, begin_time_us);
 }
 
+bool KVCacheManager::sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens) {
+    return coordinator_manager_->sealHostWriteWindow(resource, committed_tokens);
+}
+
+std::shared_ptr<HostSealStage> KVCacheManager::stageHostWriteWindow(const BatchKVCacheResourcePtr& resource,
+                                                                   int committed_tokens) {
+    return coordinator_manager_->stageHostWriteWindow(resource, committed_tokens);
+}
+
+bool KVCacheManager::commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage) {
+    return coordinator_manager_->commitStagedHostWriteWindow(stage);
+}
+
+std::shared_ptr<void> KVCacheManager::retainForwardDevicePage(std::string_view tag, BlockIdxType block) const {
+    return coordinator_manager_->retainForwardDevicePage(tag, block);
+}
+
 bool KVCacheManager::abortPendingLoad(const std::shared_ptr<AsyncContext>& context) {
     return coordinator_manager_ != nullptr && coordinator_manager_->abortPendingLoad(context);
 }
@@ -667,6 +684,10 @@ size_t KVCacheManager::totalBlocksNum() const {
 
 size_t KVCacheManager::maxAvailableTokensNum() const {
     return coordinator_manager_->maxAvailableTokensNum();
+}
+
+size_t KVCacheManager::maxHostBackedPromptTokens() const {
+    return coordinator_manager_->maxHostBackedPromptTokens();
 }
 
 size_t KVCacheManager::backingBytes() const {

@@ -20,10 +20,15 @@
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
+#include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
+#include "rtp_llm/cpp/cache/LinearCacheManager.h"
+#include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
+#include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/SWAGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/DeviceHostTransferExecutor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
@@ -706,8 +711,8 @@ TEST_F(BlockTreeCacheFactoryTest, FactoryConsumesNegotiatedBlockCounts) {
     EXPECT_EQ(layout->sizing.group_sets[0].pool_stride, layout->backing_layouts[0].pool_stride);
     EXPECT_EQ(layout->sizing.host_budget_bytes, 1024u * 1024u);
     layout->block_nums.emplace();
-    layout->block_nums->host[CacheGroupType::FULL] = 5;
-    layout->block_nums->disk[CacheGroupType::FULL] = 7;
+    layout->block_nums->host[blockTreeSetKey(CacheGroupType::FULL)] = 5;
+    layout->block_nums->disk[blockTreeSetKey(CacheGroupType::FULL)] = 7;
 
     auto allocator = initAllocator<CoordinatorCacheManager>(config);
     auto cache     = createBlockTreeCache(
@@ -718,6 +723,750 @@ TEST_F(BlockTreeCacheFactoryTest, FactoryConsumesNegotiatedBlockCounts) {
     EXPECT_EQ(cache->groupSets().front()->hostPool()->totalBlocksNum(), 4u);
     ASSERT_NE(cache->groupSets().front()->diskPool(), nullptr);
     EXPECT_EQ(cache->groupSets().front()->diskPool()->totalBlocksNum(), 6u);
+}
+
+TEST_F(BlockTreeCacheFactoryTest, HostSourceAndOrdinaryFullSetsHaveSeparateDiskFiles) {
+    auto config = makeCompatibleFullGroupsConfig();
+    auto groups = config.topology().groups();
+    groups.front().policy.host_prefix_source = true;
+    config.setTopology(std::move(groups), config.topology().layers());
+
+    block_transfer_engine_test::TempDirGuard disk_dir("split_full_group_sets");
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.enable_disk_cache = true;
+    kv_cache_config.disk_cache_size_mb = 1;
+    kv_cache_config.disk_cache_paths = disk_dir.path;
+    kv_cache_config.disk_cache_buffered_io = true;
+
+    auto layout = planBlockTreeCacheLayout(config, kv_cache_config);
+    ASSERT_NE(layout, nullptr);
+    EXPECT_EQ(layout->group_members, (std::vector<std::vector<std::string>>{{"group0"}, {"group1"}}));
+
+    auto allocator = initAllocator<CoordinatorCacheManager>(config);
+    auto cache = createBlockTreeCache(config, kv_cache_config, allocator);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->groupSets().size(), 2u);
+    const auto main = cache->groupSets()[0]->diskPool();
+    const auto side = cache->groupSets()[1]->diskPool();
+    ASSERT_NE(main, nullptr);
+    ASSERT_NE(side, nullptr);
+    EXPECT_NE(main->filePath(), side->filePath());
+    EXPECT_EQ(main->poolName(), "block_tree_disk_full_host_source");
+    EXPECT_EQ(side->poolName(), "block_tree_disk_full");
+}
+
+namespace {
+
+std::shared_ptr<CoordinatorCacheManager> makeCpuContractCoordinator(const CacheConfig& config) {
+    auto owner = std::make_shared<CoordinatorCacheManager>(config, AllocationType::HOST);
+    for (const auto& group : config.groups()) {
+        const int id = owner->group_block_pools_.size();
+        auto pool = std::make_shared<DeviceBlockPool>(
+            std::make_shared<DeviceBlockPoolConfig>(DeviceBlockPoolConfigHelper::createConfigForGroup(config, group)));
+        pool->cache_aligned_buffer_ = torch::zeros({static_cast<int64_t>(pool->config().total_size_bytes)},
+                                                  torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+        pool->cache_base_ptr_ = pool->cache_aligned_buffer_.data_ptr();
+        pool->initializeLayerMappings();
+        pool->initializeLayoutStrategies();
+        pool->markInitialized();
+        SingleTypeCacheManagerPtr manager;
+        if (group.policy.group_type == CacheGroupType::LINEAR) {
+            manager = std::make_shared<LinearCacheManager>(group, pool, id, config.reuse_cache_tail_blocks);
+            owner->linear_group_ids_.push_back(id);
+        } else {
+            manager = std::make_shared<FullCacheManager>(group, pool, id);
+            owner->full_group_ids_.push_back(id);
+        }
+        EXPECT_TRUE(manager->init(config.layerIdsForGroup(group.tag)));
+        owner->group_block_pools_.push_back(pool);
+        owner->kv_cache_groups_.push_back(manager);
+    }
+    return owner;
+}
+
+MallocInfo makeContractRequest(const CacheConfig& config, int tokens, const CacheKeysType& keys, int batch_size = 1) {
+    auto ids = std::make_shared<CompleteTokenIds>(batch_size, batch_size, tokens + 8, config.seq_size_per_block);
+    auto input = std::make_shared<GenerateInput>();
+    input->input_ids = torch::ones({tokens}, torch::kInt32);
+    input->generate_config = std::make_shared<GenerateConfig>();
+    input->generate_config->num_return_sequences = batch_size;
+    ids->init(input);
+    auto resource = std::make_shared<BatchKVCacheResource>();
+    resource->resetBatchSize(batch_size);
+    resource->initGroups(config.topologyPtr());
+    resource->cacheResource(0).cacheKeys() = keys;
+    MallocInfo alloc;
+    alloc.batch_kv_cache_resource = resource;
+    alloc.complete_token_ids = ids;
+    return alloc;
+}
+
+}  // namespace
+
+TEST(HostSourceAdmissionTest, FactoryAndRequestMatchUseOneBackingWithEitherMemoryCacheSetting) {
+    for (bool memory_cache : {false, true}) {
+        SCOPED_TRACE(memory_cache);
+        auto config = makeCompatibleFullGroupsConfig();
+        auto groups = config.topology().groups();
+        groups.front().policy.host_prefix_source = true;
+        config.setTopology(std::move(groups), config.topology().layers());
+        auto owner = makeCpuContractCoordinator(config);
+        KVCacheConfig kv_config;
+        kv_config.enable_memory_cache = memory_cache;
+        kv_config.enable_crc = false;  // This CPU-only fixture never dispatches a device copy.
+        kv_config.memory_cache_size_mb = 1;
+        auto cache = createBlockTreeCache(config, kv_config, owner);
+        ASSERT_TRUE(cache);
+        owner->attachBlockTreeCache(cache);
+        ASSERT_EQ(cache->groupSets().size(), 2u);
+        const auto main = cache->groupSets()[0]->hostPool();
+        ASSERT_TRUE(main);
+        const auto side = cache->groupSets()[1]->hostPool();
+        EXPECT_EQ(static_cast<bool>(side), memory_cache);
+        size_t allocated_bytes = (main->totalBlocksNum() + 1) * main->strideBytes();
+        if (side) {
+            EXPECT_NE(main, side);
+            allocated_bytes += (side->totalBlocksNum() + 1) * side->strideBytes();
+        }
+        EXPECT_LE(allocated_bytes, 1024u * 1024u);
+
+        auto source = cache->reserveHostPages("group0", 2);
+        ASSERT_TRUE(source);
+        auto side_device = owner->groupBlockPools()[1];
+        const auto side_pages = side_device->malloc(2);
+        ASSERT_TRUE(side_pages);
+        side_device->incRef(*side_pages);
+        const CacheKeysType keys{991, 992};
+        std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(2));
+        for (size_t i = 0; i < keys.size(); ++i) {
+            resources[i][0].host_block = (*source)[i].block();
+            resources[i][1].device_blocks = {(*side_pages)[i]};
+        }
+        cache->insert(keys, resources, Tier::DEVICE);
+        source.reset();
+        side_device->decRef(*side_pages);
+
+        auto alloc = makeContractRequest(config, 9, keys);
+        const auto& request = alloc.batch_kv_cache_resource;
+        auto result = owner->malloc(alloc);
+        ASSERT_TRUE(result.success);
+        EXPECT_EQ(result.reuse_len, 8);
+        EXPECT_EQ(request->cacheResource(0).deviceReuseBlockNum(), 0u);
+        EXPECT_FALSE(result.async_context);
+        EXPECT_EQ(request->blocks(0, "group0").at(0), NULL_BLOCK_IDX);
+        EXPECT_EQ(request->blocks(0, "group0").at(1), NULL_BLOCK_IDX);
+        auto forward = request->servingPrefix();
+        ASSERT_TRUE(forward);
+        const auto block = forward->groups[0].host.back().block();
+        owner->free({request, alloc.complete_token_ids});
+        EXPECT_FALSE(request->servingPrefix());
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex_);
+            cache->evictor_.invalidateSources({{keys, 0, Tier::HOST}});
+        }
+        EXPECT_TRUE(main->isAllocated(block));
+        forward.reset();
+        EXPECT_FALSE(main->isAllocated(block));
+    }
+}
+
+namespace {
+
+class CpuHostSourceTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        config = makeCompatibleFullGroupsConfig();
+        auto groups = config.groups();
+        groups.front().policy.host_prefix_source = true;
+        config.setTopology(std::move(groups), config.topology().layers());
+        owner = makeCpuContractCoordinator(config);
+        KVCacheConfig kv_config;
+        kv_config.enable_crc = false;
+        kv_config.memory_cache_size_mb = 1;
+        cache = createBlockTreeCache(config, kv_config, owner);
+        ASSERT_TRUE(cache);
+        owner->attachBlockTreeCache(cache);
+    }
+
+    void storeAndFree(const MallocInfo& request) {
+        size_t resident = 0;
+        owner->insertIntoCache({request.batch_kv_cache_resource, request.complete_token_ids, false, Tier::DEVICE},
+                               resident);
+        owner->free({request.batch_kv_cache_resource, request.complete_token_ids});
+        block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    }
+
+    CacheConfig config;
+    std::shared_ptr<CoordinatorCacheManager> owner;
+    BlockTreeCachePtr cache;
+};
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_ThreeTurnsSealOnlyNewSuffix) {
+    class CountingTransfer final : public PerRankBlockTransferEngine {
+    public:
+        explicit CountingTransfer(const std::vector<GroupSetPtr>& sets): PerRankBlockTransferEngine(sets, false) {}
+
+        std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+            for (const auto& descriptor : task.descriptors()) {
+                EXPECT_EQ(descriptor.source_tier, Tier::DEVICE);
+                EXPECT_EQ(descriptor.target_tier, Tier::HOST);
+                paths.push_back(descriptor.path_index);
+            }
+            return PerRankBlockTransferEngine::execute(std::move(task));
+        }
+
+        std::vector<size_t> paths;
+    };
+
+    auto transfer = std::make_shared<CountingTransfer>(cache->groupSets());
+    block_tree_cache_test::BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+    auto first = makeContractRequest(config, 9, {1001, 1002});
+    ASSERT_TRUE(owner->malloc(first).success);
+    const auto main = owner->groupBlockPools().front();
+    const auto first_block = first.batch_kv_cache_resource->blocks(0, "group0").at(0);
+    *static_cast<uint8_t*>(main->convertIndexToAddr(0, first_block).kv_addr) = 0x5a;
+    storeAndFree(first);
+    EXPECT_EQ(transfer->paths, (std::vector<size_t>{0, 1}));
+
+    auto second = makeContractRequest(config, 13, {1001, 1002, 1003});
+    const auto second_result = owner->malloc(second);
+    ASSERT_TRUE(second_result.success);
+    EXPECT_EQ(second_result.reuse_len, 8);
+    ASSERT_FALSE(second_result.async_context);
+    const auto prefix = second.batch_kv_cache_resource->servingPrefix();
+    ASSERT_TRUE(prefix);
+    const auto first_page = prefix->groups.front().host.front().block();
+    const auto second_page = prefix->groups.front().host.back().block();
+    const auto suffix_block = second.batch_kv_cache_resource->blocks(0, "group0").at(2);
+    *static_cast<uint8_t*>(main->convertIndexToAddr(0, suffix_block).kv_addr) = 0xa5;
+    storeAndFree(second);
+    EXPECT_EQ(transfer->paths, (std::vector<size_t>{0, 1, 2}));
+
+    auto third = makeContractRequest(config, 13, {1001, 1002, 1003});
+    const auto third_result = owner->malloc(third);
+    ASSERT_TRUE(third_result.success);
+    EXPECT_EQ(third_result.reuse_len, 12);
+    EXPECT_FALSE(third_result.async_context);
+    const auto extended = third.batch_kv_cache_resource->servingPrefix();
+    ASSERT_TRUE(extended);
+    const auto& pages = extended->groups.front().host;
+    ASSERT_EQ(pages.size(), 3u);
+    EXPECT_EQ(pages[0].block(), first_page);
+    EXPECT_EQ(pages[1].block(), second_page);
+    EXPECT_EQ(*static_cast<const uint8_t*>(pages.front().buffer().addr), 0x5a);
+    EXPECT_EQ(*static_cast<const uint8_t*>(pages.back().buffer().addr), 0xa5);
+    owner->free({third.batch_kv_cache_resource, third.complete_token_ids});
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_RollingGrantReturnsDevicePagesAndRetainsHostHistory) {
+    auto request = makeContractRequest(config, 25, {});
+    request.enable_cache_lookup = false;
+    request.reuse_cache = false;
+    request.rolling_host_prefill = true;
+    auto& resource = request.batch_kv_cache_resource;
+    const auto pool = owner->groupBlockPools().front();
+    const auto host = cache->groupSets().front()->hostPool();
+    const auto host_free_initial = host->freeBlocksNum();
+    ASSERT_TRUE(owner->malloc(request).success);
+    ASSERT_EQ(resource->blocks(0, "group0").size(), 1u);
+
+    for (int end = 8; end <= 24; end += 8) {
+        request.incr_seq_len_override = end;
+        request.reserve_host_write = true;
+        ASSERT_TRUE(owner->malloc(request).success);
+        const auto& blocks = resource->blocks(0, "group0");
+        const size_t written = end / 4;
+        const auto live = std::count_if(blocks.begin(), blocks.end(), [](BlockIdxType id) { return id > 0; });
+        ASSERT_EQ(live, 2);
+        for (size_t i = written - 2; i < written; ++i) {
+            ASSERT_GT(blocks[i], 0);
+            *static_cast<uint8_t*>(pool->convertIndexToAddr(0, blocks[i]).kv_addr) = 0x30 + i;
+        }
+        EXPECT_FALSE(owner->sealHostWriteWindow(resource, end + 4));
+        EXPECT_EQ(pool->referencedBlocksNum(), 2u);
+
+        ASSERT_TRUE(owner->sealHostWriteWindow(resource, end));
+        EXPECT_EQ(pool->referencedBlocksNum(), 0u);
+        auto history = resource->servingPrefix(0);
+        ASSERT_TRUE(history);
+        ASSERT_EQ(history->groups.front().host.size(), written);
+        for (size_t i = 0; i < written; ++i) {
+            EXPECT_EQ(*static_cast<const uint8_t*>(history->groups.front().host[i].buffer().addr), 0x30 + i);
+        }
+    }
+    auto in_flight = resource->servingPrefix(0);
+    owner->free({resource, request.complete_token_ids});
+    EXPECT_FALSE(resource->servingPrefix(0));
+    EXPECT_EQ(host->freeBlocksNum(), host_free_initial - 6);
+    in_flight.reset();
+    EXPECT_EQ(host->freeBlocksNum(), host_free_initial);
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_StagedSealPublishesAfterTheReservationIsConsumed) {
+    // A staged seal consumes the Host write reservation, so the committing
+    // pass must settle from the saved stage. Re-deriving "did this request
+    // stage?" from hasHostWriteReservation() finds none and never publishes:
+    // Main stays behind and the Device page is never returned.
+    auto request = makeContractRequest(config, 25, {});
+    request.enable_cache_lookup = false;
+    request.reuse_cache = false;
+    request.rolling_host_prefill = true;
+    auto& resource = request.batch_kv_cache_resource;
+    const auto pool = owner->groupBlockPools().front();
+    ASSERT_TRUE(owner->malloc(request).success);
+    request.incr_seq_len_override = 8;
+    request.reserve_host_write = true;
+    ASSERT_TRUE(owner->malloc(request).success);
+    ASSERT_TRUE(resource->hostWriteReservation());
+    const auto referenced = pool->referencedBlocksNum();
+    ASSERT_GT(referenced, 0u);
+
+    auto stage = owner->stageHostWriteWindow(resource, 8);
+    ASSERT_TRUE(stage);
+    // Staging copied and validated but published nothing yet.
+    EXPECT_FALSE(resource->hostWriteReservation());
+    EXPECT_FALSE(resource->servingPrefix(0));
+    EXPECT_EQ(pool->referencedBlocksNum(), referenced);
+    EXPECT_EQ(resource->groupBlockIds(0, "group0")->hostPrefixBlocks(), 0u);
+
+    ASSERT_TRUE(owner->commitStagedHostWriteWindow(stage));
+    auto history = resource->servingPrefix(0);
+    ASSERT_TRUE(history);
+    EXPECT_EQ(history->groups.front().host.size(), 2u);
+    EXPECT_EQ(resource->groupBlockIds(0, "group0")->hostPrefixBlocks(), 2u);
+    // Commit drops the request's own references; the settled transfer hold is
+    // the last owner and goes with the stage.
+    EXPECT_EQ(pool->referencedBlocksNum(), referenced);
+    stage.reset();
+    EXPECT_EQ(pool->referencedBlocksNum(), 0u);
+    owner->free({resource, request.complete_token_ids});
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_DroppedStageLeavesMainUnpublished) {
+    // The executor fences before staging and publishes only after the
+    // transaction agrees. Dropping the stage must roll the seal back whole.
+    auto request = makeContractRequest(config, 25, {});
+    request.enable_cache_lookup = false;
+    request.reuse_cache = false;
+    request.rolling_host_prefill = true;
+    auto& resource = request.batch_kv_cache_resource;
+    const auto pool = owner->groupBlockPools().front();
+    const auto host = cache->groupSets().front()->hostPool();
+    ASSERT_TRUE(owner->malloc(request).success);
+    request.incr_seq_len_override = 8;
+    request.reserve_host_write = true;
+    ASSERT_TRUE(owner->malloc(request).success);
+    const auto referenced = pool->referencedBlocksNum();
+    const auto host_free = host->freeBlocksNum();
+
+    auto stage = owner->stageHostWriteWindow(resource, 8);
+    ASSERT_TRUE(stage);
+    stage.reset();
+    EXPECT_FALSE(resource->servingPrefix(0));
+    EXPECT_EQ(resource->groupBlockIds(0, "group0")->hostPrefixBlocks(), 0u);
+    EXPECT_EQ(pool->referencedBlocksNum(), referenced);
+    EXPECT_EQ(host->freeBlocksNum(), host_free + 2);
+    owner->free({resource, request.complete_token_ids});
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_GrantCreditsAreReservedBeforeDeviceAllocation) {
+    auto request = makeContractRequest(config, 17, {});
+    request.enable_cache_lookup = false;
+    request.reuse_cache = false;
+    request.rolling_host_prefill = true;
+    ASSERT_TRUE(owner->malloc(request).success);
+
+    const auto host = cache->groupSets().front()->hostPool();
+    const auto total = host->totalBlocksNum();
+    auto held = cache->reserveHostPages("group0", total - 1);
+    ASSERT_TRUE(held);
+    const auto resource = request.batch_kv_cache_resource;
+    const auto device = owner->groupBlockPools().front();
+    const auto before = device->freeBlocksNum();
+    request.incr_seq_len_override = 8;
+    request.reserve_host_write = true;
+    const auto failed = owner->malloc(request);
+    EXPECT_EQ(failed.status, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+    EXPECT_FALSE(resource->hostWriteReservation());
+    EXPECT_EQ(device->freeBlocksNum(), before);
+    EXPECT_EQ(host->freeBlocksNum(), 1u);
+
+    held.reset();
+    request.incr_seq_len_override = (total + 1) * config.seq_size_per_block;
+    EXPECT_EQ(owner->malloc(request).status, MallocStatus::PERMANENT_RESOURCE_EXHAUSTED);
+    EXPECT_FALSE(resource->hostWriteReservation());
+    EXPECT_EQ(device->freeBlocksNum(), before);
+    EXPECT_EQ(host->freeBlocksNum(), total);
+
+    request.incr_seq_len_override = 8;
+    ASSERT_TRUE(owner->malloc(request).success);
+    ASSERT_TRUE(resource->hostWriteReservation());
+    EXPECT_EQ(host->freeBlocksNum(), total - 2);
+    // Accept only one completed page. The unused credit is returned while
+    // the accepted page stays live under its request's Host snapshot.
+    ASSERT_TRUE(owner->sealHostWriteWindow(resource, 4));
+    EXPECT_EQ(host->freeBlocksNum(), total - 1);
+    EXPECT_FALSE(resource->hostWriteReservation());
+    owner->free({resource, request.complete_token_ids});
+    EXPECT_EQ(host->freeBlocksNum(), total);
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_CancelDuringActiveSealRetainsOnlyTheTransferSources) {
+    auto barrier = std::make_shared<block_tree_cache_test::CallbackBarrier>();
+    auto transfer = std::make_shared<block_tree_cache_test::ControlledPerRankBlockTransferEngine>(
+        cache->groupSets(), block_tree_cache_test::TransferCopyAction::Succeed, barrier);
+    block_tree_cache_test::BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+
+    auto request = makeContractRequest(config, 9, {});
+    request.enable_cache_lookup = false;
+    request.reuse_cache = false;
+    request.rolling_host_prefill = true;
+    ASSERT_TRUE(owner->malloc(request).success);
+    const auto& resource = request.batch_kv_cache_resource;
+    const auto pool = owner->groupBlockPools().front();
+    const auto host = cache->groupSets().front()->hostPool();
+    const auto initial_free = host->freeBlocksNum();
+    request.incr_seq_len_override = 4;
+    request.reserve_host_write = true;
+    ASSERT_TRUE(owner->malloc(request).success);
+    EXPECT_EQ(host->freeBlocksNum(), initial_free - 1);
+    const auto block = resource->blocks(0, "group0").at(0);
+    auto result = std::async(std::launch::async, [&] { return owner->sealHostWriteWindow(resource, 4); });
+    const auto submitted = barrier->waitUntilEnteredFor(1, std::chrono::seconds(5));
+    EXPECT_TRUE(submitted);
+    if (!submitted) {
+        barrier->release();
+        result.wait();
+        owner->free({resource, request.complete_token_ids});
+        return;
+    }
+    owner->free({resource, request.complete_token_ids});
+    EXPECT_TRUE(pool->isAllocated(block));
+    EXPECT_EQ(host->freeBlocksNum(), initial_free - 1);
+    barrier->release();
+    EXPECT_FALSE(result.get());
+    EXPECT_FALSE(resource->servingPrefix(0));
+    EXPECT_FALSE(pool->isAllocated(block));
+    EXPECT_EQ(host->freeBlocksNum(), initial_free);
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_UnconfirmedStrategyFenceFreezesBothEnds) {
+    class FailedFence : public DeviceHostCopyStrategy {
+    public:
+        StrategyResult tryExecute(const DeviceHostCopyPlan& plan,
+                                  const DeviceHostCopyOptions&,
+                                  const DeviceHostCopyExecutionContext&) override {
+            EXPECT_TRUE(plan.device_to_host);
+            EXPECT_FALSE(plan.copy_tiles.empty());
+            destination = plan.host.base;
+            requireDeviceHostCopyCompletion(false);
+            return StrategyResult::done();
+        }
+        void* destination = nullptr;
+    };
+
+    auto failure = std::make_unique<FailedFence>();
+    auto* fault = failure.get();
+    auto& executor = cache->transfer_dispatcher_->per_rank_engine_->device_host_executor_;
+    executor->strategies_.clear();
+    executor->strategies_.push_back(std::move(failure));
+
+    auto request = makeContractRequest(config, 5, {2001});
+    ASSERT_TRUE(owner->malloc(request).success);
+    const auto source = request.batch_kv_cache_resource->blocks(0, "group0").at(0);
+    const auto& main = cache->groupSets().front()->hostPool();
+    const size_t free_before = main->freeBlocksNum();
+    storeAndFree(request);
+    EXPECT_FALSE(cache->matchServingPrefix({2001}));
+    ASSERT_NE(fault->destination, nullptr);
+    EXPECT_EQ(main->freeBlocksNum(), free_before - 1);
+    EXPECT_EQ(main->referencedBlocksNum(BlockTreeRefType::FROZEN), 1u);
+    EXPECT_TRUE(owner->groupBlockPools().front()->isFrozen(source));
+    EXPECT_EQ(owner->groupBlockPools().front()->referencedBlocksNum(BlockTreeRefType::STORE), 0u);
+}
+
+TEST_F(CpuHostSourceTest, HostSourceAdmissionTest_PublicationExceptionReleasesStoreReferences) {
+    auto request = makeContractRequest(config, 5, {3001});
+    ASSERT_TRUE(owner->malloc(request).success);
+    std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(2));
+    for (size_t i = 0; i < 2; ++i) {
+        resources[0][i].device_blocks = {request.batch_kv_cache_resource->blocks(0, config.groupTags()[i]).at(0)};
+    }
+    // The transfer plan is valid. Tree publication rejects the side group's
+    // malformed tier transition before accepting any of the resources.
+    resources[0][1].transfer_state = GroupSetTransferState::LOADING;
+    const auto& host = cache->groupSets()[0]->hostPool();
+    const size_t free_before = host->freeBlocksNum();
+    cache->insert({3001}, resources, Tier::DEVICE);
+    owner->free({request.batch_kv_cache_resource, request.complete_token_ids});
+    block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+
+    EXPECT_TRUE(cache->tree()->findNode({3001}).empty());
+    EXPECT_EQ(host->freeBlocksNum(), free_before);
+    for (const auto& pool : owner->groupBlockPools()) {
+        EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::STORE), 0u);
+        EXPECT_EQ(pool->referencedBlocksNum(), 0u);
+    }
+}
+
+}  // namespace
+
+TEST(HostSourceAdmissionTest, RegisteredLinearProviderRollsBackAndSecondRequestRestoresCheckpoint) {
+    constexpr size_t block_tokens = 128;
+    auto config = test::makeSimpleHybridMhaCacheConfig(4, 64, block_tokens, DataType::TYPE_FP16);
+    auto groups = config.groups();
+    std::string tag;
+    for (auto& group : groups) {
+        if (group.policy.group_type == CacheGroupType::LINEAR) {
+            group.policy.private_linear_chunk_state = true;
+            tag = group.tag;
+        }
+    }
+    ASSERT_FALSE(tag.empty());
+    config.setTopology(std::move(groups), config.topology().layers());
+    config.reuse_cache_tail_blocks = 2;
+    auto owner = makeCpuContractCoordinator(config);
+    auto cache = createBlockTreeCache(config, KVCacheConfig{}, owner);
+    ASSERT_TRUE(cache);
+    owner->attachBlockTreeCache(cache);
+
+    const CacheKeysType keys{401, 402, 403, 404};
+    auto first = makeContractRequest(config, 4 * block_tokens + 1, keys);
+    first.max_chunk_tokens = block_tokens;
+    first.private_linear_chunk_groups = {tag};
+    ASSERT_TRUE(owner->malloc(first).success);
+    auto writer = first.batch_kv_cache_resource->linearChunkStates().at(tag).front();
+    std::map<BlockIdxType, size_t> payload;
+    for (size_t end = block_tokens; end <= 4 * block_tokens; end += block_tokens) {
+        if (end == 2 * block_tokens) {
+            auto failed = writer->begin(end, true);
+            ASSERT_TRUE(failed);
+            payload[*failed->write] = 0;
+            ASSERT_TRUE(writer->complete(failed->ticket, false, false));
+            EXPECT_EQ(writer->committedTokens(), block_tokens);
+            EXPECT_EQ(payload[*failed->read], block_tokens);
+        }
+        auto chunk = writer->begin(end, true);
+        ASSERT_TRUE(chunk);
+        ASSERT_TRUE(chunk->checkpoint);
+        const auto previous = chunk->read ? payload[*chunk->read] : 0u;
+        payload[*chunk->write] = previous + block_tokens;
+        payload[*chunk->checkpoint] = payload[*chunk->write];
+        ASSERT_TRUE(writer->complete(chunk->ticket, true, true));
+        EXPECT_EQ(writer->checkpointAtOrBefore(end)->tokens, end);
+    }
+    size_t resident = 0;
+    owner->insertIntoCache({first.batch_kv_cache_resource, first.complete_token_ids, false, Tier::DEVICE}, resident);
+    owner->free({first.batch_kv_cache_resource, first.complete_token_ids});
+    writer.reset();
+
+    auto second = makeContractRequest(config, 4 * block_tokens + 1, keys);
+    second.max_chunk_tokens = block_tokens;
+    second.private_linear_chunk_groups = {tag};
+    const auto match = owner->malloc(second);
+    ASSERT_TRUE(match.success);
+    EXPECT_EQ(match.reuse_len, 4 * block_tokens);
+    auto resumed = second.batch_kv_cache_resource->linearChunkStates().at(tag).front();
+    auto chunk = resumed->begin(4 * block_tokens + 1, false);
+    ASSERT_TRUE(chunk);
+    ASSERT_TRUE(chunk->read);
+    EXPECT_EQ(payload[*chunk->read], 4 * block_tokens);
+    payload[*chunk->write] = payload[*chunk->read] + 1;
+    EXPECT_TRUE(resumed->complete(chunk->ticket, true, false));
+    EXPECT_EQ(resumed->committedTokens(), 4 * block_tokens + 1);
+    owner->free({second.batch_kv_cache_resource, second.complete_token_ids});
+}
+
+namespace {
+
+std::pair<CacheConfig, std::string> privateLinearConfig(int blocks, size_t linear_page = 128) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(4, blocks, 128, DataType::TYPE_FP16);
+    auto groups = config.groups();
+    std::string tag;
+    for (auto& group : groups) {
+        if (group.policy.group_type == CacheGroupType::LINEAR) {
+            group.policy.private_linear_chunk_state = true;
+            auto spec = test::makeLinearSpec(group.tag, linear_page, DataType::TYPE_FP16, 1, 1);
+            spec->cache_key_token_stride = config.seq_size_per_block;
+            group.spec = std::move(spec);
+            tag = group.tag;
+        }
+    }
+    config.setTopology(std::move(groups), config.topology().layers());
+    config.reuse_cache_tail_blocks = 2;
+    return {config, tag};
+}
+
+}  // namespace
+
+TEST(HostSourceAdmissionTest, PrivateLinearRejectsImpossibleCapacity) {
+    auto [config, tag] = privateLinearConfig(5);
+    auto owner = makeCpuContractCoordinator(config);
+    ASSERT_EQ(owner->groupBlockPools()[owner->groupIdForTag(tag)]->totalBlocksNum(), 4u);
+    auto request = makeContractRequest(config, 512, {});
+    request.private_linear_chunk_groups = {tag};
+    EXPECT_EQ(owner->malloc(request).status, MallocStatus::PERMANENT_RESOURCE_EXHAUSTED);
+}
+
+TEST(HostSourceAdmissionTest, PrivateLinearRetriesWhenPagesAreTemporarilyHeld) {
+    auto [config, tag] = privateLinearConfig(64);
+    auto owner = makeCpuContractCoordinator(config);
+    auto linear_pool = owner->groupBlockPools()[owner->groupIdForTag(tag)];
+    const size_t free_before = linear_pool->freeBlocksNum();
+    // Temporarily hold enough pages to leave the two-row request one page short.
+    ASSERT_GT(free_before, 11u);
+    const auto pressure = linear_pool->malloc(free_before - 11);
+    ASSERT_TRUE(pressure);
+    linear_pool->incRef(*pressure);
+
+    auto request = makeContractRequest(config, 513, {}, 2);
+    request.max_chunk_tokens = 128;
+    request.private_linear_chunk_groups = {tag};
+    EXPECT_EQ(owner->malloc(request).status, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+    for (const auto& group : config.groups()) {
+        for (int row = 0; row < 2; ++row) {
+            EXPECT_TRUE(request.batch_kv_cache_resource->blocks(row, group.tag).empty());
+        }
+        const auto& pool = owner->groupBlockPools()[owner->groupIdForTag(group.tag)];
+        EXPECT_EQ(pool->referencedBlocksNum(), pool == linear_pool ? pressure->size() : 0u);
+    }
+    EXPECT_TRUE(request.batch_kv_cache_resource->linearChunkStates().empty());
+    EXPECT_EQ(linear_pool->freeBlocksNum(), 11u);
+
+    linear_pool->decRef(*pressure);
+    ASSERT_TRUE(owner->malloc(request).success);
+    EXPECT_EQ(request.batch_kv_cache_resource->linearChunkStates().at(tag).size(), 2u);
+    for (const auto& group : config.groups()) {
+        EXPECT_EQ(request.batch_kv_cache_resource->blocks(0, group.tag).size(),
+                  request.batch_kv_cache_resource->blocks(1, group.tag).size());
+    }
+    owner->free({request.batch_kv_cache_resource, request.complete_token_ids});
+    EXPECT_EQ(linear_pool->freeBlocksNum(), free_before);
+}
+
+TEST(HostSourceAdmissionTest, FailedHostTailLoadRebindsLinearSeedToDevicePrefix) {
+    using namespace block_tree_cache_test;
+    auto [config, tag] = privateLinearConfig(64);
+    auto owner = makeCpuContractCoordinator(config);
+    KVCacheConfig kv_config;
+    kv_config.enable_memory_cache = true;
+    kv_config.memory_cache_size_mb = 4;
+    kv_config.enable_crc = false;
+    auto cache = createBlockTreeCache(config, kv_config, owner);
+    ASSERT_TRUE(cache);
+    owner->attachBlockTreeCache(cache);
+    auto transfer = std::make_shared<ControlledPerRankBlockTransferEngine>(cache->groupSets(), TransferCopyAction::Fail);
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+
+    const CacheKeysType keys{501, 502};
+    std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(cache->groupSets().size()));
+    for (const auto& set : cache->groupSets()) {
+        for (const auto& pool : set->devicePools()) {
+            auto block = pool->malloc(1);
+            ASSERT_TRUE(block);
+            pool->incRef(*block);
+            resources[0][set->groupSetId()].device_blocks.push_back(block->front());
+        }
+        auto host_block = set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::STORE);
+        ASSERT_NE(host_block, NULL_BLOCK_IDX);
+        resources[1][set->groupSetId()].host_block = host_block;
+    }
+    cache->insert(keys, resources, Tier::DEVICE);
+    for (const auto& set : cache->groupSets()) {
+        const auto id = set->groupSetId();
+        set->unreferenceBlocks({id, Tier::DEVICE, {{nullptr, resources[0][id].device_blocks}}});
+        set->hostPool()->decTreeRef(resources[1][id].host_block, BlockTreeRefType::STORE);
+    }
+    const auto linear_id = cache->tree()->reusableGroupLocation(tag)->group_set_id;
+    const auto device_checkpoint = resources[0][linear_id].device_blocks.front();
+    auto request = makeContractRequest(config, 385, keys);
+    request.max_chunk_tokens = 128;
+    request.private_linear_chunk_groups = {tag};
+    const auto result = owner->malloc(request);
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.reuse_len, 128);
+    auto load = std::dynamic_pointer_cast<LoadAsyncContext>(result.async_context);
+    ASSERT_TRUE(load);
+    load->waitDone();
+    EXPECT_FALSE(load->success());
+    EXPECT_GT(transfer->submittedBatchCount(), 0u);
+    auto state = request.batch_kv_cache_resource->linearChunkStates().at(tag).front();
+    ASSERT_EQ(state->committedTokens(), 256u);
+
+    // This is the recompute transition taken by the PREFILL load failure path.
+    ASSERT_TRUE(owner->detachSharedBlocksForRecompute(request.batch_kv_cache_resource, result.reuse_len));
+    auto chunk = state->begin(256, true);
+    ASSERT_TRUE(chunk);
+    EXPECT_EQ(chunk->begin, 128u);
+    ASSERT_TRUE(chunk->read);
+    EXPECT_EQ(*chunk->read, device_checkpoint);
+    EXPECT_TRUE(state->complete(chunk->ticket, true, true));
+    EXPECT_EQ(state->committedTokens(), 256u);
+    owner->free({request.batch_kv_cache_resource, request.complete_token_ids});
+}
+
+TEST(HostSourceAdmissionTest, LastLargeGrantKeepsPreviousPageRecoveryPoint) {
+    // Leave ordinary Device usage below its watermark so the only eviction
+    // is the explicit removal of the final checkpoint.
+    auto [config, tag] = privateLinearConfig(320, 64);
+    auto owner = makeCpuContractCoordinator(config);
+    auto cache = createBlockTreeCache(config, KVCacheConfig{}, owner);
+    ASSERT_TRUE(cache);
+    owner->attachBlockTreeCache(cache);
+    constexpr size_t block = 128;
+    constexpr size_t prompt = 32768;
+    CacheKeysType keys;
+    for (size_t i = 0; i < prompt / block; ++i) {
+        keys.push_back(i + 601);
+    }
+    auto first = makeContractRequest(config, prompt, keys);
+    first.max_chunk_tokens = 8192;
+    first.private_linear_chunk_groups = {tag};
+    ASSERT_TRUE(owner->malloc(first).success);
+    auto writer = first.batch_kv_cache_resource->linearChunkStates().at(tag).front();
+    std::vector<size_t> boundaries;
+    for (size_t begin = 0; begin < prompt;) {
+        const size_t end = LinearChunkState::limitChunkEnd(begin, std::min(prompt, begin + 8192), prompt, block, 2);
+        const bool checkpoint = LinearChunkState::isCheckpointEnd(end, prompt, block, 2);
+        auto chunk = writer->begin(end, checkpoint);
+        ASSERT_TRUE(chunk);
+        EXPECT_EQ(static_cast<bool>(chunk->checkpoint), end >= prompt - block);
+        ASSERT_TRUE(writer->complete(chunk->ticket, true, true));
+        boundaries.push_back(end);
+        begin = end;
+    }
+    EXPECT_EQ(boundaries, (std::vector<size_t>{8192, 16384, 24576, 32640, 32768}));
+    const auto previous = writer->checkpointAtOrBefore(32640);
+    ASSERT_TRUE(previous);
+    EXPECT_EQ(previous->tokens, 32640u);
+    size_t resident = 0;
+    owner->insertIntoCache({first.batch_kv_cache_resource, first.complete_token_ids, false, Tier::DEVICE}, resident);
+    owner->free({first.batch_kv_cache_resource, first.complete_token_ids});
+    writer.reset();
+
+    const auto group_id = cache->tree()->reusableGroupLocation(tag)->group_set_id;
+    const auto published = cache->tree()->findNode(keys);
+    ASSERT_EQ(published.size(), keys.size());
+    EXPECT_EQ(published[published.size() - 2]->group_set_resources[group_id].device_blocks.front(), *previous->block);
+    ASSERT_TRUE(published.back()->group_set_resources[group_id].hasTier(Tier::DEVICE));
+    {
+        std::lock_guard<std::mutex> lock(cache->mutex_);
+        cache->evictor_.invalidateSources({{keys, group_id, Tier::DEVICE}});
+    }
+    auto second = makeContractRequest(config, prompt + 1, keys);
+    second.max_chunk_tokens = 8192;
+    second.private_linear_chunk_groups = {tag};
+    const auto match = owner->malloc(second);
+    ASSERT_TRUE(match.success);
+    EXPECT_EQ(match.reuse_len, 32640);
+    auto state = second.batch_kv_cache_resource->linearChunkStates().at(tag).front();
+    auto chunk = state->begin(prompt, true);
+    ASSERT_TRUE(chunk);
+    EXPECT_EQ(chunk->begin, 32640u);
+    ASSERT_TRUE(chunk->read);
+    EXPECT_EQ(*chunk->read, *previous->block);
+    EXPECT_TRUE(state->complete(chunk->ticket, true, true));
+    owner->free({second.batch_kv_cache_resource, second.complete_token_ids});
 }
 
 TEST(BlockTreeCacheFactoryUtilityTest, ResolveDiskMountPathUsesLocalRankAndRejectsInvalidShape) {

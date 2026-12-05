@@ -209,7 +209,7 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
     std::vector<size_t> reclaimable;
     reclaimable.reserve(changes.size());
     replacements.reserve(replacement_count);
-    std::function<void()> notify;
+    std::shared_ptr<const std::function<void()>> notify;
     bool                  capacity_increased = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -275,7 +275,7 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
     }
     // Tree callbacks acquire their own locks and must run outside the pool lock.
     if (capacity_increased && notify) {
-        notify();
+        (*notify)();
     }
     return true;
 }

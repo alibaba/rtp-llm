@@ -4,7 +4,7 @@ from collections.abc import Mapping
 
 import torch
 
-from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
+from rtp_llm.models.qwen4_exp.qwen4_exp_cache_tags import INDEXER_STATE_TAG
 
 from .state_cache_inputs import prepare_state_cache_inputs
 
@@ -72,6 +72,83 @@ class DraftPrefillGraphReplay(Mapping):
     def __len__(self):
         return len(self.impls)
 
+    def _host_prefix_invalid(self, inputs, pool_size, page_size, host_pages):
+        """Geometry faults fail the entry; a stale lease fails only its row.
+
+        Returns the batch-wide geometry verdict. Rows whose sealed pages have a
+        missing or stale directory record are recorded in ``qsa_host_row_errors``
+        so their siblings still replay.
+        """
+        records = host_pages.view(torch.int64).reshape(host_pages.shape[0], -1, 4)
+        table = inputs.kv_cache_kernel_block_id_device
+        generations = inputs.qsa_host_row_generations
+        row_errors = inputs.qsa_host_row_errors
+        lengths = inputs.input_lengths_device
+        prefixes = inputs.prefix_lengths_device
+        if table.shape[1] != records.shape[1]:
+            raise RuntimeError(
+                "QSA draft graph Host directory does not cover the kernel block table"
+            )
+        if row_errors.shape != lengths.shape or row_errors.dtype != torch.int32:
+            raise RuntimeError(
+                "QSA draft graph row-error buffer does not match the replay batch"
+            )
+        verdict = None
+        if lengths.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.draft_metadata_triton import (
+                host_prefix_invalid,
+            )
+
+            verdict = host_prefix_invalid(
+                lengths,
+                prefixes,
+                table,
+                records,
+                generations,
+                row_errors,
+                pool_size=pool_size,
+                page_size=page_size,
+            )
+        if verdict is None:
+            columns = torch.arange(records.shape[1], device=table.device)
+            end = (prefixes + lengths + page_size - 1) // page_size
+            visible = (lengths > 0).unsqueeze(1) & (columns.unsqueeze(0) < end.unsqueeze(1))
+            # Only whole pages strictly before the write start are sealable:
+            # the page holding `prefix` still takes this step's writes.
+            sealable = visible & (columns.unsqueeze(0) < (prefixes // page_size).unsqueeze(1))
+            cleared = visible & (table <= 0)
+            resident = visible & (table > 0) & (table < pool_size)
+            present = (
+                (records[..., 0] != 0) | (records[..., 1] != 0) | (records[..., 3] != 0)
+            )
+            current = (
+                (records[..., 0] != 0)
+                & (records[..., 1] > 0)
+                & (records[..., 2] > 0)
+                & (records[..., 3] == generations.unsqueeze(1))
+            )
+            width = records.shape[1]
+            first_resident = torch.where(resident, columns, width).amin(dim=1)
+            last_sealed = torch.where(cleared & sealable, columns, -1).amax(dim=1)
+            verdict = (
+                (cleared & ~sealable).any(dim=1)
+                | (visible & ~cleared & ~resident).any(dim=1)
+                | (last_sealed >= first_resident)
+            )
+            sealed = cleared & sealable
+            stale = torch.where(
+                (sealed & present & ~current).any(dim=1),
+                torch.full_like(row_errors, 2),
+                torch.zeros_like(row_errors),
+            )
+            broken = torch.where(
+                (sealed & ~present).any(dim=1),
+                torch.full_like(row_errors, 3),
+                torch.zeros_like(row_errors),
+            )
+            row_errors.copy_(torch.maximum(row_errors, torch.maximum(stale, broken)))
+        return verdict.any()
+
     def prepare_cuda_graph(self, groups):
         groups = prepare_state_cache_inputs(groups, self.state_cache)
         anchor = groups[next(iter(self.impls))]
@@ -138,6 +215,7 @@ class DraftPrefillGraphReplay(Mapping):
                 impl.prepare_cuda_graph(groups[tag])
             return
         state_geometry = None
+        host_checks = []
         for tag, pool_size, page_size, compressed in self.bounds:
             inputs = groups[tag]
             if not torch.equal(
@@ -159,6 +237,14 @@ class DraftPrefillGraphReplay(Mapping):
                 raise RuntimeError(
                     "QSA draft graph replay requires host int32 block tables"
                 )
+            # A Host-backed Main group keeps its sealed prefix pages out of the
+            # Device pool: the Coordinator clears those slots after the D2H
+            # copy. Accept them here, but only for whole pages strictly before
+            # the write start, and validate their directory identity and
+            # generation on device below. The page holding the write position,
+            # the rest of the suffix and every Device-only side group still
+            # need live physical pages.
+            host_pages = getattr(inputs, "qsa_host_pages", None)
             values = table.numpy()
             for row, (length, prefix) in enumerate(zip(lengths, prefixes)):
                 if not length:
@@ -173,12 +259,24 @@ class DraftPrefillGraphReplay(Mapping):
                     raise RuntimeError(
                         "QSA draft graph block table does not cover the visible tail"
                     )
+                visible = values[row, first:end]
+                resident = [bool(0 < int(block) < pool_size) for block in visible]
+                sealable = 0 if host_pages is None else prefix // page_size
+                sealed = [
+                    int(block) <= 0 and column < sealable
+                    for column, block in enumerate(visible)
+                ]
                 if any(
-                    not 0 < int(block) < pool_size for block in values[row, first:end]
+                    not (live or seal) for live, seal in zip(resident, sealed)
+                ) or any(
+                    seal and any(resident[:column])
+                    for column, seal in enumerate(sealed)
                 ):
                     raise RuntimeError(
                         "QSA draft graph live row resolves to an unallocated or out-of-range physical block"
                     )
+            if host_pages is not None:
+                host_checks.append((inputs, pool_size, page_size, host_pages))
         # The draft uses logical Base-RoPE coordinates. The target transports
         # MRoPE coordinates, which differ after an image or timestamped frame;
         # normalize this graph-owned buffer just as eager draft prefill does.
@@ -260,9 +358,13 @@ class DraftPrefillGraphReplay(Mapping):
         )
         expected_cu = expected_cu.to(device=cu.device, non_blocking=True)
         invalid_replay = invalid_replay | torch.any(cu != expected_cu)
+        for host_inputs, host_pool, host_page, host_pages in host_checks:
+            invalid_replay = invalid_replay | self._host_prefix_invalid(
+                host_inputs, host_pool, host_page, host_pages
+            )
         if bool(invalid_replay.item()):
             raise RuntimeError(
-                "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
+                "QSA draft graph has invalid raw-state pages, Host prefix records, cu_seqlens or positions disagree with logical cache positions"
             )
         for tag, impl in self.impls.items():
             impl.prepare_cuda_graph(groups[tag])

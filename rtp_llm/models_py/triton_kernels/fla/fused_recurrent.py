@@ -7,19 +7,29 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
+import os
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.triton_kernels.fla.op import exp
+import triton.language.extra.libdevice as tldevice
+
+_FAST_EXP = os.environ.get("FLA_USE_FAST_OPS", "0") == "1"
 
 
 # assume x always greater than 1
 @triton.jit
 def cal_block_idx(x, seq_size_per_block):
     return (x - 1) // seq_size_per_block
+
+
+@triton.jit
+def gated_delta_step(state, key, value, decay_factor, beta):
+    state = state * decay_factor
+    value = (value - tl.sum(state * key[None, :], 1)) * beta
+    return state + value[:, None] * key[None, :]
 
 
 @triton.heuristics(
@@ -71,6 +81,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    READ_ONLY: tl.constexpr = False,
+    FAST_EXP: tl.constexpr = False,
+    ROW_ERRORS=None,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -93,7 +106,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         # Rounded-up CUDA graph buckets use zero-length tail rows.  They own no
         # cache page, so reject them before calculating or loading a block-map
         # offset.  This mirrors the variable-length T <= 0 contract below.
-        if sequence_length <= 0:
+        error = tl.load(ROW_ERRORS + i_n) != 0 if ROW_ERRORS is not None else False
+        if sequence_length <= 0 or error:
             for i_t in range(0, T):
                 p_zero = o + ((i_k * all + bos + i_t) * HV + i_hv) * V + o_v
                 tl.store(p_zero, 0.0, mask=o_v < V)
@@ -157,34 +171,30 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
             b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
         b_q = b_q * scale
-        # [BV, BK]
-        b_h *= exp(b_g)
-        # b_v[v] -= sum_k b_h[v, k] * b_k[k]
-        b_v -= tl.sum(b_h * b_k[None, :], 1)
         if IS_BETA_HEADWISE:
             b_beta = tl.load(p_beta, mask=mask_v, other=0).to(tl.float32)
         else:
             b_beta = tl.load(p_beta).to(tl.float32)
-        b_v *= b_beta
-        # [BV, BK] = outer(b_v, b_k)
-        b_h += b_v[:, None] * b_k[None, :]
+        decay = tldevice.fast_expf(b_g) if FAST_EXP else tl.exp(b_g)
+        b_h = gated_delta_step(b_h, b_k, b_v, decay, b_beta)
         # b_o[v] = sum_k b_h[v, k] * b_q[k]
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        # keep the states for multi-query tokens
-        if INPLACE_FINAL_STATE and IS_CONTINUOUS_BATCHING:
-            write_block_offset = (
-                cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK) + i_t
-            )
-            write_block_id = tl.load(
-                block_map + i_n * block_map_stride_b + write_block_offset
-            ).to(tl.int64)
-            p_ht = ht + write_block_id * stride_final_state_token
-        else:
-            p_ht = ht + (bos + i_t) * stride_final_state_token
-        p_ht = p_ht + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
-        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+        if not READ_ONLY:
+            # keep the states for multi-query tokens
+            if INPLACE_FINAL_STATE and IS_CONTINUOUS_BATCHING:
+                write_block_offset = (
+                    cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK) + i_t
+                )
+                write_block_id = tl.load(
+                    block_map + i_n * block_map_stride_b + write_block_offset
+                ).to(tl.int64)
+                p_ht = ht + write_block_id * stride_final_state_token
+            else:
+                p_ht = ht + (bos + i_t) * stride_final_state_token
+            p_ht = p_ht + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
+            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         p_q += stride_qs
         p_k += stride_ks
@@ -208,6 +218,9 @@ def fused_recurrent_gated_delta_rule_fwd(
     seq_size_per_block=1,
     sequence_lengths: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
+    *,
+    read_only: bool = False,
+    row_errors: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -282,6 +295,9 @@ def fused_recurrent_gated_delta_rule_fwd(
         num_warps=num_warps,
         num_stages=num_stages,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        READ_ONLY=read_only,
+        FAST_EXP=_FAST_EXP,
+        ROW_ERRORS=row_errors,
     )
     o = o.squeeze(0)
     return o, final_state

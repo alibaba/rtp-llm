@@ -370,8 +370,8 @@ TEST(PPTopologyValidatorTest, TierCountsUseAgreedDeviceBlocksAndSeparateBudgets)
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_EQ(canonicalBlockNums(result), (std::vector<uint32_t>{10, 10}));
     for (const auto type : {CacheGroupType::FULL, CacheGroupType::SWA}) {
-        EXPECT_EQ(result.agreed.block_tree.host.at(type), 60u);
-        EXPECT_EQ(result.agreed.block_tree.disk.at(type), 30u);
+        EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(type)), 60u);
+        EXPECT_EQ(result.agreed.block_tree.disk.at(blockTreeSetKey(type)), 30u);
     }
 }
 
@@ -383,8 +383,8 @@ TEST(PPTopologyValidatorTest, TierCountsRespectStageStridesAndMissingGroupSets) 
 
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 60u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 24u);
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::FULL)), 60u);
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::SWA)), 24u);
     EXPECT_TRUE(result.agreed.block_tree.disk.empty());
 }
 
@@ -400,8 +400,29 @@ TEST(PPTopologyValidatorTest, TierWeightsUseEachStageFirstMemberWithUnequalPools
 
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::FULL), 33u);
-    EXPECT_EQ(result.agreed.block_tree.host.at(CacheGroupType::SWA), 40u);
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::FULL)), 33u);
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::SWA)), 40u);
+}
+
+TEST(PPTopologyValidatorTest, IndependentFullSetsKeepSeparateTierCounts) {
+    auto stage = makeFullSnapshot(12, 4, 4, 4096);
+    stage.groups.front().host_prefix_source = true;
+    auto main_policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    main_policy.host_prefix_source = true;
+    stage.groups.front().policy_fingerprint = main_policy.policyFingerprint();
+    stage.groups.push_back(makeGroupSnapshot("indexer", CacheGroupType::FULL, 6));
+    stage.block_tree.group_sets.push_back({"indexer", 4096});
+    stage.block_tree.host_budget_bytes = 120 * 4096;
+    stage.block_tree.disk_budget_bytes = 180 * 4096;
+
+    auto peer = StageCacheSnapshot::deserialize(stage.serialize());
+    ASSERT_TRUE(peer.groups.front().host_prefix_source);
+    const auto result = validatePPTopology({stage, peer});
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::FULL, true)), 80u);
+    EXPECT_EQ(result.agreed.block_tree.host.at(blockTreeSetKey(CacheGroupType::FULL)), 40u);
+    EXPECT_EQ(result.agreed.block_tree.disk.at(blockTreeSetKey(CacheGroupType::FULL, true)), 120u);
+    EXPECT_EQ(result.agreed.block_tree.disk.at(blockTreeSetKey(CacheGroupType::FULL)), 60u);
 }
 
 TEST(PPTopologyValidatorTest, TierSizingRejectsInconsistentEnablementAndMissingGroupSets) {

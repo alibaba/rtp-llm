@@ -304,7 +304,9 @@ class PLETransactionCoordinator:
             transaction.tentative_committed = False
         self.active_transaction = None
 
-    def prepare_speculative_target_commit(self, accept_len: torch.Tensor) -> None:
+    def prepare_speculative_target_commit(
+        self, accept_len: torch.Tensor, row_errors: Optional[torch.Tensor] = None
+    ) -> None:
         """Select accepted PLE snapshots and prepare undo without writing pools."""
         transaction = self.active_transaction
         if transaction is None:
@@ -392,6 +394,21 @@ class PLETransactionCoordinator:
                     raise RuntimeError(
                         "qwen4_exp PLE layers disagree about padded rows"
                     )
+        if row_errors is not None:
+            # A GDN-rejected row keeps its pending bank unpublished, so its PLE
+            # candidate must stay out of validation, writes and undo too. The
+            # verdict is already TP-agreed, so every rank masks the same rows.
+            if int(row_errors.numel()) < transaction.batch_size:
+                raise RuntimeError(
+                    "qwen4_exp PLE target commit needs one GDN verdict per live row"
+                )
+            healthy = row_errors[: transaction.batch_size] == 0
+            live_rows = (
+                healthy
+                if live_rows is None
+                else (live_rows.to(healthy.device).bool() & healthy)
+            )
+        if live_rows is not None:
             rows = live_rows.nonzero().reshape(-1)
             if not rows.numel():
                 owner.prepared_writes = []

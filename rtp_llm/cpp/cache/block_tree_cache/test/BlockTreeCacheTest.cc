@@ -23,6 +23,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/SWAGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
+#include "rtp_llm/cpp/cache/LinearCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
@@ -200,6 +201,325 @@ void initializeSingleMemberGroupSets(const std::vector<GroupSetPtr>&        grou
         ++group_set_id;
     }
 }
+
+TEST(ServingPrefixDiskTest, FullGroupSetsOpenTwoExclusiveFiles) {
+    block_transfer_engine_test::TempDirGuard dir("serving_prefix_disk");
+    auto main = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    main.host_prefix_source = true;
+    const auto side = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto topology = block_transfer_engine_test::makeTestTopology({
+        block_transfer_engine_test::makeTestGroupBase(main, {0}, 1, 0, 128, 1),
+        block_transfer_engine_test::makeTestGroupBase(side, {1}, 1, 0, 128, 1),
+    });
+    std::vector<GroupSetPtr> sets;
+    for (const auto& group : topology->groups()) {
+        auto disk = block_transfer_engine_test::makeDiskPool(
+            4096, 2, dir.path, nullptr,
+            "block_tree_disk_" + blockTreeSetKey(group.policy.group_type, group.policy.host_prefix_source));
+        auto set = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, std::move(disk));
+        set->initialize(sets.size(), topology, {group.tag});
+        sets.push_back(std::move(set));
+    }
+    ASSERT_EQ(sets.size(), 2u);
+    EXPECT_EQ(sets[0]->groupType(), CacheGroupType::FULL);
+    EXPECT_EQ(sets[1]->groupType(), CacheGroupType::FULL);
+    EXPECT_NE(sets[0]->diskPool()->filePath(), sets[1]->diskPool()->filePath());
+    EXPECT_EQ(sets[0]->diskPool()->poolName(), "block_tree_disk_full_host_source");
+    EXPECT_EQ(sets[1]->diskPool()->poolName(), "block_tree_disk_full");
+}
+
+class ServingPrefixTest : public ::testing::TestWithParam<size_t> {
+protected:
+    void SetUp() override {
+        auto host_config = std::make_shared<HostBlockPoolConfig>();
+        host_config->pool_type = BlockPoolType::HOST;
+        host_config->pool_name = "main_host_test";
+        host_config->physical_block_count = 4;
+        host_ = std::make_shared<HostBlockPool>(std::move(host_config));
+        host_->markInitialized();
+
+        for (size_t i = 0; i < 3; ++i) {
+            device_pools_.push_back(block_tree_cache_test::makeStructuralDevicePool(i));
+        }
+        std::vector<GroupSetPtr> sets{
+            std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools_[0]}, host_, nullptr),
+            std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools_[1]}, nullptr, nullptr),
+            std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools_[2]}, nullptr, nullptr),
+        };
+        std::vector<block_transfer_engine_test::TestGroupConfig> groups;
+        for (size_t i = 0; i < sets.size(); ++i) {
+            auto policy = defaultCacheGroupPolicy(i == 2 ? CacheGroupType::LINEAR : CacheGroupType::FULL);
+            policy.host_prefix_source = i == 0;
+            groups.push_back(block_transfer_engine_test::makeTestGroupBase(
+                policy, {static_cast<int>(i)}, 1, 0, 128, 1));
+        }
+        auto topology = block_transfer_engine_test::makeTestTopology(std::move(groups));
+        for (size_t i = 0; i < sets.size(); ++i) {
+            sets[i]->initialize(i, topology, {topology->groupTags()[i]});
+        }
+        BlockTreeCacheConfig config;
+        config.enable_host_cache = true;
+        cache_ = makeBlockTreeCacheForTest(std::move(sets), config);
+    }
+
+    std::shared_ptr<HostBlockPool> host_;
+    std::vector<DeviceBlockPoolPtr> device_pools_;
+    std::unique_ptr<BlockTreeCache> cache_;
+};
+
+TEST_P(ServingPrefixTest, MatchesAcrossTiersAndFallsBackAfterEvictingOneGroup) {
+    const CacheKeysType keys{101, 102};
+    std::vector<std::vector<GroupSetResource>> rows(keys.size(), std::vector<GroupSetResource>(3));
+    for (size_t pos = 0; pos < rows.size(); ++pos) {
+        auto& row = rows[pos];
+        auto host = host_->allocateLease();
+        ASSERT_TRUE(host);
+        row[0].host_block = host->block();
+        // Give publication a temporary reference until all rows are installed.
+        host_->incTreeRef(host->block(), BlockTreeRefType::STORE);
+        for (size_t i = 1; i < row.size(); ++i) {
+            row[i].device_blocks = {static_cast<BlockIdxType>(pos + 1)};
+            device_pools_[i]->incRef(row[i].device_blocks);
+        }
+    }
+    cache_->insert(keys, rows, Tier::DEVICE);
+    for (const auto& row : rows) {
+        host_->decTreeRef(row[0].host_block, BlockTreeRefType::STORE);
+        for (size_t i = 1; i < row.size(); ++i) {
+            device_pools_[i]->decRef(row[i].device_blocks);
+        }
+    }
+
+    auto first = cache_->matchServingPrefix(keys);
+    auto second = cache_->matchServingPrefix(keys);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->matched_blocks, 2u);
+    ASSERT_EQ(second->groups[0].host.size(), 2u);
+    EXPECT_FALSE(second->groups[0].device);
+    EXPECT_EQ(second->groups[0].host.back().block(), first->groups[0].host.back().block());
+    EXPECT_EQ(second->groups[1].device->node_blocks.size(), 2u);
+    EXPECT_EQ(second->groups[2].first_block, 1u);
+    EXPECT_EQ(second->groups[2].device->node_blocks.front().second, rows[1][2].device_blocks);
+    first.reset();
+    second.reset();
+
+    const size_t dropped_group = GetParam();
+    {
+        std::lock_guard<std::mutex> lock(cache_->mutex_);
+        cache_->evictor_.invalidateSources({{keys, dropped_group, dropped_group == 0 ? Tier::HOST : Tier::DEVICE}});
+    }
+    auto shorter = cache_->matchServingPrefix(keys);
+    ASSERT_TRUE(shorter);
+    EXPECT_EQ(shorter->matched_blocks, 1u);
+    EXPECT_EQ(shorter->groups[0].host.front().block(), rows[0][0].host_block);
+    EXPECT_EQ(shorter->groups[2].device->node_blocks.front().second, rows[0][2].device_blocks);
+}
+
+TEST_P(ServingPrefixTest, PublishesHostMainAndDeviceSidesOnlyAfterSealCompletion) {
+    class SealTransfer final : public PerRankBlockTransferEngine {
+    public:
+        SealTransfer(const std::vector<GroupSetPtr>& groups, ErrorCode result, BlockIdxType source):
+            PerRankBlockTransferEngine(groups, false), result_(result), source_(source) {}
+
+        std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+            EXPECT_EQ(task.descriptors().size(), 1u);
+            const auto& desc = task.descriptors().front();
+            EXPECT_EQ(desc.group_set_id, 0u);
+            EXPECT_EQ(desc.source_blocks, BlockIdList{source_});
+            EXPECT_EQ(desc.target_tier, Tier::HOST);
+            target = desc.singleBlockAt(Tier::HOST);
+            barrier.enterAndWait();
+            return std::make_shared<CompletedTransferAsyncContext>(
+                ErrorInfo(result_, "injected seal settlement"), 1);
+        }
+
+        CallbackBarrier barrier;
+        BlockIdxType target = NULL_BLOCK_IDX;
+
+    private:
+        ErrorCode result_;
+        BlockIdxType source_;
+    };
+
+    const std::array outcomes{ErrorCode::INVALID_PARAMS, ErrorCode::NONE_ERROR, ErrorCode::TRANSFER_COMPLETION_UNKNOWN};
+    const auto result = outcomes.at(GetParam());
+    const auto initial_free = host_->freeBlocksNum();
+    const BlockIdList blocks(3, 1);
+    const bool succeeded = result == ErrorCode::NONE_ERROR;
+    const bool unknown = result == ErrorCode::TRANSFER_COMPLETION_UNKNOWN;
+    const CacheKeysType keys{101};
+    auto transfer = std::make_shared<SealTransfer>(cache_->groupSets(), result, blocks[0]);
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache_, transfer);
+    std::vector<std::vector<GroupSetResource>> rows(1, std::vector<GroupSetResource>(3));
+    for (size_t id = 0; id < rows.front().size(); ++id) {
+        device_pools_[id]->incRef(blocks[id]);
+        rows.front()[id].device_blocks = {blocks[id]};
+    }
+
+    cache_->insert(keys, rows, Tier::DEVICE);
+    const bool in_flight = transfer->barrier.waitUntilEnteredFor(1, std::chrono::seconds(5));
+    EXPECT_TRUE(in_flight);
+    for (size_t id = 0; id < rows.front().size(); ++id) {
+        device_pools_[id]->decRef(blocks[id]);
+        EXPECT_EQ(device_pools_[id]->referencedBlocksNum(BlockTreeRefType::STORE), 1u);
+    }
+    EXPECT_EQ(host_->freeBlocksNum(), initial_free - 1);
+    EXPECT_FALSE(cache_->matchServingPrefix(keys));
+    transfer->barrier.release();
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache_);
+    for (size_t id = 0; id < blocks.size(); ++id) {
+        EXPECT_EQ(device_pools_[id]->referencedBlocksNum(BlockTreeRefType::STORE), 0u);
+    }
+
+    auto match = cache_->matchServingPrefix(keys);
+    if (!succeeded) {
+        EXPECT_FALSE(match);
+        if (unknown) {
+            ASSERT_FALSE(isNullBlockIdx(transfer->target));
+            EXPECT_TRUE(host_->isFrozen(transfer->target));
+            EXPECT_TRUE(device_pools_[0]->isFrozen(blocks[0]));
+        }
+        EXPECT_EQ(host_->freeBlocksNum(), initial_free - (unknown ? 1 : 0));
+        return;
+    }
+    ASSERT_TRUE(match);
+    ASSERT_EQ(match->groups[0].host.size(), 1u);
+    EXPECT_FALSE(match->groups[0].device);
+    EXPECT_TRUE(match->groups[1].device);
+    EXPECT_TRUE(match->groups[2].device);
+}
+
+TEST_F(ServingPrefixTest, DeviceWatermarkSendsHostlessSideGroupToDisk) {
+    class RecordingTransferEngine final : public PerRankBlockTransferEngine {
+    public:
+        explicit RecordingTransferEngine(const std::vector<GroupSetPtr>& groups):
+            PerRankBlockTransferEngine(groups, false) {}
+
+        std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+            for (const auto& desc : task.descriptors()) {
+                if (desc.group_set_id == 1) {
+                    side_target.store(desc.target_tier);
+                }
+            }
+            return std::make_shared<CompletedTransferAsyncContext>(ErrorInfo::OkStatus(), task.descriptors().size());
+        }
+
+        std::atomic<Tier> side_target{Tier::NONE};
+    };
+
+    auto disk = makeDiskPool(1, 2, std::make_unique<MemoryDiskBlockIO>());
+    std::vector<GroupSetPtr> groups{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools_[0]}, host_, nullptr),
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pools_[1]}, nullptr, disk),
+    };
+    auto topology = block_transfer_engine_test::makeTestTopology({
+        block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 1, 0, 128, 1),
+        block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {1}, 1, 0, 128, 1),
+    });
+    for (size_t id = 0; id < groups.size(); ++id) {
+        groups[id]->initialize(id, topology, {topology->groupTags()[id]});
+    }
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+    auto cache = makeBlockTreeCacheForTest(groups, config);
+    cache->config_.enable_disk_cache = true;
+    auto transfer = std::make_shared<RecordingTransferEngine>(groups);
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer);
+
+    std::vector<std::vector<GroupSetResource>> rows(1, std::vector<GroupSetResource>(2));
+    rows[0][1].device_blocks = {1};
+    cache->insert({901}, rows, Tier::DEVICE);
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::DEVICE, 0.01);
+    BlockTreeCacheTestPeer::runMaintenanceForTest(*cache);
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(transfer->side_target.load(), Tier::DISK);
+    const auto path = cache->tree()->findNode({901});
+    ASSERT_EQ(path.size(), 1u);
+    EXPECT_EQ(path.back()->group_set_resources[1].getTopTier(), Tier::DISK);
+}
+
+TEST_F(ServingPrefixTest, HostAdmissionDoesNotSpendAnAncestorBlockedByALeasedLeaf) {
+    const CacheKeysType keys{801, 802};
+    const auto tag = cache_->groupSets()[0]->groupTags().front();
+    auto pages = cache_->reserveHostPages(tag, 3);
+    ASSERT_TRUE(pages);
+    std::vector<std::vector<GroupSetResource>> rows(2, std::vector<GroupSetResource>(3));
+    rows[0][0].host_block = (*pages)[0].block();
+    rows[1][0].host_block = (*pages)[1].block();
+    cache_->insert(keys, rows, Tier::DEVICE);
+    pages->erase(pages->begin());  // release only the parent's request owner
+    EXPECT_EQ(host_->availableBlocksNum(), 1u);
+    EXPECT_EQ(host_->freeBlocksNum(), 0u);
+    EXPECT_FALSE(cache_->reserveHostPages(tag, 1));
+    std::lock_guard<std::mutex> lock(cache_->mutex_);
+    EXPECT_FALSE(cache_->evictor_.dropLocked(0, Tier::HOST, false));
+}
+
+TEST_F(ServingPrefixTest, SameKeyPublishersReserveSeparatelyAndDeduplicateAfterCommit) {
+    const CacheKeysType keys{103};
+    auto first = host_->allocateLease();
+    auto second = host_->allocateLease();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_NE(first->block(), second->block());
+    EXPECT_EQ(host_->availableBlocksNum(), 1u);
+    std::vector<std::vector<GroupSetResource>> rows(1, std::vector<GroupSetResource>(3));
+    for (size_t i = 1; i < 3; ++i) {
+        rows[0][i].device_blocks = {1};
+        device_pools_[i]->incRef(rows[0][i].device_blocks);
+    }
+    rows[0][0].host_block = first->block();
+    auto other = rows;
+    other[0][0].host_block = second->block();
+    std::thread publish_first([&] { cache_->insert(keys, rows, Tier::DEVICE); });
+    std::thread publish_second([&] { cache_->insert(keys, other, Tier::DEVICE); });
+    publish_first.join();
+    publish_second.join();
+
+    const auto winner = cache_->matchServingPrefix(keys);
+    ASSERT_TRUE(winner);
+    ASSERT_EQ(winner->groups[0].host.size(), 1u);
+    const auto winner_block = winner->groups[0].host.front().block();
+    EXPECT_TRUE(winner_block == first->block() || winner_block == second->block());
+    first.reset();
+    second.reset();
+    EXPECT_EQ(host_->freeBlocksNum(), 2u);
+    EXPECT_EQ(host_->availableBlocksNum(), 2u);  // winner still held by the match
+    for (size_t i = 1; i < 3; ++i) {
+        device_pools_[i]->decRef(rows[0][i].device_blocks);
+    }
+}
+
+TEST_F(ServingPrefixTest, LinearProviderOwnsRealPrivatePoolReferences) {
+    auto config = std::make_shared<DeviceBlockPoolConfig>(device_pools_[2]->config());
+    auto pool = std::make_shared<DeviceBlockPool>(std::move(config));
+    pool->markInitialized();
+    const auto original = pool->freeBlocksNum();
+    const auto set = cache_->groupSets()[2];
+    auto group = set->group(set->groupTags().front());
+    group.policy.private_linear_chunk_state = true;
+    LinearCacheManager provider(std::move(group), pool, 2, 2);
+
+    auto state = provider.createChunkState(1);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(pool->freeBlocksNum(), original - 4);
+    auto write = state->begin(1, true);
+    ASSERT_TRUE(write);
+    ASSERT_TRUE(write->checkpoint);
+    EXPECT_EQ(pool->freeBlocksNum(), original - 4);
+    EXPECT_EQ(pool->refCount(*write->write), 1u);
+    EXPECT_TRUE(state->complete(write->ticket, true, true));
+    auto checkpoint = state->checkpointAtOrBefore(1);
+    ASSERT_TRUE(checkpoint);
+    write.reset();
+    state.reset();
+    EXPECT_EQ(pool->freeBlocksNum(), original - 1);
+    checkpoint.reset();
+    EXPECT_EQ(pool->freeBlocksNum(), original);
+}
+
+INSTANTIATE_TEST_SUITE_P(MainIndexerLinear, ServingPrefixTest, ::testing::Values(0u, 1u, 2u));
 
 class ThreadCompletion {
 public:

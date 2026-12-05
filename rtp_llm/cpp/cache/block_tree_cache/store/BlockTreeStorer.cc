@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/store/BlockTreeStorer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cassert>
 #include <exception>
@@ -54,6 +55,22 @@ StorageWriteTask BlockTreeStorer::storeLocked(const CacheKeysType&              
     RTP_LLM_CHECK_WITH_INFO(target_tier == Tier::DEVICE || target_tier == Tier::HOST || target_tier == Tier::DISK,
                             "unsupported store target tier: %s",
                             tierName(target_tier));
+    if (target_tier == Tier::DEVICE && !is_resident && resources.size() == cache_keys.size()) {
+        const auto& sets = tree_->groupSets();
+        const bool seal_main =
+            std::all_of(resources.begin(), resources.end(), [&](const auto& row) { return row.size() == sets.size(); })
+            && std::any_of(sets.begin(), sets.end(), [&](const auto& set) {
+                return set->group(set->groupTags().front()).policy.host_prefix_source
+                       && std::any_of(resources.begin(), resources.end(), [&](const auto& row) {
+                              return row[set->groupSetId()].hasCompleteDeviceValue();
+                          });
+            });
+        if (seal_main) {
+            submitLowerTierLocked(cache_keys, resources, Tier::HOST, route_pages, true);
+            return storage_backend_ ? storage_backend_->prepareWrite(makeStorageRequest(cache_keys, resources)) :
+                                      StorageWriteTask{};
+        }
+    }
     if (target_tier == Tier::DEVICE) {
         publishDeviceLocked(cache_keys, resources, is_resident, resident_prefix_length, route_pages);
     } else {
@@ -104,7 +121,8 @@ StorageRequest BlockTreeStorer::makeStorageRequest(const CacheKeysType&         
 void BlockTreeStorer::submitLowerTierLocked(const CacheKeysType&                              cache_keys,
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             Tier                                              target_tier,
-                                            const RoutedExpertPages&                          route_pages) {
+                                            const RoutedExpertPages&                          route_pages,
+                                            bool seal_serving_main) {
     if (stopping_.load()) {
         return;
     }
@@ -117,7 +135,12 @@ void BlockTreeStorer::submitLowerTierLocked(const CacheKeysType&                
     task->route_pages = route_pages;
     block_tree_cache_detail::ScopeRollback prepare_guard([this, &task]() { settleLocked(*task, /*publish=*/false); });
 
-    if (!store_task_runner_.prepareTask(*task, resources)) {
+    const bool prepared = seal_serving_main ?
+        store_task_runner_.prepareServingSeal(*task, resources, [&](size_t id, size_t count) {
+            return evictor_.reserveHostPagesLocked(id, count);
+        }) :
+        store_task_runner_.prepareTask(*task, resources);
+    if (!prepared) {
         return;
     }
     const int64_t queue_begin = currentTimeUs();
@@ -175,7 +198,7 @@ void BlockTreeStorer::runStoreTask(const StoreTaskPtr& task) {
 }
 
 void BlockTreeStorer::scheduleStoreSettlement(const StoreTaskPtr& task, ErrorInfo error) {
-    auto          settle      = [this, task, error = std::move(error)]() mutable { settleTask(*task, error.ok()); };
+    auto          settle      = [this, task, error = std::move(error)]() mutable { settleTask(*task, error); };
     const int64_t queue_begin = currentTimeUs();
     if (!task_pool_->submitCompletion([this, settle, queue_begin]() mutable {
             metrics_reporter_.reportQueueWaitMetric(true,
@@ -191,12 +214,19 @@ void BlockTreeStorer::scheduleStoreSettlement(const StoreTaskPtr& task, ErrorInf
     }
 }
 
-void BlockTreeStorer::settleTask(const StoreTask& task, bool copy_success) {
+void BlockTreeStorer::settleTask(StoreTask& task, const ErrorInfo& error) {
+    const bool copy_success = error.ok();
     bool   stopping = false;
     size_t accepted = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (task.resources_released) {
+            return;
+        }
         stopping = stopping_.load();
+        if (!task.serving_resources.empty() && error.code() == ErrorCode::TRANSFER_COMPLETION_UNKNOWN) {
+            store_task_runner_.freezeServingSeal(task);
+        }
         accepted = settleLocked(task, copy_success && !stopping);
     }
 
@@ -217,9 +247,12 @@ void BlockTreeStorer::settleTask(const StoreTask& task, bool copy_success) {
     }
 }
 
-size_t BlockTreeStorer::settleLocked(const StoreTask& task, bool publish) {
+size_t BlockTreeStorer::settleLocked(StoreTask& task, bool publish) {
+    block_tree_cache_detail::ScopeRollback release([&] { store_task_runner_.releaseTaskResources(task); });
     BlockTreeInsertResult insert_result;
-    if (publish) {
+    if (publish && !task.serving_resources.empty()) {
+        insert_result = tree_->insertNode(task.cache_keys, task.serving_resources, true, false, task.route_pages);
+    } else if (publish) {
         std::vector<std::vector<GroupSetResource>> resources(task.cache_keys.size(),
                                                              std::vector<GroupSetResource>(tree_->groupSets().size()));
         for (const TransferDescriptor& descriptor : task.descriptors()) {
@@ -229,15 +262,24 @@ size_t BlockTreeStorer::settleLocked(const StoreTask& task, bool publish) {
         insert_result = tree_->insertNode(task.cache_keys, resources, true, false, task.route_pages);
     }
 
-    store_task_runner_.releaseTaskResources(task);
+    auto accepted = insert_result.accepted_resource_count;
+    if (!task.serving_resources.empty() && publish) {
+        // Count copied main pages. Side groups were published by reference.
+        accepted = std::count_if(task.descriptors().begin(), task.descriptors().end(), [&](const auto& desc) {
+            return desc.path_index < insert_result.path.size()
+                   && insert_result.path[desc.path_index]->group_set_resources[desc.group_set_id].host_block
+                          == desc.singleBlockAt(Tier::HOST);
+        });
+    }
 
+    release.run();
     if (insert_result.accepted_resource_count > 0) {
         evictor_.onInserted(insert_result);
     }
     if (!task.descriptors().empty()) {
         settled_(true);
     }
-    return insert_result.accepted_resource_count;
+    return accepted;
 }
 
 }  // namespace rtp_llm

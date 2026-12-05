@@ -185,11 +185,45 @@ py_library(
 )
 
 py_library(
+    name = "qsa_host_paged_reader_contract",
+    srcs = [
+        "kernels/cuda/qsa/sparse_paged_fmha.py",
+        "modules/qwen4_exp/qsa/host_paged_reader.py",
+    ],
+    deps = ["//rtp_llm:torch"] + triton_deps(["triton"]),
+    visibility = ["//rtp_llm/models_py/modules/qwen4_exp/test:__pkg__"],
+)
+
+py_library(
+    name = "qsa_draft_replay_contract",
+    srcs = [
+        "model_desc/qwen4_exp_runtime/draft_prefill_graph.py",
+        "model_desc/qwen4_exp_runtime/state_cache_inputs.py",
+    ],
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm:qwen4_exp_cache_tags",
+    ] + triton_deps(["triton"]),
+    visibility = ["//rtp_llm/models_py/model_desc/test/qwen4_exp:__pkg__"],
+)
+
+py_library(
+    name = "gdn_accepted_replay",
+    srcs = ["modules/qwen4_exp/gdn_accepted_replay.py"],
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py/triton_kernels:causal_conv1d",
+        "//rtp_llm/models_py/triton_kernels:fla",
+    ] + triton_deps(["triton"]),
+    visibility = ["//rtp_llm/models_py/modules/qwen4_exp/test:__pkg__"],
+)
+
+py_library(
     name = "modules",
     srcs = ["determinism/batch_invariant.py"] + glob([
         "modules/*.py",
         "modules/**/*.py",
-    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/test/**"]) + select({
+    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/gdn_accepted_replay.py", "modules/qwen4_exp/test/**"]) + select({
         "@//:using_ppu": glob(_DSV4_PPU_MODULES),
         "//conditions:default": [],
     }),
@@ -202,6 +236,7 @@ py_library(
         "//conditions:default": [],
     }),
     deps = [
+        ":gdn_accepted_replay",
         ":utils",
         ":kernels",
         ":tile_kernels_mhc",

@@ -40,17 +40,33 @@ public:
         RoutedExpertPages route_pages;
         TransferTask  transfer_task;
         Phase         phase{Phase::CREATED};
+        bool          resources_released = false;
+
+        // Mixed serving publication holds the original DEVICE and HOST
+        // resources until the sealed HOST destinations are ready.
+        std::vector<std::vector<GroupSetResource>> serving_resources;
+        struct PoolHold {
+            std::shared_ptr<IBlockPool> pool;
+            BlockIdList sorted_blocks;
+        };
+        std::vector<PoolHold> store_holds;
+        std::vector<std::vector<HostBlockPool::ExecutionLease>> host_destinations;
     };
     using TaskPtr = std::shared_ptr<Task>;
 
     explicit StoreTaskRunner(const std::vector<GroupSetPtr>& group_sets);
 
     bool prepareTask(Task& task, const std::vector<std::vector<GroupSetResource>>& resources);
+    using ReserveHostPages = std::function<std::optional<std::vector<HostBlockPool::ExecutionLease>>(size_t, size_t)>;
+    bool prepareServingSeal(Task& task,
+                            const std::vector<std::vector<GroupSetResource>>& resources,
+                            const ReserveHostPages& reserve);
+    void freezeServingSeal(const Task& task) const;
     void runTransfer(TaskPtr                        task,
                      const BlockTransferDispatcher& transfer_dispatcher,
                      BlockTreeCacheMetricsReporter& metrics_reporter,
                      TransferDoneCallback           callback);
-    void releaseTaskResources(const Task& task);
+    void releaseTaskResources(Task& task);
 
 private:
     const std::vector<GroupSetPtr>& group_sets_;

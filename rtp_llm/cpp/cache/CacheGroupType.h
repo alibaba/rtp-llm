@@ -66,6 +66,18 @@ struct CacheGroupPolicy {
     int sliding_window_size = 0;
     // Share one state bank across logical blocks during chunked prefill.
     bool shared_chunk_state = false;
+    // Keep reusable sparse-attention history in its own Host serving set.
+    bool host_prefix_source = false;
+    // Advertised by a LINEAR writer using the private chunk-state provider.
+    bool private_linear_chunk_state = false;
+
+    bool supportsPrivateLinearChunks() const {
+        return group_type == CacheGroupType::LINEAR && private_linear_chunk_state;
+    }
+
+    bool requiresFullPromptTailForChunkedReuse() const {
+        return enable_prefix_reuse && group_type != CacheGroupType::FULL;
+    }
 
     std::string policyFingerprint() const {
         std::ostringstream oss;
@@ -73,10 +85,19 @@ struct CacheGroupPolicy {
             << ':' << explicit_block_num << ':' << (charge_to_paged_budget ? 1 : 0) << ':'
             << static_cast<int>(memory_placement) << ':' << active_tail_blocks << ':' << (validate_tail_blocks ? 1 : 0)
             << ':' << static_cast<int>(cp_mapping) << ':' << static_cast<int>(cp_slice) << ':' << sliding_window_size
-            << ':' << (shared_chunk_state ? 1 : 0);
+            << ':' << (shared_chunk_state ? 1 : 0) << ':' << (host_prefix_source ? 1 : 0)
+            << ':' << (private_linear_chunk_state ? 1 : 0);
         return oss.str();
     }
 };
+
+inline std::string blockTreeSetKey(CacheGroupType type, bool host_prefix_source = false) {
+    std::string key = metricCacheGroupTypeName(type);
+    if (host_prefix_source) {
+        key += "_host_source";
+    }
+    return key;
+}
 
 // One cache-store registration step: pair a cache key from the full logical
 // namespace with a slot in the tag-local physical block table. Under CP,

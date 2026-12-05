@@ -116,6 +116,22 @@ public:
         return stream_;
     }
 
+    bool hasLinearChunkWriter(const std::string& tag) const;
+    bool usesHostMain() const;
+    bool usesHostWriteWindow() const;
+    int  reachableTokens() const;
+    bool hasHostWriteReservation() const {
+        return static_cast<bool>(batch_kv_cache_resource_->hostWriteReservation());
+    }
+    bool sealHostWriteWindow(int committed_tokens);
+    std::shared_ptr<HostSealStage> stageHostWriteWindow(int committed_tokens);
+    bool commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage);
+    std::shared_ptr<const ServingPrefix> servingPrefix(int batch) const {
+        return batch_kv_cache_resource_->servingPrefix(batch);
+    }
+    std::shared_ptr<const ServingPrefix> servingPrefix() const {
+        return batch_kv_cache_resource_->servingPrefix();
+    }
     bool reuseCache() const;
     bool enableMemoryCache() const;
     bool enableDeviceCache() const;
@@ -157,6 +173,8 @@ private:
     int                              malloc_failed_times_   = 0;
     bool                             fake_inited_           = false;
     bool                             resource_released_     = false;
+    // Engine-wide Host Main policy, resolved on first use (see usesHostMain).
+    mutable std::optional<bool>      uses_host_main_;
     std::shared_ptr<AsyncContext>    allocator_load_context_;
     RtpLLMCacheReuseMetricsCollector cache_reuse_metrics_;
     int64_t                          malloc_begin_time_us_    = 0;

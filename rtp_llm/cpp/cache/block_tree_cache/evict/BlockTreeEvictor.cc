@@ -19,6 +19,22 @@
 
 namespace rtp_llm {
 
+std::optional<std::vector<HostBlockPool::ExecutionLease>>
+BlockTreeEvictor::reserveHostPagesLocked(size_t group_set_id, size_t count) {
+    const auto pool = tree_->groupSets()[group_set_id]->hostPool();
+    // Admission spends actual free blocks. An idle ancestor may still be
+    // structurally unevictable while its descendant is leased.
+    if (!pool || count > pool->totalBlocksNum()) {
+        return std::nullopt;
+    }
+    while (pool->freeBlocksNum() < count) {
+        if (!dropLocked(group_set_id, Tier::HOST, true)) {
+            return std::nullopt;
+        }
+    }
+    return pool->allocateLeases(count);
+}
+
 BlockTreeEvictor::BlockTreeEvictor(BlockTree*                     tree,
                                    EvictionPolicy                 device_policy,
                                    EvictionPolicy                 host_policy,
@@ -325,7 +341,7 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
     if (max_victim_count == 0) {
         return {};
     }
-    const Tier target_tier = watermarkTargetTier(source_tier);
+    const Tier target_tier = watermarkTargetTier(*tree_->groupSets()[group_set_id], source_tier);
     if (target_tier == Tier::NONE) {
         size_t     scheduled_count = 0;
         const bool direct_progress = batchDropLocked(group_set_id, source_tier, max_victim_count, scheduled_count);
@@ -481,9 +497,12 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t group_se
     }
 
     const auto can_evict = [this, group_set_id, tier, force_drop](TreeNode* node) {
+        const GroupSetPtr&      group_set = tree_->groupSets()[group_set_id];
+        const GroupSetResource& resource = node->group_set_resources[group_set_id];
+        if (tier == Tier::HOST && !group_set->hostPool()->isReclaimableCacheBlock(resource.host_block)) {
+            return false;
+        }
         if (!force_drop) {
-            const GroupSetPtr&      group_set = tree_->groupSets()[group_set_id];
-            const GroupSetResource& resource  = node->group_set_resources[group_set_id];
             if (tier == Tier::DEVICE) {
                 for (size_t i = 0; i < resource.device_blocks.size(); ++i) {
                     if (!isNullBlockIdx(resource.device_blocks[i])
@@ -491,10 +510,8 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t group_se
                         return false;
                     }
                 }
-            } else if ((tier == Tier::HOST && !isNullBlockIdx(resource.host_block)
-                        && group_set->hostPool()->isFrozen(resource.host_block))
-                       || (tier == Tier::DISK && !isNullBlockIdx(resource.disk_block)
-                           && group_set->diskPool()->isFrozen(resource.disk_block))) {
+            } else if (tier == Tier::DISK && !isNullBlockIdx(resource.disk_block)
+                       && group_set->diskPool()->isFrozen(resource.disk_block)) {
                 return false;
             }
         }
@@ -528,14 +545,7 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t group_se
     }
 
     GroupSetResource& resource    = entry->node->group_set_resources[group_set_id];
-    Tier              target_tier = Tier::NONE;
-    if (!force_drop) {
-        if (tier == Tier::DEVICE && is_tier_enabled_(Tier::HOST)) {
-            target_tier = Tier::HOST;
-        } else if ((tier == Tier::DEVICE || tier == Tier::HOST) && is_tier_enabled_(Tier::DISK)) {
-            target_tier = Tier::DISK;
-        }
-    }
+    const Tier target_tier = force_drop ? Tier::NONE : watermarkTargetTier(*tree_->groupSets()[group_set_id], tier);
     return TransferDescriptor(entry->node,
                               group_set_id,
                               /*path_index=*/0,
@@ -544,11 +554,11 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t group_se
                               resource.getBlocks(tier));
 }
 
-Tier BlockTreeEvictor::watermarkTargetTier(Tier source_tier) const {
-    if (source_tier == Tier::DEVICE && is_tier_enabled_(Tier::HOST)) {
+Tier BlockTreeEvictor::watermarkTargetTier(const GroupSet& group_set, Tier source_tier) const {
+    if (source_tier == Tier::DEVICE && group_set.hostPool() && is_tier_enabled_(Tier::HOST)) {
         return Tier::HOST;
     }
-    if ((source_tier == Tier::DEVICE || source_tier == Tier::HOST) && is_tier_enabled_(Tier::DISK)) {
+    if ((source_tier == Tier::DEVICE || source_tier == Tier::HOST) && group_set.diskPool() && is_tier_enabled_(Tier::DISK)) {
         return Tier::DISK;
     }
     return Tier::NONE;
@@ -577,7 +587,7 @@ void BlockTreeEvictor::scheduleWatermarkEvictionsLocked(Tier tier, const TierWat
         size_t required_count    = initial_required_count;
         bool   eviction_reported = false;
         while (required_count > 0) {
-            const Tier   target_tier      = watermarkTargetTier(tier);
+            const Tier   target_tier      = watermarkTargetTier(*group_set, tier);
             const size_t batch_count      = std::min(required_count, watermarkLogicalBatchLimit(tier, target_tier));
             const BatchEvictResult result = batchEvictLocked(group_set->groupSetId(), tier, batch_count);
             round.scheduled_count += result.scheduled_count;

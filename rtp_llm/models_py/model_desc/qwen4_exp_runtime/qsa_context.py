@@ -38,7 +38,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 
 from . import qsa_decode, qsa_geometry, qsa_prefill, qsa_target
-from .qsa_cache_views import _same_tensor_metadata
+from .qsa_cache_views import _same_tensor_metadata, side_write_table
 from .qsa_plans import IncrementalPrefillPlan, TargetVerifyPlan
 
 
@@ -91,14 +91,18 @@ class Qwen4ExpQSARuntimeContext:
             cache[key] = (tensor, tensor.tolist())
         return cache[key][1]
 
-    def _write_indexer_cache_transactional(self, *args, **kwargs) -> dict:
+    def _write_indexer_cache_transactional(
+        self, raw_keys, cu_seqlens, prefixes, cos, sin, gamma, kv_pool, kv_table, state_pool, state_table, **kwargs
+    ) -> dict:
         if self._side_cache_undo is not None:
             raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
         result = write_indexer_cache(
-            *args,
+            raw_keys, cu_seqlens, prefixes, cos, sin, gamma,
+            kv_pool, side_write_table(kv_table, self.main_inputs),
+            state_pool, side_write_table(state_table, self.main_inputs),
             **kwargs,
             capture_undo=True,
-            is_s_padded=bool(self.main_inputs.is_s_padded),
+            is_s_padded=(self.main_inputs.is_s_padded or getattr(self.main_inputs, "qsa_host_row_errors", None) is not None),
         )
         undo = result.pop("undo", None)
         if not isinstance(undo, IndexerCacheUndo):

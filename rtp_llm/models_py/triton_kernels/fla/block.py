@@ -163,6 +163,7 @@ def store_ssm_state_to_block_map_kernel(
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     CONV_STRIDE_TOKEN: tl.constexpr,
+    PRIVATE_BANKS: tl.constexpr = False,
 ):
     i_c, i_h, i_v = tl.program_id(0), tl.program_id(1), tl.program_id(2)
 
@@ -186,7 +187,7 @@ def store_ssm_state_to_block_map_kernel(
             + linear_offset_64(batch, SSM_PER_BATCH)
             + linear_offset_64(i_h, SSM_PER_HEAD)
         )
-        dest_block_pos = (prefix + input_len - 1) // SEQ_SIZE_PER_BLOCK
+        dest_block_pos = 1 if PRIVATE_BANKS else (prefix + input_len - 1) // SEQ_SIZE_PER_BLOCK
         _store_ssm_state_block(
             source_ptr,
             dest_block_pos,
@@ -202,7 +203,7 @@ def store_ssm_state_to_block_map_kernel(
             BLOCK_V,
             CONV_STRIDE_TOKEN,
         )
-    elif (chunk + 1) * CHUNK_SIZE % SEQ_SIZE_PER_BLOCK == 0:
+    elif not PRIVATE_BANKS and (chunk + 1) * CHUNK_SIZE % SEQ_SIZE_PER_BLOCK == 0:
         source_ptr = (
             h
             + linear_offset_64(i_c + 1, SSM_PER_BATCH)
@@ -238,6 +239,8 @@ def store_ssm_state_to_block_map(
     seq_size_per_block: int,
     chunk_size: int,
     block_v: int = 64,
+    *,
+    private_banks: bool = False,
 ):
     # fp32 required: the Triton kernel accumulates SSM state directly at the
     # loaded dtype; lower precision causes numerical drift across chunks.
@@ -265,6 +268,7 @@ def store_ssm_state_to_block_map(
         BLOCK_V=block_v,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
         CONV_STRIDE_TOKEN=token_stride_ssm_state,
+        PRIVATE_BANKS=private_banks,
         CHUNK_SIZE=chunk_size,
     )
 

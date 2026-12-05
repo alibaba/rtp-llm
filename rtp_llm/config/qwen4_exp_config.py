@@ -55,6 +55,10 @@ class Qwen4ModelConfig(ModelConfig):
         return int(getattr(self, "_qwen4_indexer_head_dim", 0)) > 0
 
     @property
+    def qwen4_hisparse(self) -> bool:
+        return bool(getattr(self, "_qwen4_hisparse", False))
+
+    @property
     def qwen4_ple_prefetch_mb(self) -> int:
         snapshot = getattr(self, "_qwen4_runtime_snapshot", None)
         if snapshot is not None:

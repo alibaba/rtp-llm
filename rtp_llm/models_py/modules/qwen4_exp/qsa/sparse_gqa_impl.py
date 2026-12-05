@@ -23,7 +23,10 @@ target verification and bounded draft prefill support CUDA Graph. Layout and
 publication preflights complete before either side or main-cache writes.
 """
 
+import logging
 import os
+from dataclasses import replace
+from functools import cache
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
@@ -49,6 +52,11 @@ from .fmha_plans import IncrementalPrefillInputs, PagedInputs
 
 if TYPE_CHECKING:
     from .flashinfer_qtoken import PagedQTokenG8
+
+
+@cache
+def _log_host_reader():
+    logging.getLogger(__name__).info("[qsa-hisparse] backend=host_paged_reader")
 
 
 class SparseGqaFmhaImpl(FMHAImplBase):
@@ -89,6 +97,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_geometry = None
         self._flashinfer_qtoken: Optional["PagedQTokenG8"] = None
         self._qtoken_is_mtp_draft = False
+        self._host_reader = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -98,6 +107,87 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self.rope_kvcache_impl = rope_writer_cls(attn_configs)
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
+
+    def prepare_host_reader(self, kv_cache, tokens, atom_tokens, graph_scratch=None):
+        from .host_paged_reader import HostPagedReader
+
+        inputs = self.attn_inputs
+        directory = getattr(inputs, "qsa_host_pages", None)
+        if directory is None or kv_cache.qsa_host_offsets is None:
+            return
+        _log_host_reader()
+        batch, columns, _ = directory.shape
+        ragged = self.is_prefill and not self.is_target_verify and not inputs.is_cuda_graph
+        queries = 8 if ragged else tokens // batch
+        scratch_key = (kv_cache.tag, self.is_prefill, self.is_target_verify, queries, columns)
+        shared = graph_scratch.get(scratch_key) if graph_scratch is not None else None
+        self._host_reader = HostPagedReader(
+            batch=1 if ragged else batch,
+            columns=columns,
+            queries=queries,
+            width=self.attn_configs.indexer_topk * atom_tokens + atom_tokens - 1,
+            page_tokens=kv_cache.seq_size_per_block,
+            atom_tokens=atom_tokens,
+            q_heads=self.head_num,
+            kv_heads=self.kv_head_num,
+            head_dim=self.head_dim,
+            kv_pool=kv_cache.kv_cache_base,
+            shared_scratch=shared,
+        )
+        if graph_scratch is not None and shared is None:
+            graph_scratch[scratch_key] = self._host_reader.scratch_storage
+
+    def _host_metadata(self, table, visible, selected, row=None):
+        inputs = self.attn_inputs
+        directory = inputs.qsa_host_pages
+        generations = inputs.qsa_host_row_generations
+        errors = inputs.qsa_host_row_errors
+        if row is not None:
+            directory = directory[row : row + 1]
+            generations = generations[row : row + 1]
+            errors = errors[row : row + 1]
+        return dict(
+            selected=selected,
+            visible_lengths=visible,
+            device_table=table,
+            expected_generations=generations,
+            host_pages=directory,
+            row_errors=errors,
+        )
+
+    def _read_host_paged(self, query, cache, table, visible, selected, gate=None, row=None):
+        return self._host_reader.read(
+            query, cache, output_gate=gate, **self._host_metadata(table, visible, selected, row)
+        )
+
+    def _checked_rope_params(self, kv_cache, plan):
+        reader = getattr(self, "_host_reader", None)
+        if reader is None:
+            return self.rope_params
+        if plan is not None:
+            if isinstance(plan, IncrementalPrefillInputs):
+                for row, request in enumerate(plan.requests):
+                    for start in range(0, request.end - request.start, reader.queries):
+                        stop = start + reader.queries
+                        metadata = self._host_metadata(
+                            plan.block_table[row : row + 1],
+                            request.kv_lens[:, start:stop],
+                            request.selected_indices[:, start:stop],
+                            row,
+                        )
+                        reader.resolve(kv_cache, validate_only=True, **metadata)
+            else:
+                metadata = self._host_metadata(plan.block_table, plan.kv_lens, plan.selected_indices)
+                reader.resolve(kv_cache, validate_only=True, **metadata)
+        return self._masked_rope_params()
+
+    def _masked_rope_params(self):
+        from .host_paged_reader import suppress_live_writes
+
+        return replace(
+            self.rope_params,
+            kv_cache_offset=suppress_live_writes(self.rope_params.kv_cache_offset, self.attn_inputs.qsa_host_row_errors),
+        )
 
     def _paged_kv_scale_args(self, cache):
         from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
@@ -221,6 +311,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
     def _prepare_flashinfer_qtoken(self, runtime, hidden_states):
+        if getattr(self, "_host_reader", None) is not None:
+            return
         if self.batch_invariant:
             return
         from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
@@ -399,9 +491,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             or selected_indices.dtype != torch.int32
         ):
             raise RuntimeError("qwen4_exp draft Graph query/selection capacity changed")
+        params = self.rope_params
+        if getattr(self, "_host_reader", None) is not None:
+            sources, _, _, _, visible = draft_graph_rows(self.attn_inputs, tokens)
+            selected = selected_indices.index_select(0, sources).view(batch, lanes, -1)
+            selected = torch.where(visible.unsqueeze(-1) > 0, selected, -1)
+            metadata = self._host_metadata(self.attn_inputs.kv_cache_kernel_block_id_device, visible, selected)
+            self._host_reader.resolve(kv_cache, validate_only=True, **metadata)
+            params = self._masked_rope_params()
         self._qsa_main_cache_mutation_started = True
-        qkv = self.rope_kvcache_impl.forward(qkv, kv_cache, self.rope_params)
-        direct = try_draft_paged_attention(
+        qkv = self.rope_kvcache_impl.forward(qkv, kv_cache, params)
+        direct = None if getattr(self, "_host_reader", None) is not None else try_draft_paged_attention(
             qkv,
             selected_indices,
             self.attn_inputs.input_lengths_device,
@@ -439,17 +539,22 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             selected = torch.where(visible.unsqueeze(-1) > 0, selected, -1)
         else:
             query, selected = packed
-        output = sparse_paged_gqa_attn(
-            query,
-            kv_cache.kv_cache_base,
-            self.attn_inputs.kv_cache_kernel_block_id_device,
-            visible.contiguous(),
-            selected.contiguous(),
-            page_size=int(self.attn_configs.kernel_tokens_per_block),
-            kv_head_num=self.kv_head_num,
-            **self._paged_kv_scale_args(kv_cache),
-            graph_capture=True,
-        )
+        if getattr(self, "_host_reader", None) is not None:
+            output = self._read_host_paged(
+                query, kv_cache, self.attn_inputs.kv_cache_kernel_block_id_device, visible, selected
+            )
+        else:
+            output = sparse_paged_gqa_attn(
+                query,
+                kv_cache.kv_cache_base,
+                self.attn_inputs.kv_cache_kernel_block_id_device,
+                visible.contiguous(),
+                selected.contiguous(),
+                page_size=int(self.attn_configs.kernel_tokens_per_block),
+                kv_head_num=self.kv_head_num,
+                **self._paged_kv_scale_args(kv_cache),
+                graph_capture=True,
+            )
         unpacked = try_unpack_output(output, inverse, valid, gate=output_gate)
         if unpacked is not None:
             return unpacked
@@ -716,7 +821,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         writer = self.rope_kvcache_impl
         fused_writer = None
-        if qk_norm is not None and self.is_target_verify:
+        if qk_norm is not None and self.is_target_verify and getattr(self, "_host_reader", None) is None:
             from rtp_llm.models_py.modules.qwen4_exp.qsa.main_qk_cache import (
                 prepare_main_qk_cache,
             )
@@ -772,6 +877,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         # Preparation above is read-only. Mark mutation immediately before the
         # native or fused KV/FP32-scale writer; partial launch failures retain
         # the existing fail-stop transaction contract.
+        writer_params = self._checked_rope_params(kv_cache, paged_plan)
         self._qsa_main_cache_mutation_started = True
         pre_writer_shape = tuple(qkv.shape)
         if fused_writer is not None:
@@ -787,7 +893,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         qkv = (
             fused_writer.run()
             if fused_writer is not None
-            else writer.forward(qkv, kv_cache, self.rope_params)
+            else writer.forward(qkv, kv_cache, writer_params)
         )
         # The production decode writer returns [tokens, q_heads, head_dim] while
         # the paged kernels consume the flat [tokens, width] view.
@@ -975,6 +1081,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         block_table = plan.block_table
         page_size = int(plan.page_size)
 
+        if getattr(self, "_host_reader", None) is not None:
+            query = q.view(batch, query_len, self.head_num, self.head_dim).transpose(1, 2)
+            gate = (
+                output_gate.view(batch, query_len, self.head_num, self.head_dim)
+                if output_gate is not None else None
+            )
+            output = self._read_host_paged(query, kv_cache, block_table, kv_lens, selected_indices, gate)
+            return output.transpose(1, 2).reshape(tokens, self.q_width)
+
         if self.batch_invariant:
             from rtp_llm.models_py.determinism.batch_invariant import paged_attention
         else:
@@ -1026,6 +1141,27 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 "incremental-prefill RoPE writer returned query geometry "
                 "inconsistent with preflight"
             )
+
+        if getattr(self, "_host_reader", None) is not None:
+            output = torch.empty_like(q)
+            tile = self._host_reader.queries
+            for row, request in enumerate(plan.requests):
+                for begin in range(request.start, request.end, tile):
+                    end = min(begin + tile, request.end)
+                    offset = begin - request.start
+                    query = q[begin:end].view(1, end - begin, self.head_num, self.head_dim).transpose(1, 2)
+                    tile_output = self._read_host_paged(
+                        query,
+                        kv_cache,
+                        plan.block_table[row : row + 1],
+                        request.kv_lens[:, offset : offset + end - begin],
+                        request.selected_indices[:, offset : offset + end - begin],
+                        row=row,
+                    )
+                    output[begin:end].view(1, end - begin, self.head_num, self.head_dim).copy_(
+                        tile_output.transpose(1, 2)
+                    )
+            return output
 
         if self.batch_invariant:
             from rtp_llm.models_py.determinism.batch_invariant import (

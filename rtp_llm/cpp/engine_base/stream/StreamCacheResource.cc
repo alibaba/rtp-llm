@@ -249,6 +249,48 @@ void StreamCacheResource::publishReuseLengths(int total, int host, int disk, int
 }
 
 // TODO(xinfei.sxf) 保证这个函数的原子性
+bool StreamCacheResource::hasLinearChunkWriter(const std::string& tag) const {
+    const auto found = resource_context_.linear_chunk_writers.find(tag);
+    return found != resource_context_.linear_chunk_writers.end() && found->second
+           && resource_context_.cache_manager->cacheConfig().group(tag).policy.supportsPrivateLinearChunks();
+}
+
+bool StreamCacheResource::usesHostMain() const {
+    if (!resource_context_.cache_manager) {
+        return false;
+    }
+    // The Host Main policy is fixed for the whole engine. Resolve it on the
+    // first query so a default-OFF step never walks the group list again.
+    if (!uses_host_main_.has_value()) {
+        const auto& groups = resource_context_.cache_manager->cacheConfig().groups();
+        uses_host_main_    = std::any_of(
+            groups.begin(), groups.end(), [](const auto& group) { return group.policy.host_prefix_source; });
+    }
+    return *uses_host_main_;
+}
+
+bool StreamCacheResource::usesHostWriteWindow() const {
+    return stream_->chunkedPrefillEnabled() && stream_->isContextStream() && usesHostMain();
+}
+
+int StreamCacheResource::reachableTokens() const {
+    // maxTokenNum() is min(max_seq_len, input_length + max_new_tokens): the
+    // longest sequence this request can still produce.
+    return static_cast<int>(std::min<size_t>(stream_->maxTokenNum(), std::numeric_limits<int>::max()));
+}
+
+bool StreamCacheResource::sealHostWriteWindow(int committed_tokens) {
+    return resource_context_.cache_manager->sealHostWriteWindow(batch_kv_cache_resource_, committed_tokens);
+}
+
+std::shared_ptr<HostSealStage> StreamCacheResource::stageHostWriteWindow(int committed_tokens) {
+    return resource_context_.cache_manager->stageHostWriteWindow(batch_kv_cache_resource_, committed_tokens);
+}
+
+bool StreamCacheResource::commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage) {
+    return resource_context_.cache_manager->commitStagedHostWriteWindow(stage);
+}
+
 absl::Status StreamCacheResource::initKVBlock() {
     if (stream_->hasPendingMultimodal()) {
         return absl::UnavailableError("multimodal identities are not ready for KV lookup");
@@ -285,8 +327,17 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.matched_route_pages = &route_pages_;
     }
     malloc_info.enable_remove_skipped_blocks = false;
+    malloc_info.rolling_host_prefill = usesHostWriteWindow();
+    malloc_info.max_total_tokens     = reachableTokens();
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
+    if (stream_->isContextStream()) {
+        for (const auto& group : resource_context_.cache_manager->cacheConfig().groups()) {
+            if (hasLinearChunkWriter(group.tag)) {
+                malloc_info.private_linear_chunk_groups.push_back(group.tag);
+            }
+        }
+    }
 
     MallocResult result = resource_context_.cache_manager->malloc(malloc_info);
     recordCacheReuseMallocResult(result);
@@ -310,8 +361,9 @@ absl::Status StreamCacheResource::initKVBlock() {
         return absl::InternalError("malloc failed with unknown status");
     }
 
-    // HOST/DISK reuse is published after the asynchronous load completes.
-    publishReuseLengths(result.reuse_len, 0, 0, 0);
+    // Direct Host hits already own readable pages. Copy-based lower-tier
+    // reuse is still published by finalizeAllocatorLoad().
+    publishReuseLengths(result.reuse_len, servingPrefix() ? result.reuse_len : 0, 0, 0);
     allocator_load_context_ = std::move(result.async_context);
     return absl::OkStatus();
 }
@@ -490,10 +542,23 @@ absl::Status StreamCacheResource::incrKVBlock(int                               
     malloc_info.enable_remove_skipped_blocks = !stream_->isContextStream();
     malloc_info.incr_seq_len_override        = seq_len_override;
     malloc_info.previous_decode_pages        = previous_decode_pages;
+    malloc_info.rolling_host_prefill         = usesHostWriteWindow();
+    malloc_info.max_total_tokens             = reachableTokens();
+
+    malloc_info.reserve_host_write =
+        malloc_info.rolling_host_prefill || (!stream_->isContextStream() && usesHostMain());
 
     auto result = resource_context_.cache_manager->malloc(malloc_info);
     if (!result.success) {
         malloc_failed_times_++;
+        if (malloc_info.reserve_host_write) {
+            if (result.status == MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED) {
+                return absl::UnavailableError("Main write grant needs more pages");
+            }
+            if (result.status == MallocStatus::PERMANENT_RESOURCE_EXHAUSTED) {
+                return absl::ResourceExhaustedError("Main history exceeds the Host cache capacity");
+            }
+        }
         return absl::InternalError("malloc failed");
     }
 
@@ -663,7 +728,8 @@ void StreamCacheResource::swapLinearBlocks(int32_t batch_id, size_t rhs, size_t 
     }
 
     for (const auto& group : resource_context_.cache_manager->cacheConfig().topology().groups()) {
-        if (group.policy.group_type == CacheGroupType::LINEAR) {
+        if (group.policy.group_type == CacheGroupType::LINEAR
+            && !batch_kv_cache_resource_->linearChunkStates().count(group.tag)) {
             batch_kv_cache_resource_->swapBlocks(batch_id, group.tag, rhs, lhs);
         }
     }

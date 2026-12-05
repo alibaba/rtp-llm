@@ -102,19 +102,7 @@ cc_test(
         "//rtp_llm/cpp/cache:pp_topology_validator",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ] + torch_deps() + select({
-        "@//:using_rocm": [
-            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
-        ],
-        "//conditions:default": [
-            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
-            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
-        ],
-    }) + cuda13_torch_link_deps,
-    env = {},
-    # The Torch/exec_ops link closure requires the CUDA driver at startup.
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    ],
 )
 
 cc_test(
@@ -527,6 +515,18 @@ cc_test(
     copts = copts(),
     deps = [
         "//rtp_llm/cpp/cache:tp_cache_transfer_layout",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "linear_chunk_state_test",
+    srcs = ["LinearChunkStateTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache:cache_group_type",
+        "//rtp_llm/cpp/cache:linear_chunk_state",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],

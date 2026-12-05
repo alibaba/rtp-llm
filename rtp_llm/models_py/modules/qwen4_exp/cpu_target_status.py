@@ -41,7 +41,7 @@ def prepare_cpu_target_status(config, parallelism):
     if not (
         role in ("DECODE", "PDFUSION")
         and not getattr(config, "is_mtp", False)
-        and getattr(config, "enable_qwen4_ple", False)
+        and (getattr(config, "enable_qwen4_ple", False) or getattr(config, "qwen4_hisparse", False))
         and parallelism.tp_size > 1
     ):
         return None

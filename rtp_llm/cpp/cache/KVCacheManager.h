@@ -62,6 +62,10 @@ public:
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
     void         free(const FreeInfo& free_info);
+    bool sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
+    std::shared_ptr<HostSealStage> stageHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
+    bool commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage);
+    std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
     // Outputs the resident key-prefix count; ordinary inserts report zero.
@@ -124,6 +128,7 @@ public:
     size_t      availableTokensNum() const;
     size_t      totalBlocksNum() const;
     size_t      maxAvailableTokensNum() const;
+    size_t maxHostBackedPromptTokens() const;
     size_t      backingBytes() const;
     absl::Status clearAllCachedBlocks();
     size_t setPhysicalResidency(bool mapped);

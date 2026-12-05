@@ -10,10 +10,11 @@ namespace rtp_llm {
 
 class AlignedHostMemory {
 public:
-    AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name);
+    AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name, bool page_locked = true);
     ~AlignedHostMemory();
 
     uint8_t* data() const;
+    uint8_t* deviceAddress() const;
     bool     isRegistered() const;
     size_t   backingBytes() const;
 

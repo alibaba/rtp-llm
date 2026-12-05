@@ -117,6 +117,8 @@ def _sparse_paged_online_split_kernel(
     q_ptr,
     cache_ptr,
     cache_scale_ptr,
+    scratch_ptr,
+    scratch_scale_ptr,
     block_table_ptr,
     kv_lens_ptr,
     selected_ptr,
@@ -141,7 +143,12 @@ def _sparse_paged_online_split_kernel(
     selected_width,
     max_blocks,
     cache_blocks,
+    scratch_blocks,
+    stride_scratch_page,
+    stride_scratch_scale_page,
     HAS_COUNT: tl.constexpr,
+    PHYSICAL_LOCATORS: tl.constexpr,
+    SEPARATE_SCRATCH: tl.constexpr,
     FP8_CACHE: tl.constexpr,
     H_Q: tl.constexpr,
     H_KV: tl.constexpr,
@@ -184,33 +191,51 @@ def _sparse_paged_online_split_kernel(
         offset = (block * NUM_SPLITS + split) * BLOCK_K + tl.arange(0, BLOCK_K)
         index = tl.load(row + offset, mask=offset < count, other=-1)
         logical = index // PAGE_SIZE
-        candidate = (offset < count) & (index >= 0) & (index < kv_len)
-        physical = tl.load(
-            block_table_ptr + batch * stride_bt_b + logical * stride_bt_block,
-            mask=candidate & (logical < max_blocks),
-            other=0,
-        ).to(tl.int64)
-        valid = (
-            candidate
-            & (logical < max_blocks)
-            & (physical > 0)
-            & (physical < cache_blocks)
-        )
-        key_ptr = (
-            cache_ptr
-            + physical[:, None] * stride_cache_page
-            + kv_head * stride_cache_h
+        if PHYSICAL_LOCATORS:
+            physical = logical.to(tl.int64)
+            valid = (
+                (offset < count)
+                & (index >= 0)
+                & (physical > 0)
+                & (physical < cache_blocks + scratch_blocks)
+                & ((scratch_blocks == 0) | (physical != cache_blocks))
+            )
+        else:
+            candidate = (offset < count) & (index >= 0) & (index < kv_len)
+            physical = tl.load(
+                block_table_ptr + batch * stride_bt_b + logical * stride_bt_block,
+                mask=candidate & (logical < max_blocks),
+                other=0,
+            ).to(tl.int64)
+            valid = (
+                candidate
+                & (logical < max_blocks)
+                & (physical > 0)
+                & (physical < cache_blocks)
+            )
+        cache_row = (
+            kv_head * stride_cache_h
             + (index % PAGE_SIZE)[:, None] * stride_cache_token
             + rd[None, :]
         )
+        key_ptr = cache_ptr + physical[:, None] * stride_cache_page + cache_row
+        if SEPARATE_SCRATCH:
+            staged = physical >= cache_blocks
+            key_ptr = tl.where(
+                staged[:, None],
+                scratch_ptr + (physical[:, None] - cache_blocks) * stride_scratch_page + cache_row,
+                key_ptr,
+            )
         key = tl.load(key_ptr, mask=valid[:, None], other=0.0).to(tl.float32)
         if FP8_CACHE:
-            scale_ptr = (
-                cache_scale_ptr
-                + physical * stride_scale_page
-                + kv_head * stride_scale_h
-                + (index % PAGE_SIZE) * stride_scale_token
-            )
+            scale_row = kv_head * stride_scale_h + (index % PAGE_SIZE) * stride_scale_token
+            scale_ptr = cache_scale_ptr + physical * stride_scale_page + scale_row
+            if SEPARATE_SCRATCH:
+                scale_ptr = tl.where(
+                    staged,
+                    scratch_scale_ptr + (physical - cache_blocks) * stride_scratch_scale_page + scale_row,
+                    scale_ptr,
+                )
             key *= tl.load(scale_ptr, mask=valid, other=1.0)[:, None]
         score = tl.sum(q[None, :] * key, axis=1) * SCALE
         score = tl.where(valid, score, float("-inf"))
@@ -293,6 +318,9 @@ def sparse_paged_gqa_attn(
     validate_selected: bool = True,
     _prepare_grouped_splits=None,
     _validated_plan=None,
+    _physical_locators=False,
+    _output_workspace=None,
+    _scratch=None,
 ) -> torch.Tensor:
     """Attend to request-local token indices in a paged main MHA cache.
 
@@ -410,7 +438,56 @@ def sparse_paged_gqa_attn(
         )
     if int(block_table.shape[1]) == 0:
         raise ValueError("block_table must contain at least one logical block")
-    prevalidated = False
+    if _physical_locators != (_output_workspace is not None):
+        raise ValueError("QSA direct locators and fixed attention workspace must be provided together")
+    if _scratch is not None and not _physical_locators:
+        raise ValueError("A QSA scratch pool requires physical locators")
+    scratch_blocks = 0
+    scratch_kv = kv_cache
+    scratch_scale = scale_pointer
+    if _scratch is not None:
+        scratch_kv, raw_scratch_scale = _scratch
+        if (
+            scratch_kv.ndim != 5
+            or scratch_kv.shape[1:] != kv_cache.shape[1:]
+            or scratch_kv.stride()[1:] != kv_cache.stride()[1:]
+            or scratch_kv.dtype != kv_cache.dtype
+            or scratch_kv.device != kv_cache.device
+            or scratch_kv.shape[0] <= 1
+        ):
+            raise ValueError("QSA scratch KV requires the resident cache's inner HND layout")
+        scratch_blocks = scratch_kv.shape[0]
+        scratch_scale = main_kv_scale_view(
+            scratch_kv, raw_scratch_scale, kv_heads=kv_heads, page_size=page_size
+        )
+        if scratch_scale is None:
+            scratch_scale = scratch_kv
+    if _physical_locators and (_prepare_grouped_splits is not None or selected_has_count):
+        raise ValueError("QSA direct locators require the unpacked resolver output")
+    if _output_workspace is not None:
+        output, partial = _output_workspace
+        expected_output_stride = (
+            (query_len * q_heads * head_dim, head_dim, q_heads * head_dim, 1)
+            if output_gate is not None
+            else (q_heads * query_len * head_dim, query_len * head_dim, head_dim, 1)
+        )
+        if (
+            output.shape != q.shape
+            or output.dtype != q.dtype
+            or output.device != q.device
+            or output.stride() != expected_output_stride
+            or partial.ndim != 5
+            or partial.shape[:3] != q.shape[:3]
+            or partial.shape[-1] != head_dim + 2
+            or partial.shape[-2] < 2
+            or partial.shape[-2] & (partial.shape[-2] - 1)
+            or partial.device != q.device
+            or partial.dtype != torch.float32
+            or not partial.is_contiguous()
+            or not all(value.is_contiguous() for value in (q, block_table, kv_lens, selected))
+        ):
+            raise ValueError("QSA caller-owned workspace requires matching dense inputs and outputs")
+    prevalidated = _physical_locators
     if _validated_plan is not None:
         from rtp_llm.models_py.kernels.cuda.qsa.contracts import PagedInputs
 
@@ -454,7 +531,7 @@ def sparse_paged_gqa_attn(
     block_table = block_table.contiguous()
     kv_lens = kv_lens.contiguous()
     selected = selected.contiguous()
-    output = torch.empty_like(q)
+    output = torch.empty_like(q) if _output_workspace is None else _output_workspace[0]
     if batch == 0 or query_len == 0:
         return output
 
@@ -483,6 +560,7 @@ def sparse_paged_gqa_attn(
         return output
     if (
         splits is None
+        and not _physical_locators
         and query_len >= 16
         and head_dim == 256
         and kv_heads in (1, 2)
@@ -504,6 +582,8 @@ def sparse_paged_gqa_attn(
             selected_has_count=selected_has_count,
             output_gate=output_gate,
         )
+    if _physical_locators:
+        splits = int(_output_workspace[1].shape[-2])
     if splits is None:
         from rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha import (
             preferred_splits,
@@ -517,32 +597,36 @@ def sparse_paged_gqa_attn(
                 8, triton.next_power_of_2(triton.cdiv(selected_width, block_k))
             )
 
-    partial = (
-        torch.empty(
-            (batch, q_heads, query_len, splits, head_dim + 2),
-            dtype=torch.float32,
-            device=q.device,
+    if _output_workspace is None:
+        partial = (
+            torch.empty(
+                (batch, q_heads, query_len, splits, head_dim + 2),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            if splits > 1
+            else output
         )
-        if splits > 1
-        else output
-    )
     from rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha import (
         grouped_sparse_paged_split,
         is_supported,
     )
 
-    grouped = _prepare_grouped_splits is not None or is_supported(
-        q,
-        kv_cache,
-        block_table,
-        kv_lens,
-        selected,
-        partial,
-        page_size=page_size,
-        splits=splits,
-        block_k=block_k,
-        scale=scale_view,
-        selected_has_count=selected_has_count,
+    grouped = not _physical_locators and (
+        _prepare_grouped_splits is not None
+        or is_supported(
+            q,
+            kv_cache,
+            block_table,
+            kv_lens,
+            selected,
+            partial,
+            page_size=page_size,
+            splits=splits,
+            block_k=block_k,
+            scale=scale_view,
+            selected_has_count=selected_has_count,
+        )
     )
     if grouped:
         grouped_sparse_paged_split(
@@ -563,6 +647,8 @@ def sparse_paged_gqa_attn(
             q,
             kv_cache,
             scale_pointer,
+            scratch_kv,
+            scratch_scale,
             block_table,
             kv_lens,
             selected,
@@ -576,7 +662,12 @@ def sparse_paged_gqa_attn(
             selected_width,
             int(block_table.shape[1]),
             cache_blocks,
+            scratch_blocks,
+            scratch_kv.stride(0),
+            scratch_scale.stride(0),
             HAS_COUNT=selected_has_count,
+            PHYSICAL_LOCATORS=_physical_locators,
+            SEPARATE_SCRATCH=_scratch is not None,
             FP8_CACHE=scale_view is not None,
             H_Q=q_heads,
             H_KV=kv_heads,
@@ -589,7 +680,7 @@ def sparse_paged_gqa_attn(
             BLOCKS_PER_SPLIT=triton.cdiv(selected_width, block_k * splits),
         )
     if splits > 1:
-        if output_gate is not None:
+        if output_gate is not None and _output_workspace is None:
             # The owner consumes [B,S,H,D]. Store that layout directly, while
             # retaining the public attention result's logical [B,H,S,D] shape.
             output = torch.empty(

@@ -39,7 +39,7 @@ CopyStreamRegistry& copyStreamRegistry() {
 
 [[noreturn]] void
 failCopyStreams(const DeviceHostCopyExecutionContext& context, const char* phase, size_t tile_num, cudaError_t error) {
-    RTP_LLM_FAIL("device-host copy completion unconfirmed phase=%s device=%d direction=%s stream=%p tiles=%zu "
+    RTP_LLM_LOG_ERROR("device-host copy completion unconfirmed phase=%s device=%d direction=%s stream=%p tiles=%zu "
                  "error_code=%d error=%s",
                  phase,
                  context.deviceIndex(),
@@ -48,6 +48,7 @@ failCopyStreams(const DeviceHostCopyExecutionContext& context, const char* phase
                  tile_num,
                  static_cast<int>(error),
                  cudaGetErrorString(error));
+    throw DeviceHostCopyCompletionUnknown();
 }
 
 class CudaDeviceHostCopyStreams final: public DeviceHostCopyStreams {
@@ -261,6 +262,10 @@ std::mutex& cudaBatchSubmitMutex(int device_index) {
 }
 
 void releaseStagedMemoryCopyScratch(StagedMemoryCopyScratch& scratch) {
+    if (scratch.completion_unconfirmed) {
+        // CUDA context destruction owns this backing after a lost fence.
+        return;
+    }
     if (scratch.device_index >= 0) {
         (void)cudaSetDevice(scratch.device_index);
     }
@@ -485,6 +490,9 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
 }
 
 bool execStagedMemoryCopy(const StagedMemoryCopyParams& params, StagedMemoryCopyScratch* scratch) {
+    if (scratch != nullptr && scratch->completion_unconfirmed) {
+        return false;
+    }
     if (params.tiles.empty()) {
         return true;
     }
@@ -564,11 +572,13 @@ bool execStagedMemoryCopy(const StagedMemoryCopyParams& params, StagedMemoryCopy
         }
     }
 
-    if (err == cudaSuccess) {
-        err = cudaStreamSynchronize(stream);
-    } else {
-        (void)cudaStreamSynchronize(stream);
+    const auto completion = cudaStreamSynchronize(stream);
+    if (completion != cudaSuccess) {
+        work_scratch->completion_unconfirmed = true;
+        RTP_LLM_LOG_ERROR("staged device-host copy completion unconfirmed: device=%d error=%s",
+                          params.device_index, cudaGetErrorString(completion));
     }
+    requireDeviceHostCopyCompletion(completion == cudaSuccess);
     if (err != cudaSuccess) {
         RTP_LLM_LOG_WARNING("execStagedMemoryCopy failed: tiles=%zu bytes=%zu direction=%s error=%s",
                             tile_num,

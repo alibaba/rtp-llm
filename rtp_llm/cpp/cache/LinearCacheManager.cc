@@ -47,6 +47,37 @@ int estimatePeakFromSlotCosts(std::vector<int> block_costs,
 
 }  // namespace
 
+LinearChunkState::Checkpoint LinearCacheManager::retainChunkCheckpoint(size_t tokens, BlockIdxType block) const {
+    auto id = std::make_unique<int32_t>(block);
+    auto pool = blockPool();
+    pool->incRef(block);
+    return {tokens, LinearChunkState::Bank(id.release(), [pool](const int32_t* id) {
+        pool->decRef(*id);
+        delete id;
+    })};
+}
+
+std::unique_ptr<LinearChunkState> LinearCacheManager::createChunkState(
+    size_t checkpoints, std::optional<LinearChunkState::Checkpoint> seed) const {
+    if (!config().policy.supportsPrivateLinearChunks()) {
+        return nullptr;
+    }
+    auto allocate = [pool = blockPool()]() -> LinearChunkState::Bank {
+        auto id = std::make_unique<int32_t>();
+        BlockIndicesType blocks;
+        int required_free_blocks = 0;
+        if (!pool->tryReplaceRequestReferences({}, 1, blocks, required_free_blocks)) {
+            return {};
+        }
+        *id = blocks.front();
+        return LinearChunkState::Bank(id.release(), [pool](const int32_t* block) {
+            pool->decRef(*block);
+            delete block;
+        });
+    };
+    return LinearChunkState::create(std::move(allocate), seqSizePerBlock(), checkpoints, std::move(seed));
+}
+
 int LinearCacheManager::retainedDecodeBlocks(int reserve_step) const {
     return std::max(2, static_cast<int>(activeTailBlocks())) + reserve_step;
 }

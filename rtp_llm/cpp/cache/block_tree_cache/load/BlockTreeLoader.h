@@ -20,6 +20,28 @@ namespace rtp_llm {
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 
+struct ServingPrefixGroup {
+    size_t first_block = 0;
+    std::shared_ptr<const MultiNodeResource> device;
+    std::vector<HostBlockPool::ExecutionLease> host;
+};
+
+// Descriptors and in-flight tickets may share this snapshot. The request can
+// detach independently; the last owner releases the serving resources.
+struct ServingPrefix {
+    size_t matched_blocks = 0;
+    std::vector<ServingPrefixGroup> groups;
+    RoutedExpertPages route_pages;
+};
+
+struct HostWriteReservation {
+    struct Span {
+        size_t first_block = 0;
+        std::vector<HostBlockPool::ExecutionLease> pages;
+    };
+    std::vector<std::vector<Span>> rows;
+};
+
 struct BlockTreeMatchResult {
     size_t                                              matched_device_blocks{0};
     std::vector<MultiNodeResource>                      matched_device_resources;
@@ -51,6 +73,10 @@ public:
     // The caller must hold the shared BlockTreeCache mutex.
     BlockTreeMatchResult matchLocked(const CacheKeysType&               cache_keys,
                                      const std::function<bool(size_t)>& valid_prefix = {});
+    std::shared_ptr<const ServingPrefix> matchServingPrefixLocked(
+        const CacheKeysType& cache_keys,
+        const std::function<bool(size_t)>& valid_prefix,
+        std::vector<BlockTreeCacheReuseTimeMetricsSnapshot>& snapshots);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <type_traits>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -61,6 +63,8 @@ public:
     void     incTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type);
     void     decTreeRef(BlockIdxType block, BlockTreeRefType ref_type);
     void     decTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type);
+    // Owner sorted and reserved the release list when acquiring the refs.
+    void     decSortedTreeRefs(const BlockIdList& blocks, BlockTreeRefType ref_type);
     uint32_t treeRefCount(BlockIdxType block) const;
 
     // Keep one permanent tree reference per physical block for this pool's lifetime.
@@ -72,6 +76,7 @@ public:
 
     bool validBlock(BlockIdxType block) const;
     bool isAllocated(BlockIdxType block) const;
+    bool isReclaimableCacheBlock(BlockIdxType block) const;
 
     size_t totalBlocksNum() const;
     size_t freeBlocksNum() const;
@@ -87,6 +92,7 @@ protected:
     void markInitialized();
     bool initialized() const;
 
+    virtual void onAllocateNoLock(BlockIdxType) {}
     virtual void onFirstTreeRefNoLock(BlockIdxType) {}
     virtual bool onLastTreeRefNoLock(BlockIdxType) {
         return true;
@@ -95,16 +101,25 @@ protected:
         return false;
     }
 
-    template<typename Validator, typename Mutator>
-    void mutateAllocatedBlocks(const BlockIdList& blocks, Validator&& validate, Mutator&& mutate) {
-        std::function<void()> notify;
+    template<typename Blocks, typename Validator, typename Mutator>
+    void mutateAllocatedBlocks(const Blocks& blocks, Validator&& validate, Mutator&& mutate, bool sorted = false) {
+        std::shared_ptr<const std::function<void()>> notify;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             checkInitializedNoLock();
             if (blocks.empty()) {
                 return;
             }
-            checkUniqueBlocksNoLock(blocks);
+            if constexpr (std::is_same_v<Blocks, BlockIdList>) {
+                if (sorted) {
+                    RTP_LLM_CHECK(std::is_sorted(blocks.begin(), blocks.end())
+                                  && std::adjacent_find(blocks.begin(), blocks.end()) == blocks.end());
+                } else {
+                    checkUniqueBlocksNoLock(blocks);
+                }
+            } else {
+                static_assert(std::is_same_v<Blocks, std::array<BlockIdxType, 1>>);
+            }
             for (const auto block : blocks) {
                 checkAllocatedNoLock(block);
                 validate(block);
@@ -119,7 +134,7 @@ protected:
             }
         }
         if (notify) {
-            notify();
+            (*notify)();
         }
     }
 
@@ -129,12 +144,14 @@ protected:
     void                       reserveReleasedBlocksNoLock(size_t additional) {
         released_blocks_.reserve(released_blocks_.size() + additional);
     }
-    std::function<void()> capacityChangeCallbackNoLock() const {
+    auto capacityChangeCallbackNoLock() const {
         return capacity_change_callback_;
     }
 
+    void     decTreeRefImpl(const BlockIdList& blocks, BlockTreeRefType ref_type, bool sorted);
     void     checkInitializedNoLock() const;
     void     checkAllocatedNoLock(BlockIdxType block) const;
+    bool     isAllocatedNoLock(BlockIdxType block) const;
     uint32_t treeRefCountNoLock(BlockIdxType block) const;
     uint32_t treeRefCountNoLock(BlockIdxType block, BlockTreeRefType ref_type) const;
     bool     isActiveNoLock(BlockIdxType block) const;
@@ -165,7 +182,7 @@ private:
 private:
     std::shared_ptr<const BlockPoolConfigBase>                config_;
     bool                                                      initialized_{false};
-    std::function<void()>                                     capacity_change_callback_;
+    std::shared_ptr<const std::function<void()>>              capacity_change_callback_;
     std::vector<uint8_t>                                      allocated_;
     std::vector<uint32_t>                                     tree_refcounts_;
     std::array<std::vector<uint32_t>, kBlockTreeRefTypeCount> tree_refcounts_by_type_;

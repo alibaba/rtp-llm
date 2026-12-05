@@ -139,6 +139,17 @@ cc_library(
         ":cache_capacity_negotiator",
         ":cache_config",
         ":cache_group_type",
+        "//rtp_llm/cpp/utils:core_utils",
+    ],
+)
+
+cc_library(
+    name = "pp_cache_capacity_negotiator",
+    srcs = ["PPCacheCapacityNegotiator.cc"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pp_topology_validator",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
     ],
 )
@@ -252,6 +263,14 @@ cc_library(
 )
 
 cc_library(
+    name = "linear_chunk_state",
+    srcs = ["LinearChunkState.cc"],
+    hdrs = ["LinearChunkState.h"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "single_type_cache_manager",
     srcs = [
         "FullCacheManager.cc",
@@ -269,6 +288,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":cache_types",
+        ":linear_chunk_state",
         "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
     ],
 )

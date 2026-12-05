@@ -50,6 +50,17 @@ cc_library(
 )
 
 cc_test(
+    name = "forward_cache_completion_test",
+    srcs = ["ForwardCacheCompletionTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/normal_engine:forward_cache_completion",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "normal_output_dispatcher_test",
     srcs = ["NormalOutputDispatcherTest.cc"],
     copts = test_copts,

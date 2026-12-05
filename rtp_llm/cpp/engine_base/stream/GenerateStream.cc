@@ -1169,7 +1169,8 @@ bool GenerateStream::tryAcquireNormalDecodeLookahead() {
     std::lock_guard<std::mutex> lock(*mutex_);
     if (!normal_async_state_.decode_lookahead.value_or(false) || isContextStream() || isFakeStream()
         || getStatus() != StreamState::RUNNING || hasErrorWithoutLock()
-        || stream_cache_resource_->isResourceReleased()) {
+        || stream_cache_resource_->isResourceReleased()
+        || (stream_cache_resource_->usesHostMain() && !stream_cache_resource_->hasHostWriteReservation())) {
         return false;
     }
     incPendingAsyncBookkeeping();
@@ -1179,7 +1180,8 @@ bool GenerateStream::tryAcquireNormalDecodeLookahead() {
 void GenerateStream::reserveNormalDecodeBlocks(std::vector<std::shared_ptr<void>>& previous_decode_pages) {
     const auto& state = getNormalAsyncDeviceState();
     if (!state.decode_lookahead.value_or(false)
-        || stream_cache_resource_->singleBatchNeedBlocks(state.next_real_seq_len, reserve_step_) == 0) {
+        || (!stream_cache_resource_->usesHostMain()
+            && stream_cache_resource_->singleBatchNeedBlocks(state.next_real_seq_len, reserve_step_) == 0)) {
         return;
     }
     RTP_LLM_PROFILE_SCOPE("stream.reserve_normal_decode_kv");
@@ -1187,7 +1189,10 @@ void GenerateStream::reserveNormalDecodeBlocks(std::vector<std::shared_ptr<void>
     if (getStatus() == StreamState::RUNNING && !hasErrorWithoutLock()) {
         // On capacity failure incrMalloc rolls back. The scheduler can join
         // the commit and retry using the ordinary allocation path.
-        (void)stream_cache_resource_->incrKVBlock(state.next_real_seq_len, &previous_decode_pages);
+        const auto result = stream_cache_resource_->incrKVBlock(state.next_real_seq_len, &previous_decode_pages);
+        if (!result.ok() && stream_cache_resource_->usesHostMain()) {
+            normal_async_state_.decode_lookahead = false;
+        }
     }
 }
 

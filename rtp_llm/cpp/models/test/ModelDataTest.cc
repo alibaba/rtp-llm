@@ -3,6 +3,7 @@
 
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_utils.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/models/Sampler.h"
@@ -22,6 +23,90 @@ extern char** environ;
 using namespace std;
 
 namespace rtp_llm {
+
+TEST(QsaGraphMetadataTest, LinearBanksRefreshWithoutChangingAddress) {
+    torch_ext::PyAttentionInputs capture, source;
+    capture.linear_work_banks = torch::zeros({3, 2}, torch::kInt32);
+    capture.qsa_host_row_errors = torch::ones({3}, torch::kInt32);
+    const auto* address = capture.linear_work_banks.data_ptr();
+    source.linear_work_banks = torch::tensor({{4, 8}, {5, 9}}, torch::kInt32);
+    refreshQsaHostReplayInputs(source, capture);
+    ASSERT_TRUE(torch::equal(capture.linear_work_banks, torch::tensor({{4, 8}, {5, 9}, {-1, -1}}, torch::kInt32)));
+    EXPECT_EQ(capture.qsa_host_row_errors.count_nonzero().item<int>(), 0);
+    source.linear_work_banks = torch::tensor({{8, 4}}, torch::kInt32);
+    refreshQsaHostReplayInputs(source, capture);
+    EXPECT_EQ(address, capture.linear_work_banks.data_ptr());
+    EXPECT_TRUE(torch::equal(capture.linear_work_banks, torch::tensor({{8, 4}, {-1, -1}, {-1, -1}}, torch::kInt32)));
+}
+
+TEST(QsaGraphMetadataTest, FixedDirectoryRefreshClearsPaddingBetweenReplays) {
+    constexpr int64_t bytes = sizeof(qsa::HostGatherPage);
+    torch_ext::PyAttentionInputs captured;
+    captured.qsa_host_pages = torch::zeros({3, 4, bytes}, torch::kUInt8);
+    captured.qsa_host_row_generations = torch::zeros({3}, torch::kInt64);
+    auto* pages = captured.qsa_host_pages.data_ptr();
+    auto* generations = captured.qsa_host_row_generations.data_ptr();
+
+    torch_ext::PyAttentionInputs input;
+    input.qsa_host_pages = torch::full({3, 4, bytes}, 19, torch::kUInt8);
+    input.qsa_host_row_generations = torch::tensor({25, 26, 27}, torch::kInt64);
+    refreshQsaHostReplayInputs(input, captured);
+    EXPECT_TRUE(torch::equal(captured.qsa_host_pages, input.qsa_host_pages));
+
+    input.qsa_host_pages = torch::full({1, 2, bytes}, 34, torch::kUInt8);
+    input.qsa_host_row_generations = torch::tensor({33}, torch::kInt64);
+    refreshQsaHostReplayInputs(input, captured);
+    EXPECT_TRUE(torch::equal(captured.qsa_host_row_generations, torch::tensor({33, 0, 0}, torch::kInt64)));
+    EXPECT_EQ(captured.qsa_host_pages[0][0][0].item<uint8_t>(), 34);
+    EXPECT_EQ(captured.qsa_host_pages[0].slice(0, 2).count_nonzero().item<int>(), 0);
+    EXPECT_EQ(captured.qsa_host_pages.slice(0, 1).count_nonzero().item<int>(), 0);
+
+    refreshQsaHostReplayInputs({}, captured);
+    EXPECT_EQ(captured.qsa_host_pages.count_nonzero().item<int>(), 0);
+    EXPECT_EQ(captured.qsa_host_row_generations.count_nonzero().item<int>(), 0);
+
+    input.qsa_host_pages = torch::full({2, 3, bytes}, 49, torch::kUInt8);
+    input.qsa_host_row_generations = torch::tensor({42, 43}, torch::kInt64);
+    refreshQsaHostReplayInputs(input, captured);
+    EXPECT_EQ(captured.qsa_host_pages[1][2][0].item<uint8_t>(), 49);
+    EXPECT_EQ(captured.qsa_host_pages[2].count_nonzero().item<int>(), 0);
+    EXPECT_EQ(captured.qsa_host_pages.data_ptr(), pages);
+    EXPECT_EQ(captured.qsa_host_row_generations.data_ptr(), generations);
+}
+
+TEST(QsaGraphMetadataTest, ReplayErrorsStayStickyAndCollectedSnapshotSurvivesReset) {
+    torch_ext::PyModelInputs captured;
+    auto& attention = captured.attention_inputs_by_tag["main"];
+    attention.qsa_host_pages = torch::zeros({3, 2, sizeof(qsa::HostGatherPage)}, torch::kUInt8);
+    attention.qsa_host_row_generations = torch::zeros({3}, torch::kInt64);
+    attention.qsa_host_row_errors = torch::tensor({0, 2, 3}, torch::kInt32);
+    auto* address = attention.qsa_host_row_errors.data_ptr();
+    refreshTaggedAttentionInputs(captured);
+    const auto previous = collectQsaHostRowErrors(captured, 2);
+    EXPECT_TRUE(torch::equal(previous, torch::tensor({0, 2}, torch::kInt32)));
+
+    refreshQsaHostReplayInputs({}, attention);
+    EXPECT_EQ(attention.qsa_host_row_errors.data_ptr(), address);
+    EXPECT_EQ(attention.qsa_host_row_errors.count_nonzero().item<int>(), 0);
+    EXPECT_EQ(previous[1].item<int>(), 2);
+}
+
+TEST(QsaGraphMetadataTest, PrefixOwnersKeepTheirBatchRowAcrossColdRows) {
+    GptModelInputs input;
+    input.input_lengths = torch::zeros({4}, torch::kInt32);
+    auto owner = std::make_shared<int>(11);
+    auto* opaque = reinterpret_cast<const ServingPrefix*>(owner.get());
+    std::shared_ptr<const ServingPrefix> prefix(owner, opaque);
+    input.bindServingPrefix(0, {});
+    EXPECT_TRUE(input.serving_prefixes.empty());
+    input.bindServingPrefix(1, prefix);
+    input.bindServingPrefix(3, prefix);
+    ASSERT_EQ(input.serving_prefixes.size(), 4u);
+    EXPECT_FALSE(input.serving_prefixes[0]);
+    EXPECT_EQ(input.serving_prefixes[1], prefix);
+    EXPECT_FALSE(input.serving_prefixes[2]);
+    EXPECT_EQ(input.serving_prefixes[3], prefix);
+}
 
 class SamplerDataBuilder {
 public:

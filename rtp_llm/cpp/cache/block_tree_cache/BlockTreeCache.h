@@ -129,6 +129,11 @@ public:
                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                 Tier                                              target_tier);
     // Returns the resident key-prefix count, including nodes that were already resident.
+    // Match the longest prefix ready in each set's native serving tier.
+    // This operation carries no lower-tier transfer plan.
+    std::shared_ptr<const ServingPrefix> matchServingPrefix(
+        const CacheKeysType& cache_keys, const std::function<bool(size_t)>& valid_prefix = {});
+
     size_t insert(const CacheKeysType&                              cache_keys,
                   const std::vector<std::vector<GroupSetResource>>& resources,
                   Tier                                              target_tier,
@@ -137,6 +142,7 @@ public:
     // Directly reclaim up to num_blocks device blocks belonging to one group set
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     int evictForGroup(std::string_view group_tag, size_t num_blocks);
+    std::optional<std::vector<HostBlockPool::ExecutionLease>> reserveHostPages(std::string_view group_tag, size_t count);
     // Drain in-flight cache work behind a reversible fence and invalidate every
     // cached prefix block across all tiers/pools while keeping backing memory.
     bool clearAll(std::string* error_message = nullptr);
@@ -153,6 +159,7 @@ public:
                                            const std::vector<MultiNodeResource>& matched_resources) const;
 
     TransferResult executeTransfer(TransferTask task);
+    TransferResult executeServingTransfer(TransferTask task);
 
     // Accessors
     BlockTree* tree() const {

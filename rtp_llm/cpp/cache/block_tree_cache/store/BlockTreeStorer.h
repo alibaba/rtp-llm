@@ -58,11 +58,12 @@ private:
     void           submitLowerTierLocked(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          Tier                                              target_tier,
-                                         const RoutedExpertPages&                          route_pages = {});
+                                         const RoutedExpertPages&                          route_pages = {},
+                                         bool seal_serving_main = false);
     void             runStoreTask(const StoreTaskPtr& task);
     void             scheduleStoreSettlement(const StoreTaskPtr& task, ErrorInfo error);
-    void             settleTask(const StoreTask& task, bool copy_success);
-    size_t           settleLocked(const StoreTask& task, bool publish);
+    void             settleTask(StoreTask& task, const ErrorInfo& error);
+    size_t           settleLocked(StoreTask& task, bool publish);
 
     BlockTree*                      tree_;
     BlockTreeEvictor&               evictor_;

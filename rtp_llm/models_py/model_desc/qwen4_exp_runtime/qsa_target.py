@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -17,6 +18,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
     build_qsa_rope_from_logical_positions,
 )
 
+from .qsa_cache_views import side_write_table
 from .qsa_position_state import _TargetPositionGeometry
 from .qsa_selection import select_qsa_paged_tokens
 
@@ -44,6 +46,14 @@ def select_target_verify_tokens(
         or plan.indexer_id != id(indexer)
     ):
         raise RuntimeError("qwen4_exp QSA target verification plan changed")
+    errors = getattr(self.main_inputs, "qsa_host_row_errors", None)
+    if errors is not None:
+        plan = replace(
+            plan,
+            kv_table=side_write_table(plan.kv_table, self.main_inputs),
+            state_table=side_write_table(plan.state_table, self.main_inputs),
+            visible_lengths=plan.visible_lengths.masked_fill(errors[:, None] != 0, 0),
+        )
     batch_size = int(plan.batch_size)
     query_len = int(plan.query_len)
     head_num = int(indexer.n_heads)
@@ -131,7 +141,7 @@ def select_target_verify_tokens(
                 plan.kv_table,
                 position_state.pool,
                 plan.visible_lengths,
-                geom.undo_slots,
+                geom.undo_slots if errors is None else geom.undo_slots.masked_fill(errors[0] != 0, -1),
                 geom.history_slots,
                 geom.current_rows,
                 norm_eps=float(indexer.norm_eps),

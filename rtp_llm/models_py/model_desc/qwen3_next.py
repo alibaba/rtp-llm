@@ -510,17 +510,22 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             if kv_cache_tensor is not None
             else None
         )
+        banks = getattr(attn_inputs, "linear_work_banks", None)
+        if banks is not None:
+            read, write = banks.unbind(1)
+            banks = torch.stack((read, write.masked_fill(attn_inputs.qsa_host_row_errors != 0, 0)), dim=1)
         out = causal_conv1d_fn(
             x=mixed_qkv.transpose(0, 1),
             weight=self.conv_weights,
             bias=None,
             conv_states=conv_states,
             query_start_loc=cu_seqlen_without_padding,
-            block_map=attn_inputs.kv_cache_kernel_block_id_device,
+            block_map=attn_inputs.kv_cache_kernel_block_id_device if banks is None else banks,
             seq_size_per_block=seq_size_per_block,
             prefix_lengths=attn_inputs.prefix_lengths_device,
             metadata=metadata,
             fused_qkv_heads=fused_qkv_heads,
+            private_banks=banks is not None,
         )
         return out if fused_qkv_heads is not None else out.transpose(0, 1)
 
@@ -540,6 +545,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             if kv_cache_tensor is not None
             else None
         )
+        banks = getattr(attn_inputs, "linear_work_banks", None)
         context_batch_size = attn_inputs.input_lengths.shape[0]
         # cu_seqlens_without_padding = attn_inputs.cu_seqlens_device[: context_batch_size + 1]
         cu_seqlens_without_padding = attn_inputs.cu_seqlens_device
@@ -555,11 +561,11 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             )
 
             load_initial_state_from_block_map(
-                attn_inputs.prefix_lengths_device,
-                attn_inputs.kv_cache_kernel_block_id_device,
+                attn_inputs.prefix_lengths_device if banks is None else attn_inputs.prefix_lengths_device.ne(0).int(),
+                attn_inputs.kv_cache_kernel_block_id_device if banks is None else banks,
                 ssm_states,
                 initial_states,
-                seq_size_per_block,
+                seq_size_per_block if banks is None else 1,
             )
         # M >= 2048: scatter_qkv (Triton, SGLang port) avoids the .view() ->
         # .contiguous() copies that torch.split + view triggers. Below 2048,
@@ -592,7 +598,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         prefill_metadata = attn_meta.get_aiter_gdn_prefill_metadata(
             cu_seqlens_without_padding
         )
-        use_aiter_flydsl_gdn = _should_use_aiter_flydsl_gdn_prefill(
+        use_aiter_flydsl_gdn = banks is None and _should_use_aiter_flydsl_gdn_prefill(
             query,
             key,
             value,
@@ -601,7 +607,8 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             prefill_metadata,
         )
         use_flydsl_chunk_gdn = (
-            not use_aiter_flydsl_gdn
+            banks is None
+            and not use_aiter_flydsl_gdn
             and is_flydsl_chunk_gdn_enabled()
             and is_flydsl_chunk_gdn_shape_supported(query, key, value, beta)
         )
@@ -666,15 +673,19 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 use_qk_l2norm_in_kernel=True,
             )
         if ssm_states is not None and not use_flydsl_chunk_gdn:
+            if banks is not None:
+                read, write = banks.unbind(1)
+                banks = torch.stack((read, write.masked_fill(attn_inputs.qsa_host_row_errors != 0, 0)), dim=1)
             store_ssm_state_to_block_map(
                 h,
                 final_state,
                 attn_inputs.prefix_lengths_device,
                 cu_seqlens_without_padding,
-                attn_inputs.kv_cache_kernel_block_id_device,
+                attn_inputs.kv_cache_kernel_block_id_device if banks is None else banks,
                 ssm_states,
                 seq_size_per_block,
                 chunk_size=64,
+                private_banks=banks is not None,
             )
         return attn_out.squeeze_(0)
 
@@ -782,6 +793,7 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             block_map=attn_inputs.kv_cache_kernel_block_id_device,
             seq_size_per_block=seq_size_per_block,
             sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
+            row_errors=getattr(attn_inputs, "qsa_host_row_errors", None),
         )
         out = out.transpose(1, 2).reshape(origin_shape)
         return out
@@ -903,19 +915,31 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             # contiguous is applied by fused_recurrent_gated_delta_rule.
             g = g.view(batch, seq, self.local_num_v_heads)
             beta = beta.view(batch, seq, self.local_num_v_heads)
-            core_attn_out, _ = fused_recurrent_gated_delta_rule(
+            errors = getattr(attn_inputs, "qsa_host_row_errors", None)
+            recurrent = fused_recurrent_gated_delta_rule
+            kwargs = {}
+            if errors is not None:
+                from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
+                    fused_recurrent_gated_delta_rule_fwd,
+                )
+
+                recurrent = fused_recurrent_gated_delta_rule_fwd
+                kwargs = {"row_errors": errors}
+                g, beta = g.contiguous(), beta.contiguous()
+            core_attn_out, _ = recurrent(
                 q=query,
                 k=key,
                 v=value,
                 g=g,
                 beta=beta,
-                scale=None,
+                scale=self.head_k_dim ** -0.5,
                 initial_state=ssm_states,
                 inplace_final_state=True,
                 block_map=self._get_fla_block_map(attn_inputs),
                 seq_size_per_block=seq_size_per_block,
                 sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
                 use_qk_l2norm_in_kernel=True,
+                **kwargs,
             )
         res = core_attn_out.reshape(
             [-1, core_attn_out.shape[2], core_attn_out.shape[3]]
@@ -939,6 +963,29 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             kv_cache.kv_cache_base.shape[0], -1
         )
         is_target_verify = self._is_target_verify(attn_inputs, attn_meta)
+        banks = getattr(attn_inputs, "linear_work_banks", None)
+        if is_target_verify and banks is not None:
+            from rtp_llm.models_py.modules.qwen4_exp.gdn_accepted_replay import (
+                stage_gdn_verification,
+            )
+
+            batch, width = self._get_bs_from_attenion_input(mixed_qkv, attn_inputs, True)
+            g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
+            errors = attn_inputs.qsa_host_row_errors
+            output, operands = stage_gdn_verification(
+                mixed_qkv.reshape(batch, width, -1),
+                g.reshape(batch, width, self.local_num_v_heads),
+                beta.reshape(batch, width, self.local_num_v_heads),
+                self.conv_weights,
+                self._get_ssm_states(kv_cache_tensor),
+                self._get_conv_states(kv_cache_tensor),
+                banks,
+                attn_inputs.sequence_lengths_plus_1_device,
+                errors,
+                self.local_num_k_heads,
+            )
+            attn_meta.gdn_verify_stages.append((operands, errors))
+            return output.reshape(-1, self.local_num_v_heads, self.head_v_dim)
         mixed_qkv = self._conv1d(
             mixed_qkv,
             kv_cache_tensor,
@@ -1276,16 +1323,22 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if kv_cache_tensor is not None
             else None
         )
+        banks = getattr(attention_inputs, "linear_work_banks", None)
+        if banks is not None:
+            read, write = banks.unbind(1)
+            banks = torch.stack((read, write.masked_fill(attention_inputs.qsa_host_row_errors != 0, 0)), dim=1)
+        table = attention_inputs.kv_cache_kernel_block_id_device if banks is None else banks
         full_mixed_qkv = causal_conv1d_fn(
             x=full_mixed_qkv.transpose(0, 1),
             weight=gdn.conv_weights,
             bias=None,
             conv_states=conv_states,
             query_start_loc=full_cu,
-            block_map=attention_inputs.kv_cache_kernel_block_id_device,
+            block_map=table,
             seq_size_per_block=seq_size_per_block,
             prefix_lengths=attention_inputs.prefix_lengths_device,
             metadata=full_conv_meta,
+            private_banks=banks is not None,
         ).transpose(0, 1)
 
         g, beta = fused_gdn_gating(gdn.alog, full_a, full_b, gdn.dt_bias)
@@ -1306,11 +1359,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 dtype=gdn.ssm_state_dtype,
             )
             load_initial_state_from_block_map(
-                attention_inputs.prefix_lengths_device,
-                attention_inputs.kv_cache_kernel_block_id_device,
+                attention_inputs.prefix_lengths_device if banks is None
+                else attention_inputs.prefix_lengths_device.ne(0).int(),
+                table,
                 ssm_states,
                 initial_states,
-                seq_size_per_block,
+                seq_size_per_block if banks is None else 1,
             )
 
         if full_mixed_qkv.shape[0] >= 2048 and gdn.head_k_dim == gdn.head_v_dim:
@@ -1336,7 +1390,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             value = value.view(1, -1, gdn.local_num_v_heads, gdn.head_v_dim)
 
         use_flydsl_chunk_gdn = (
-            is_flydsl_chunk_gdn_enabled()
+            banks is None and is_flydsl_chunk_gdn_enabled()
             and is_flydsl_chunk_gdn_shape_supported(query, key, value, beta)
         )
         if use_flydsl_chunk_gdn:
@@ -1385,10 +1439,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 final_state,
                 attention_inputs.prefix_lengths_device,
                 full_cu,
-                attention_inputs.kv_cache_kernel_block_id_device,
+                table,
                 ssm_states,
                 seq_size_per_block,
                 chunk_size=64,
+                private_banks=banks is not None,
             )
 
         _maybe_write_cp_cache_store(attention_inputs, kv_cache, attn_meta)

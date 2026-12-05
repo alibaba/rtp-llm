@@ -4,6 +4,72 @@
 
 namespace rtp_llm {
 
+torch::Tensor collectQsaHostRowErrors(const torch_ext::PyModelInputs& inputs, int64_t rows) {
+    torch::Tensor result;
+    const auto add = [&](const torch_ext::PyAttentionInputs& group) {
+        if (!group.qsa_host_row_errors.defined()) {
+            return;
+        }
+        const auto errors = group.qsa_host_row_errors.narrow(0, 0, rows);
+        result = result.defined() ? torch::maximum(result, errors) : errors.clone();
+    };
+    if (inputs.attention_inputs_by_tag.empty()) {
+        add(inputs.attention_inputs);
+    } else {
+        for (const auto& [tag, group] : inputs.attention_inputs_by_tag) {
+            add(group);
+        }
+    }
+    return result;
+}
+
+void refreshQsaHostReplayInputs(const torch_ext::PyAttentionInputs& source, torch_ext::PyAttentionInputs& capture) {
+    auto& pages = capture.qsa_host_pages;
+    auto& generations = capture.qsa_host_row_generations;
+    const auto& incoming_pages = source.qsa_host_pages;
+    const auto& incoming_generations = source.qsa_host_row_generations;
+    auto& banks = capture.linear_work_banks;
+    const auto& incoming_banks = source.linear_work_banks;
+    if (banks.defined()) {
+        banks.fill_(-1);
+        if (incoming_banks.defined()) {
+            TORCH_CHECK(incoming_banks.dim() == 2 && incoming_banks.size(1) == 2
+                            && incoming_banks.size(0) <= banks.size(0)
+                            && incoming_banks.device() == banks.device()
+                            && incoming_banks.scalar_type() == banks.scalar_type(),
+                        "invalid private LINEAR replay bank table");
+            banks.narrow(0, 0, incoming_banks.size(0)).copy_(incoming_banks, true);
+        }
+    } else {
+        TORCH_CHECK(!incoming_banks.defined(), "private LINEAR banks require capture-side storage");
+    }
+    if (capture.qsa_host_row_errors.defined()) {
+        capture.qsa_host_row_errors.zero_();
+    }
+    if (!pages.defined()) {
+        TORCH_CHECK(!incoming_pages.defined(), "QSA Host pages require capture-side storage");
+        return;
+    }
+    if (incoming_pages.defined()) {
+        TORCH_CHECK(incoming_pages.dim() == 3 && incoming_pages.size(0) <= pages.size(0)
+                        && incoming_pages.size(1) <= pages.size(1) && incoming_pages.size(2) == pages.size(2)
+                        && incoming_pages.device() == pages.device() && incoming_pages.scalar_type() == pages.scalar_type()
+                        && incoming_generations.defined() && incoming_generations.dim() == 1
+                        && incoming_generations.size(0) == incoming_pages.size(0)
+                        && incoming_generations.device() == generations.device()
+                        && incoming_generations.scalar_type() == generations.scalar_type(),
+                    "QSA Host replay metadata exceeds capture capacity or has an invalid layout");
+    } else {
+        TORCH_CHECK(!incoming_generations.defined(), "QSA Host replay generation has no page directory");
+    }
+    pages.zero_();
+    generations.zero_();
+    if (incoming_pages.defined()) {
+        pages.narrow(0, 0, incoming_pages.size(0)).narrow(1, 0, incoming_pages.size(1)).copy_(incoming_pages, true);
+        generations.narrow(0, 0, incoming_generations.size(0)).copy_(incoming_generations, true);
+    }
+}
+
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {
     for (auto& [tag, tagged_inputs] : inputs.attention_inputs_by_tag) {
         (void)tag;
@@ -11,11 +77,19 @@ void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {
         auto kernel_block_id_device                   = tagged_inputs.kv_cache_kernel_block_id_device;
         auto block_id                                 = tagged_inputs.kv_cache_block_id;
         auto block_id_device                          = tagged_inputs.kv_cache_block_id_device;
+        auto host_pages                               = tagged_inputs.qsa_host_pages;
+        auto host_generations                         = tagged_inputs.qsa_host_row_generations;
+        auto linear_banks                            = tagged_inputs.linear_work_banks;
+        auto host_errors                              = tagged_inputs.qsa_host_row_errors;
         tagged_inputs                                 = inputs.attention_inputs;
         tagged_inputs.kv_cache_kernel_block_id        = std::move(kernel_block_id);
         tagged_inputs.kv_cache_kernel_block_id_device = std::move(kernel_block_id_device);
         tagged_inputs.kv_cache_block_id               = std::move(block_id);
         tagged_inputs.kv_cache_block_id_device        = std::move(block_id_device);
+        tagged_inputs.qsa_host_pages                  = std::move(host_pages);
+        tagged_inputs.qsa_host_row_generations        = std::move(host_generations);
+        tagged_inputs.linear_work_banks               = std::move(linear_banks);
+        tagged_inputs.qsa_host_row_errors             = std::move(host_errors);
     }
 }
 

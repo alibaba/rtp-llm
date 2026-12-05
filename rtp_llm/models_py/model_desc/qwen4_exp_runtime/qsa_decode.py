@@ -35,6 +35,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 )
 
 
+from .qsa_cache_views import side_write_table
 def select_decode_tokens(
     self,
     q: torch.Tensor,
@@ -176,10 +177,14 @@ def select_decode_tokens(
                     self, batch_size, q.device
                 )
                 self.mark_side_cache_written()
+            live = self.main_inputs.sequence_lengths_plus_1_device
+            errors = getattr(self.main_inputs, "qsa_host_row_errors", None)
+            if errors is not None:
+                live = live.masked_fill(errors != 0, 0)
             prepared = try_prepare_fused_decode(
                 q,
                 raw_keys,
-                self.main_inputs.sequence_lengths_plus_1_device,
+                live,
                 position_ids.view(-1, index_factor),
                 indexer.q_norm_gamma,
                 indexer.k_norm_gamma,
@@ -372,9 +377,9 @@ def select_decode_tokens(
             rope_sin,
             indexer.k_norm_gamma,
             kv_pool,
-            kv_table,
+            side_write_table(kv_table, self.main_inputs),
             state_pool,
-            state_table,
+            side_write_table(state_table, self.main_inputs),
             norm_eps=float(indexer.norm_eps),
         )
         object.__setattr__(self, "_side_cache_undo", undo)

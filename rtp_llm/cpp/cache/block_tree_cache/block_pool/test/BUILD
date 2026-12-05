@@ -103,3 +103,14 @@ cc_test(
     deps = pool_test_deps,
     env = {},
 )
+
+cc_test(
+    name = "host_execution_lease_test",
+    srcs = ["HostExecutionLeaseTest.cc"],
+    copts = pool_test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache/block_tree_cache:host_block_pool",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

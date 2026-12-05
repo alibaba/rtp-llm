@@ -84,6 +84,17 @@ models_py_test(
     ],
 )
 
+py_test(
+    name = "gdn_accepted_replay_test",
+    srcs = ["gdn/gdn_accepted_replay_test.py"],
+    main = "gdn/gdn_accepted_replay_test.py",
+    env = {"TRITON_INTERPRET": "1"},
+    deps = [
+        "//rtp_llm/models_py:gdn_accepted_replay",
+        "//rtp_llm/models_py:qsa_host_paged_reader_contract",
+    ],
+)
+
 models_py_test(
     name = "gdn_upstream_parity_test",
     src = "parity/gdn_upstream_parity_test.py",

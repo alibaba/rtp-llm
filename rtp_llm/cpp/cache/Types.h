@@ -76,12 +76,21 @@ struct MallocInfo {
     int incr_seq_len_override = -1;
     // Initial chunk admission reserves fixed sparse banks for this maximum grant.
     int max_chunk_tokens = 0;
+    // Longest sequence this request can still reach (prompt + remaining
+    // generation, clamped to max_seq_len). Private LINEAR checkpoint credit is
+    // sized from this, because decode also crosses aligned block boundaries.
+    int max_total_tokens = 0;
+    // The normal scheduler materializes each Main write grant independently.
+    bool rolling_host_prefill = false;
+    bool reserve_host_write = false;
 
     // During decode lookahead, retain the previous replay's sparse pages
     // even if the new page table evicts them.
     std::vector<std::shared_ptr<void>>* previous_decode_pages = nullptr;
 
     RoutedExpertPages* matched_route_pages = nullptr;
+    // Tags are supplied by the request's installed model writer, never by a descriptor alone.
+    std::vector<std::string> private_linear_chunk_groups;
 
     int incrSeqLen() const;
 };

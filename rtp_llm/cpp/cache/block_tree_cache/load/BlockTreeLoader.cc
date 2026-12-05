@@ -94,6 +94,88 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&          
     return result;
 }
 
+std::shared_ptr<const ServingPrefix> BlockTreeLoader::matchServingPrefixLocked(
+    const CacheKeysType& cache_keys,
+    const std::function<bool(size_t)>& valid_prefix,
+    std::vector<BlockTreeCacheReuseTimeMetricsSnapshot>& snapshots) {
+    if (cache_keys.empty()) {
+        return nullptr;
+    }
+    auto path = tree_->findNode(cache_keys);
+    if (require_routed_experts_) {
+        truncateMissingRoutes(path);
+    }
+
+    const auto& sets = tree_->groupSets();
+    std::vector<Tier> serving_tiers;
+    std::vector<std::vector<size_t>> last_unavailable;
+    for (const auto& set : sets) {
+        const auto tier = set->group(set->groupTags().front()).policy.host_prefix_source ? Tier::HOST : Tier::DEVICE;
+        serving_tiers.push_back(tier);
+        auto& missing = last_unavailable.emplace_back(path.size() + 1, 0);
+        for (size_t i = 0; i < path.size(); ++i) {
+            const auto& resource = path[i]->group_set_resources[set->groupSetId()];
+            const bool ready = resource.isValidSteadyState() && !resource.transfer_detached
+                               && (tier == Tier::HOST ? resource.hasTier(Tier::HOST) : resource.hasCompleteDeviceValue());
+            missing[i + 1] = ready ? missing[i] : i + 1;
+        }
+    }
+
+    for (size_t end = path.size(); end > 0; --end) {
+        if (valid_prefix && !valid_prefix(end)) {
+            continue;
+        }
+        bool ready = true;
+        for (size_t id = 0; id < sets.size(); ++id) {
+            const size_t count = std::min(sets[id]->computeReuseBlockCount(end), end);
+            ready &= last_unavailable[id][end] <= end - count;
+        }
+        if (!ready) {
+            continue;
+        }
+
+        auto match = std::make_shared<ServingPrefix>();
+        match->matched_blocks = end;
+        if (require_routed_experts_) {
+            for (size_t i = 0; i < end; ++i) {
+                match->route_pages.push_back(path[i]->routed_experts);
+            }
+        }
+        const int64_t access_time_us = currentTimeUs();
+        const uint64_t access_seq = evictor_.nextAccessSeq();
+        for (size_t id = 0; id < sets.size(); ++id) {
+            auto& group = match->groups.emplace_back();
+            group.first_block = end - std::min(sets[id]->computeReuseBlockCount(end), end);
+            if (serving_tiers[id] == Tier::HOST) {
+                for (size_t i = group.first_block; i < end; ++i) {
+                    auto lease = sets[id]->hostPool()->acquireLease(path[i]->group_set_resources[id].host_block);
+                    if (!lease) {
+                        return nullptr;
+                    }
+                    group.host.push_back(std::move(*lease));
+                }
+            } else {
+                auto resources = std::make_unique<MultiNodeResource>();
+                resources->group_set_id = id;
+                for (size_t i = group.first_block; i < end; ++i) {
+                    resources->node_blocks.emplace_back(nullptr, path[i]->group_set_resources[id].device_blocks);
+                }
+                sets[id]->referenceBlocks(*resources);
+                group.device = std::shared_ptr<const MultiNodeResource>(
+                    resources.release(), [set = sets[id]](const MultiNodeResource* resources) {
+                        set->unreferenceBlocks(*resources);
+                        delete resources;
+                    });
+            }
+            for (size_t i = group.first_block; i < end; ++i) {
+                collectReuseTimeSnapshots(path[i], id, access_seq, access_time_us, snapshots);
+            }
+        }
+        return match;
+    }
+    return nullptr;
+}
+
 bool BlockTreeLoader::validMatch(std::vector<TreeNode*>&            path,
                                  std::vector<bool>&                 candidate_valid,
                                  const std::function<bool(size_t)>& valid_prefix) const {

@@ -13,7 +13,13 @@ namespace rtp_llm {
 // Debug utilities for printing tensor information
 void printTensorInfo(const std::string& name, const torch::Tensor& tensor, int max_print_size = 20);
 void debugPrintPyModelInputs(const torch_ext::PyModelInputs& inputs);
-// Copy common attention metadata to every tag while retaining each tag's block tables.
+// Called during replay preparation, after ordering against the previous
+// replay. Spare rows/columns are cleared in the same stream before launch.
+torch::Tensor collectQsaHostRowErrors(const torch_ext::PyModelInputs& inputs, int64_t rows);
+
+void refreshQsaHostReplayInputs(const torch_ext::PyAttentionInputs& source, torch_ext::PyAttentionInputs& capture);
+
+// Propagate common metadata while retaining each tag's cache tables.
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs);
 
 }  // namespace rtp_llm

@@ -358,6 +358,19 @@ void NormalEngine::initRlMode(const EngineInitParams& params) {
 }
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
+    resource_context_.linear_chunk_writers = params.linear_chunk_writers;
+    if (model_config_.model_type == "qwen4_exp") {
+        for (const auto& group : resource_context_.cache_manager->cacheConfig().groups()) {
+            if (group.policy.supportsPrivateLinearChunks()) {
+                resource_context_.linear_chunk_writers.try_emplace(
+                    group.tag, [tag = group.tag](GptModelInputs& input, size_t row, const LinearChunkState::Write&) {
+                        const auto found = input.linear_work_banks.find(tag);
+                        return found != input.linear_work_banks.end() && static_cast<int64_t>(row) < found->second.size(0)
+                            ? absl::OkStatus() : absl::FailedPreconditionError("Qwen GDN work bank was not installed");
+                    });
+            }
+        }
+    }
     if (parallelism_config.pp_size > 1) {
         executor_.reset(new PPExecutor(
             params,

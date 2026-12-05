@@ -1,14 +1,12 @@
 #include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
 namespace rtp_llm {
 
@@ -55,7 +53,7 @@ void deriveConstructionInputs(PPValidationResult& result) {
     result.agreed.paged_block_num = paged_min;
 }
 
-using GroupSetMemberCountsByType = std::unordered_map<CacheGroupType, size_t>;
+using GroupSetMemberCounts = std::unordered_map<std::string, size_t>;
 
 CanonicalGroupEntry makeCanonicalGroupEntry(const StageCacheGroupSnapshot& group) {
     CanonicalGroupEntry entry;
@@ -103,8 +101,8 @@ validateAndMergeCanonicalGroup(CanonicalGroupEntry& entry, const StageCacheGroup
 }
 
 std::string validateGroupSetStructure(size_t                            stage_index,
-                                      const GroupSetMemberCountsByType& canonical,
-                                      const GroupSetMemberCountsByType& local) {
+                                      const GroupSetMemberCounts& canonical,
+                                      const GroupSetMemberCounts& local) {
     for (const auto& [type, local_count] : local) {
         const auto expected = canonical.find(type);
         // Tags are unique, later stages are stage-0 subsets, and shared tags
@@ -117,7 +115,7 @@ std::string validateGroupSetStructure(size_t                            stage_in
         if (local_count != expected_count) {
             return "stage " + std::to_string(stage_index) + " has " + std::to_string(local_count) + " of "
                    + std::to_string(expected_count) + " group-set members for type "
-                   + std::to_string(static_cast<int>(type)) + "; partial group-set overlap is not supported yet";
+                   + type + "; partial group-set overlap is not supported yet";
         }
     }
     return {};
@@ -132,10 +130,10 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
     }
-    std::unordered_set<CacheGroupType> remaining_types;
+    std::unordered_set<std::string> remaining_sets;
     for (const auto& group : stage.groups) {
         if (group.block_tree_group_member) {
-            remaining_types.insert(group.type);
+            remaining_sets.insert(blockTreeSetKey(group.type, group.host_prefix_source));
         }
     }
     for (const auto& group_set : sizing.group_sets) {
@@ -143,16 +141,16 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
             return group.tag == group_set.first_tag;
         });
         if (member == stage.groups.end() || !member->block_tree_group_member || group_set.pool_stride == 0
-            || remaining_types.erase(member->type) != 1) {
+            || remaining_sets.erase(blockTreeSetKey(member->type, member->host_prefix_source)) != 1) {
             return "invalid or duplicate BlockTreeCache group-set sizing";
         }
     }
-    return remaining_types.empty() ? "" : "missing BlockTreeCache group-set sizing";
+    return remaining_sets.empty() ? "" : "missing BlockTreeCache group-set sizing";
 }
 
 void mergeMinBlockNums(TierBlockNumOverrides& counts, const TierBlockNumOverrides& candidates) {
-    for (const auto& [type, count] : candidates) {
-        auto [it, inserted] = counts.emplace(type, count);
+    for (const auto& [key, count] : candidates) {
+        auto [it, inserted] = counts.emplace(key, count);
         if (!inserted) {
             it->second = std::min(it->second, count);
         }
@@ -165,13 +163,15 @@ BlockTreeCacheBlockNums computeStageTierBlockNums(const StageCacheSnapshot&     
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
     }
-    std::vector<CacheGroupType> types;
+    std::vector<std::string> keys;
     std::vector<size_t>         device_blocks;
     std::vector<size_t>         strides;
     for (const auto& group_set : sizing.group_sets) {
         const auto group = std::find_if(
             groups.begin(), groups.end(), [&](const auto& entry) { return entry.tag == group_set.first_tag; });
-        types.push_back(group->type);
+        const auto local = std::find_if(stage.groups.begin(), stage.groups.end(),
+                                        [&](const auto& entry) { return entry.tag == group_set.first_tag; });
+        keys.push_back(blockTreeSetKey(group->type, local->host_prefix_source));
         device_blocks.push_back(group->logical_block_num);
         strides.push_back(group_set.pool_stride);
     }
@@ -182,12 +182,12 @@ BlockTreeCacheBlockNums computeStageTierBlockNums(const StageCacheSnapshot&     
                                        computeTierBlockCounts(sizing.disk_budget_bytes, device_blocks, strides) :
                                        std::vector<size_t>{};
     BlockTreeCacheBlockNums result;
-    for (size_t i = 0; i < types.size(); ++i) {
+    for (size_t i = 0; i < keys.size(); ++i) {
         if (!host.empty()) {
-            result.host.emplace(types[i], host[i]);
+            result.host.emplace(keys[i], host[i]);
         }
         if (!disk.empty()) {
-            result.disk.emplace(types[i], disk[i]);
+            result.disk.emplace(keys[i], disk[i]);
         }
     }
     return result;
@@ -210,6 +210,7 @@ StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&     
         captured.block_num                 = group.block_num;
         captured.explicit_block_num        = group.policy.explicit_block_num;
         captured.policy_fingerprint        = group.policy.policyFingerprint();
+        captured.host_prefix_source        = group.policy.host_prefix_source;
         snapshot.groups.push_back(std::move(captured));
     }
     snapshot.block_tree = block_tree_sizing;
@@ -304,13 +305,14 @@ std::string StageCacheSnapshot::serialize() const {
                "group-set first tag")
         << kFieldSep
         << joinGroupNums(block_tree.group_sets, [](const auto& group_set) { return group_set.pool_stride; })
-        << kFieldSep << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes;
+        << kFieldSep << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes
+        << kFieldSep << joinGroupNums(groups, [](const auto& group) { return group.host_prefix_source; });
     return oss.str();
 }
 
 StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     const auto fields = splitFields(payload, kFieldSep);
-    RTP_LLM_CHECK_WITH_INFO(fields.size() == 13, "PP snapshot payload is malformed (field count)");
+    RTP_LLM_CHECK_WITH_INFO(fields.size() == 13 || fields.size() == 14, "PP snapshot payload is malformed (field count)");
     auto group_tags = splitFields(fields[0], kTagSep);
     if (fields[0].empty()) {
         group_tags.clear();
@@ -335,6 +337,8 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
                                         [](uint8_t value) { return value == 0 || value == 1; }),
                             "PP snapshot block-tree membership field must contain only 0 or 1");
 
+    const auto host_prefix_sources = fields.size() == 14 ? parseNums<uint8_t>(fields[13], group_tags.size()) :
+                                                            std::vector<uint8_t>(group_tags.size());
     StageCacheSnapshot snapshot;
     snapshot.groups.reserve(group_tags.size());
     for (size_t i = 0; i < group_tags.size(); ++i) {
@@ -348,6 +352,7 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
         group.block_num                 = block_nums[i];
         group.explicit_block_num        = explicit_block_nums[i];
         group.policy_fingerprint        = std::move(policy_fingerprints[i]);
+        group.host_prefix_source        = host_prefix_sources[i] != 0;
         snapshot.groups.push_back(std::move(group));
     }
     auto       first_tags = splitFields(fields[9], kTagSep);
@@ -369,7 +374,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
     }
 
     std::unordered_map<std::string, size_t> canonical_index;
-    GroupSetMemberCountsByType              canonical_group_set_member_counts;
+    GroupSetMemberCounts              canonical_group_set_member_counts;
     for (size_t s = 0; s < stages.size(); ++s) {
         const auto& stage = stages[s];
         if (s == 0 && stage.groups.empty()) {
@@ -377,7 +382,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         }
 
         std::unordered_set<std::string> unique_tags;
-        GroupSetMemberCountsByType      local_group_set_member_counts;
+        GroupSetMemberCounts      local_group_set_member_counts;
         for (const auto& group : stage.groups) {
             if (group.tag.empty() || !unique_tags.emplace(group.tag).second) {
                 return fail("stage " + std::to_string(s) + " has an empty or duplicate cache group tag [" + group.tag
@@ -388,7 +393,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
                             + "] has 0 KV blocks; the group could not allocate a single block");
             }
             if (group.block_tree_group_member) {
-                ++local_group_set_member_counts[group.type];
+                ++local_group_set_member_counts[blockTreeSetKey(group.type, group.host_prefix_source)];
             }
 
             if (s == 0) {
@@ -435,58 +440,6 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
     }
     result.ok = true;
     return result;
-}
-
-std::vector<StageCacheSnapshot> PPSnapshotCollector::collect() {
-    const auto payload    = local_.serialize();
-    const auto local_size = torch::tensor({static_cast<int64_t>(payload.size())}, torch::kInt64);
-    auto       sizes      = torch::empty({pp_size_}, torch::kInt64);
-    execAllGather({{sizes}, ParallelMode::PP, {local_size}, false});
-
-    // The existing tensor all-gather stages CPU buffers through NCCL and copies them back before returning.
-    const auto* size_data = sizes.data_ptr<int64_t>();
-    const auto  max_size  = *std::max_element(size_data, size_data + pp_size_);
-    auto        send      = torch::zeros({max_size}, torch::kUInt8);
-    std::memcpy(send.data_ptr(), payload.data(), payload.size());
-    auto received = torch::empty({pp_size_, max_size}, torch::kUInt8);
-    execAllGather({{received}, ParallelMode::PP, {send}, false});
-
-    const auto*                     data = received.data_ptr<uint8_t>();
-    std::vector<StageCacheSnapshot> stages;
-    stages.reserve(static_cast<size_t>(pp_size_));
-    for (size_t s = 0; s < static_cast<size_t>(pp_size_); ++s) {
-        try {
-            stages.push_back(StageCacheSnapshot::deserialize(
-                std::string(reinterpret_cast<const char*>(data + s * max_size), size_data[s])));
-        } catch (const std::exception& e) {
-            RTP_LLM_FAIL("PP snapshot exchange: stage %zu payload rejected: %s", s, e.what());
-        }
-    }
-    return stages;
-}
-
-NegotiatedCapacity PPCacheCapacityNegotiator::negotiate(const CacheConfig&          topology,
-                                                        uint32_t                    local_block_num,
-                                                        const BlockTreeCacheSizing& block_tree_sizing,
-                                                        const RuntimeConfig&        runtime_config) {
-    /**
-     * Size a throwaway copy, exchange stage-aligned snapshots, and reduce all
-     * owner stages to the same per-tag minima without mutating the input.
-     */
-    CacheConfig sized = topology;
-    sized.mtp_sub_configs.clear();
-    sized.finalizeBlockNums(local_block_num, runtime_config);
-    auto                snapshot = StageCacheSnapshot::captureLocalStage(sized, block_tree_sizing);
-    PPSnapshotCollector collector(std::move(snapshot), pp_size_);
-    auto                validation = validatePPTopology(collector.collect());
-    if (!validation.ok) {
-        RTP_LLM_FAIL("PP cache topology validation failed: %s", validation.error.c_str());
-    }
-    RTP_LLM_LOG_INFO("PP cache negotiation: local block_num %u -> agreed paged %u over %zu canonical groups",
-                     local_block_num,
-                     validation.agreed.paged_block_num,
-                     validation.canonical_groups.size());
-    return std::move(validation.agreed);
 }
 
 }  // namespace rtp_llm

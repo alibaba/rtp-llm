@@ -6039,6 +6039,48 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
     }
 }
 
+TEST(FifoPrivateLinearWriterTest, RequiresRuntimeBindingEvenWithThePolicyEnabled) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(4, 64, 64, DataType::TYPE_FP16);
+    auto groups = config.groups();
+    std::string tag;
+    for (auto& group : groups) {
+        if (group.policy.group_type == CacheGroupType::LINEAR) {
+            tag = group.tag;
+            group.policy.private_linear_chunk_state = true;
+        }
+    }
+    ASSERT_FALSE(tag.empty());
+    config.setTopology(std::move(groups), config.topology().layers());
+    config.reuse_cache_tail_blocks = 2;
+    ResourceContext context;
+    context.cache_manager = std::make_shared<KVCacheManager>(config);
+    context.reuse_cache = true;
+    context.role_type = RoleType::PREFILL;
+    RuntimeConfig runtime;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 192;
+    ModelConfig model;
+    model.max_seq_len = 4096;
+    model.vocab_size = 2048;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    class TestScheduler : public FIFOScheduler {
+    public:
+        using FIFOScheduler::FIFOScheduler;
+        using FIFOSchedulerBase::checkChunkedPrefillRequest;
+    } scheduler(runtime, model, pd, ParallelismConfig{}, context.cache_manager);
+
+    auto request = makeStream(std::vector<int>(641, 1), model, runtime, context);
+    request->generateConfig()->reuse_cache = true;
+    EXPECT_TRUE(absl::IsInvalidArgument(scheduler.checkChunkedPrefillRequest(request)));
+
+    context.linear_chunk_writers.emplace(tag, [](GptModelInputs&, size_t, const LinearChunkState::Write& work) {
+        return work.write ? absl::OkStatus() : absl::InvalidArgumentError("missing LINEAR write bank");
+    });
+    auto bound = makeStream(std::vector<int>(641, 1), model, runtime, context);
+    bound->generateConfig()->reuse_cache = true;
+    EXPECT_TRUE(scheduler.checkChunkedPrefillRequest(bound).ok());
+}
+
 TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
     constexpr int all_tail_blocks = std::numeric_limits<int>::max();
     struct TestCase {
@@ -6053,6 +6095,8 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
         size_t      block_size       = 64;
         size_t      group_block_size = 0;
         bool        group_reuse      = true;
+        bool        private_linear_chunks = false;
+        bool        bound_writer = false;
     };
     const TestCase cases[] = {
         {"all_tail_blocks", true, all_tail_blocks, 192, true, true, false, false},
@@ -6061,6 +6105,8 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
         {"linear_tail_covers_prompt", true, 11, 192, true, true, false, false},
         {"linear_tail_below_prompt", true, 10, 192, true, true, false, true},
         {"sparse_linear_reuse", true, 2, 192, true, true, false, true},
+        {"linear_flag_without_writer", true, 2, 192, true, true, false, true, 64, 0, true, true},
+        {"linear_provider_tail_two", true, 2, 192, true, true, false, false, 64, 0, true, true, true},
         {"ignored_request_switch", true, 2, 192, true, false, true, true},
         {"full_attention", false, 2, 192, true, true, false, false},
         {"chunk_disabled", true, 2, 0, true, true, false, false},
@@ -6083,6 +6129,26 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
         env.resource_context.reuse_cache                   = test_case.global_reuse;
         env.resource_context.ignore_request_cache_switches = test_case.ignore_request_switches;
         ASSERT_TRUE(env.init());
+        if (test_case.bound_writer) {
+            for (const auto& group : env.cache_manager->cacheConfig().groups()) {
+                if (group.policy.supportsPrivateLinearChunks()) {
+                    env.resource_context.linear_chunk_writers.emplace(group.tag,
+                        [](GptModelInputs&, size_t, const LinearChunkState::Write& write) {
+                            return write.write ? absl::OkStatus() : absl::InvalidArgumentError("missing write bank");
+                        });
+                }
+            }
+        }
+        if (test_case.bound_writer) {
+            for (const auto& group : env.cache_manager->cacheConfig().groups()) {
+                if (group.policy.supportsPrivateLinearChunks()) {
+                    env.resource_context.linear_chunk_writers.emplace(group.tag,
+                        [](GptModelInputs&, size_t, const LinearChunkState::Write& write) {
+                            return write.write ? absl::OkStatus() : absl::InvalidArgumentError("missing write bank");
+                        });
+                }
+            }
+        }
         auto stream = env.makeStream(std::vector<int>(641, 1));
         stream->generateConfig()->reuse_cache = test_case.request_reuse;
         bool accepted;
@@ -6105,6 +6171,15 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
         auto cache_config = test_case.has_linear ?
                                 test::makeSimpleHybridMhaCacheConfig(4, 64, test_case.block_size, DataType::TYPE_FP16) :
                                 test::makeSimpleMhaCacheConfig(1, 64, test_case.block_size, DataType::TYPE_FP16);
+        if (test_case.private_linear_chunks) {
+            auto groups = cache_config.groups();
+            for (auto& group : groups) {
+                if (group.policy.group_type == CacheGroupType::LINEAR) {
+                    group.policy.private_linear_chunk_state = true;
+                }
+            }
+            cache_config.setTopology(std::move(groups), cache_config.topology().layers());
+        }
         cache_config.reuse_cache_tail_blocks = test_case.tail_blocks;
         if (test_case.group_block_size > 0) {
             auto groups = cache_config.groups();

@@ -144,6 +144,7 @@ BlockIdxType BlockIds::popBack() {
     RTP_LLM_CHECK(!block_indices.empty());
     const BlockIdxType val = block_indices.back();
     block_indices.pop_back();
+    host_prefix_blocks_ = std::min(host_prefix_blocks_, block_indices.size());
     kernel_block_indices_.resize(block_indices.size() * kernel_blocks_per_kv_block_);
     if (cyclic_bank_count_ > 0) {
         syncKernelBlocks();
@@ -190,11 +191,13 @@ void BlockIds::swap(size_t pos_a, size_t pos_b) {
 }
 
 void BlockIds::assign(const BlockIndicesType& new_block_indices) {
+    host_prefix_blocks_ = 0;
     block_indices = new_block_indices;
     syncKernelBlocks();
 }
 
 void BlockIds::assign(BlockIndicesType&& new_block_indices) {
+    host_prefix_blocks_ = 0;
     block_indices = std::move(new_block_indices);
     syncKernelBlocks();
 }
@@ -211,6 +214,7 @@ void BlockIds::resize(size_t new_size, BlockIdxType value) {
         syncKernelBlocks();
     }
     block_indices.resize(new_size, value);
+    host_prefix_blocks_ = std::min(host_prefix_blocks_, new_size);
     kernel_block_indices_.resize(new_size * kernel_blocks_per_kv_block_);
     for (size_t i = old_size; i < new_size; ++i) {
         updateKernelSlotAt(i, value);

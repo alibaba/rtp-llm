@@ -17,10 +17,23 @@ cc_library(
 )
 
 cc_library(
+    name = "forward_cache_completion",
+    hdrs = [
+        "ForwardCacheCompletion.h",
+        "QsaRowSettlement.h",
+    ],
+    deps = ["//rtp_llm/cpp/cache:linear_chunk_state"],
+    visibility = ["//rtp_llm/cpp/normal_engine/test:__pkg__"],
+)
+
+cc_library(
     name = "normal_engine",
     hdrs = glob([
         "*.h",
         "speculative/*.h",
+    ], exclude = [
+        "ForwardCacheCompletion.h",
+        "QsaRowSettlement.h",
     ]) + [
         "pipeline/PPBatchStreamProcessor.h",
         "pipeline/PPExecutor.h",
@@ -39,9 +52,10 @@ cc_library(
     deps = [
         "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
         ":pipeline_types",
+        ":forward_cache_completion",
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/cache:cache_config",
-        "//rtp_llm/cpp/cache:pp_topology_validator",
+        "//rtp_llm/cpp/cache:pp_cache_capacity_negotiator",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/config:rank_layout",

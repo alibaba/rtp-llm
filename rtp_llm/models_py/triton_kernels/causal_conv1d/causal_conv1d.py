@@ -161,6 +161,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    PRIVATE_BANKS: tl.constexpr = False,
 ):
     conv_states_ptr = initial_states_ptr
     stride_conv_state_seq = stride_istate_seq
@@ -205,7 +206,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if chunk_offset == 0:
         # read from conv_states
         if HAS_CACHE and prefix_length > 0:
-            init_state_block_pos = (prefix_length - 1) // SEQ_SIZE_PER_BLOCK
+            init_state_block_pos = 0 if PRIVATE_BANKS else (prefix_length - 1) // SEQ_SIZE_PER_BLOCK
             init_state_block_idx = tl.load(
                 block_map_ptr + idx_seq * stride_block_map + init_state_block_pos
             ).to(tl.int64)
@@ -423,14 +424,16 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         )
 
         write_page_idx = tl.full([], -1, tl.int64)
+        if PRIVATE_BANKS:
+            write_to_block = HAS_CACHE and idx_token + token_offset + 1 == seqlen
         if write_to_block:
             write_page_idx = tl.load(
                 block_map_ptr
                 + idx_seq * stride_block_map
-                + dest_idx // SEQ_SIZE_PER_BLOCK
+                + (1 if PRIVATE_BANKS else dest_idx // SEQ_SIZE_PER_BLOCK)
             ).to(tl.int64)
 
-        if write_to_block and write_page_idx >= 0:
+        if write_to_block and write_page_idx >= (1 if PRIVATE_BANKS else 0):
             # tl.device_print("idx_seq:", idx_seq)
             # tl.device_print("stride_block_map:", stride_block_map)
             # tl.device_print("dest_idx:", dest_idx)
@@ -533,6 +536,7 @@ def causal_conv1d_fn(
     validate_data=False,
     *,
     fused_qkv_heads: Optional[tuple[int, int]] = None,
+    private_banks: bool = False,
 ):
     """support varlen + continuous batching when x is 2D tensor
 
@@ -736,6 +740,7 @@ def causal_conv1d_fn(
         NP2_STATELEN=np2_statelen,
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_n,
+        PRIVATE_BANKS=private_banks,
         enable_fp_fusion=fused_qkv_heads is None,
     )
     return (q, k, v) if fused_qkv_heads is not None else out.to(original_x_dtype)
@@ -781,6 +786,8 @@ def _causal_conv1d_update_kernel(
     NP2_STATELEN_TOTAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    READ_ONLY: tl.constexpr = False,
+    ROW_ERRORS=None,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
@@ -812,7 +819,12 @@ def _causal_conv1d_update_kernel(
     # marks the extra rows with sequence_length == 0.  Do not derive a page
     # offset for those rows: cal_block_idx(sequence_length - 1, ...) would be
     # negative and read before the row's block-map storage.
-    if sequence_length <= 0:
+    error = tl.load(ROW_ERRORS + idx_seq) != 0 if ROW_ERRORS is not None else False
+    if sequence_length <= 0 or error:
+        if READ_ONLY or ROW_ERRORS is not None:
+            for token in range(seqlen):
+                tl.store(o_ptr + o_offset + idx_feats * stride_o_dim + token * stride_o_token,
+                         0, idx_feats < dim)
         return
     read_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
     read_block_id = tl.load(
@@ -843,65 +855,65 @@ def _causal_conv1d_update_kernel(
         conv_states_ptrs = prior_tokens + 4 * stride_conv_state_tok  # [BLOCK_N]
         col4 = tl.load(conv_states_ptrs, mask_w, 0.0)
 
-    # STEP 2: assume state_len > seqlen
-    idx_tokens = tl.arange(0, NP2_STATELEN_TOTAL)  # [BLOCK_M]
+    x_base = x_ptr + x_offset + (idx_feats * stride_x_dim)
+    if not READ_ONLY:
+        # STEP 2: assume state_len > seqlen
+        idx_tokens = tl.arange(0, NP2_STATELEN_TOTAL)  # [BLOCK_M]
 
-    # the conv_state updates works in a sliding
-    # window manner, at each forward pass, the tokens are shift by 1, so we
-    # load since idx_tokens + 1.
-    conv_state_ptrs_source = (
-        conv_state_ptr
-        + (read_block_id * stride_conv_state_seq)
-        + (idx_feats * stride_conv_state_dim)[None, :]
-        + ((idx_tokens + 1) * stride_conv_state_tok)[:, None]
-    )  # [BLOCK_M, BLOCK_N]
-    mask = ((idx_tokens + 1) < state_len)[:, None] & (idx_feats < dim)[None, :]
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
-    # without debug barrier, the final conv_state and o is not correct
+        # the conv_state updates works in a sliding
+        # window manner, at each forward pass, the tokens are shift by 1, so we
+        # load since idx_tokens + 1.
+        conv_state_ptrs_source = (
+            conv_state_ptr
+            + (read_block_id * stride_conv_state_seq)
+            + (idx_feats * stride_conv_state_dim)[None, :]
+            + ((idx_tokens + 1) * stride_conv_state_tok)[:, None]
+        )  # [BLOCK_M, BLOCK_N]
+        mask = ((idx_tokens + 1) < state_len)[:, None] & (idx_feats < dim)[None, :]
+        conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
+        # without debug barrier, the final conv_state and o is not correct
 
-    VAL = state_len - 1
-    x_base = x_ptr + x_offset + (idx_feats * stride_x_dim)  # [BLOCK_N]
+        VAL = state_len - 1
+        x_ptrs = (
+            x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
+        )  # [BLOCK_M, BLOCK_N]
 
-    x_ptrs = (
-        x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
-    )  # [BLOCK_M, BLOCK_N]
+        mask_x = (
+            (idx_tokens - VAL >= 0)[:, None]
+            & (idx_tokens - VAL < seqlen)[:, None]
+            & (idx_feats < dim)[None, :]
+        )  # token-index  # token-index  # feature-index
+        loaded_x = tl.load(x_ptrs, mask_x, 0.0)
 
-    mask_x = (
-        (idx_tokens - VAL >= 0)[:, None]
-        & (idx_tokens - VAL < seqlen)[:, None]
-        & (idx_feats < dim)[None, :]
-    )  # token-index  # token-index  # feature-index
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+        tl.debug_barrier()
 
-    tl.debug_barrier()
+        new_conv_state = tl.where(mask, conv_state, loaded_x)
+        # for seqLen = n, we need to write n block in sequential manner
+        for idx in tl.range(seqlen):
+            write_block_offset = (cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK)) + idx
+            write_block_id = tl.load(
+                block_map_ptr + idx_seq * stride_block_map + write_block_offset
+            ).to(tl.int64)
 
-    new_conv_state = tl.where(mask, conv_state, loaded_x)
-    # for seqLen = n, we need to write n block in sequential manner
-    for idx in tl.range(seqlen):
-        write_block_offset = (cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK)) + idx
-        write_block_id = tl.load(
-            block_map_ptr + idx_seq * stride_block_map + write_block_offset
-        ).to(tl.int64)
+            if write_block_id != -1:
+                conv_state_base = (
+                    conv_state_ptr
+                    + (write_block_id * stride_conv_state_seq)
+                    + (idx_feats * stride_conv_state_dim)
+                )  # [BLOCK_N,]
 
-        if write_block_id != -1:
-            conv_state_base = (
-                conv_state_ptr
-                + (write_block_id * stride_conv_state_seq)
-                + (idx_feats * stride_conv_state_dim)
-            )  # [BLOCK_N,]
+                # base offset
+                idx_tokens_offset = idx_tokens - idx
 
-            # base offset
-            idx_tokens_offset = idx_tokens - idx
-
-            conv_state_ptrs_target = (
-                conv_state_base + (idx_tokens_offset * stride_conv_state_tok)[:, None]
-            )  # [BLOCK_M, BLOCK_N]
-            mask = (
-                (idx_tokens_offset >= 0)[:, None]
-                & (idx_tokens_offset < state_len)[:, None]
-                & (idx_feats < dim)[None, :]
-            )
-            tl.store(conv_state_ptrs_target, new_conv_state, mask)
+                conv_state_ptrs_target = (
+                    conv_state_base + (idx_tokens_offset * stride_conv_state_tok)[:, None]
+                )  # [BLOCK_M, BLOCK_N]
+                mask = (
+                    (idx_tokens_offset >= 0)[:, None]
+                    & (idx_tokens_offset < state_len)[:, None]
+                    & (idx_feats < dim)[None, :]
+                )
+                tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1052,6 +1064,9 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    *,
+    read_only: bool = False,
+    row_errors: Optional[torch.Tensor] = None,
 ):
     """
     x: Input tensor which can take the following shapes:
@@ -1198,6 +1213,8 @@ def causal_conv1d_update(
         NP2_STATELEN_TOTAL=np2_statelen_total,
         BLOCK_N=256,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        READ_ONLY=read_only,
+        ROW_ERRORS=row_errors,
     )
     if unsqueeze:
         out = out.squeeze(-1)

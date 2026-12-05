@@ -128,7 +128,7 @@ CacheStoreAsyncWriter::~CacheStoreAsyncWriter() {
 }
 
 // IDLE -> RUNNING. Resets bookkeeping for a new forward-pass cycle.
-void CacheStoreAsyncWriter::init(bool track_store_completions) {
+void CacheStoreAsyncWriter::init(bool track_store_completions, bool defer_submissions) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     RTP_LLM_CHECK_WITH_INFO(state_ == State::IDLE,
                             "CacheStoreAsyncWriter::init() called while already RUNNING. "
@@ -143,7 +143,25 @@ void CacheStoreAsyncWriter::init(bool track_store_completions) {
     }
     active_store_completion_state_ = track_store_completions ? std::make_shared<StoreCompletionState>() : nullptr;
     active_cache_store_            = cache_manager_ ? cache_manager_->getCacheStore() : nullptr;
+    defer_submissions_              = defer_submissions;
     state_                         = State::RUNNING;
+}
+
+void CacheStoreAsyncWriter::resolveDeferredSubmissions(bool publish) {
+    std::vector<std::function<void()>> pending;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!defer_submissions_) {
+            return;
+        }
+        defer_submissions_ = false;
+        pending.swap(deferred_submissions_);
+    }
+    if (publish) {
+        for (auto& task : pending) {
+            submit(std::move(task));
+        }
+    }
 }
 
 // Enqueue a task to the background thread pool. Must be in RUNNING state.
@@ -152,6 +170,11 @@ void CacheStoreAsyncWriter::submit(std::function<void()> task) {
     RTP_LLM_CHECK_WITH_INFO(state_ == State::RUNNING,
                             "CacheStoreAsyncWriter::submit() called when not RUNNING. "
                             "Call init() first.");
+
+    if (defer_submissions_) {
+        deferred_submissions_.push_back(std::move(task));
+        return;
+    }
 
     pending_count_.fetch_add(1, std::memory_order_acq_rel);
     auto wrapped = [this, task = std::move(task)]() {

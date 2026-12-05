@@ -5,7 +5,7 @@ import torch
 from .validation import DeviceChecks
 
 
-def main_geometry_checks(checks, bases, lengths, table, page_size, pages, padded):
+def main_geometry_checks(checks, bases, lengths, table, page_size, pages, padded, *, write_window_only=False):
     """Queue safe wide-integer checks; the caller owns the single host read."""
     bases = bases.to(device=table.device, dtype=torch.int64, non_blocking=True)
     lengths = lengths.to(device=table.device, dtype=torch.int64, non_blocking=True)
@@ -17,7 +17,10 @@ def main_geometry_checks(checks, bases, lengths, table, page_size, pages, padded
         ends % page_size != 0
     )
     columns = torch.arange(table.shape[1], device=table.device)[None]
-    invalid = (columns < required[:, None]) & ((table <= 0) | (table >= pages))
+    required_columns = columns < required[:, None]
+    if write_window_only:
+        required_columns &= columns >= bounded_bases[:, None] // page_size
+    invalid = required_columns & ((table <= 0) | (table >= pages))
     if padded:
         active = table.ne(0).any(dim=1)
         exceeds = exceeds & active
@@ -212,7 +215,8 @@ def _validate_main_paged_geometry(
     for receipt in getattr(self, "_model_prefill_geometry", None) or ():
         if receipt.matches(self, cache, block_table, sequence_bases, query_lengths):
             return receipt.page_size
-    page_size = _try_validate_main_paged_geometry(
+    host_reader = getattr(self, "_host_reader", None)
+    page_size = None if host_reader is not None else _try_validate_main_paged_geometry(
         self,
         cache,
         block_table,
@@ -236,6 +240,7 @@ def _validate_main_paged_geometry(
         page_size,
         cache_blocks,
         bool(self.attn_inputs.is_s_padded),
+        write_window_only=host_reader is not None,
     )
     if own_checks:
         checks.verify()
@@ -247,7 +252,11 @@ def uses_paged_prefill(impl) -> bool:
     return (
         impl.is_prefill
         and not impl.is_target_verify
-        and (getattr(impl, "batch_invariant", False) or impl._is_prefix_reuse_prefill())
+        and (
+            getattr(impl, "_host_reader", None) is not None
+            or getattr(impl, "batch_invariant", False)
+            or impl._is_prefix_reuse_prefill()
+        )
     )
 
 

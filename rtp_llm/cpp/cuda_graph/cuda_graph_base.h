@@ -1,4 +1,6 @@
 #pragma once
+
+#include <unordered_map>
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +61,8 @@ struct GraphParams {
     // topology keeps the direct AttentionInputs fast path; multiple groups
     // require an exact tag -> AttentionInputs mapping at replay time.
     std::vector<std::string> kv_cache_group_tags;
+    std::unordered_map<std::string, int64_t> qsa_host_page_columns;
+    std::vector<std::string> private_linear_tags;
     // Final kernel block-table width, in kernel block IDs per row. Callers
     // compute it from model topology and actual reserve/fake bounds before
     // constructing the graph; this struct never re-derives page geometry.

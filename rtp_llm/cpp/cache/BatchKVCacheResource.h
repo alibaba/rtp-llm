@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -9,6 +10,9 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
+struct ServingPrefix;
+struct HostWriteReservation;
+class LinearChunkState;
 class BatchKVCacheResource {
 public:
     BatchKVCacheResource() {}
@@ -90,8 +94,41 @@ public:
         return batch_resource[batch_id];
     }
 
+    std::shared_ptr<const ServingPrefix> servingPrefix() const {
+        return std::atomic_load(&serving_prefix_);
+    }
+
+    std::shared_ptr<const ServingPrefix> servingPrefix(int batch) const {
+        if (auto active = cacheResource(batch).activeHostPrefix()) {
+            return active;
+        }
+        return servingPrefix();
+    }
+
+    void setServingPrefix(std::shared_ptr<const ServingPrefix> prefix) {
+        std::atomic_store(&serving_prefix_, std::move(prefix));
+    }
+
+    std::shared_ptr<const HostWriteReservation> hostWriteReservation() const {
+        return std::atomic_load(&host_write_reservation_);
+    }
+
+    void setHostWriteReservation(std::shared_ptr<const HostWriteReservation> reservation) {
+        std::atomic_store(&host_write_reservation_, std::move(reservation));
+    }
+
+    using LinearChunkStates = std::map<std::string, std::vector<std::shared_ptr<LinearChunkState>>>;
+    const LinearChunkStates& linearChunkStates() const { return linear_chunk_states_; }
+    void setLinearChunkStates(LinearChunkStates states) { linear_chunk_states_ = std::move(states); }
+
     void clearBlocks() {
         resizeBlocks(0, 0);
+        setServingPrefix(nullptr);
+        setHostWriteReservation(nullptr);
+        for (auto& row : batch_resource) {
+            row.setActiveHostPrefix(nullptr);
+        }
+        linear_chunk_states_.clear();
     }
 
     const CacheKeysType& cacheKeys(int batch_id = 0) const {
@@ -236,6 +273,9 @@ public:
 private:
     std::vector<KVCacheResource> batch_resource;  // [batch_size]
     bool                         cache_keys_initialized_{false};
+    std::shared_ptr<const ServingPrefix> serving_prefix_;
+    std::shared_ptr<const HostWriteReservation> host_write_reservation_;
+    LinearChunkStates linear_chunk_states_;
 };
 
 using BatchKVCacheResourcePtr = std::shared_ptr<BatchKVCacheResource>;

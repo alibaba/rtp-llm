@@ -227,6 +227,28 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "qsa_host_gather",
+    srcs = ["qsa_host_gather.cu"],
+    hdrs = ["qsa_host_gather.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/core:qsa_host_page_record",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "qsa_host_gather_test",
+    srcs = ["qsa_host_gather_test.cc"],
+    deps = [
+        ":qsa_host_gather",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Per-row TopK for the prefill phase of the DeepSeek-V4 indexer.
 # Vendored from vLLM (csrc/sampler.cu::top_k_per_row_prefill). Hybrid:
 # insertion-sort blocks for the first 12288 rows, radix-select beyond.

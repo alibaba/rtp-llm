@@ -455,9 +455,9 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
         forward_event_.synchronize();
-    } else if (usesFixedCapacityMtpDraftPrefillCudaGraph()) {
+    } else if (usesFixedCapacityMtpDraftPrefillCudaGraph() || !qsa_host_page_columns_.empty()) {
         // Async preparation can run on a different stream. Order its updates
-        // after the previous replay has consumed the same padding storage.
+        // after the previous replay has consumed the same padding/directory storage.
         forward_event_.block(cuda_graph::graphGetCurrentStream());
     }
 
@@ -836,12 +836,15 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                                     "CUDA graph capture has no attention input for tag=%s",
                                     tag.c_str());
             auto& dst_inputs = dst_it->second;
+            refreshQsaHostReplayInputs(src_inputs, dst_inputs);
             if (dst_inputs.kv_cache_kernel_block_id.defined() && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
                 dst_inputs.kv_cache_kernel_block_id.zero_();
             }
             tryAddStridedD2DCopy(src_inputs.kv_cache_kernel_block_id_device,
                                  dst_inputs.kv_cache_kernel_block_id_device);
         }
+    } else {
+        refreshQsaHostReplayInputs(inputs.attention_inputs, py_model_inputs_.attention_inputs);
     }
 
     // Launch ALL D2D copies (contiguous + strided) in two fused kernels
@@ -1252,6 +1255,16 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs& inputs, CudaGraphSt
         if (mtp_target_hidden_states.defined()) {
             outputs.mtp_target_hidden_states = mtp_target_hidden_states.slice(0, 0, state.seq_len_sum);
         }
+    }
+    outputs.qsa_host_row_errors = collectQsaHostRowErrors(
+        graph_instances_[getCurrentRealGraphSize(state)].mem_hold_.py_model_inputs_, state.current_batch_size);
+    if (outputs.qsa_host_row_errors.defined()) {
+        // Proof that this step really replayed a captured graph rather than
+        // falling back to eager. The reader's own `backend=` line does not
+        // distinguish the two, so acceptance needs this separate marker.
+        RTP_LLM_LOG_DEBUG("[qsa-hisparse] graph_replay=1 bucket=%d rows=%d",
+                          getCurrentRealGraphSize(state),
+                          state.current_batch_size);
     }
     // Protect replay storage even if a model bookkeeping callback fails.
     forward_event_.record(cuda_graph::graphGetCurrentStream());
@@ -1841,6 +1854,27 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
         torch::arange(0, max_bs_ + 1, 1, torch::TensorOptions(torch::kInt32).device(torch::kCUDA));
     inputs.attention_inputs.decode_cu_seqlens = torch::arange(0, max_bs_ + 1, 1, options_cpu_int32_).pin_memory();
 
+    const auto row_errors = !qsa_host_page_columns_.empty() || !private_linear_tags_.empty()
+        ? torch::zeros({max_bs}, options_cuda_int32_) : torch::Tensor();
+    const auto initialize_host_directory = [&](const std::string& tag, PyAttentionInputs& attention) {
+        attention.qsa_host_row_errors = row_errors;
+        if (num_tokens_per_bs_ > 1
+            && std::find(private_linear_tags_.begin(), private_linear_tags_.end(), tag) != private_linear_tags_.end()) {
+            attention.linear_work_banks = torch::full({max_bs, 2}, -1, options_cuda_int32_);
+        }
+        const auto found = qsa_host_page_columns_.find(tag);
+        if (found == qsa_host_page_columns_.end()) {
+            return;
+        }
+        const auto device = options_cuda_int32_.device();
+        attention.qsa_host_pages = torch::zeros(
+            {max_bs, found->second, sizeof(qsa::HostGatherPage)}, torch::TensorOptions(torch::kUInt8).device(device));
+        attention.qsa_host_row_generations =
+            torch::zeros({max_bs}, torch::TensorOptions(torch::kInt64).device(device));
+    };
+    if (kv_cache_group_tags_.size() == 1) {
+        initialize_host_directory(kv_cache_group_tags_.front(), inputs.attention_inputs);
+    }
     inputs.attention_inputs_by_tag.clear();
     if (kv_cache_group_tags_.size() > 1) {
         for (size_t group_id = 0; group_id < kv_cache_group_tags_.size(); ++group_id) {
@@ -1851,6 +1885,7 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
                 tagged_inputs.kv_cache_kernel_block_id =
                     torch::zeros({int(max_bs_), max_blocks}, options_cpu_int32_).pin_memory();
             }
+            initialize_host_directory(kv_cache_group_tags_[group_id], tagged_inputs);
             const auto [it, inserted] =
                 inputs.attention_inputs_by_tag.emplace(kv_cache_group_tags_[group_id], std::move(tagged_inputs));
             (void)it;
@@ -2298,6 +2333,17 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     inputs.attention_inputs.sequence_lengths_plus_1_device =
         capture_mem_hold_.py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device.slice(0, 0, batch_size);
 
+    const auto slice_host_directory = [&](const PyAttentionInputs& source, PyAttentionInputs& destination) {
+        destination.linear_work_banks = source.linear_work_banks.defined() ?
+            source.linear_work_banks.slice(0, 0, batch_size) : torch::Tensor();
+        destination.qsa_host_pages = source.qsa_host_pages.defined() ?
+            source.qsa_host_pages.slice(0, 0, batch_size) : torch::Tensor();
+        destination.qsa_host_row_generations = source.qsa_host_row_generations.defined() ?
+            source.qsa_host_row_generations.slice(0, 0, batch_size) : torch::Tensor();
+        destination.qsa_host_row_errors = source.qsa_host_row_errors.defined() ?
+            source.qsa_host_row_errors.slice(0, 0, batch_size) : torch::Tensor();
+    };
+    slice_host_directory(capture_mem_hold_.py_model_inputs_.attention_inputs, inputs.attention_inputs);
     inputs.attention_inputs_by_tag.clear();
     for (const auto& [tag, cap_attn] : capture_mem_hold_.py_model_inputs_.attention_inputs_by_tag) {
         auto tagged_inputs = inputs.attention_inputs;
@@ -2310,6 +2356,7 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
         if (cap_attn.kv_cache_block_id.defined()) {
             tagged_inputs.kv_cache_block_id = cap_attn.kv_cache_block_id.slice(0, 0, batch_size);
         }
+        slice_host_directory(cap_attn, tagged_inputs);
         inputs.attention_inputs_by_tag.emplace(tag, std::move(tagged_inputs));
     }
 

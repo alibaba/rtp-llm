@@ -106,14 +106,15 @@ torch::Tensor allocateRegisteredCpuTensor(size_t size_bytes, bool use_memfd, int
 
 }  // namespace
 
-AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name) {
+AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name,
+                                     bool page_locked) {
     backing_bytes_ = usable_bytes + alignment;
     try {
         const auto mode = hostPinMode();
-        if (mode == HostPinMode::ALLOCATOR) {
+        if (!page_locked || mode == HostPinMode::ALLOCATOR) {
             backing_ =
                 torch::empty({static_cast<int64_t>(backing_bytes_)},
-                             torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
+                             torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(page_locked));
         } else {
             if (!hostMemoryRegistrationSupported()) {
                 throw std::runtime_error("registered host block pool is not supported by this device backend");
@@ -128,7 +129,7 @@ AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, cons
                      usable_bytes,
                      e.what());
     }
-    RTP_LLM_CHECK_WITH_INFO(registered_ || backing_.is_pinned(),
+    RTP_LLM_CHECK_WITH_INFO(!page_locked || registered_ || backing_.is_pinned(),
                             "host allocation [%s] must use pinned CPU memory",
                             allocation_name.c_str());
 
@@ -151,6 +152,14 @@ AlignedHostMemory::~AlignedHostMemory() {
 
 uint8_t* AlignedHostMemory::data() const {
     return data_;
+}
+
+uint8_t* AlignedHostMemory::deviceAddress() const {
+    auto* raw = backing_.data_ptr<uint8_t>();
+    std::string error;
+    auto* mapped = static_cast<uint8_t*>(mappedHostMemoryAddress(raw, error));
+    RTP_LLM_CHECK_WITH_INFO(mapped != nullptr, "host cache backing has no device address: %s", error.c_str());
+    return mapped + (data_ - raw);
 }
 
 bool AlignedHostMemory::isRegistered() const {

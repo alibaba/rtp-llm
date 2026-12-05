@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from typing import Dict, List
 
@@ -287,6 +288,12 @@ class Qwen4Exp(Qwen35Moe):
 
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
+        hisparse = os.environ.get("QWEN4_QSA_HISPARSE", "0")
+        if hisparse not in ("0", "1"):
+            raise ValueError("QWEN4_QSA_HISPARSE must be 0 or 1")
+        model_config._qwen4_hisparse = hisparse == "1"
+        if model_config._qwen4_hisparse and not model_config.enable_qwen4_qsa:
+            raise ValueError("QWEN4_QSA_HISPARSE requires a Qwen QSA checkpoint")
         attn = model_config.attn_config
         # Promote framework defaults before compressed pools are materialized.
         if int(attn.tokens_per_block) in (0, 8, 16, 64):

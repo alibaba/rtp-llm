@@ -21,6 +21,7 @@ enum class TransferStatus {
     OK,
     INVALID_ARGS,
     DEVICE_IO_ERROR,
+    COMPLETION_UNKNOWN,
     DISK_IO_ERROR,
     RESOURCE_EXHAUSTED,
     CRC_MISMATCH,
@@ -87,6 +88,8 @@ inline ErrorInfo transferStatusToErrorInfo(TransferStatus status) {
             return ErrorInfo::OkStatus();
         case TransferStatus::INVALID_ARGS:
             return ErrorInfo(ErrorCode::INVALID_PARAMS, "invalid block transfer request");
+        case TransferStatus::COMPLETION_UNKNOWN:
+            return ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "device block transfer completion unconfirmed");
         case TransferStatus::DEVICE_IO_ERROR:
             return ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "device block transfer failed");
         case TransferStatus::DISK_IO_ERROR:

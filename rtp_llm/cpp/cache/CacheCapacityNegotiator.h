@@ -22,7 +22,7 @@ struct BlockTreeCacheSizing {
     size_t                               disk_budget_bytes = 0;
 };
 
-using TierBlockNumOverrides = std::unordered_map<CacheGroupType, size_t>;
+using TierBlockNumOverrides = std::unordered_map<std::string, size_t>;
 
 struct BlockTreeCacheBlockNums {
     TierBlockNumOverrides host;
@@ -34,7 +34,7 @@ std::vector<size_t> computeTierBlockCounts(size_t                     capacity_b
                                            const std::vector<size_t>& pool_strides);
 
 /**
- * Final physical block counts: DEVICE per tag, HOST/DISK per GroupSet type.
+ * Final physical block counts: DEVICE per tag, HOST/DISK per serving GroupSet.
  */
 struct NegotiatedCapacity {
     uint32_t                paged_block_num = 0;

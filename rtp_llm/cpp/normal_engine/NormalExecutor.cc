@@ -1,5 +1,8 @@
+#include "rtp_llm/cpp/normal_engine/LinearForwardCache.h"
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/normal_engine/ForwardCacheCompletion.h"
+#include "rtp_llm/cpp/normal_engine/QsaRowSettlement.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
@@ -55,6 +58,10 @@ void holdSamplerInputHostBuffers(TensorHolder& holder, const SamplerInputs& inpu
     holder.hold_host(inputs.cum_log_probs);
 }
 
+// Failed CUDA fences cannot return forward pages to active pools. Retain
+// them across executor teardown unless device quiescence can be established.
+ForwardCacheQuarantine failed_forward_cache_pages;
+
 // Keep cache blocks live across the handoff from the preceding dispatch to
 // the dispatch that owns the newly submitted step.
 struct NormalDecodeLookaheadLease {
@@ -109,6 +116,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     profile_step_start_(std::move(profile_step_start)),
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
+    has_host_main_     = hasHostMainGroup(cache_manager_);
     has_engram_        = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
     enable_detail_log_ = params.profiling_debug_logging_config.enable_detail_log;
     // Defensively clamp values arriving outside the arg parser (direct C++
@@ -300,6 +308,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         wall_tps_reporter_.makeActiveGuard(metrics_reporter_ && tp_rank_ == 0 && !warm_up_ && !streams.empty());
     GptModelInputs  model_input;
     GptModelOutputs model_output;
+    bool qsa_forward_failed = false;
     SamplerOutput   sampler_output;
     RTP_LLM_PROFILE_FUNCTION();
     // Cap outstanding stream-async bookkeeping to one step unless DROP_BROAD_SYNC is on.
@@ -452,8 +461,125 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
         const bool    record_forward   = recorded_batch && record_aligned_dp_forwards_;
         const int64_t forward_start_us = record_forward ? monotonicTimeUs() : 0;
+        ForwardCacheCompletion cache_completion(model_input.serving_prefixes,
+            [] { cuda_graph::graphGetCurrentStream().synchronize(); }, failed_forward_cache_pages);
+        // Settle HiSparse per request. Record the model batch row range the
+        // gatherer assigned every stream: decode rows first, then one block of
+        // rows per context stream. Default-OFF skips all of it: no row map, no
+        // staging, no verdict bookkeeping.
+        const bool hisparse = hasHostMain();
+        std::vector<std::pair<GenerateStreamPtr, QsaRequestRows>> request_rows;
+        std::vector<std::pair<size_t, int>>                       host_write_windows;
+        size_t                                                    model_rows = 0;
+        const auto& decode_streams = stream_groups.decodeStreams();
+        if (hisparse) {
+            torch::Tensor  lengths;
+            const int32_t* tokens = nullptr;
+            if (std::any_of(decode_streams.begin(), decode_streams.end(), [](const auto& stream) {
+                    return stream->streamCacheResource().hasHostWriteReservation();
+                })) {
+                lengths = model_input.sequence_lengths.to(torch::kCPU, torch::kInt32).contiguous();
+                tokens  = lengths.const_data_ptr<int32_t>();
+                (void)cache_completion.owners();
+            }
+            for (const auto& stream : decode_streams) {
+                const auto rows = static_cast<size_t>(lookahead ? 1 : stream->currentBatchSize());
+                if (tokens != nullptr && stream->streamCacheResource().hasHostWriteReservation()) {
+                    RTP_LLM_CHECK(
+                        std::all_of(tokens, tokens + rows, [&](int32_t value) { return value == *tokens; }));
+                    host_write_windows.emplace_back(request_rows.size(), *tokens + 1);
+                }
+                if (tokens != nullptr) {
+                    tokens += rows;
+                }
+                request_rows.emplace_back(stream, QsaRequestRows{model_rows, rows});
+                model_rows += rows;
+            }
+            for (const auto& stream : stream_groups.contextStreams()) {
+                const auto rows = static_cast<size_t>(stream->currentBatchSize());
+                if (stream->streamCacheResource().usesHostWriteWindow()) {
+                    host_write_windows.emplace_back(request_rows.size(),
+                                                    stream->prefixLength() + stream->currentChunkLen());
+                    (void)cache_completion.owners();
+                }
+                request_rows.emplace_back(stream, QsaRequestRows{model_rows, rows});
+                model_rows += rows;
+            }
+        }
+        std::vector<TaggedBlockIdPair> linear_copies;
+        RETURN_IF_STATUS_ERROR(prepareLinearPrefill(model_input, stream_groups, parallelism_config_,
+                                                   *cache_manager_, cache_completion, linear_copies));
         lookahead_lease.forward_started = lookahead;
-        model_output                    = std::move(model_->forward(model_input));
+        model_output = std::move(model_->forward(model_input));
+        if (!hisparse) {
+            if (!linear_copies.empty()) {
+                cache_manager_->blockBatchCopyByGroup(linear_copies);
+            }
+            cache_completion.finish(true);
+        } else {
+            // The model already all-reduced these verdicts with Max over TP, so
+            // every rank settles the same requests without another collective.
+            QsaRowSettlement settlement(model_rows);
+            const auto&      errors = model_output.qsa_host_row_errors;
+            if (errors.defined()) {
+                const auto host_errors = errors.to(torch::kCPU, torch::kInt32).contiguous().reshape({-1});
+                settlement.absorb(host_errors.const_data_ptr<int32_t>(), static_cast<size_t>(host_errors.numel()));
+                for (const auto& [stream, rows] : request_rows) {
+                    if (!settlement.requestClean(rows)) {
+                        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Invalid QSA Host row in forward");
+                    }
+                }
+            }
+            // Enqueue the private LINEAR checkpoint copies first. They only
+            // touch this request's own checkpoint and decode-handoff pages, and
+            // a throwing workspace allocation or copy must land before any Main
+            // snapshot is published, not after.
+            if (!linear_copies.empty()) {
+                cache_manager_->blockBatchCopyByGroup(linear_copies);
+            }
+            // Then fence the producer stream, so the staged D2H reads settled
+            // pages and a lost fence quarantines the owners and throws here,
+            // leaving every Main snapshot unpublished.
+            cache_completion.fence();
+            // Stage every seal before publishing any of them: a request whose
+            // copy or validation fails must not leave a sibling's Main snapshot
+            // published and its old Device pages released.
+            std::vector<std::shared_ptr<HostSealStage>> staged(host_write_windows.size());
+            for (size_t index = 0; index < host_write_windows.size(); ++index) {
+                const auto& [request, end] = host_write_windows[index];
+                if (!settlement.requestClean(request_rows[request].second)) {
+                    continue;
+                }
+                staged[index] = request_rows[request].first->streamCacheResource().stageHostWriteWindow(end);
+                if (!staged[index]) {
+                    settlement.failRequest(request_rows[request].second);
+                }
+            }
+            for (size_t index = 0; index < host_write_windows.size(); ++index) {
+                const auto request = host_write_windows[index].first;
+                auto&      stream  = request_rows[request].first;
+                if (!settlement.requestClean(request_rows[request].second)) {
+                    // Dropping the stage rolls this request's seal back: it
+                    // keeps its Device pages and its Host prefix length.
+                    staged[index].reset();
+                } else if (staged[index] != nullptr
+                           && stream->streamCacheResource().commitStagedHostWriteWindow(staged[index])) {
+                    continue;
+                } else {
+                    settlement.failRequest(request_rows[request].second);
+                }
+                if (!stream->hasError()) {
+                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Main Host write window could not be sealed");
+                }
+            }
+            // Publish each row's LINEAR frontier on its own verdict; a failed
+            // sibling rolls back only its own bank and ticket.
+            cache_completion.finishRows([&](size_t row) { return settlement.rowCommitted(row); });
+            qsa_forward_failed = !request_rows.empty()
+                                 && std::none_of(request_rows.begin(), request_rows.end(), [&](const auto& entry) {
+                                        return settlement.requestClean(entry.second);
+                                    });
+        }
         if (record_forward) {
             recorded_batch->setDpForward(
                 parallelism_config_.dp_rank, dp_forward_step_, forward_start_us, monotonicTimeUs());
@@ -471,6 +597,23 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         model_->releaseBuffers();
         for (const auto& stream : streams) {
             stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *capture_error);
+        }
+        if (profile_step_finish_) {
+            profile_step_finish_();
+        }
+        return absl::OkStatus();
+    }
+
+    // Every request failed, so there is nothing left for the sampler. A batch
+    // with surviving requests continues: gather and dispatch already skip the
+    // errored streams, which keeps valid siblings on the all-valid path.
+    if (qsa_forward_failed) {
+        cudaSyncAndCheck();
+        model_->releaseBuffers();
+        for (const auto& stream : streams) {
+            if (!stream->hasError()) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Invalid QSA Host row in forward");
+            }
         }
         if (profile_step_finish_) {
             profile_step_finish_();

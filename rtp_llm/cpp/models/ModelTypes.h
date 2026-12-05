@@ -139,6 +139,7 @@ enum GptModelInputIndex : size_t {
     engramTokenWindowWidth,
     kvCacheCopyTokenLengths,
     recordExecutionId,
+    servingHostPageCount,
     gptModelInputLength,
 };
 
@@ -236,6 +237,13 @@ public:
     }
 
     virtual std::string prepareSpeculativeTargetCommit(const torch::Tensor& /*accept_len*/) {
+        return {};
+    }
+
+    // Per-row side-state verdicts produced by the last commit prepare. A bad
+    // row settles on its own; the batch-wide status reduction stays reserved
+    // for mechanism failures. An empty tensor means "nothing row-attributable".
+    virtual torch::Tensor takeSpeculativeTargetRowErrors() {
         return {};
     }
 

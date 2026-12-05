@@ -19,6 +19,8 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
+#include "rtp_llm/models_py/bindings/core/QsaHostPageRecord.h"
+
 namespace torch_ext {
 
 // Per-layer KV cache view. Returned by KVCache::getLayerCache().
@@ -32,6 +34,8 @@ struct LayerKVCache {
     int           seq_size_per_block = 0;
     int           layer_id           = -1;
     std::string   tag                = "default";
+
+    std::optional<std::pair<size_t, size_t>> qsa_host_offsets;
 
     LayerKVCache() = default;
 
@@ -52,6 +56,10 @@ struct LayerKVCache {
 class KVCache {
 public:
     explicit KVCache(rtp_llm::GroupedCacheLayerLayout grouped_layout): grouped_layout_(std::move(grouped_layout)) {}
+
+    void setQsaHostOffsets(int layer_id, const std::string& tag, size_t kv_offset, size_t scale_offset) {
+        qsa_host_offsets_[{layer_id, tag}] = {kv_offset, scale_offset};
+    }
 
     LayerKVCache getLayerCache(int layer_id) const {
         validateLayer(layer_id);
@@ -153,6 +161,13 @@ private:
         LayerKVCache result(
             buffers.kv_addr, static_cast<int>(group.seqSizePerBlock()), layer_id, group.tag, buffers.kv_scale_addr);
 
+        if (!qsa_host_offsets_.empty()) {
+            const auto found = qsa_host_offsets_.find({layer_id, group.tag});
+            if (found != qsa_host_offsets_.end()) {
+                result.qsa_host_offsets = found->second;
+            }
+        }
+
         const auto spec_type = group.spec->type;
         if (group.policy.group_type != rtp_llm::CacheGroupType::FULL
             || spec_type == rtp_llm::KVCacheSpecType::LinearAttention
@@ -228,6 +243,7 @@ private:
         return result;
     }
 
+    std::map<std::pair<int, std::string>, std::pair<size_t, size_t>> qsa_host_offsets_;
     const rtp_llm::GroupedCacheLayerLayout grouped_layout_;
 };
 
@@ -288,6 +304,12 @@ struct PyAttentionInputs {
     // Shape: [batch, max_blocks].
     torch::Tensor    kv_cache_block_id;
     torch::Tensor    kv_cache_block_id_device;
+    // Rank-local Host records and their independent row lease generation.
+    // A graph refreshes the bytes in place while the executor owns the leases.
+    torch::Tensor    qsa_host_pages;
+    torch::Tensor    qsa_host_row_generations;
+    torch::Tensor    qsa_host_row_errors; // [B], sticky for one forward.
+    torch::Tensor    linear_work_banks;
     caffe2::TypeMeta dtype;
     // Cumulative sequence lengths for attention kernels (e.g. FusedRopeKVCacheDecodeOp).
     // cu_seqlens_device lives on CUDA device; cu_seqlens is its pinned-memory CPU mirror
@@ -376,6 +398,7 @@ struct PyModelInputs {
 
 struct PyModelOutputs {
     torch::Tensor routed_experts;
+    torch::Tensor qsa_host_row_errors;
     torch::Tensor hidden_states;
     // Optional model-side features consumed by speculative decoders.  This is
     // a first-class forward output because CUDA graph replay does not execute

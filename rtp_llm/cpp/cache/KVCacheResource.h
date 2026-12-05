@@ -21,6 +21,7 @@ using RoutedExpertPage  = std::shared_ptr<const at::Tensor>;
 using RoutedExpertPages = std::vector<RoutedExpertPage>;
 
 class CacheTopology;
+struct ServingPrefix;
 
 using CacheKeyType = int64_t;
 using BlockIdxType = int32_t;
@@ -78,6 +79,8 @@ public:
     void setAt(size_t pos, BlockIdxType val);
 
     void resize(size_t new_size, BlockIdxType value = NULL_BLOCK_IDX);
+    size_t hostPrefixBlocks() const { return host_prefix_blocks_; }
+    void setHostPrefixBlocks(size_t blocks) { host_prefix_blocks_ = blocks; }
 
 private:
     // Update the kernel slots that correspond to physical block position `pos`.
@@ -86,6 +89,7 @@ private:
     void syncKernelBlocks() const;
 
     BlockIndicesType block_indices;
+    size_t host_prefix_blocks_ = 0;
     // Kernel-granularity block IDs, also used to cache the cyclic execution mapping.
     // Size is always block_indices.size() * kernel_blocks_per_kv_block_.
     mutable BlockIndicesType kernel_block_indices_;
@@ -195,6 +199,14 @@ public:
 
     void swapBlocks(std::string_view group_tag, size_t rhs, size_t lhs);
 
+    std::shared_ptr<const ServingPrefix> activeHostPrefix() const {
+        return std::atomic_load(&active_host_prefix_);
+    }
+
+    void setActiveHostPrefix(std::shared_ptr<const ServingPrefix> prefix) {
+        std::atomic_store(&active_host_prefix_, std::move(prefix));
+    }
+
     std::string debugString() const;
 
 private:
@@ -209,6 +221,7 @@ private:
     BlockDependenciesType block_dependencies;
     bool                  cache_keys_are_cp_canonical_{false};
 
+    std::shared_ptr<const ServingPrefix> active_host_prefix_;
     size_t device_reuse_block_num_{0};
     size_t memory_reuse_block_num_{0};
     size_t disk_reuse_block_num_{0};

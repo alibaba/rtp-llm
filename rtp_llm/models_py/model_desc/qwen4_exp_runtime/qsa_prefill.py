@@ -26,6 +26,7 @@ from .qsa_cache_views import (
     _same_tensor_metadata,
     _typed_2d_pool,
 )
+from .qsa_cache_views import side_write_table
 from .qsa_selection import select_qsa_paged_tokens
 
 
@@ -664,9 +665,9 @@ def select_draft_graph_tokens(
         block_sin,
         indexer.k_norm_gamma,
         kv_pool,
-        kv_table,
+        side_write_table(kv_table, inputs),
         state_pool,
-        state_table,
+        side_write_table(state_table, inputs),
         norm_eps=float(indexer.norm_eps),
     )
     object.__setattr__(self, "_side_cache_undo", undo)
@@ -866,9 +867,9 @@ def _incremental_prefill_selection(
             plan.rope_sin,
             indexer.k_norm_gamma,
             plan.kv_pool,
-            plan.kv_table,
+            side_write_table(plan.kv_table, self.main_inputs),
             plan.state_pool,
-            plan.state_table,
+            side_write_table(plan.state_table, self.main_inputs),
             norm_eps=float(indexer.norm_eps),
         )
         object.__setattr__(self, "_side_cache_undo", undo)

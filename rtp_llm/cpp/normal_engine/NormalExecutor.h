@@ -96,6 +96,13 @@ protected:
     void checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const;
 
 private:
+    // HiSparse Host Main is a build-time cache policy: resolved once so a
+    // default-OFF step never builds a row map or enters settlement.
+    bool hasHostMain() const {
+        return has_host_main_;
+    }
+    bool has_host_main_ = false;
+
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
     std::unique_ptr<NormalBatchStreamProcessor>                              batch_stream_processor_;

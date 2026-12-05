@@ -38,7 +38,10 @@ cc_test(
     ],
     data = [],
     copts = test_copts,
-    deps = test_deps + ["//rtp_llm/cpp/distribute:cpu_tp_broadcaster"],
+    deps = test_deps + [
+        "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",
+        "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+    ],
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },

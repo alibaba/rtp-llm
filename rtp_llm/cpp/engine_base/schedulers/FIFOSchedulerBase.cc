@@ -113,11 +113,13 @@ bool FIFOSchedulerBase::checkInputLength(const GenerateStreamPtr& stream) {
         stream->reportError(ErrorCode::LONG_PROMPT_ERROR, error_info);
         return false;
     }
-    if (stream->inputLength() > cache_manager_->maxAvailableTokensNum()) {
+    const auto prompt_capacity = stream->streamCacheResource().usesHostWriteWindow() ?
+        cache_manager_->maxHostBackedPromptTokens() : cache_manager_->maxAvailableTokensNum();
+    if (input_length > prompt_capacity) {
         stream->reportError(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN,
                             "input len " + std::to_string(stream->inputLength())
                                 + " is greater than kv cache max available tokens num "
-                                + std::to_string(cache_manager_->maxAvailableTokensNum()));
+                                + std::to_string(prompt_capacity));
         return false;
     }
     return true;
@@ -139,10 +141,10 @@ absl::Status FIFOSchedulerBase::checkChunkedPrefillRequest(const GenerateStreamP
             const bool linear_reuse = reuse_cache && group.policy.enable_prefix_reuse
                                       && group.policy.group_type == CacheGroupType::LINEAR;
             std::string error_msg;
-            const bool  sparse_reuse =
-                reuse_cache && group.policy.enable_prefix_reuse && group.policy.group_type != CacheGroupType::FULL;
             const int64_t prompt_blocks = (seq_length + group.seqSizePerBlock() - 1) / group.seqSizePerBlock();
-            if (sparse_reuse && cache_config.reuse_cache_tail_blocks < prompt_blocks) {
+            if (reuse_cache && group.policy.requiresFullPromptTailForChunkedReuse()
+                && !stream->streamCacheResource().hasLinearChunkWriter(group.tag)
+                && cache_config.reuse_cache_tail_blocks < prompt_blocks) {
                 error_msg = "[chunked_prefill] cache group [" + group.tag
                             + "] requires reuse_cache_tail_blocks >= " + std::to_string(prompt_blocks) + ", got "
                             + std::to_string(cache_config.reuse_cache_tail_blocks);
@@ -275,7 +277,18 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
             continue;
         }
 
-        const int64_t grant = computeChunkGrant(budget_left, rows, remaining, block_size);
+        int64_t grant = computeChunkGrant(budget_left, rows, remaining, block_size);
+        if (grant > 0 && stream->streamCacheResource().reuseCache()) {
+            const auto& cache = stream->streamCacheResource();
+            const auto& config = cache_manager_->cacheConfig();
+            const bool has_linear_writer = std::any_of(config.groups().begin(), config.groups().end(),
+                [&](const auto& group) { return cache.hasLinearChunkWriter(group.tag); });
+            if (has_linear_writer) {
+                const auto end = LinearChunkState::limitChunkEnd(
+                    reuse, reuse + grant, stream->seqLength(), cache.reuseBlockTokens(), config.reuse_cache_tail_blocks);
+                grant = static_cast<int64_t>(end) - reuse;
+            }
+        }
 
         if (grant <= 0) {
             if (!selected.empty()) {
@@ -289,6 +302,22 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
                                            + ", remaining=" + std::to_string(remaining)
                                            + "); increase prefill_chunk_size or reduce num_return_sequences");
             continue;
+        }
+
+        auto& cache = stream->streamCacheResource();
+        if (cache.usesHostWriteWindow()) {
+            auto ready = cache.incrKVBlock(static_cast<int>(reuse + grant));
+            if (absl::IsUnavailable(ready) && selected.empty() && grant > block_size) {
+                grant = block_size;
+                ready = cache.incrKVBlock(static_cast<int>(reuse + grant));
+            }
+            if (absl::IsUnavailable(ready)) {
+                break;
+            }
+            if (!ready.ok()) {
+                it = finish_invalid_stream(it, ErrorCode::MALLOC_FAILED, std::string(ready.message()));
+                continue;
+            }
         }
 
         stream->setChunkSize(static_cast<int>(grant));

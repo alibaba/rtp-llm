@@ -1,6 +1,8 @@
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/cuda_graph/prepared_attention_inputs_guard.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/DeviceHostCopyGeometry.h"
 #include "rtp_llm/cpp/models/context_parallel/ZigzagTokenLayout.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
@@ -41,10 +43,11 @@ class CacheStoreWriteCycleGuard {
 public:
     CacheStoreWriteCycleGuard(const std::shared_ptr<CacheStoreAsyncWriter>& writer,
                               bool                                          has_work,
-                              bool                                          track_store_completions):
+                              bool                                          track_store_completions,
+                              bool                                          defer_submissions):
         writer_(writer), active_(has_work), track_store_completions_(track_store_completions) {
         if (active_) {
-            writer_->init(track_store_completions_);
+            writer_->init(track_store_completions_, defer_submissions);
         }
     }
 
@@ -55,6 +58,7 @@ public:
         active_ = false;
         // Swallowed on purpose: this runs while another exception may be unwinding.
         try {
+            writer_->resolveDeferredSubmissions(false);
             writer_->waitAllDone();
         } catch (const std::exception& e) {
             RTP_LLM_LOG_ERROR("failed to drain CacheStore writer while unwinding forward: %s", e.what());
@@ -65,11 +69,12 @@ public:
 
     // Normal path: let a drain failure propagate to the caller. Tracked cycles
     // keep publication pending for MtpExecutor; legacy cycles drain everything.
-    void finish() {
+    void finish(bool publish = true) {
         if (!active_) {
             return;
         }
-        if (track_store_completions_) {
+        writer_->resolveDeferredSubmissions(publish);
+        if (track_store_completions_ && publish) {
             writer_->finishSubmissions();
             active_ = false;
         } else {
@@ -221,6 +226,17 @@ std::string PyWrappedModel::prepareSpeculativeTargetCommit(const torch::Tensor& 
         RTP_LLM_LOG_ERROR("Speculative target commit prepare failed with an unknown exception");
         return "unknown speculative target commit prepare failure";
     }
+}
+
+torch::Tensor PyWrappedModel::takeSpeculativeTargetRowErrors() {
+    if (!has_speculative_target_commit_hooks_) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    if (!py::hasattr(py_model_, "take_speculative_target_row_errors")) {
+        return {};
+    }
+    return py_model_.attr("take_speculative_target_row_errors")().cast<torch::Tensor>();
 }
 
 std::string PyWrappedModel::finishSpeculativeTargetCommit(bool commit) {
@@ -517,6 +533,43 @@ static void calculatePaddingOffsetDeviceAware(torch_ext::PyAttentionInputs& py_a
 }
 
 // Helper function to setup KV cache for attention inputs
+void PyWrappedModel::installQsaHostLayerOffsets(torch_ext::KVCache& cache) {
+    if (!cache_manager_ || !cache_manager_->blockTreeCache()) {
+        return;
+    }
+    const auto tree = cache_manager_->blockTreeCache();
+    for (const auto& model_group : kv_cache_layer_layout_->topology().groups()) {
+        if (!model_group.policy.host_prefix_source) {
+            continue;
+        }
+        const auto* location = tree->tree()->reusableGroupLocation(model_group.tag);
+        RTP_LLM_CHECK(location != nullptr);
+        const auto& set = tree->groupSets().at(location->group_set_id);
+        const auto member = location->member_group_id;
+        const auto pool_layers = set->devicePools().at(member)->allLayerCacheBase();
+        const auto tiles = getDeviceHostCopyTiles(*set, BlockIdList(set->groupTags().size(), 0));
+        for (int layer : kv_cache_layer_layout_->topology().layerIdsForGroup(model_group.tag)) {
+            const auto& kv = kv_cache_layer_layout_->at(model_group.tag, layer);
+            const auto physical = std::find_if(pool_layers.begin(), pool_layers.end(), [&](const torch::Tensor& tensor) {
+                return tensor.data_ptr() == kv.kv_addr.data_ptr();
+            });
+            RTP_LLM_CHECK_WITH_INFO(physical != pool_layers.end(), "QSA host layout is missing the layer buffer");
+            const size_t ordinal = physical - pool_layers.begin();
+            const auto kv_tile = std::find_if(tiles.begin(), tiles.end(), [&](const DeviceHostCopyTileGeometry& tile) {
+                return tile.member_group_id == member && tile.local_layer_index == ordinal;
+            });
+            RTP_LLM_CHECK(kv_tile != tiles.end() && kv_tile->buffer.addr == kv.kv_addr.data_ptr());
+            size_t scale_offset = 0;
+            if (kv.kv_scale_addr.defined()) {
+                const auto scale_tile = std::next(kv_tile);
+                RTP_LLM_CHECK(scale_tile != tiles.end() && scale_tile->buffer.addr == kv.kv_scale_addr.data_ptr());
+                scale_offset = scale_tile->host_offset;
+            }
+            cache.setQsaHostOffsets(layer, model_group.tag, kv_tile->host_offset, scale_offset);
+        }
+    }
+}
+
 torch_ext::AttentionInputsByTag
 PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                const GptModelInputs&         inputs) {
@@ -587,6 +640,7 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
 
     /** Match payload rows by tag: a PP stage's local group order can differ from the incoming plan. */
     torch_ext::AttentionInputsByTag by_tag;
+    torch::Tensor row_errors;
     for (const auto& group : model_groups) {
         const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
         auto       group_inputs = py_attn_inputs;
@@ -607,7 +661,78 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                 group_inputs.kv_cache_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_block_id);
             }
         }
+        if (group.policy.host_prefix_source && cache_manager_ && cache_manager_->blockTreeCache()) {
+            const auto cache = cache_manager_->blockTreeCache();
+            const auto* location = cache->tree()->reusableGroupLocation(group.tag);
+            RTP_LLM_CHECK(location != nullptr);
+            const auto rows = group_inputs.kv_cache_kernel_block_id.size(0);
+            const auto columns = group_inputs.kv_cache_kernel_block_id.size(1) / group.kernelBlocksPerKvBlock();
+            constexpr int64_t record_bytes = sizeof(qsa::HostGatherPage);
+            auto records = torch::zeros({rows, static_cast<int64_t>(columns), record_bytes},
+                                        torch::TensorOptions(torch::kUInt8).pinned_memory(true));
+            auto generations = torch::zeros({rows}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
+            static std::atomic<int64_t> next_generation{1};
+            const auto first_generation = next_generation.fetch_add(rows, std::memory_order_relaxed);
+            auto* record_data = records.data_ptr<uint8_t>();
+            auto* generation_data = generations.data_ptr<int64_t>();
+            RTP_LLM_CHECK(inputs.serving_prefixes.empty()
+                          || static_cast<int64_t>(inputs.serving_prefixes.size()) == rows);
+            for (int64_t row = 0; row < rows; ++row) {
+                const auto generation = first_generation + row;
+                generation_data[row] = generation;
+                if (inputs.serving_prefixes.empty() || !inputs.serving_prefixes[row]) {
+                    continue;
+                }
+                const auto& group_prefix = inputs.serving_prefixes[row]->groups.at(location->group_set_id);
+                RTP_LLM_CHECK(group_prefix.first_block + group_prefix.host.size() <= columns);
+                for (size_t i = 0; i < group_prefix.host.size(); ++i) {
+                    const auto& lease = group_prefix.host[i];
+                    const auto mapped = lease.mappedBuffer();
+                    const qsa::HostGatherPage page{static_cast<const uint8_t*>(mapped.addr), lease.generation(),
+                                                   mapped.payload_bytes, static_cast<uint64_t>(generation)};
+                    const auto column = group_prefix.first_block + i;
+                    const auto offset = (row * columns + column) * record_bytes;
+                    std::memcpy(record_data + offset, &page, record_bytes);
+                }
+            }
+            if (inputs.serving_prefixes.empty() && inputs.serving_host_page_ids.defined()) {
+                const auto& pool = cache->groupSets().at(location->group_set_id)->hostPool();
+                const auto* entries = inputs.serving_host_page_ids.const_data_ptr<int64_t>();
+                for (int64_t i = 0; i < inputs.serving_host_page_ids.size(0); ++i) {
+                    const auto* entry = entries + 5 * i;
+                    if (entry[1] != static_cast<int64_t>(location->group_set_id)) {
+                        continue;
+                    }
+                    RTP_LLM_CHECK(entry[0] >= 0 && entry[0] < rows && entry[2] >= 0 && entry[2] < columns);
+                    const auto mapped = pool->mappedBlockBuffer(entry[3]);
+                    const qsa::HostGatherPage page{static_cast<const uint8_t*>(mapped.addr),
+                                                   static_cast<uint64_t>(entry[4]), mapped.payload_bytes,
+                                                   static_cast<uint64_t>(generation_data[entry[0]])};
+                    std::memcpy(record_data + (entry[0] * columns + entry[2]) * record_bytes, &page, record_bytes);
+                }
+            }
+            group_inputs.qsa_host_pages = tensorHoldHostAndToCuda(records);
+            group_inputs.qsa_host_row_generations = tensorHoldHostAndToCuda(generations);
+            row_errors = torch::zeros({rows}, group_inputs.kv_cache_kernel_block_id_device.options().dtype(torch::kInt32));
+        }
+        if (const auto work = inputs.linear_work_banks.find(group.tag); work != inputs.linear_work_banks.end()) {
+            group_inputs.linear_work_banks = tensorHoldHostAndToCuda(work->second);
+        } else if (inputs.is_target_verify && inputs.is_fake_stream && group.policy.supportsPrivateLinearChunks()) {
+            group_inputs.linear_work_banks = torch::full(
+                {group_inputs.kv_cache_kernel_block_id.size(0), 2}, -1,
+                group_inputs.kv_cache_kernel_block_id_device.options());
+        }
+        if (!row_errors.defined() && group_inputs.linear_work_banks.defined()) {
+            row_errors = torch::zeros(
+                {group_inputs.linear_work_banks.size(0)}, group_inputs.linear_work_banks.options().dtype(torch::kInt32));
+        }
         by_tag.emplace(group.tag, std::move(group_inputs));
+    }
+
+    if (row_errors.defined()) {
+        for (auto& [tag, attention] : by_tag) {
+            attention.qsa_host_row_errors = row_errors;
+        }
     }
 
     // The model topology, including placeholders, determines the input shape;
@@ -973,8 +1098,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             }
         }
         const bool                has_cache_store_work = !inputs.warmup && !inputs.skip_lm_head && inputs.pd_separation;
+        const bool defer_cache_store = has_cache_store_work && attention_inputs_.qsa_host_row_errors.defined();
         CacheStoreWriteCycleGuard cache_store_write_cycle(
-            cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_);
+            cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_, defer_cache_store);
 
         auto py_model_inputs = PyModelInputs({token_ids,
                                               input_hiddens,
@@ -1042,9 +1168,16 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             held_attn_pyobj_ = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
             auto outputs     = py_forward_method_(py_model_inputs, held_attn_pyobj_);
             py_model_outputs = outputs.cast<PyModelOutputs>();
+            py_model_outputs.qsa_host_row_errors = collectQsaHostRowErrors(py_model_inputs, inputs.input_lengths.size(0));
         }
 
-        cache_store_write_cycle.finish();
+        if (py_model_outputs.qsa_host_row_errors.defined() && device_props_.tp_size > 1) {
+            py_model_outputs.qsa_host_row_errors = execAllReduce(
+                {py_model_outputs.qsa_host_row_errors, ReduceOp::Max, ParallelMode::TP}).buffer;
+        }
+        const bool publish_cache_store = !defer_cache_store || !py_model_outputs.qsa_host_row_errors.defined()
+                                         || !py_model_outputs.qsa_host_row_errors.ne(0).any().item<bool>();
+        cache_store_write_cycle.finish(publish_cache_store);
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
         auto attach_model_outputs = [&py_model_outputs](GptModelOutputs outputs) {
@@ -1052,6 +1185,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 outputs.mtp_target_hidden_states = py_model_outputs.mtp_target_hidden_states;
             }
             outputs.routed_experts   = py_model_outputs.routed_experts;
+            outputs.qsa_host_row_errors = py_model_outputs.qsa_host_row_errors;
             outputs.pp_intermediates = py_model_outputs.pp_intermediates;
             return outputs;
         };

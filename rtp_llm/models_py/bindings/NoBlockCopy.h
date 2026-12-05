@@ -2,12 +2,26 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <torch/torch.h>
 #include <vector>
 
 namespace rtp_llm {
+
+class DeviceHostCopyCompletionUnknown : public std::exception {
+public:
+    const char* what() const noexcept override {
+        return "device-host copy completion unconfirmed";
+    }
+};
+
+inline void requireDeviceHostCopyCompletion(bool finished) {
+    if (!finished) {
+        throw DeviceHostCopyCompletionUnknown();
+    }
+}
 
 enum class DeviceHostCopyDirection {
     H2D,
@@ -102,6 +116,7 @@ struct StagedMemoryCopyScratch {
     size_t device_capacity = 0;
     void*  device_tiles    = nullptr;
     size_t meta_capacity   = 0;
+    bool   completion_unconfirmed = false;
     int    device_index    = -1;
 };
 

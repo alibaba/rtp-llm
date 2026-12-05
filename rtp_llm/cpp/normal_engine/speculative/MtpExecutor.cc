@@ -1,7 +1,9 @@
+#include "rtp_llm/cpp/normal_engine/LinearForwardCache.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/normal_engine/ForwardCacheCompletion.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
@@ -44,6 +46,41 @@
 #include <vector>
 
 namespace rtp_llm {
+namespace {
+
+// A failed fence may leave proposal, verify or draft commit reading the cache.
+ForwardCacheQuarantine failed_mtp_cache_pages;
+
+void waitForMtpCacheReads() {
+    cuda_graph::graphGetCurrentStream().synchronize();
+}
+
+}  // namespace
+
+bool MtpExecutor::hasHostMain() const {
+    // Resolved once at construction: a default-OFF step must not walk the
+    // cache group list on every forward phase.
+    return has_host_main_;
+}
+
+void MtpExecutor::absorbQsaHostRowErrors(const GptModelOutputs& output, QsaRowSettlement& settlement) const {
+    // Row verdicts are already TP-consistent (the model all-reduces them with
+    // Max), so every rank marks the same rows without an abort collective.
+    if (!hasHostMain() || !output.qsa_host_row_errors.defined()) {
+        return;
+    }
+    const auto host_errors = output.qsa_host_row_errors.to(torch::kCPU, torch::kInt32).contiguous().reshape({-1});
+    settlement.absorb(host_errors.const_data_ptr<int32_t>(), static_cast<size_t>(host_errors.numel()));
+}
+
+bool MtpExecutor::hasQsaPhaseError(torch::Tensor rejected) const {
+    // Future model phases can enter EP collectives with different local
+    // batch sizes. Agree on one abort verdict before taking an early exit.
+    if (parallelism_config_.ep_size > 1) {
+        rejected = execAllReduce({rejected, ReduceOp::Max, ParallelMode::EP}).buffer;
+    }
+    return rejected.item<int32_t>() != 0;
+}
 
 bool MtpExecutor::dsparkPrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type) {
     return !prefill_cp_config.is_enabled() || role_type == RoleType::PREFILL;
@@ -562,6 +599,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     dspark_cache_store_sync_stream_(cuda_graph::graphGetStreamFromPool(true)) {
     /** Non-PP requires a local proposer; PPExecutor allows non-tail stages to run without one. */
     RTP_LLM_CHECK_WITH_INFO(propose_params != nullptr, "MtpExecutor requires local proposal parameters");
+    has_host_main_         = hasHostMainGroup(cache_manager_);
     data_type_             = params.model_config_.data_type;
     mtp_input_hidden_size_ = static_cast<size_t>(params.model_config_.getMtpInputHiddenSize());
     propose_step_          = propose_params->gen_num_per_circle;
@@ -1051,6 +1089,76 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     beginProfiledWork();
     metrics_collector.not_skip = true;
 
+    ForwardCacheCompletion cache_reads(model_input.serving_prefixes, waitForMtpCacheReads, failed_mtp_cache_pages);
+    // Settle HiSparse per request. Prefill rows follow the gatherer layout:
+    // decode rows first (PD fusion rides a prefill step), then one block of
+    // rows per context stream.
+    std::vector<std::pair<GenerateStreamPtr, QsaRequestRows>> request_rows;
+    std::vector<std::pair<size_t, int>>                       host_windows;
+    size_t                                                    model_rows = 0;
+    for (const auto& stream : stream_groups.decodeStreams()) {
+        const auto rows = static_cast<size_t>(stream->currentBatchSize());
+        request_rows.emplace_back(stream, QsaRequestRows{model_rows, rows});
+        model_rows += rows;
+    }
+    RTP_LLM_CHECK(model_rows == stream_groups.totalDecodeBatchSize());
+    for (const auto& stream : stream_groups.contextStreams()) {
+        const auto rows = static_cast<size_t>(stream->currentBatchSize());
+        if (stream->streamCacheResource().usesHostWriteWindow()) {
+            host_windows.emplace_back(request_rows.size(), stream->prefixLength() + stream->currentChunkLen());
+            (void)cache_reads.owners();
+        }
+        request_rows.emplace_back(stream, QsaRequestRows{model_rows, rows});
+        model_rows += rows;
+    }
+    QsaRowSettlement settlement(model_rows);
+    // Row verdicts arrive TP-consistent from the model. Absorb each phase and
+    // settle at the end instead of aborting every sibling in the batch.
+    const auto absorb_row_errors = [&](const GptModelOutputs& output, const char* phase) {
+        absorbQsaHostRowErrors(output, settlement);
+        for (const auto& [stream, rows] : request_rows) {
+            if (!settlement.requestClean(rows) && !stream->hasError()) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, std::string("Invalid QSA Host row in ") + phase);
+            }
+        }
+    };
+    // Stage every request's Main seal, then publish only the ones that staged.
+    // The Host write itself is coordinated across ranks by
+    // BlockTransferDispatcher, and only TP rank 0 owns streams, so settlement
+    // adds no collective of its own.
+    const auto seal_host_windows = [&] {
+        std::vector<std::shared_ptr<HostSealStage>> staged(host_windows.size());
+        for (size_t index = 0; index < host_windows.size(); ++index) {
+            const auto& [request, end] = host_windows[index];
+            if (!settlement.requestClean(request_rows[request].second)) {
+                continue;
+            }
+            staged[index] = request_rows[request].first->streamCacheResource().stageHostWriteWindow(end);
+            if (!staged[index]) {
+                settlement.failRequest(request_rows[request].second);
+            }
+        }
+        for (size_t index = 0; index < host_windows.size(); ++index) {
+            const auto request = host_windows[index].first;
+            auto&      stream  = request_rows[request].first;
+            if (!settlement.requestClean(request_rows[request].second)) {
+                staged[index].reset();  // roll this request's seal back
+            } else if (staged[index] != nullptr
+                       && stream->streamCacheResource().commitStagedHostWriteWindow(staged[index])) {
+                continue;
+            } else {
+                settlement.failRequest(request_rows[request].second);
+            }
+            if (!stream->hasError()) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Main Host write window could not be sealed");
+            }
+        }
+    };
+    const auto all_requests_failed = [&] {
+        return !request_rows.empty()
+               && std::none_of(request_rows.begin(), request_rows.end(),
+                               [&](const auto& entry) { return settlement.requestClean(entry.second); });
+    };
     mtp::DSparkCacheStoreDrainGuard cache_store_drain_guard{
         is_dspark_ && !model_input.warmup && model_input.pd_separation, model_.get(), sp_prefill_draft_model_.get()};
 
@@ -1068,6 +1176,21 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         global_model_input.input_lengths = snapshotMutableHostInputToCuda(model_input.input_lengths, buffer_holder_);
     }
 
+    std::vector<TaggedBlockIdPair> linear_prefill_copies;
+    const auto linear_prefill = prepareLinearPrefill(model_input, stream_groups, parallelism_config_,
+                                                     *cache_manager_, cache_reads, linear_prefill_copies);
+    if (hasHostMain()) {
+        if (hasQsaPhaseError(torch::full({1}, linear_prefill.ok() ? 0 : 1,
+                                         torch::TensorOptions(torch::kInt32).device(torch::kCUDA)))) {
+            for (const auto& stream : streams) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Could not stage private LINEAR prefill banks");
+            }
+            return absl::OkStatus();
+        }
+    } else {
+        RETURN_IF_STATUS_ERROR(linear_prefill);
+    }
+
     // target model prefill
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(target_model_forward)");
@@ -1079,6 +1202,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
+    // Row verdicts are rank-local once masked, so they must not gate any
+    // remaining collective: the failed rows ride along and settle at the end.
+    absorb_row_errors(model_output, "target prefill");
+
     // eplb
     if (expert_balancer_) {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(eplb_step_forward)");
@@ -1087,7 +1214,14 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         executor_collector.eplb_step_latency_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    if (target_only && !is_dspark_ && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size)) {
+    const auto& cache_groups = cache_manager_->cacheConfig().groups();
+    const bool has_host_main = target_only && std::any_of(cache_groups.begin(), cache_groups.end(), [](const auto& group) {
+        return group.policy.host_prefix_source;
+    });
+    // Shared Host records include draft layer payloads and may outlive this
+    // target-only request. Preserve the ordinary draft alignment forward.
+    if (target_only && !has_host_main && !is_dspark_ && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size)) {
+        cache_reads.finish(true);
         if (metrics_reporter_) {
             collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
         }
@@ -1189,6 +1323,15 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
+    absorb_row_errors(draft_model_output, "draft prefill");
+    if (!linear_prefill_copies.empty()) {
+        cache_manager_->blockBatchCopyByGroup(linear_prefill_copies);
+    }
+    // Fence first, stage and publish each Main seal, then settle per row so a
+    // failed sibling cannot undo a request whose own seal already committed.
+    cache_reads.fence();
+    seal_host_windows();
+    cache_reads.finishRows([&](size_t row) { return settlement.rowCommitted(row); });
     const bool dspark_cache_store_ok = finishDSparkPrefillCachePublication(model_input, streams);
     cache_store_drain_guard.disarm();
     if (!dspark_cache_store_ok) {
@@ -1230,7 +1373,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         return absl::OkStatus();
     }
 
-    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream) {
+    // Safe here and not earlier: every collective for this step has run, so
+    // skipping the rank-local sampler and dispatch cannot desynchronize a peer.
+    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream
+        || all_requests_failed()) {
         cudaSyncAndCheck();
         releaseAllModelBuffers();
         return absl::OkStatus();
@@ -1440,9 +1586,25 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         return target_execution_status;
     }
 
+    ForwardCacheCompletion cache_reads(model_input.serving_prefixes, waitForMtpCacheReads, failed_mtp_cache_pages);
     mtp::DSparkRoundState                     dspark_round_state;
     size_t                                    batch_size = 0;
-
+    // One decode model row per request, in allStreams() order. Verdicts stay
+    // per row so a bad sibling never rolls back a clean request.
+    const auto       ordered_streams = stream_groups.allStreams();
+    QsaRowSettlement settlement(ordered_streams.size());
+    const auto request_row = [](size_t row) { return QsaRequestRows{row, 1}; };
+    const auto report_failed_rows = [&](const char* phase) {
+        size_t row = 0;
+        for (const auto& stream : ordered_streams) {
+            if (!settlement.rowCommitted(row++) && !stream->hasError()) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, std::string("Invalid QSA Host row in ") + phase);
+            }
+        }
+    };
+    const auto all_rows_failed = [&] {
+        return settlement.rows() != 0 && !settlement.anyRowCommitted();
+    };
     if (is_dspark_) {
         // Proposal and target verification are two model phases with different
         // token widths and cache roles. Keep the target gather output intact;
@@ -1514,19 +1676,48 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         launchTargetVerifyPrepareAsync(model_input, batch_size);
         if (propose_step_ > 1) {
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode start");
-            target_verify_prepare_forked = qwen4_mtp_verify_overlap_ && speculativeTargetTransactionsEnabled()
+            target_verify_prepare_forked = qwen4_mtp_verify_overlap_ && speculativeTargetTransactionsEnabled() && !hasHostMain()
                                            && useStreamAsync() && useDeviceInput() && useDropBroadSync()
                                            && !model_input.is_fake_stream && !model_input.pd_separation;
-            draftModelDecode(model_input,
-                             stream_groups,
-                             draft_probs_list,
-                             draft_token_ids_t,
-                             model_forward_us,
-                             target_verify_prepare_forked);
+            if (!draftModelDecode(model_input,
+                                  stream_groups,
+                                  draft_probs_list,
+                                  draft_token_ids_t,
+                                  model_forward_us,
+                                  settlement,
+                                  target_verify_prepare_forked)) {
+                target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+                cache_reads.finish(false);
+                releaseAllModelBuffers();
+                report_failed_rows("draft proposal");
+                for (const auto& stream : streams) {
+                    if (!stream->hasError()) {
+                        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Invalid QSA Host row in draft proposal");
+                    }
+                }
+                return absl::OkStatus();
+            }
+            report_failed_rows("draft proposal");
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode end");
         }
     }
 
+    const auto linear_ready = prepareLinearVerify(model_input, stream_groups, parallelism_config_,
+                                                 cache_manager_->cacheConfig(), cache_reads);
+    if (hasHostMain()) {
+        if (hasQsaPhaseError(torch::full({1}, linear_ready.ok() ? 0 : 1,
+                                         torch::TensorOptions(torch::kInt32).device(torch::kCUDA)))) {
+            target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+            cache_reads.finish(false);
+            releaseAllModelBuffers();
+            for (const auto& stream : streams) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Could not stage private LINEAR verify banks");
+            }
+            return absl::OkStatus();
+        }
+    } else {
+        RETURN_IF_STATUS_ERROR(linear_ready);
+    }
     spec_logits_processor_present =
         isTpRank0() && !warm_up_ && !model_input.is_fake_stream && hasSpecLogitsProcessor(streams);
 
@@ -1638,6 +1829,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             // Preserve legacy native-exception behavior for ordinary targets.
             model_output = runTargetVerifyForward(model_input, stream_groups);
         }
+
+        // Masked writes already neutralized the bad rows, so the batch-wide
+        // target transaction stays valid; only roll back when nothing survives.
+        absorbQsaHostRowErrors(model_output, settlement);
+        report_failed_rows("target verification");
 
         if (speculativeTargetTransactionsEnabled()) {
             absl::Status local_hidden_override_status;
@@ -1789,16 +1985,53 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         return global_sampling_status;
     }
 
+    const bool defer_target_finalize = hasHostMain() && !model_input.is_fake_stream
+                                       && model_->hasSpeculativeTargetCommitHooks();
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(commit_target_side_state)");
         auto status = prepareAndCommitSpeculativeTargetState(
-            speculative_sampler_output.accept_len, batch_size, model_input.is_fake_stream);
+            speculative_sampler_output.accept_len, batch_size, model_input.is_fake_stream, defer_target_finalize,
+            &settlement);
         if (!status.ok()) {
             // The helper has already issued the rank-symmetric abort.
             target_commit_guard.dismiss();
             return status;
         }
-        target_commit_guard.dismiss();
+        if (!defer_target_finalize) {
+            target_commit_guard.dismiss();
+        }
+    }
+
+    std::vector<TaggedBlockIdPair> accepted_checkpoints;
+    if (!model_input.linear_work_banks.empty()) {
+        const auto count = speculative_sampler_output.accept_len.to(torch::kCPU, torch::kInt32).contiguous();
+        const bool accepted = cache_reads.setAccepted(count.const_data_ptr<int32_t>(), count.numel());
+        if (!reduceSpeculativeTargetPrepareStatus(accepted)) {
+            return absl::FailedPreconditionError("invalid MTP LINEAR acceptance frontier");
+        }
+        if (isTpRank0()) {
+            for (auto& chunk : cache_reads.owners().chunks) {
+                if (chunk.write.checkpoint && *chunk.accepted_end > chunk.write.begin
+                    && *chunk.accepted_end % chunk.checkpoint_stride == 0) {
+                    accepted_checkpoints.push_back({chunk.tag, *chunk.write.write, *chunk.write.checkpoint});
+                    chunk.checkpoint_ready = true;
+                }
+            }
+        }
+        syncLinearCopies(accepted_checkpoints, cache_manager_->cacheConfig(), parallelism_config_);
+        model_input.linear_work_banks.clear();
+    }
+    torch::Tensor accepted_host_write_ends;
+    if (isTpRank0() && !model_input.is_fake_stream && std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
+            return stream->streamCacheResource().hasHostWriteReservation();
+        })) {
+        // Verify writes the seed token at prefix_lengths and one slot for
+        // every accepted draft. The sampled replacement is written next round.
+        const auto& accept_len = speculative_sampler_output.accept_len;
+        const auto verify_start = model_input.prefix_lengths.to(accept_len.device(), torch::kInt32);
+        accepted_host_write_ends = (verify_start.reshape({-1}) + accept_len.to(torch::kInt32).reshape({-1}))
+            .to(torch::kCPU).contiguous();
+        (void)cache_reads.owners();
     }
 
     if (isTpRank0()) {
@@ -1859,8 +2092,95 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         draft_prefill_model_output = runDraftPrefillForward(model_input);
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
+    absorbQsaHostRowErrors(draft_prefill_model_output, settlement);
+    report_failed_rows("draft commit");
+    if (!accepted_checkpoints.empty()) {
+        cache_manager_->blockBatchCopyByGroup(accepted_checkpoints);
+    }
+    cache_reads.fence();
+    bool host_snapshot_changed = false;
+    // Stage every accepted Main seal before publishing any of them, so a
+    // failed row cannot leave a sibling's snapshot published and its Device
+    // pages released with no way back. Publication waits until the
+    // infrastructure check below has passed on every rank.
+    bool                                       host_seal_infrastructure_ok = true;
+    std::vector<std::shared_ptr<HostSealStage>> staged;
+    std::vector<uint8_t>                       staged_rows;
+    if (accepted_host_write_ends.defined()) {
+        RTP_LLM_CHECK(accepted_host_write_ends.numel() == static_cast<int64_t>(ordered_streams.size()));
+        const auto* ends = accepted_host_write_ends.const_data_ptr<int32_t>();
+        staged.resize(ordered_streams.size());
+        staged_rows.assign(ordered_streams.size(), 0);
+        size_t row = 0;
+        for (const auto& stream : ordered_streams) {
+            auto& cache = stream->streamCacheResource();
+            // Record the intent here: stageHostWriteWindow consumes the
+            // reservation, so a second hasHostWriteReservation() check would
+            // see none and silently skip publication.
+            if (cache.hasHostWriteReservation() && settlement.rowCommitted(row)) {
+                staged_rows[row] = 1;
+                try {
+                    staged[row] = cache.stageHostWriteWindow(ends[row]);
+                } catch (const std::exception& e) {
+                    RTP_LLM_LOG_ERROR("accepted Main Host seal threw: %s", e.what());
+                    host_seal_infrastructure_ok = false;
+                } catch (...) {
+                    RTP_LLM_LOG_ERROR("accepted Main Host seal threw an unknown exception");
+                    host_seal_infrastructure_ok = false;
+                }
+            }
+            ++row;
+        }
+    }
 
-    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream) {
+    // Only a broken seal mechanism (a throw, not a rejected row) aborts the
+    // batch-wide target transaction; masked rows settle individually. Nothing
+    // is published before this rendezvous agrees.
+    if (defer_target_finalize && !reduceSpeculativeTargetPrepareStatus(host_seal_infrastructure_ok)) {
+        rollbackSpeculativeTargetStateOrFailStop("accepted Main seal");
+        target_commit_guard.dismiss();
+        cache_reads.finish(false);
+        releaseAllModelBuffers();
+        for (const auto& stream : streams) {
+            if (!stream->hasError()) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Accepted Main Host pages could not be sealed");
+            }
+        }
+        return absl::OkStatus();
+    }
+    if (!host_seal_infrastructure_ok) {
+        return absl::InternalError("Accepted Main Host pages could not be sealed");
+    }
+
+    size_t publish_row = 0;
+    for (const auto& stream : ordered_streams) {
+        if (publish_row >= staged_rows.size() || !staged_rows[publish_row]) {
+            ++publish_row;
+            continue;
+        }
+        auto&      cache    = stream->streamCacheResource();
+        const auto original = cache.servingPrefix(0);
+        if (staged[publish_row] != nullptr && cache.commitStagedHostWriteWindow(staged[publish_row])) {
+            RTP_LLM_LOG_DEBUG("[qsa-hisparse] request=%ld mtp_accepted_frontier=%d",
+                              stream->streamId(),
+                              accepted_host_write_ends.const_data_ptr<int32_t>()[publish_row]);
+        } else {
+            settlement.failRequest(request_row(publish_row));
+            stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "Accepted Main Host pages could not be sealed");
+        }
+        host_snapshot_changed |= original != cache.servingPrefix(0);
+        ++publish_row;
+    }
+    cache_reads.finishRows([&](size_t row) { return settlement.rowCommitted(row); });
+    if (defer_target_finalize) {
+        finalizeSpeculativeTargetStateOrFailStop();
+        target_commit_guard.dismiss();
+    }
+
+    // Safe here and not earlier: every collective for this step has run, so
+    // skipping the rank-local sampler and dispatch cannot desynchronize a peer.
+    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream
+        || all_rows_failed()) {
         cudaSyncAndCheck();
         releaseAllModelBuffers();
         return absl::OkStatus();
@@ -1899,8 +2219,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                 streams,
                                                 speculative_sampler_output,
                                                 model_input.combo_position_ids,
-                                                model_input.kv_cache_block_id,
-                                                model_input.kv_cache_kernel_block_id,
+                                                host_snapshot_changed ? torch::Tensor{} : model_input.kv_cache_block_id,
+                                                host_snapshot_changed ? torch::Tensor{} : model_input.kv_cache_kernel_block_id,
                                                 std::move(draft_prefill_model_output),
                                                 std::move(draft_prefill_sampler_output),
                                                 std::move(rejection_event),
@@ -2262,7 +2582,11 @@ absl::Status MtpExecutor::rendezvousSpeculativeTargetSamplingStatus(const absl::
 }
 
 absl::Status
-MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream) {
+MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor&    accept_len,
+                                                    size_t            batch_size,
+                                                    bool              is_fake_stream,
+                                                    bool              defer_finalize,
+                                                    QsaRowSettlement* settlement) {
     if (model_ == nullptr || !model_->hasSpeculativeTargetCommitHooks()) {
         return absl::OkStatus();
     }
@@ -2331,6 +2655,19 @@ MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, s
         RTP_LLM_LOG_ERROR("speculative target commit prepare threw on TP rank %d: unknown exception", tp_rank_);
         local_error = "prepare threw an unknown exception";
     }
+    // GDN verify rejects individual rows. Those are liveness facts about one
+    // request, not a prepare failure: absorb them into the per-row settlement
+    // so the valid siblings still commit and every rank still reduces below.
+    // A failed prepare publishes no verdict, so draining the model's buffer
+    // would hand this step the previous step's rows; take it either way to
+    // clear the model state, but settle only a verdict the prepare produced.
+    if (settlement != nullptr) {
+        const auto row_errors = model_->takeSpeculativeTargetRowErrors();
+        if (local_error.empty() && row_errors.defined() && row_errors.numel() > 0) {
+            const auto host = row_errors.to(torch::kCPU, torch::kInt32).contiguous().reshape({-1});
+            settlement->absorb(host.const_data_ptr<int32_t>(), static_cast<size_t>(host.numel()));
+        }
+    }
     // A local native-model exception must not skip the one status reduction
     // that every TP rank enters for this verification step.
     const bool global_ok = reduceSpeculativeTargetPrepareStatus(local_error.empty());
@@ -2363,6 +2700,13 @@ MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, s
         return absl::InternalError(message);
     }
 
+    if (!defer_finalize) {
+        finalizeSpeculativeTargetStateOrFailStop();
+    }
+    return absl::OkStatus();
+}
+
+void MtpExecutor::finalizeSpeculativeTargetStateOrFailStop() {
     std::string local_finalize_error;
     try {
         local_finalize_error = model_->finalizeSpeculativeTargetCommit();
@@ -2380,7 +2724,6 @@ MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, s
         // transaction with an ambiguous retained undo log.
         std::terminate();
     }
-    return absl::OkStatus();
 }
 
 SpecLogitsVerifyRunner::LaunchResult
@@ -2975,11 +3318,12 @@ torch::Tensor MtpExecutor::gatherPreviousTargetTokens(const StreamGroups& stream
     return torch::cat(rows);
 }
 
-void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
+bool MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
                                    const StreamGroups&         stream_groups,
                                    std::vector<torch::Tensor>& draft_probs_list,
                                    torch::Tensor&              draft_token_ids_t,
                                    int64_t&                    model_forward_us,
+                                   QsaRowSettlement&           settlement,
                                    bool                        fork_target_verify_prepare) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.draft_model_decode(batch_size=%zu)", model_input.combo_tokens.size(0));
 
@@ -3043,6 +3387,12 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_decode_model_output, *draft_model_);
         RTP_LLM_LOG_DEBUG("[MTP draftDecode] loop step %zu forward done", i);
+
+        // A bad row's proposal tokens are discarded when its request settles.
+        // Keep proposing for every row, including a rank whose rows all failed:
+        // the peer EP ranks still enter the next proposal forward, so returning
+        // here would deadlock the collective rather than save work.
+        absorbQsaHostRowErrors(draft_decode_model_output, settlement);
 
         // sample
         auto fast_topk_sampler_output = fast_topk_sampler_->forward(draft_decode_model_output.logits, 1);
@@ -3148,6 +3498,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
 
         mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig());
     }
+    return true;
 }
 
 bool MtpExecutor::useStreamAsync() const {
@@ -3415,16 +3766,20 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
         auto physical       = kv_cache_block_id;
         auto kernel         = kv_cache_kernel_block_id;
-        bool snapshot_ready = true;
+        const bool host_main = std::any_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+            return stream->streamCacheResource().usesHostMain();
+        });
+        bool snapshot_ready = !host_main;
         if (can_reserve && std::all_of(all_streams.begin(), all_streams.end(), [max_accept](const auto& stream) {
                 return !stream->hasPendingAsyncBookkeeping() && stream->getStatus() == StreamState::RUNNING
                        && !stream->isContextStream() && !stream->isFakeStream() && stream->maxBatchSize() == 1
                        && stream->reserveStep() == static_cast<size_t>(max_accept);
             })) {
+            snapshot_ready = true;
             bool grew = false;
             for (const auto& stream : all_streams) {
                 const auto next_length = stream->seqLength() + max_accept;
-                if (stream->streamCacheResource().singleBatchNeedBlocks(next_length, stream->reserveStep()) == 0) {
+                if (!host_main && stream->streamCacheResource().singleBatchNeedBlocks(next_length, stream->reserveStep()) == 0) {
                     continue;
                 }
                 // Growth is bounded by one page, so LINEAR cleanup still keeps

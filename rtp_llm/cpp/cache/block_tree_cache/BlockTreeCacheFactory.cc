@@ -179,7 +179,7 @@ std::vector<SingleTypeCacheManagerPtr> alignCoordinatorGroups(const CacheConfig&
 }
 
 std::shared_ptr<HostBlockPool>
-createHostPool(const std::string& name, const BackingLayout& layout, size_t usable_blocks, size_t alignment) {
+createHostPool(const std::string& name, const BackingLayout& layout, size_t usable_blocks, size_t alignment, bool page_locked) {
     if (layout.payload_bytes == 0 || usable_blocks == 0) {
         return nullptr;
     }
@@ -190,6 +190,7 @@ createHostPool(const std::string& name, const BackingLayout& layout, size_t usab
     config->payload_bytes        = layout.payload_bytes;
     config->stride_bytes         = layout.pool_stride;
     config->alignment            = alignment;
+    config->page_locked          = page_locked;
     auto pool                    = std::make_shared<HostBlockPool>(config);
     return pool->init() ? pool : nullptr;
 }
@@ -268,7 +269,8 @@ bool buildGroupMembers(const CacheConfig& cache_config, std::vector<std::vector<
         auto it =
             std::find_if(group_members.begin(), group_members.end(), [&](const std::vector<std::string>& members) {
                 const GroupBase& first = cache_config.topology().group(members.front());
-                return first.policy.group_type == group.policy.group_type;
+                return first.policy.group_type == group.policy.group_type
+                       && first.policy.host_prefix_source == group.policy.host_prefix_source;
             });
         if (it == group_members.end()) {
             group_members.push_back({group.tag});
@@ -361,7 +363,9 @@ BlockTreeCacheLayoutPtr planBlockTreeCacheLayout(const CacheConfig&   cache_conf
         return nullptr;
     }
     const bool enable_crc = kv_cache_config.enable_crc && CrcBlockCopyBatch::available()
-                            && (kv_cache_config.enable_memory_cache || kv_cache_config.enable_disk_cache);
+                            && (kv_cache_config.enable_memory_cache || kv_cache_config.enable_disk_cache
+                                || std::any_of(cache_config.groups().begin(), cache_config.groups().end(),
+                                               [](const auto& group) { return group.policy.host_prefix_source; }));
     const size_t pool_alignment = kv_cache_config.enable_disk_cache && !kv_cache_config.disk_cache_buffered_io ?
                                       kDirectIOAlignment :
                                       kCopyAlignment;
@@ -452,7 +456,10 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         group_pools[static_cast<size_t>(group_id)] = std::move(pool);
     }
 
-    const bool host_enabled = kv_cache_config.enable_memory_cache;
+    const bool general_host_enabled = kv_cache_config.enable_memory_cache;
+    const bool has_host_source = std::any_of(cache_config.groups().begin(), cache_config.groups().end(),
+                                             [](const auto& group) { return group.policy.host_prefix_source; });
+    const bool host_enabled = general_host_enabled || has_host_source;
     const bool disk_enabled = kv_cache_config.enable_disk_cache;
     if (!kv_cache_config.enable_crc && (host_enabled || disk_enabled)) {
         RTP_LLM_LOG_WARNING(
@@ -514,8 +521,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         }
         std::vector<size_t> counts;
         for (size_t i = 0; i < group_members.size(); ++i) {
-            const auto type  = cache_config.topology().group(group_members[i].front()).policy.group_type;
-            const auto found = agreed->find(type);
+            const auto& policy = cache_config.topology().group(group_members[i].front()).policy;
+            const auto  found = agreed->find(blockTreeSetKey(policy.group_type, policy.host_prefix_source));
             RTP_LLM_CHECK_WITH_INFO(found != agreed->end(), "missing negotiated BlockTreeCache capacity");
             const size_t count = found->second;
             RTP_LLM_CHECK_WITH_INFO(count >= 2 && count <= static_cast<size_t>(std::numeric_limits<BlockIdxType>::max())
@@ -530,13 +537,33 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     std::vector<std::shared_ptr<HostBlockPool>> host_pools(group_members.size());
     if (host_enabled && !group_members.empty()) {
         const size_t bytes        = static_cast<size_t>(kv_cache_config.memory_cache_size_mb) * 1024UL * 1024UL;
-        const auto   block_counts = tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->host : nullptr);
+        std::vector<size_t> block_counts;
+        if (general_host_enabled) {
+            block_counts = tier_block_counts(bytes, layout->block_nums ? &layout->block_nums->host : nullptr);
+        } else {
+            std::vector<size_t> ids, weights, strides;
+            for (size_t id = 0; id < group_members.size(); ++id) {
+                if (cache_config.topology().group(group_members[id].front()).policy.host_prefix_source) {
+                    ids.push_back(id);
+                    weights.push_back(device_block_counts[id]);
+                    strides.push_back(pool_strides[id]);
+                }
+            }
+            const auto active_counts = computeTierBlockCounts(bytes, weights, strides);
+            block_counts.resize(group_members.size());
+            for (size_t i = 0; i < ids.size(); ++i) {
+                block_counts[ids[i]] = active_counts[i];
+            }
+        }
         for (size_t group_set_id = 0; group_set_id < group_members.size(); ++group_set_id) {
             const std::vector<std::string>& members = group_members[group_set_id];
             const GroupBase&                first   = cache_config.topology().group(members.front());
             const std::string               pool_name =
-                "block_tree_host_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+                "block_tree_host_" + blockTreeSetKey(first.policy.group_type, first.policy.host_prefix_source);
             const size_t physical_blocks = block_counts[group_set_id];
+            if (physical_blocks == 0) {
+                continue;
+            }
             RTP_LLM_LOG_INFO("%s device_blocks=%zu physical_blocks=%zu stride_bytes=%zu bytes=%zu budget_bytes=%zu",
                              pool_name.c_str(),
                              device_block_counts[group_set_id],
@@ -545,7 +572,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                              physical_blocks * pool_strides[group_set_id],
                              bytes);
             host_pools[group_set_id] =
-                createHostPool(pool_name, backing_layouts[group_set_id], physical_blocks - 1, pool_alignment);
+                createHostPool(pool_name, backing_layouts[group_set_id], physical_blocks - 1, pool_alignment,
+                               !coordinator_manager->cpuOnlyAllocation());
             if (!host_pools[group_set_id]) {
                 return nullptr;
             }
@@ -565,7 +593,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             const std::vector<std::string>& members = group_members[group_set_id];
             const GroupBase&                first   = cache_config.topology().group(members.front());
             const std::string               pool_name =
-                "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+                "block_tree_disk_" + blockTreeSetKey(first.policy.group_type, first.policy.host_prefix_source);
             const size_t physical_blocks = block_counts[group_set_id];
             RTP_LLM_LOG_INFO("%s device_blocks=%zu physical_blocks=%zu stride_bytes=%zu bytes=%zu budget_bytes=%zu",
                              pool_name.c_str(),
@@ -635,7 +663,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         config.watermark_device = {kv_cache_config.block_tree_device_evict_low_watermark_ratio,
                                    kv_cache_config.block_tree_device_evict_high_watermark_ratio};
     }
-    if (host_enabled) {
+    if (general_host_enabled) {
         config.watermark_host = {kv_cache_config.block_tree_memory_evict_low_watermark_ratio,
                                  kv_cache_config.block_tree_memory_evict_high_watermark_ratio};
     }

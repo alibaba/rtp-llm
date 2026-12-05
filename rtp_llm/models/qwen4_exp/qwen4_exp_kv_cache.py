@@ -37,11 +37,15 @@ from rtp_llm.ops import (
     TpCacheTransferMode,
 )
 
-PLE_STATE_TAG = "ple_conv_state"
-PLE_NGRAM_CTX_TAG = "ple_ngram_ctx"
-INDEXER_KV_TAG = "indexer_kv"
-INDEXER_STATE_TAG = "indexer_state"
-INDEXER_ROPE_POS_TAG = "indexer_rope_positions"
+# Re-exported from the leaf tags module so metadata-only consumers (graph
+# replay, state views) can import the tags without this module's native stack.
+from rtp_llm.models.qwen4_exp.qwen4_exp_cache_tags import (
+    INDEXER_KV_TAG,
+    INDEXER_ROPE_POS_TAG,
+    INDEXER_STATE_TAG,
+    PLE_NGRAM_CTX_TAG,
+    PLE_STATE_TAG,
+)
 
 
 def _full_group_state_desc(desc: KVCacheSpecDesc) -> KVCacheSpecDesc:
@@ -223,6 +227,15 @@ def build_qwen4_exp_kv_cache_spec_descs(
                 capacity = CacheCapacityPolicyDesc()
                 capacity.charge_to_paged_budget = True
                 desc.capacity = capacity
+            if getattr(config, "qwen4_hisparse", False):
+                if desc.cache_type == KVCacheSpecType.MHA:
+                    reuse = desc.reuse or CacheReusePolicyDesc()
+                    reuse.host_prefix_source = True
+                    desc.reuse = reuse
+                elif desc.cache_type == KVCacheSpecType.LINEAR:
+                    tail = desc.tail or CacheTailPolicyDesc()
+                    tail.private_linear_chunk_state = True
+                    desc.tail = tail
     hc_hidden = config.hidden_size * config.hc_mult
     for layer_idx in ple_layer_indices:
         if not 0 <= layer_idx < len(layer_descs):

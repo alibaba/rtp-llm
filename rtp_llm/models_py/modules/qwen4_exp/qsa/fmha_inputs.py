@@ -171,6 +171,8 @@ def _prepare_paged_inputs(
             int(block_table.shape[1]), device=block_table.device
         ).unsqueeze(0)
         required = columns < required_columns.unsqueeze(1)
+        if getattr(self, "_host_reader", None) is not None:
+            required &= columns >= sequence_lengths[:, None] // page_size
         invalid = required & ((block_table <= 0) | (block_table >= cache_blocks))
         verdict = (
             verdict
@@ -254,7 +256,8 @@ def _prepare_incremental_prefill_inputs(
     batch = int(input_lengths.numel())
     if batch <= 0 or int(prefixes.numel()) != batch:
         raise ValueError("qwen4_exp incremental prefill lengths and prefixes disagree")
-    plan = _try_prepare_host_incremental_prefill(
+    host_reader = getattr(self, "_host_reader", None)
+    plan = None if host_reader is not None else _try_prepare_host_incremental_prefill(
         self, qkv, kv_cache, selected_indices, input_lengths, prefixes
     )
     if plan is not None:
@@ -273,7 +276,7 @@ def _prepare_incremental_prefill_inputs(
     )
     prefixes_wide = prefixes.to(device=qkv.device, dtype=torch.int64, non_blocking=True)
     checks = DeviceChecks()
-    if not getattr(self, "batch_invariant", False):
+    if host_reader is None and not getattr(self, "batch_invariant", False):
         checks.add(
             ~(prefixes_wide != 0).any(),
             "qwen4_exp incremental prefill requires an explicit prefix",
@@ -333,6 +336,7 @@ def _prepare_incremental_prefill_inputs(
         page_size,
         cache_blocks,
         bool(self.attn_inputs.is_s_padded),
+        write_window_only=host_reader is not None,
     )
     checks.add(
         (prefixes_wide > 2**31 - 1 - lengths_device.clamp(0, 2**31)).any(),

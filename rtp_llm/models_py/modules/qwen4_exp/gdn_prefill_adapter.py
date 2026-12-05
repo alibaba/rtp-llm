@@ -33,7 +33,8 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
         host_lengths = attn_inputs.input_lengths
         host_prefixes = attn_inputs.prefix_lengths
         supported = (
-            mixed_qkv.is_cuda
+            getattr(attn_inputs, "linear_work_banks", None) is None
+            and mixed_qkv.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(mixed_qkv.device) == (12, 0)
             and mixed_qkv.dtype == torch.bfloat16
@@ -156,7 +157,8 @@ class Qwen4FlashInferGdnPrefill(Qwen4Sm120GdnPrefill):
         prefixes = inputs.prefix_lengths
         cu = inputs.cu_seqlens_device
         if not (
-            mixed_qkv.is_cuda
+            getattr(inputs, "linear_work_banks", None) is None
+            and mixed_qkv.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
             and mixed_qkv.dtype == torch.bfloat16
@@ -333,7 +335,8 @@ class Qwen4FlashInferGdnPrefill(Qwen4Sm120GdnPrefill):
 class Qwen4FlashInferGdnDecode(Qwen3NextGatedDeltaNetDecode):
     def _fla(self, mixed_qkv, b, a, kv_cache_tensor, seq_size_per_block, inputs, meta):
         if not (
-            mixed_qkv.is_cuda
+            getattr(inputs, "qsa_host_row_errors", None) is None
+            and mixed_qkv.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
             and mixed_qkv.dtype == torch.bfloat16

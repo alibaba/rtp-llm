@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <tuple>
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
@@ -8,6 +9,8 @@
 #include "rtp_llm/cpp/config/EplbConfig.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/config/ModelConfig.h"
+#include "rtp_llm/cpp/cache/LinearChunkState.h"
+#include "absl/status/status.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "kmonitor/client/MetricsReporter.h"
 
@@ -31,6 +34,8 @@ using TensorMap  = std::unordered_map<std::string, th::Tensor>;
 using TensorMaps = std::vector<TensorMap>;
 
 struct EngineInitParams {
+    std::unordered_map<std::string,
+        std::function<absl::Status(GptModelInputs&, size_t, const LinearChunkState::Write&)>> linear_chunk_writers;
     EngineInitParams() {};
     // This class is the only one that holds gpt_weights object globally.
     EngineInitParams(size_t                             model_id,

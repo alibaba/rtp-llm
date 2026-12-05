@@ -162,10 +162,11 @@ StrategyResult Cuda3DBatchDeviceHostCopyStrategy::tryExecute(const std::vector<H
     submit_lock.unlock();
     // Drain even a failed submission: a prefix may already be in flight.
     const auto completion = cudaStreamSynchronize(stream);
-    RTP_LLM_CHECK_WITH_INFO(completion == cudaSuccess,
-                            "3D batch completion failed: device=%d error=%s",
-                            device_index,
-                            cudaGetErrorString(completion));
+    if (completion != cudaSuccess) {
+        RTP_LLM_LOG_ERROR("3D batch completion unconfirmed: device=%d error=%s",
+                          device_index, cudaGetErrorString(completion));
+    }
+    requireDeviceHostCopyCompletion(completion == cudaSuccess);
     if (submit != cudaSuccess) {
         RTP_LLM_LOG_WARNING("3D batch submission failed: device=%d ops=%zu error=%s",
                             device_index,

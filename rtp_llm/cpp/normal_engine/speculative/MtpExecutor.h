@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/normal_engine/AsyncRunner.h"
+#include "rtp_llm/cpp/normal_engine/QsaRowSettlement.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 
@@ -127,7 +128,10 @@ protected:
     absl::Status        rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase);
     absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
     absl::Status
-    prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream = false);
+    prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size,
+                                           bool is_fake_stream = false, bool defer_finalize = false,
+                                           QsaRowSettlement* settlement = nullptr);
+    void finalizeSpeculativeTargetStateOrFailStop();
     void                rollbackSpeculativeTargetStateOrFailStop(const char* phase);
     void                rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
 
@@ -201,11 +205,12 @@ protected:
                                              bool                use_device_state,
                                              bool&               from_device_state);
 
-    void draftModelDecode(GptModelInputs&             model_input,
+    bool draftModelDecode(GptModelInputs&             model_input,
                           const StreamGroups&         stream_groups,
                           std::vector<torch::Tensor>& draft_probs_list,
                           torch::Tensor&              draft_token_ids_t,
                           int64_t&                    model_forward_us,
+                          QsaRowSettlement&           settlement,
                           bool                        fork_target_verify_prepare = false);
 
     bool useDeviceInput() const;
@@ -287,6 +292,10 @@ private:
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
     std::unique_ptr<MtpBatchStreamProcessor>                                 batch_stream_processor_;
+    bool hasHostMain() const;
+    void absorbQsaHostRowErrors(const GptModelOutputs& output, QsaRowSettlement& settlement) const;
+    bool hasQsaPhaseError(torch::Tensor rejected) const;
+
     std::shared_ptr<KVCacheManager>                                          cache_manager_;
     std::shared_ptr<ModelInputsLogger>                                       model_inputs_logger_;
     bool                                                                     enable_detail_log_ = false;
@@ -302,6 +311,9 @@ private:
     DataType data_type_;
     size_t   mtp_input_hidden_size_;
     size_t   propose_step_;
+    // HiSparse Host Main is a build-time cache policy. Cache it so the
+    // default-OFF hot path costs one bool load per phase.
+    bool has_host_main_ = false;
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
     bool is_dspark_ = false;

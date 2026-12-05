@@ -19,6 +19,15 @@ namespace rtp_llm {
 
 namespace {
 
+template<class Copy>
+StrategyResult runCopyStrategy(Copy&& copy) {
+    try {
+        return copy();
+    } catch (const DeviceHostCopyCompletionUnknown&) {
+        return StrategyResult::failed(TransferStatus::COMPLETION_UNKNOWN);
+    }
+}
+
 std::string_view configurableStrategyName(const DeviceHostCopyStrategy& strategy) {
     if (dynamic_cast<const Cuda3DBatchDeviceHostCopyStrategy*>(&strategy) != nullptr) {
         return "cuda_3d_batch";
@@ -119,7 +128,9 @@ TransferResult DeviceHostTransferExecutor::executeBatch(const std::vector<HostBu
             const DeviceHostCopyExecutionContext context{
                 device_index < 0 ? std::make_shared<DeviceHostCopyStreams>(device_index, 0, 0) : copy_streams_,
                 target != Tier::DEVICE ? DeviceHostCopyDirection::D2H : DeviceHostCopyDirection::H2D};
-            const auto result = copy3d->tryExecute(hosts, descriptors, group_sets, context);
+            const auto result = runCopyStrategy([&] {
+                return copy3d->tryExecute(hosts, descriptors, group_sets, context);
+            });
             if (result.status == StrategyStatus::DONE) {
                 return TransferStatus::OK;
             }
@@ -170,7 +181,9 @@ TransferResult DeviceHostTransferExecutor::executeBatch(const std::vector<HostBu
             if (handled[index]) {
                 continue;
             }
-            const auto result = strategy->tryExecute(plans[index], options_, contexts[index]);
+            const auto result = runCopyStrategy([&] {
+                return strategy->tryExecute(plans[index], options_, contexts[index]);
+            });
             if (result.status == StrategyStatus::DONE) {
                 handled[index] = true;
                 any_handled    = true;

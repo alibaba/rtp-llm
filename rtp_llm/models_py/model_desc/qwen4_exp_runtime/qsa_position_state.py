@@ -58,6 +58,7 @@ class _TargetPositionGeometry:
 class QSAPositionState:
     def __init__(self, context, ratio):
         inputs = context.main_inputs
+        self.row_errors = getattr(inputs, "qsa_host_row_errors", None)
         cache = context.position_state_cache
         self.page_size = int(cache.seq_size_per_block)
         self.ring_size = 2 * ratio
@@ -295,6 +296,9 @@ class QSAPositionState:
             write = g.valid & (g.logical + self.ring_size > page_ends)
             g.undo_slots = torch.where(write, g.slots, -1)
         self.undo_slots = g.undo_slots
+        if self.row_errors is not None:
+            failed = self.row_errors[0] if isinstance(g, _TargetPositionGeometry) else self.row_errors[g.requests]
+            self.undo_slots = self.undo_slots.masked_fill(failed != 0, -1)
         slots = (
             g.undo_slots.clamp_min(0)
             if isinstance(g, _TargetPositionGeometry)
@@ -320,6 +324,8 @@ class QSAPositionState:
     def record_fused_target_write(self, original):
         """Keep the position snapshot from the fused writer for rollback."""
         self.undo_slots = self.geometry.undo_slots
+        if self.row_errors is not None:
+            self.undo_slots = self.undo_slots.masked_fill(self.row_errors[0] != 0, -1)
         self.original = original
         self.staged = True
 

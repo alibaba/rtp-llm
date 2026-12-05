@@ -28,6 +28,8 @@ class BlockTreeCache;
 using BlockTreeCachePtr = std::shared_ptr<BlockTreeCache>;
 class SingleTypeCacheManager;
 using SingleTypeCacheManagerPtr = std::shared_ptr<SingleTypeCacheManager>;
+// Defined in CoordinatorCacheManager.cc: a settled but unpublished Main seal.
+struct HostSealStage;
 struct KVCacheTokenCapacity {
     size_t total_tokens     = 0;
     size_t available_tokens = 0;
@@ -68,6 +70,7 @@ public:
     virtual ~CoordinatorCacheManager();
 
     bool                           init();
+    bool                           cpuOnlyAllocation() const { return allocation_type_ == AllocationType::HOST; }
     virtual void                   free(const FreeInfo& free_info);
     virtual void                   insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
     virtual BlockAddrInfo          convertIndexToAddr(int layer_id, int block_id) const;
@@ -98,6 +101,13 @@ public:
                                     int                            target_batch_size) const;
 
     MallocResult malloc(const MallocInfo& malloc_info);
+    // Stage the Main Host seal: copy, then validate, with publication pending.
+    // Dropping the returned stage rolls the seal back; committing publishes the
+    // snapshot and releases the old Device pages.
+    std::shared_ptr<HostSealStage> stageHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
+    bool commitStagedHostWriteWindow(const std::shared_ptr<HostSealStage>& stage);
+    bool sealHostWriteWindow(const BatchKVCacheResourcePtr& resource, int committed_tokens);
+    std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
     virtual void blockCopy(int src_block_index, int dest_block_index);
@@ -157,6 +167,7 @@ public:
     virtual size_t               totalTokensNum() const;
     virtual size_t               totalBlocksNum() const;
     virtual size_t               maxAvailableTokensNum() const;
+    size_t                       maxHostBackedPromptTokens() const;
     virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;
     virtual std::vector<KVCachePoolMetricsSnapshot> poolMetricsSnapshots() const;
     /// Returns global layer id; std::numeric_limits<uint32_t>::max() indicates invalid (caller must check).
@@ -174,6 +185,9 @@ protected:
     virtual bool   doInit();
     virtual size_t reserveBlocksForPoolMetrics(size_t pool_index) const;
     virtual size_t reservableFreeBlocksNum() const;
+    MallocStatus reserveHostWritePages(const MallocInfo& info,
+                                       std::shared_ptr<const HostWriteReservation>& credit);
+    bool validateStagedHostWriteWindow(const HostSealStage& stage) const;
     MallocResult   initMalloc(const MallocInfo& malloc_info);
     // Classifies an init-malloc shortfall: a total-capacity shortfall is
     // PERMANENT (the request can never fit), an available-capacity shortfall is
@@ -293,7 +307,7 @@ protected:
                                                                     const std::vector<RequiredPositions>* required_positions) const;
     int                                    validateGroupIdForLayer(int layer_id, int group_id) const;
     int                                    defaultGroupIdForLayer(int layer_id) const;
-    size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only) const;
+    size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only, bool host_backed_main = false) const;
     size_t                                 totalReservableFreeBlocks() const;
     size_t                                 reserveBlocksForPool(size_t group_id) const;
     std::vector<DeviceBlockPoolPtr>        group_block_pools_;

@@ -858,6 +858,9 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
             last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
             return ScheduleOutput{std::move(prefill_batch)};
         }
+        if (!running_streams_.empty() && running_streams_.front()->streamCacheResource().usesHostWriteWindow()) {
+            return ScheduleOutput{};
+        }
         // All context candidates were terminal/invalid. Restore any deferred decode work now.
         if (partitionChunkContinuations()) {
             evaluateAndUpdateStreams(running_streams_);

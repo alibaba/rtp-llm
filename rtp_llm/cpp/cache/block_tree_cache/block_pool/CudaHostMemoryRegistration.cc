@@ -17,6 +17,16 @@ bool registerHostMemory(void* ptr, size_t size_bytes, std::string& error_message
     return false;
 }
 
+void* mappedHostMemoryAddress(void* ptr, std::string& error_message) {
+    void* address = nullptr;
+    const auto status = cudaHostGetDevicePointer(&address, ptr, 0);
+    if (status != cudaSuccess) {
+        error_message = cudaGetErrorString(status);
+        return nullptr;
+    }
+    return address;
+}
+
 bool unregisterHostMemory(void* ptr, std::string& error_message) {
     const auto error = cudaHostUnregister(ptr);
     if (error == cudaSuccess) {

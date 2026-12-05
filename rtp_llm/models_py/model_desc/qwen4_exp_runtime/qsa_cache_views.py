@@ -144,3 +144,9 @@ def _validate_required_blocks(
             checks.add(condition, message)
     if own_checks:
         checks.verify()
+
+
+def side_write_table(table, inputs):
+    """Use zero-page rows to suppress side-cache writes with a failed verdict."""
+    errors = getattr(inputs, "qsa_host_row_errors", None)
+    return table if errors is None else table.masked_fill(errors[:, None] != 0, 0)

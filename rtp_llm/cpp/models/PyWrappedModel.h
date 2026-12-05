@@ -101,6 +101,7 @@ public:
     std::optional<std::string> takeDeferredHiddenStateCaptureError() override;
     bool                       hasSpeculativeTargetCommitHooks() const override;
     std::string                prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override;
+    torch::Tensor              takeSpeculativeTargetRowErrors() override;
     std::string                finishSpeculativeTargetCommit(bool commit) override;
     std::string                finalizeSpeculativeTargetCommit() override;
     std::optional<bool>        reduceSpeculativeTargetPrepareStatus(bool local_ok) override;
@@ -112,6 +113,7 @@ private:
 
 private:
     // Helper functions to reduce code duplication
+    void installQsaHostLayerOffsets(torch_ext::KVCache& cache);
     torch_ext::PyAttentionInputs  buildPyAttentionInputs(const GptModelInputs& inputs);
     torch_ext::PyEmbeddingInputs  buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs buildPyMultimodalInputs(const GptModelInputs& inputs);
@@ -353,6 +355,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     if (params.kv_cache_layer_layout.has_value()) {
         // The layout carries the published per-group specs, including page geometry.
         init_resources.kv_cache.emplace(params.kv_cache_layer_layout.value());
+        installQsaHostLayerOffsets(*init_resources.kv_cache);
     }
     init_resources.is_speculative         = (params.sp_config.type != SP_TYPE_NONE);
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
@@ -461,6 +464,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
             graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
+            for (const auto& group : params.kv_cache_layer_layout->topology().groups()) {
+                if (group.policy.supportsPrivateLinearChunks()) {
+                    graph_params.private_linear_tags.push_back(group.tag);
+                }
+                if (group.policy.host_prefix_source) {
+                    graph_params.qsa_host_page_columns.emplace(
+                        group.tag, params.kernel_block_table_width / group.kernelBlocksPerKvBlock());
+                }
+            }
         }
         // Most models transport explicit positions only for MRoPE. A model
         // that consumes those positions with Base RoPE (Qwen4 MTP's indexer)

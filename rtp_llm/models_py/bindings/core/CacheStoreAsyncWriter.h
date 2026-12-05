@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -39,7 +40,8 @@ public:
         std::optional<std::chrono::milliseconds> store_completion_timeout = std::nullopt);
     ~CacheStoreAsyncWriter() override;
 
-    void init(bool track_store_completions = false);
+    void init(bool track_store_completions = false, bool defer_submissions = false);
+    void resolveDeferredSubmissions(bool publish);
     StoreCompletionCallback registerStoreCompletion(std::shared_ptr<KVCacheResource> publication_lease = nullptr);
     void                    finishSubmissions();
     void                    waitStoreCompletions();
@@ -109,6 +111,8 @@ private:
     std::shared_ptr<StoreCompletionState>        active_store_completion_state_;
     std::shared_ptr<StoreCompletionState>        finished_store_completion_state_;
     State                                       state_{State::IDLE};
+    bool defer_submissions_ = false;
+    std::vector<std::function<void()>> deferred_submissions_;
     int                                         device_id_{-1};
     const std::chrono::milliseconds             store_completion_timeout_;
 

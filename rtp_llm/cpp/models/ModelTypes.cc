@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -13,6 +14,32 @@
 namespace rtp_llm {
 
 namespace {
+
+torch::Tensor servingHostPagesForTp(const GptModelInputs& inputs) {
+    std::vector<std::array<int64_t, 5>> pages;
+    for (size_t row = 0; row < inputs.serving_prefixes.size(); ++row) {
+        const auto& prefix = inputs.serving_prefixes[row];
+        if (!prefix) {
+            continue;
+        }
+        for (size_t set = 0; set < prefix->groups.size(); ++set) {
+            const auto& group = prefix->groups[set];
+            for (size_t page = 0; page < group.host.size(); ++page) {
+                const auto& lease = group.host[page];
+                pages.push_back({static_cast<int64_t>(row), static_cast<int64_t>(set),
+                                 static_cast<int64_t>(group.first_block + page), lease.block(),
+                                 static_cast<int64_t>(lease.generation())});
+            }
+        }
+    }
+    if (pages.empty()) {
+        return {};
+    }
+    auto result = torch::empty({static_cast<int64_t>(pages.size()), 5},
+                               torch::TensorOptions(torch::kInt64).pinned_memory(true));
+    std::memcpy(result.data_ptr(), pages.data(), result.nbytes());
+    return result;
+}
 
 struct KvBlockTableShapeHint {
     int64_t rank      = 0;
@@ -139,6 +166,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
         "KV copy live lengths must be CPU int32 [copy count]");
     shape_hints[GptModelInputIndex::kvCacheCopyTokenLengths] =
         inputs.kv_cache_copy_token_lengths.defined() ? inputs.kv_cache_copy_token_lengths.numel() : 0;
+    shape_hints[GptModelInputIndex::servingHostPageCount] =
+        inputs.serving_host_page_ids.defined() ? inputs.serving_host_page_ids.size(0) : 0;
     shape_hints[GptModelInputIndex::lmOutputIndexes] =
         inputs.lm_output_indexes.defined() ? inputs.lm_output_indexes.numel() : 0;
     shape_hints[GptModelInputIndex::comboPositionIds] =
@@ -320,6 +349,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     // which guarantees deterministic timing across TP siblings. Cross-node TP
     // skips the init and falls back to NCCL automatically inside execBroadcastCpu.
 
+    if (parallelism_config.tp_rank == 0) {
+        inputs.serving_host_page_ids = inputs.skip_run ? torch::Tensor() : servingHostPagesForTp(inputs);
+    }
+
     // first sync stage: shape hints
     auto shape_hints_t   = makeModelInputShapeHintsTensor(inputs);
     auto shape_hints_ptr = shape_hints_t.data_ptr<int64_t>();
@@ -373,6 +406,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.kv_cache_group_types        = torch::Tensor();
         inputs.kv_cache_update_mapping     = torch::Tensor();
         inputs.kv_cache_copy_token_lengths = torch::Tensor();
+        inputs.serving_host_page_ids        = torch::Tensor();
         return;
     }
 
@@ -452,6 +486,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     };
 
     bool is_non_root = parallelism_config.tp_rank != 0;
+    if (is_non_root) {
+        const auto pages = checkedHint(GptModelInputIndex::servingHostPageCount, "servingHostPageCount");
+        inputs.serving_host_page_ids = pages ? allocBuf(rtp_llm::DataType::TYPE_INT64, {pages, 5}) : torch::Tensor();
+    }
     if (is_non_root) {
         // Optional multimodal fields may disappear on the next batch. Clear
         // old storage before conditional allocation, otherwise a text-only
@@ -653,6 +691,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     }
     collect(wire_copy_mapping);
     collect(inputs.kv_cache_copy_token_lengths);
+    collect(inputs.serving_host_page_ids);
     collect(inputs.request_id);
     collect(inputs.request_pd_separation);
     collect(inputs.lm_output_indexes);

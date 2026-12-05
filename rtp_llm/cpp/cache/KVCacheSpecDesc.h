@@ -27,6 +27,7 @@ enum class CpPrefillSliceLayout : int8_t {
 
 struct CacheReusePolicyDesc {
     std::optional<bool> enable_prefix_reuse;
+    std::optional<bool> host_prefix_source;
 };
 
 struct CacheCapacityPolicyDesc {
@@ -42,6 +43,7 @@ struct CacheMemoryPolicyDesc {
 struct CacheTailPolicyDesc {
     std::optional<uint32_t> active_tail_blocks;
     std::optional<bool>     validate_tail_blocks;
+    std::optional<bool>     private_linear_chunk_state;
 };
 
 struct CacheCpPolicyDesc {

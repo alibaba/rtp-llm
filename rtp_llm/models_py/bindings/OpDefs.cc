@@ -65,7 +65,8 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("kv_scale_base", &LayerKVCache::kv_scale_base, "Key/value cache scale tensor")
         .def_readonly("seq_size_per_block", &LayerKVCache::seq_size_per_block, "Sequence size per block")
         .def_readonly("layer_id", &LayerKVCache::layer_id, "Model-local (stage-local) layer id")
-        .def_readonly("tag", &LayerKVCache::tag, "Cache group tag");
+        .def_readonly("tag", &LayerKVCache::tag, "Cache group tag")
+        .def_readonly("qsa_host_offsets", &LayerKVCache::qsa_host_offsets);
 
     pybind11::class_<KVCache>(m, "KVCache")
         .def_property_readonly("group_tags", &KVCache::groupTags, "Cache group tags in topology publication order")
@@ -162,6 +163,10 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("input_lengths", &PyAttentionInputs::input_lengths)
         .def_readwrite("kv_cache_kernel_block_id", &PyAttentionInputs::kv_cache_kernel_block_id)
         .def_readwrite("kv_cache_kernel_block_id_device", &PyAttentionInputs::kv_cache_kernel_block_id_device)
+        .def_readonly("qsa_host_pages", &PyAttentionInputs::qsa_host_pages)
+        .def_readonly("qsa_host_row_generations", &PyAttentionInputs::qsa_host_row_generations)
+        .def_readonly("qsa_host_row_errors", &PyAttentionInputs::qsa_host_row_errors)
+        .def_readonly("linear_work_banks", &PyAttentionInputs::linear_work_banks)
         .def_readwrite("kv_cache_block_id", &PyAttentionInputs::kv_cache_block_id)
         .def_readwrite("kv_cache_block_id_device", &PyAttentionInputs::kv_cache_block_id_device)
         .def_readwrite("dtype", &PyAttentionInputs::dtype)

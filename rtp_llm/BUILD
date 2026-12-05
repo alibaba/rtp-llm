@@ -283,6 +283,14 @@ py_library(
     srcs = ["_ft_pickler.py"],
 )
 
+# Leaf cache-tag names. Metadata-only consumers (graph replay, state views)
+# depend on this instead of the full models library and its native ops.
+py_library(
+    name = "qwen4_exp_cache_tags",
+    srcs = ["models/qwen4_exp/qwen4_exp_cache_tags.py"],
+    visibility = ["//visibility:public"],
+)
+
 py_library(
     name = "ops",
     srcs = glob([

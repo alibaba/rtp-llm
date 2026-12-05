@@ -77,6 +77,7 @@ CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
         if (desc.reuse->enable_prefix_reuse.has_value()) {
             policy.enable_prefix_reuse = *desc.reuse->enable_prefix_reuse;
         }
+        policy.host_prefix_source = desc.reuse->host_prefix_source.value_or(false);
     }
     if (desc.capacity.has_value()) {
         if (desc.capacity->reservable.has_value()) {
@@ -99,6 +100,7 @@ CacheGroupPolicy SpecBuilder::groupPolicy(const KVCacheSpecDesc& desc) {
         if (desc.tail->validate_tail_blocks.has_value()) {
             policy.validate_tail_blocks = *desc.tail->validate_tail_blocks;
         }
+        policy.private_linear_chunk_state = desc.tail->private_linear_chunk_state.value_or(false);
     }
     if (desc.cp.has_value()) {
         if (desc.cp->mapping.has_value()) {

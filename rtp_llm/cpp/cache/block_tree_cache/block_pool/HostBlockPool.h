@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -14,6 +16,7 @@ struct HostBlockPoolConfig: public BlockPoolConfigBase {
     size_t payload_bytes{0};
     size_t stride_bytes{0};
     size_t alignment{4096};
+    bool   page_locked{true};
 };
 
 struct HostBlockBuffer {
@@ -23,12 +26,39 @@ struct HostBlockBuffer {
     size_t       stride_bytes;
 };
 
-// HostBlockPool backs every block with a fixed-stride slice of a single contiguous
-// pinned CPU memory tensor. All lifecycle behavior (malloc/free/incRef/decRef/metrics) is inherited unchanged from
-// IBlockPool; this class only owns the host backing tensor and exposes blockBuffer()
-// to map a valid physical block index to its backing address.
-class HostBlockPool: public IBlockPool {
+// The backing stays alive while any request or in-flight execution holds a lease.
+class HostBlockPool: public IBlockPool, public std::enable_shared_from_this<HostBlockPool> {
 public:
+    class ExecutionLease {
+    public:
+        ExecutionLease(ExecutionLease&& other) noexcept = default;
+        ExecutionLease& operator=(ExecutionLease&& other) noexcept;
+        ~ExecutionLease();
+
+        BlockIdxType    block() const { return block_; }
+        uint64_t        generation() const { return generation_; }
+        HostBlockBuffer buffer() const;
+        HostBlockBuffer mappedBuffer() const;
+        ExecutionLease retain() const;
+
+    private:
+        friend class HostBlockPool;
+        ExecutionLease(std::shared_ptr<HostBlockPool> pool, BlockIdxType block, uint64_t generation);
+        void reset();
+
+        std::shared_ptr<HostBlockPool> pool_;
+        BlockIdxType block_;
+        uint64_t     generation_;
+    };
+
+    // Allocation is published with its first execution reference already installed.
+    std::optional<ExecutionLease> allocateLease();
+    std::optional<std::vector<ExecutionLease>> allocateLeases(size_t count);
+    // A caller selecting a current tree entry holds the tree lock. A caller
+    // retaining an earlier descriptor supplies its generation to reject ABA.
+    std::optional<ExecutionLease> acquireLease(BlockIdxType block,
+                                               std::optional<uint64_t> expected_generation = std::nullopt);
+
     explicit HostBlockPool(std::shared_ptr<const HostBlockPoolConfig> config);
     ~HostBlockPool() override;
 
@@ -46,11 +76,25 @@ public:
 
     std::string debugString() const override;
 
-private:
-    const HostBlockPoolConfig& config() const;
+    // A TP peer uses its local backing address for a page retained by the
+    // allocator rank's forward lease until the TP forward fence.
+    HostBlockBuffer mappedBlockBuffer(BlockIdxType block) const;
 
 private:
+    const HostBlockPoolConfig& config() const;
+    void onAllocateNoLock(BlockIdxType block) override;
+    bool onLastTreeRefNoLock(BlockIdxType block) override;
+    bool hasExternalRefNoLock(BlockIdxType block) const override;
+    void releaseLease(BlockIdxType block);
+
+    struct ExecutionRefs {
+        uint64_t generation = 0;
+        uint32_t count = 0;
+    };
     std::optional<AlignedHostMemory> backing_;
+    std::vector<ExecutionRefs> execution_refs_;
+    mutable std::once_flag mapped_once_;
+    mutable uint8_t* mapped_base_ = nullptr;
 };
 
 }  // namespace rtp_llm

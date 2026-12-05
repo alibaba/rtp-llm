@@ -5,6 +5,7 @@
 #include <vector>
 #include <cstdint>
 
+#include "rtp_llm/cpp/cache/LinearChunkState.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 
 namespace rtp_llm {
@@ -29,6 +30,10 @@ public:
         SingleTypeCacheManager(layer_ids, kvcache_spec, block_pool, group_id, policy), tail_blocks_(tail_blocks) {
         RTP_LLM_CHECK_WITH_INFO(tail_blocks > 0, "linear cache tail blocks must be positive");
     }
+
+    LinearChunkState::Checkpoint retainChunkCheckpoint(size_t tokens, BlockIdxType block) const;
+    std::unique_ptr<LinearChunkState> createChunkState(
+        size_t checkpoints, std::optional<LinearChunkState::Checkpoint> seed = std::nullopt) const;
 
     bool malloc(BlockIds&                block_ids,
                 int                      seq_len,

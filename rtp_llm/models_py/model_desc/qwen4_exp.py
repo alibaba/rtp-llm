@@ -1,3 +1,4 @@
+import logging
 import os
 import weakref
 from collections.abc import Mapping
@@ -1104,6 +1105,26 @@ class Qwen4ExpModel(Qwen35Model):
         self.ple_layers = nn.ModuleDict()
         self._ple_target_transaction: Optional[_PLETargetTransaction] = None
         self._ple_graph_target_transactions: Dict[int, _PLETargetTransaction] = {}
+        self._gdn_verify_graphs = {}
+        self._gdn_verify_stages = ()
+        self._qsa_atom_graphs = {}
+        self._qsa_atom_counters = ()
+        # Default-OFF must short-circuit in O(1). Resolve the single QSA layer
+        # that owns the Host reader once here, so no per-step call walks the
+        # layer list looking for an indexer that HiSparse never installs.
+        self._qsa_host_reader_layer = (
+            next(
+                (
+                    index
+                    for index, layer in enumerate(self.layers)
+                    if getattr(getattr(layer, "self_attn", None), "qsa_indexer", None)
+                    is not None
+                ),
+                None,
+            )
+            if getattr(self.config, "qwen4_hisparse", False)
+            else None
+        )
         self._capture_mtp_target_hidden = bool(getattr(self.config, "is_mtp", False))
         if getattr(self.config, "enable_qwen4_ple", False):
             self._build_ple_layers()
@@ -1395,32 +1416,53 @@ class Qwen4ExpModel(Qwen35Model):
         if hook is not None:
             hook(phase, int(self.parallelism_config.get_attn_tp_rank()))
 
+    @staticmethod
+    def _report_host_atoms(counters, is_graph):
+        if counters:
+            logging.getLogger(__name__).info(
+                "[qsa-hisparse] host_atom_hits=%d cuda_graph=%d",
+                sum(counter.item() for counter in counters),
+                is_graph,
+            )
+
     def on_cuda_graph_warmup(self, inputs: PyModelInputs) -> None:
         """Release eager-only state after each graph warmup forward."""
+        self._qsa_atom_counters = ()
         if get_primary_attention_inputs(inputs).is_target_verify:
+            self._gdn_verify_stages = ()
             self._ple_coordinator().clear_speculative_target_graph_capture()
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Retain model-owned tensors for this captured graph instance."""
+        counters = getattr(self, "_qsa_atom_counters", ())
+        if counters:
+            self._qsa_atom_graphs[graph_key] = counters
+            self._qsa_atom_counters = ()
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.finish_graph_capture()
+        stages = getattr(self, "_gdn_verify_stages", ())
+        if stages:
+            self._gdn_verify_graphs[graph_key] = stages
+            self._gdn_verify_stages = ()
         return self._ple_coordinator().save_speculative_target_graph_capture(graph_key)
 
     def on_cuda_graph_replay(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Activate the model state belonging to the graph that just replayed."""
+        self._report_host_atoms(getattr(self, "_qsa_atom_graphs", {}).get(graph_key), True)
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         self._ple_coordinator().activate_speculative_target_graph_replay(graph_key)
+        self._gdn_verify_stages = getattr(self, "_gdn_verify_graphs", {}).get(graph_key, ())
 
     def requires_speculative_target_commit(self) -> bool:
         parallelism = getattr(self, "parallelism_config", None)
         role = str(getattr(parallelism, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
         return (
             role in ("DECODE", "PDFUSION")
-            and bool(self.ple_layers)
+            and (bool(self.ple_layers) or getattr(self.config, "qwen4_hisparse", False))
             and not bool(getattr(self.config, "is_mtp", False))
         )
 
@@ -1433,13 +1475,100 @@ class Qwen4ExpModel(Qwen35Model):
             raise RuntimeError("CPU target status was not initialized collectively")
         return status.reduce(local_ok)
 
+    def _reduce_gdn_row_verdict(self, verdict: torch.Tensor) -> torch.Tensor:
+        """Agree on the GDN verify verdict across TP at the accept_len width.
+
+        Every rank replays its own private banks, so a rejection on a non-zero
+        TP rank is invisible to rank 0 otherwise: those ranks hold no stream
+        list and have no other channel to report it. accept_len is already
+        broadcast before this call, so the width is identical on every rank and
+        the collective is unconditional for a HiSparse target.
+        """
+        tp_size = int(getattr(self.parallelism_config, "tp_size", 1) or 1)
+        if tp_size <= 1:
+            return verdict
+        from rtp_llm.models_py.distributed import collective_torch
+
+        group = collective_torch._get_group(collective_torch.Group.TP)
+        if group is None or group.size() < 2:
+            return verdict
+        payload = verdict if verdict.is_cuda else verdict.cuda()
+        torch.distributed.all_reduce(
+            payload, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        return payload
+
+    def _agree_on_gdn_preparation(self, local_ok: bool) -> bool:
+        """All-ranks AND over local GDN replay/allocation status.
+
+        Runs before the per-row verdict MAX so a rank that threw during its own
+        replay cannot skip that collective while its peers block inside it.
+        """
+        tp_size = int(getattr(self.parallelism_config, "tp_size", 1) or 1)
+        if tp_size <= 1:
+            return local_ok
+        status = self.__dict__.get("_cpu_target_status")
+        if status is not None:
+            # The same CPU control transport the commit rendezvous uses.
+            return status.reduce(local_ok)
+        from rtp_llm.models_py.distributed import collective_torch
+
+        group = collective_torch._get_group(collective_torch.Group.TP)
+        if group is None or group.size() < 2:
+            return local_ok
+        flag = torch.tensor([int(bool(local_ok))], dtype=torch.int32, device="cuda")
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=group
+        )
+        return bool(flag.item())
+
     def prepare_speculative_target_commit(self, accept_len: torch.Tensor) -> None:
-        return self._ple_coordinator().prepare_speculative_target_commit(accept_len)
+        from rtp_llm.models_py.modules.qwen4_exp.gdn_accepted_replay import (
+            prepare_gdn_verdict,
+            reduce_gdn_row_verdict,
+        )
+
+        stages = getattr(self, "_gdn_verify_stages", ())
+        rows = int(accept_len.numel())
+        self._gdn_row_errors = None
+        if getattr(self.config, "qwen4_hisparse", False):
+            # Hand the executor a per-request verdict instead of raising across
+            # the batch: a bad row's pending bank stays unpublished while its
+            # siblings commit, and an all-bad rank still enters the remaining
+            # collectives. Both the status agreement and the verdict MAX run on
+            # every rank at the broadcast accept_len width.
+            verdict = prepare_gdn_verdict(
+                stages,
+                accept_len,
+                rows,
+                allocate=lambda count: torch.zeros(
+                    count, dtype=torch.int32, device=accept_len.device
+                ),
+                agree=self._agree_on_gdn_preparation,
+                reduce_max=self._reduce_gdn_row_verdict,
+            )
+        else:
+            for operands, errors in stages:
+                operands.replay(accept_len, errors[:rows])
+            verdict = reduce_gdn_row_verdict(stages, rows)
+        self._gdn_row_errors = verdict
+        # The same mask gates PLE: a GDN-rejected row must not enter PLE's
+        # destination validation, prepared writes or undo records either.
+        return self._ple_coordinator().prepare_speculative_target_commit(
+            accept_len, row_errors=verdict
+        )
+
+    def take_speculative_target_row_errors(self) -> torch.Tensor:
+        errors = self.__dict__.pop("_gdn_row_errors", None)
+        return errors if errors is not None else torch.empty(0, dtype=torch.int32)
 
     def finish_speculative_target_commit(self, commit: bool) -> None:
+        if not commit:
+            self._gdn_verify_stages = ()
         return self._ple_coordinator().finish_speculative_target_commit(commit)
 
     def finalize_speculative_target_commit(self) -> None:
+        self._gdn_verify_stages = ()
         return self._ple_coordinator().finalize_speculative_target_commit()
 
     def _start_eager_ple_prefetch(
@@ -1530,6 +1659,30 @@ class Qwen4ExpModel(Qwen35Model):
             if tag not in tags:
                 tags.append(tag)
         return tags
+
+    def prepare_fmha_impl(
+        self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None
+    ):
+        impls = super().prepare_fmha_impl(
+            inputs, is_cuda_graph, cuda_graph_selection_mode
+        )
+        layer = self._qsa_host_reader_layer
+        if layer is None or self.kv_cache is None or not isinstance(impls, Mapping):
+            return impls
+        decoder = self.layers[layer]
+        tag = self._attention_tag(layer)
+        impl = impls[tag]
+        if getattr(getattr(impl, "attn_inputs", None), "qsa_host_pages", None) is not None:
+            graph_scratch = None
+            if is_cuda_graph:
+                graph_scratch = self.__dict__.setdefault("_qsa_graph_reader_scratch", {})
+            impl.prepare_host_reader(
+                self.kv_cache.get_layer_cache(layer, tag),
+                inputs.input_ids.numel(),
+                decoder.self_attn.qsa_indexer.compress_ratio,
+                graph_scratch,
+            )
+        return impls
 
     def _layer_fmha_impl(self, decoder_layer, fmha_impl, layer_idx: int):
         if decoder_layer.layer_type == HybridAttentionType.LINEAR:
@@ -1679,6 +1832,13 @@ class Qwen4ExpModel(Qwen35Model):
                 "back before the next forward"
             )
         attention_inputs = get_attention_inputs_value(inputs)
+        if getattr(self.config, "qwen4_hisparse", False):
+            from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import validate_host_directory
+
+            groups = attention_inputs.values() if isinstance(attention_inputs, Mapping) else (attention_inputs,)
+            for group in groups:
+                if getattr(group, "qsa_host_pages", None) is not None:
+                    validate_host_directory(group)
         has_side_caches = bool(self.ple_layers) or any(
             getattr(getattr(layer, "self_attn", None), "qsa_indexer", None) is not None
             for layer in self.layers
@@ -1748,9 +1908,20 @@ class Qwen4ExpModel(Qwen35Model):
 
         is_cuda_graph = _is_cuda_graph_forward(inputs, fmha_impl)
         attn_meta = self._build_attn_meta(inputs, hidden_states.device, is_cuda_graph)
+        if attn_meta.is_target_verify:
+            attn_meta.gdn_verify_stages = []
 
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
+
+        host_atom_counters = []
+        if getattr(self.config, "qwen4_hisparse", False):
+            implementations = fmha_impl.values() if isinstance(fmha_impl, Mapping) else (fmha_impl,)
+            for impl in implementations:
+                counter = getattr(getattr(impl, "_host_reader", None), "host_atom_hits", None)
+                if counter is not None:
+                    counter.zero_()
+                    host_atom_counters.append(counter)
 
         # The target tiles token embeddings here.  The MTP draft overrides the
         # hook because its input projection has already produced one distinct
@@ -1882,6 +2053,15 @@ class Qwen4ExpModel(Qwen35Model):
                     hyper_states, layer_fmha_impl, **layer_kwargs
                 )
             publish_layer_side_caches(self.kv_cache, i, side_cache_writers)
+
+        if attn_meta.is_target_verify:
+            self._gdn_verify_stages = tuple(attn_meta.gdn_verify_stages)
+
+        if host_atom_counters:
+            if is_cuda_graph:
+                self._qsa_atom_counters = host_atom_counters
+            else:
+                self._report_host_atoms(host_atom_counters, False)
 
         # PLE and MTP/global-mixer consumers observe the materialized BF16 stream.
         if pending_injection is not None:
