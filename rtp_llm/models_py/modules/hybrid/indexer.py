@@ -300,7 +300,7 @@ class Indexer(nn.Module):
                 )
             return projected_gate.float().unsqueeze(-1) * q_scale * scale
         if is_prefill and self._fp32_head_weight is not None:
-            from rtp_llm.models_py.kernels.cuda.dsa_head_weights_fp32 import (
+            from rtp_llm.models_py.triton_kernels.sparse_mla.dsa_head_weights_fp32 import (
                 fused_logits_head_gate as fused_k3_logits_head_gate,
             )
 
@@ -539,6 +539,7 @@ class Indexer(nn.Module):
         *,
         encoded_q_lora: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         prepared_key: Optional[torch.Tensor] = None,
+        sfa_params: Any = None,
     ) -> torch.Tensor:
         if use_fast_path:
             key = self._get_k_bf16(hidden_states, fmha_params)
@@ -627,5 +628,11 @@ class Indexer(nn.Module):
             tile_decode_output=is_target_verify,
         )
         return self._compute_topk(
-            q_fp8, weights, kv_cache, fmha_params, attention_inputs, cp_params
+            q_fp8,
+            weights,
+            kv_cache,
+            fmha_params,
+            attention_inputs,
+            cp_params,
+            **({"sfa_params": sfa_params} if sfa_params is not None else {}),
         )

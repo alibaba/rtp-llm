@@ -1,8 +1,8 @@
 """K3.1 sparse policy composed from shared K3 projections and Indexer kernels."""
 
 import torch
-import triton
-import triton.language as tl
+
+from rtp_llm.models_py.utils.arch import is_sm10x
 
 from rtp_llm.models_py.distributed.collective_torch import (
     Group,
@@ -17,7 +17,10 @@ from rtp_llm.models_py.mla_routes import (
 from rtp_llm.models_py.modules.hybrid.indexer import Indexer
 from rtp_llm.models_py.modules.kimi_k3.attention import KimiK3MLA
 from rtp_llm.models_py.triton_kernels.common.activation import gate_sigmoid_mul
-from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+from rtp_llm.models_py.triton_kernels.sparse_mla.dsa_head_weights_fp32 import (
+    fold_head_gate_scales,
+)
+from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
     fused_q_kv_rmsnorm,
     grouped_q_kv_rmsnorm,
     independent_q_kv_rmsnorm,
@@ -74,42 +77,6 @@ def split_bf16x3(weight):
     lo = (weight - hi.float() - mid.float()).bfloat16()
     return torch.cat((hi, mid, lo), dim=1).contiguous()
 
-
-@triton.jit
-def _fold_head_gate_kernel(
-    Gate,
-    PackedScale,
-    Out,
-    Scale,
-    G_ROW: tl.constexpr,
-    S_ROW: tl.constexpr,
-    HEADS: tl.constexpr,
-):
-    row = tl.program_id(0)
-    h = tl.arange(0, HEADS)
-    g0 = tl.load(Gate + row * G_ROW + h)
-    g1 = tl.load(Gate + row * G_ROW + HEADS + h)
-    g2 = tl.load(Gate + row * G_ROW + 2 * HEADS + h)
-    packed = tl.load(PackedScale + (row * HEADS + h) * S_ROW)
-    q_scale = ((packed & 0xFF) << 23).to(tl.float32, bitcast=True)
-    tl.store(Out + row * HEADS + h, (g0 + g1 + g2) * q_scale * Scale)
-
-
-def fold_head_gate_scales(head_gate, packed_scale, scale, heads):
-    rows = head_gate.shape[0]
-    out = torch.empty((rows, heads, 1), dtype=torch.float32, device=head_gate.device)
-    if rows:
-        _fold_head_gate_kernel[(rows,)](
-            head_gate,
-            packed_scale,
-            out,
-            float(scale),
-            head_gate.stride(0),
-            packed_scale.stride(0),
-            heads,
-            num_warps=1,
-        )
-    return out
 
 
 class KimiK31DSA(KimiK3MLA):
@@ -327,7 +294,7 @@ class KimiK31DSA(KimiK3MLA):
             and not inputs.is_draft_extend
             and hidden.is_cuda
             and hidden.shape[0] >= (1 if nvfp4 else 4096)
-            and torch.cuda.get_device_capability(hidden.device)[0] == 10
+            and is_sm10x(hidden.device)
             and not torch.cuda.is_current_stream_capturing()
         )
         return quantize, nvfp4 and quantize
@@ -353,28 +320,61 @@ class KimiK31DSA(KimiK3MLA):
             )
         self._head_gate = split_bf16x3(gate)
         self._head_gate_scale = self.indexer.softmax_scale * self.indexer.weights_scale
-        from rtp_llm.models_py.utils.stream_dag import StreamDag
+        self._head_gate_splitk_mm = None
+        try:
+            from rtp_llm.models_py.kernels.cuda.dense_bf16_gemm_sm100_splitk import (
+                prepare_splitk_bf16_mm_fp32,
+            )
+        except ImportError:
+            prepare_splitk_bf16_mm_fp32 = None
+        if prepare_splitk_bf16_mm_fp32 is not None:
+            self._head_gate_splitk_mm = prepare_splitk_bf16_mm_fp32(
+                self._head_gate, pdl=True
+            )
+        from rtp_llm.models_py.utils.stream_dag import (
+            StreamDag,
+            shared_side_streams,
+        )
 
-        dag = StreamDag(
-            torch.cuda.current_device(),
-            side_streams=("index_k", "head_gate", "sfa_query"),
+        device = torch.cuda.current_device()
+        side_pool = shared_side_streams(
+            device, ("index_k", "head_gate", "sfa_query")
         )
-        dag.add("gather", self._gather)
-        dag.add("input", self._input_projection, after=("gather",))
-        dag.add("index_k", self._index_keys, stream="index_k", after=("gather",))
-        dag.add(
-            "head_gate",
-            self._head_gate_projection,
-            stream="head_gate",
-            after=("gather",),
-        )
-        dag.add("norm", self._norm, after=("input",))
-        dag.add("sfa_query", self._sfa_query, stream="sfa_query", after=("norm",))
-        dag.add("index_q", self._index_queries, after=("norm", "head_gate"))
-        dag.add("topk", self._topk, after=("index_q", "index_k"))
-        dag.add("sfa", self._sfa, after=("topk", "sfa_query"))
-        dag.finalize()
-        self._dag = dag
+
+        def build_dag(*, with_head_gate: bool) -> StreamDag:
+            side_names = (
+                ("index_k", "head_gate", "sfa_query")
+                if with_head_gate
+                else ("index_k", "sfa_query")
+            )
+            d = StreamDag(device, side_streams=side_names, streams=side_pool)
+            d.add("gather", self._gather)
+            d.add("input", self._input_projection, after=("gather",))
+            d.add("index_k", self._index_keys, stream="index_k", after=("gather",))
+            if with_head_gate:
+                d.add(
+                    "head_gate",
+                    self._head_gate_projection,
+                    stream="head_gate",
+                    after=("gather",),
+                )
+            d.add("norm", self._norm, after=("input",))
+            d.add("sfa_query", self._sfa_query, stream="sfa_query", after=("norm",))
+            d.add(
+                "index_q",
+                self._index_queries,
+                after=("norm", "head_gate") if with_head_gate else ("norm",),
+            )
+            d.add("topk", self._topk, after=("index_q", "index_k"))
+            d.add("sfa", self._sfa, after=("topk", "sfa_query"))
+            d.finalize()
+            return d
+
+        self._dag = build_dag(with_head_gate=True)
+        # Packed NVFP4 decode computes head_gate inside _gather; omitting the
+        # no-op head_gate side-stream node avoids an empty join edge that forks
+        # a new CUDA Graph replay stream at every DSA layer.
+        self._packed_dag = build_dag(with_head_gate=False)
 
     # DAG nodes over one state namespace per call.
 
@@ -382,11 +382,19 @@ class KimiK31DSA(KimiK3MLA):
         s.fp4 = None
         if self._decode_nvfp4_ag is not None and type(s.hidden) is not torch.Tensor:
             _, _, head_gate = s.hidden.views()
-            head_gate.copy_(
-                torch.mm(
-                    s.hidden.local_hidden, self._head_gate, out_dtype=torch.float32
+            out_hg = (
+                self._head_gate_splitk_mm(
+                    s.hidden.local_hidden, self._head_gate, out=head_gate, pdl=True
                 )
+                if self._head_gate_splitk_mm is not None
+                else None
             )
+            if out_hg is None:
+                head_gate.copy_(
+                    torch.mm(
+                        s.hidden.local_hidden, self._head_gate, out_dtype=torch.float32
+                    )
+                )
             s.fp4, s.fp8, s.head_gate = self._decode_nvfp4_ag(s.hidden)
         else:
             s.full = all_gather(s.hidden, Group.TP)
@@ -503,6 +511,7 @@ class KimiK31DSA(KimiK3MLA):
             fmha.fmha_params,
             fmha.attn_inputs,
             fmha.cp_params,
+            sfa_params=s.sfa.page_rr_params,
         )
 
     def _sfa(self, s):
@@ -530,8 +539,13 @@ class KimiK31DSA(KimiK3MLA):
             indexer=indexer,
             indexer_cache=indexer_cache,
         )
+        dag = (
+            self._packed_dag
+            if (self._decode_nvfp4_ag is not None and type(hidden) is not torch.Tensor)
+            else self._dag
+        )
         with profile_scope("RTP::attention.dsa.prologue"):
-            self._dag.run(state, multi_stream=self.prologue == "multi_stream")
+            dag.run(state, multi_stream=self.prologue == "multi_stream")
         return state.output.reshape(-1, self.heads * self.v_dim), state.gate
 
     def _attend(self, qkv, fmha, cache, hidden, *, indexer_key=None):
@@ -588,6 +602,7 @@ class KimiK31DSA(KimiK3MLA):
                 indexer,
                 encoded_q_lora=encoded_q,
                 prepared_key=indexer_key,
+                sfa_params=sfa.page_rr_params,
             )
         with profile_scope("RTP::attention.mla.core"):
             output = sfa.forward(
@@ -673,7 +688,7 @@ class KimiK31DSA(KimiK3MLA):
                 and (self.q_rank, self.kv_rank, raw_key.shape[1]) == (1536, 512, 128)
                 and self.suffix_dim <= self.kv_rank
             ):
-                from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+                from rtp_llm.models_py.triton_kernels.mla.rmsnorm import (
                     grouped_indexer_k_sfa_kv_norm,
                 )
 
@@ -863,7 +878,7 @@ class KimiK31DSA(KimiK3MLA):
                 )
             )
         else:
-            from rtp_llm.models_py.kernels.cuda.dsa_head_weights_fp32 import (
+            from rtp_llm.models_py.triton_kernels.sparse_mla.dsa_head_weights_fp32 import (
                 project_prefill_head_weights,
             )
 
@@ -908,6 +923,7 @@ class KimiK31DSA(KimiK3MLA):
             head_weights,
             index_cache,
             index_fmha,
+            sfa_params=sfa.page_rr_params,
         )
         del index_query, head_weights
         with profile_scope("RTP::attention.dsa.sfa.sparse_attention"):

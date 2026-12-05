@@ -231,7 +231,7 @@ class PageRRSparseMlaOp(SparseMlaOp):
         ).transpose(0, 1)
 
     def _prefill_kv_chunks(self, query, kv, topk_indices, layer_id, workspace):
-        from rtp_llm.models_py.kernels.cuda.dsa_kv_chunk import map_dsa_chunk_slots
+        from rtp_llm.models_py.triton_kernels.mla.dsa_kv_chunk import map_dsa_chunk_slots
         from rtp_llm.models_py.triton_kernels.mla.lse_merge import (
             merge_attention_states_in_place as merge_mla_states_in_place,
         )
@@ -262,54 +262,73 @@ class PageRRSparseMlaOp(SparseMlaOp):
             raw_cache = kv.view(-1, params.kernel_page_size, kv.shape[-1])
             if fp8:
                 raw_cache = raw_cache.view(torch.uint8)
-            for block in execution.blocks:
-                with profile_scope("RTP::attention.dsa.sfa.kv_cache_read"):
-                    history = params.cache_adapter.read_prefix_chunk(
-                        raw_cache,
-                        params.block_table,
-                        block.descriptor,
-                        workspace=workspace,
-                        allow_reserved_block_zero=params.is_warmup,
-                    )
-                if fp8:
-                    from rtp_llm.ops.compute_ops import rtp_llm_ops
+            sfa_ingress = (
+                params.ingress_plans.get("sfa") if (fp8 and params.query_cp) else None
+            )
+            use_direct = sfa_ingress is not None and sfa_ingress.has_direct_buffer()
+            try:
+                for block in execution.blocks:
+                    if use_direct:
+                        with profile_scope("RTP::attention.dsa.sfa.kv_cache_direct"):
+                            history = sfa_ingress.materialize_sfa_block(
+                                block,
+                                raw_cache,
+                                params.block_table,
+                                params.cache_adapter,
+                                workspace=workspace,
+                                allow_reserved_block_zero=params.is_warmup,
+                            )
+                    else:
+                        with profile_scope("RTP::attention.dsa.sfa.kv_cache_read"):
+                            history = params.cache_adapter.read_prefix_chunk(
+                                raw_cache,
+                                params.block_table,
+                                block.descriptor,
+                                workspace=workspace,
+                                allow_reserved_block_zero=params.is_warmup,
+                            )
+                    if fp8:
+                        from rtp_llm.ops.compute_ops import rtp_llm_ops
 
-                    dense = workspace(
-                        "cache.dequant",
-                        (history.shape[0], self.kv_lora_rank + self.qk_rope_head_dim),
-                        torch.bfloat16,
-                    )
-                    table, lengths, starts = block.fp8_dequant_metadata
-                    # Reuse the existing 656-byte codec on a canonical chunk;
-                    # only this bounded BF16 chunk is materialized after transport.
-                    with profile_scope("RTP::attention.dsa.sfa.kv_dequant"):
-                        rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache(
-                            history.view(1, history.shape[0], 656),
-                            dense[:, : self.kv_lora_rank],
-                            dense[:, self.kv_lora_rank :],
-                            table,
-                            lengths,
-                            starts,
-                            1,
+                        dense = workspace(
+                            "cache.dequant",
+                            (history.shape[0], self.kv_lora_rank + self.qk_rope_head_dim),
+                            torch.bfloat16,
                         )
-                    history = dense
-                with profile_scope("RTP::attention.dsa.sfa.chunk_slot_map"):
-                    map_dsa_chunk_slots(topk_indices, params, block, slots)
-                with profile_scope("RTP::attention.dsa.sfa.chunk_qk_pv"):
-                    partial, lse = self._attention(query, history.unsqueeze(1), slots)
-                if chunked:
-                    with profile_scope("RTP::attention.dsa.sfa.chunk_latent_lse_merge"):
-                        merge_mla_states_in_place(
-                            running,
-                            running_lse,
-                            partial[:, :heads],
-                            lse[:, :heads],
-                            raw_partial_lse=True,
-                        )
-                else:
-                    # BF16 sparse Prefill already writes zero for empty rows.
-                    latent = partial[:, :heads]
-                del partial, lse, history
+                        table, lengths, starts = block.fp8_dequant_metadata
+                        # Reuse the existing 656-byte codec on a canonical chunk;
+                        # only this bounded BF16 chunk is materialized after transport.
+                        with profile_scope("RTP::attention.dsa.sfa.kv_dequant"):
+                            rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache_v2(
+                                history.view(1, history.shape[0], 656),
+                                dense,
+                                table,
+                                lengths,
+                                starts,
+                                1,
+                                history.shape[0],
+                            )
+                        history = dense
+                    with profile_scope("RTP::attention.dsa.sfa.chunk_slot_map"):
+                        map_dsa_chunk_slots(topk_indices, params, block, slots)
+                    with profile_scope("RTP::attention.dsa.sfa.chunk_qk_pv"):
+                        partial, lse = self._attention(query, history.unsqueeze(1), slots)
+                    if chunked:
+                        with profile_scope("RTP::attention.dsa.sfa.chunk_latent_lse_merge"):
+                            merge_mla_states_in_place(
+                                running,
+                                running_lse,
+                                partial[:, :heads],
+                                lse[:, :heads],
+                                raw_partial_lse=True,
+                            )
+                    else:
+                        # BF16 sparse Prefill already writes zero for empty rows.
+                        latent = partial[:, :heads]
+                    del partial, lse, history
+            finally:
+                if sfa_ingress is not None:
+                    sfa_ingress.clear_direct_buffer()
             if chunked:
                 # Reuses the now-dead KV arena; only one cast and V-up per layer.
                 latent = workspace("latent", (rows, heads, latent_dim), torch.bfloat16)
@@ -323,7 +342,7 @@ class PageRRSparseMlaOp(SparseMlaOp):
     def forward(
         self, q, kv, topk_indices, kv_scale=None, layer_id=0, prepared_query=False
     ):
-        from rtp_llm.models_py.kernels.cuda.dsa_kv_chunk import (
+        from rtp_llm.models_py.triton_kernels.mla.dsa_kv_chunk import (
             map_dsa_chunk_slots,
             normalize_sparse_partial,
         )
@@ -365,14 +384,30 @@ class PageRRSparseMlaOp(SparseMlaOp):
         if params.is_prefill:
             return self._prefill_kv_chunks(query, kv, topk_indices, layer_id, workspace)
         chunked = len(execution.blocks) > 1
-        lengths = workspace("lengths", (rows,), torch.int32)
-        slots = workspace("slots", (rows, self.top_k), torch.int32)
-        # The metadata-free kernel reads its per-row topk_length from the slot map.
-        counts = (
-            workspace("owned_slots", (rows,), torch.int32)
-            if self._decode_fp8_backend() == "metadata_free"
-            else None
+        direct_pair = getattr(execution, "_direct_mega_topk", None)
+        execution._direct_mega_topk = None
+        use_direct_slots = (
+            not chunked
+            and direct_pair is not None
+            and direct_pair[0] is topk_indices
         )
+        if use_direct_slots:
+            slots = topk_indices
+            lengths = direct_pair[1]
+            counts = (
+                direct_pair[1]
+                if self._decode_fp8_backend() == "metadata_free"
+                else None
+            )
+        else:
+            lengths = workspace("lengths", (rows,), torch.int32)
+            slots = workspace("slots", (rows, self.top_k), torch.int32)
+            # The metadata-free kernel reads its per-row topk_length from the slot map.
+            counts = (
+                workspace("owned_slots", (rows,), torch.int32)
+                if self._decode_fp8_backend() == "metadata_free"
+                else None
+            )
         weights = self.workspace_owner.value_weights[layer_id]
         if chunked:
             running = workspace("running", (rows, heads, value_dim), torch.float32)
@@ -394,16 +429,17 @@ class PageRRSparseMlaOp(SparseMlaOp):
             # Decode retains owner-local paged reads and projected-state DCP
             # combine. The Prefill latent merge policy is selected above.
             history = kv.view(-1, kv.shape[-1])
-            with profile_scope("RTP::attention.dsa.sfa.chunk_slot_map"):
-                map_dsa_chunk_slots(
-                    topk_indices,
-                    params,
-                    block,
-                    slots,
-                    block_table=execution.block_ids,
-                    lengths=lengths if number == 0 else None,
-                    counts=counts,
-                )
+            if not use_direct_slots:
+                with profile_scope("RTP::attention.dsa.sfa.chunk_slot_map"):
+                    map_dsa_chunk_slots(
+                        topk_indices,
+                        params,
+                        block,
+                        slots,
+                        block_table=execution.block_ids,
+                        lengths=lengths if number == 0 else None,
+                        counts=counts,
+                    )
             with profile_scope("RTP::attention.dsa.sfa.chunk_qk_pv"):
                 partial, lse = self._attention(
                     query, history.unsqueeze(1), slots, counts
@@ -511,7 +547,7 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         For producers that compute all heads on every rank: the result skips
         the query all-gather and padding of forward(); kc must hold every head.
         """
-        from rtp_llm.models_py.kernels.cuda.dsa_buffer_ops import absorbed_query
+        from rtp_llm.models_py.triton_kernels.mla.dsa_buffer_ops import absorbed_query
 
         heads = query.shape[1]
         key_up = self.weights[layer_id][W.mla_kc]
@@ -546,6 +582,21 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         params = self.page_rr_params
         if not (params.is_prefill and params.query_cp):
             return super()._write_kv_cache(compressed_kv, k_pe, kv_cache)
+        ingress = params.ingress_plans["sfa"]
+        if (
+            ingress.use_fp8
+            and self.kv_cache_write_op.kv_cache_type == "fp8_ds_mla"
+        ):
+            with profile_scope("RTP::attention.mla.kv_cache_write"):
+                ingress.run_fp8_sfa(
+                    compressed_kv,
+                    k_pe,
+                    kv_cache.kv_cache_base,
+                    params.kernel_page_size,
+                    self.kv_cache_write_op.scale,
+                    use_ue8m0=self.kv_cache_write_op.use_ue8m0,
+                )
+            return
         # Global positions are carried by the shared CP plan. Address mapping
         # is applied only after the projected values reach every cache owner.
         width = self.kv_lora_rank + self.rope_head_dim
@@ -579,7 +630,7 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         query_cp = params.is_prefill and params.query_cp
         if not query_cp and q.shape[1] == self.num_heads:
             return super()._apply_input_bmm(q, layer_id)
-        from rtp_llm.models_py.kernels.cuda.dsa_buffer_ops import absorbed_query
+        from rtp_llm.models_py.triton_kernels.mla.dsa_buffer_ops import absorbed_query
         from rtp_llm.utils.model_weight import W
 
         if q.shape[1] != self.workspace_owner.heads:
@@ -622,7 +673,9 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
             )
             else ("indexer", "sfa")
         )
-        if self.execution_phase is not None and self.page_rr_params.is_prefill:
+        if self.execution_phase is not None and (
+            self.page_rr_params.is_prefill or forbid_realloc
+        ):
             phases = (self.execution_phase,)
         for phase in phases:
             self.page_rr_params.prepare_execution(phase)

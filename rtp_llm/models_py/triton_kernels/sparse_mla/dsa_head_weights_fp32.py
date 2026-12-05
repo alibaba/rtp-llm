@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.utils.arch import supports_pdl
+
 MAX_K = 8192
 
 
@@ -32,7 +34,6 @@ def _fused_logits_head_gate_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
     W_IS_TRANSPOSED: tl.constexpr,
-    TILE_HEADS: tl.constexpr = False,
     APPLY_SCALE: tl.constexpr = True,
     BF16_DOT: tl.constexpr = False,
 ):
@@ -40,8 +41,6 @@ def _fused_logits_head_gate_kernel(
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
     mask_m = offs_m < T
     offs_n = tl.arange(0, BLOCK_N)
-    if TILE_HEADS:
-        offs_n += tl.program_id(1) * BLOCK_N
     mask_n = offs_n < N
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
@@ -76,6 +75,115 @@ def _fused_logits_head_gate_kernel(
                 out_dtype=tl.float32,
                 input_precision="ieee",
             )
+    if APPLY_SCALE:
+        qs = tl.load(
+            qs_ptr + offs_m[:, None] * stride_qs_t + offs_n[None, :],
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+        acc = acc * qs * scale_const
+    tl.store(
+        out_ptr + offs_m[:, None] * stride_o_t + offs_n[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+
+
+@triton.jit
+def _fused_logits_head_gate_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    partials_ptr,
+    T,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    stride_x_t,
+    stride_w_n,
+    stride_w_k,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    W_IS_TRANSPOSED: tl.constexpr,
+    BF16_DOT: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    mask_m = offs_m < T
+    offs_n = tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    k_per_split: tl.constexpr = K // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for dk in tl.static_range(0, k_per_split, BLOCK_K):
+        offs_k = k_start + dk + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_x_t + offs_k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+        if W_IS_TRANSPOSED:
+            w = tl.load(
+                w_ptr + offs_k[:, None] * stride_w_k + offs_n[None, :] * stride_w_n,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+        else:
+            w = tl.load(
+                w_ptr + offs_n[:, None] * stride_w_n + offs_k[None, :] * stride_w_k,
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            w = tl.trans(w)
+        if BF16_DOT:
+            acc = tl.dot(
+                x.to(tl.bfloat16), w.to(tl.bfloat16), acc, out_dtype=tl.float32
+            )
+        else:
+            acc += tl.dot(
+                x.to(tl.float32),
+                w.to(tl.float32),
+                out_dtype=tl.float32,
+                input_precision="ieee",
+            )
+    tl.store(
+        partials_ptr + (pid_k * T + offs_m[:, None]) * N + offs_n[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _fused_logits_head_gate_splitk_reduce_kernel(
+    partials_ptr,
+    qs_ptr,
+    out_ptr,
+    scale_const,
+    T,
+    N: tl.constexpr,
+    stride_qs_t,
+    stride_o_t,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    APPLY_SCALE: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    mask_m = offs_m < T
+    offs_n = tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        acc += tl.load(
+            partials_ptr + (sk * T + offs_m[:, None]) * N + offs_n[None, :],
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        )
     if APPLY_SCALE:
         qs = tl.load(
             qs_ptr + offs_m[:, None] * stride_qs_t + offs_n[None, :],
@@ -252,24 +360,52 @@ def fused_logits_head_gate(
             BLOCK_K=BLOCK_K,
             num_warps=num_warps,
         )
-    else:
-        # A small Decode batch benefits from more CTAs over independent outputs.
-        # Keep the same IEEE dot products and 128-wide K reduction per output.
-        tile_heads = (
-            tile_decode_output
-            and policy_rows <= 128
-            and K == 7168
-            and N == 32
-            and x.dtype == torch.bfloat16
-            and weight.dtype == torch.float32
-            and w_is_transposed
+    elif policy_rows <= 128 and K == 7168 and N <= 128:
+        split_k = 14
+        block_m = 32
+        block_k = 128
+        block_n = triton.next_power_of_2(max(N, 16))
+        partials = torch.empty((split_k, T, N), dtype=torch.float32, device=x.device)
+        _fused_logits_head_gate_splitk_kernel[(triton.cdiv(T, block_m), split_k)](
+            x,
+            weight,
+            partials,
+            T,
+            K,
+            N,
+            x.stride(0),
+            weight.stride(0),
+            weight.stride(1),
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            BLOCK_N=block_n,
+            SPLIT_K=split_k,
+            W_IS_TRANSPOSED=w_is_transposed,
+            BF16_DOT=bf16_dot,
+            num_warps=4,
+            num_stages=3,
         )
-        BLOCK_M = 16 if tile_heads else 32
+        _fused_logits_head_gate_splitk_reduce_kernel[(triton.cdiv(T, block_m),)](
+            partials,
+            qs_2d,
+            out_2d,
+            float(scale_const),
+            T,
+            N,
+            qs_2d.stride(0),
+            out_2d.stride(0),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            SPLIT_K=split_k,
+            APPLY_SCALE=True,
+            num_warps=2,
+        )
+    else:
+        del tile_decode_output
+        BLOCK_M = 32
         BLOCK_K = 128
-        BLOCK_N = 16 if tile_heads else triton.next_power_of_2(max(N, 16))
+        BLOCK_N = triton.next_power_of_2(max(N, 16))
         grid = (triton.cdiv(T, BLOCK_M),)
-        if tile_heads:
-            grid += (triton.cdiv(N, BLOCK_N),)
         num_warps = 4 if N <= 128 else 8
         _fused_logits_head_gate_kernel[grid](
             x,
@@ -289,9 +425,50 @@ def fused_logits_head_gate(
             BLOCK_K=BLOCK_K,
             BLOCK_N=BLOCK_N,
             W_IS_TRANSPOSED=w_is_transposed,
-            TILE_HEADS=tile_heads,
             BF16_DOT=bf16_dot,
             num_warps=num_warps,
             num_stages=3,
         )
     return out_2d.unsqueeze(-1)
+
+
+@triton.jit
+def _fold_head_gate_kernel(
+    Gate,
+    PackedScale,
+    Out,
+    Scale,
+    G_ROW: tl.constexpr,
+    S_ROW: tl.constexpr,
+    HEADS: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
+):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0)
+    h = tl.arange(0, HEADS)
+    g0 = tl.load(Gate + row * G_ROW + h)
+    g1 = tl.load(Gate + row * G_ROW + HEADS + h)
+    g2 = tl.load(Gate + row * G_ROW + 2 * HEADS + h)
+    packed = tl.load(PackedScale + (row * HEADS + h) * S_ROW)
+    q_scale = ((packed & 0xFF) << 23).to(tl.float32, bitcast=True)
+    tl.store(Out + row * HEADS + h, (g0 + g1 + g2) * q_scale * Scale)
+
+
+def fold_head_gate_scales(head_gate, packed_scale, scale, heads):
+    rows = head_gate.shape[0]
+    out = torch.empty((rows, heads, 1), dtype=torch.float32, device=head_gate.device)
+    if rows:
+        _fold_head_gate_kernel[(rows,)](
+            head_gate,
+            packed_scale,
+            out,
+            float(scale),
+            head_gate.stride(0),
+            packed_scale.stride(0),
+            heads,
+            launch_pdl=supports_pdl(head_gate.device.index),
+            num_warps=1,
+        )
+    return out

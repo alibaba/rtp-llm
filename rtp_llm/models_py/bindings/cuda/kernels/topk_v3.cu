@@ -483,14 +483,13 @@ __launch_bounds__(device::topk::TopKConfig::kBlockSize,
                   device::topk::TopKConfig::kOccupancy) void select_bounded(const __grid_constant__ Params params) {
     device::enable_smem_spilling();
     const auto problem = params.problem(blockIdx.x);
-    for (uint32_t i = threadIdx.x; i < problem.topk; i += blockDim.x) {
-        problem.out[i]           = -1;
-        problem.output_scores[i] = -CUDART_INF_F;
-    }
-    __syncthreads();
     if (problem.seq_len <= problem.topk) {
         for (uint32_t i = threadIdx.x; i < problem.seq_len; i += blockDim.x)
             problem.emit(i, i);
+        for (uint32_t i = problem.seq_len + threadIdx.x; i < problem.topk; i += blockDim.x) {
+            problem.out[i]           = -1;
+            problem.output_scores[i] = -CUDART_INF_F;
+        }
         return;
     }
     __shared__ device::topk::MaxSmem<typename Implementation::Smem> smem;
@@ -515,13 +514,37 @@ void launch_bounded_dsa_topk(Params params, int64_t rows, int64_t width, cudaStr
             <<<rows, device::topk::TopKConfig::kBlockSize, 0, stream>>>(params);
 }
 
+struct MonotonicDsaTopKParams {
+    const float*   scores;
+    const int32_t* starts;
+    const int32_t* ends;
+    float*         selected_scores;
+    int32_t*       selected_positions;
+    int64_t        score_stride;
+    uint32_t       width, topk;
+    int32_t        first_position;
+    __device__ device::k31_range_topk::MonotonicTopKProblem problem(uint32_t row) const {
+        const uint32_t start = min(static_cast<uint32_t>(max(starts ? starts[row] : 0, 0)), width);
+        const uint32_t end =
+            max(start, min(static_cast<uint32_t>(max(ends ? ends[row] : static_cast<int32_t>(width), 0)), width));
+        return device::k31_range_topk::MonotonicTopKProblem{
+            {scores + row * score_stride + start, first_position + static_cast<int32_t>(start)},
+            nullptr,
+            selected_scores + static_cast<uint64_t>(row) * topk,
+            selected_positions + static_cast<uint64_t>(row) * topk,
+            topk,
+            end - start};
+    }
+};
+
 void dsa_select_topk_candidates(torch::Tensor                scores,
                                 torch::Tensor                positions,
                                 c10::optional<torch::Tensor> starts,
                                 c10::optional<torch::Tensor> ends,
                                 torch::Tensor                out_scores,
                                 torch::Tensor                out_positions,
-                                int64_t                      topk) {
+                                int64_t                      topk,
+                                c10::optional<int64_t>       first_position) {
     TORCH_CHECK(scores.is_cuda() && scores.scalar_type() == torch::kFloat32 && scores.dim() == 2
                     && scores.stride(1) == 1,
                 "FP32 CUDA score rows required");
@@ -563,7 +586,20 @@ void dsa_select_topk_candidates(torch::Tensor                scores,
                            static_cast<uint32_t>(width),
                            static_cast<uint32_t>(topk)};
     const auto                 stream = at::cuda::getCurrentCUDAStream(scores.get_device());
-    launch_bounded_dsa_topk(p, rows, width, stream);
+    if (first_position.has_value() && positions.dim() == 1 && *first_position >= 0 && *first_position <= static_cast<int64_t>(INT32_MAX) - width) {
+        MonotonicDsaTopKParams mp{scores.data_ptr<float>(),
+                                  starts ? starts->data_ptr<int32_t>() : nullptr,
+                                  ends ? ends->data_ptr<int32_t>() : nullptr,
+                                  out_scores.data_ptr<float>(),
+                                  out_positions.data_ptr<int32_t>(),
+                                  scores.stride(0),
+                                  static_cast<uint32_t>(width),
+                                  static_cast<uint32_t>(topk),
+                                  static_cast<int32_t>(*first_position)};
+        launch_bounded_dsa_topk(mp, rows, width, stream);
+    } else {
+        launch_bounded_dsa_topk(p, rows, width, stream);
+    }
     TORCH_CHECK(cudaGetLastError() == cudaSuccess, "Bounded selector launch failed");
 }
 

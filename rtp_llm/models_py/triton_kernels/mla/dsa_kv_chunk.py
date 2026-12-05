@@ -1,7 +1,11 @@
 """Map final global TopK positions to one KV workspace and normalize empties."""
 
+import torch
 import triton
 import triton.language as tl
+
+
+from rtp_llm.models_py.utils.arch import supports_pdl
 
 
 @triton.jit
@@ -28,7 +32,11 @@ def _map_slots(
     BLOCK: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     COMPACT: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     pos = tl.load(Indices + row * TOPK + col, col < TOPK, other=-1)
@@ -116,6 +124,7 @@ def map_dsa_chunk_slots(
             block_size,
             lengths is not None,
             counts is not None,
+            launch_pdl=supports_pdl(indices.device.index),
             num_warps=num_warps,
         )
     else:
@@ -137,23 +146,37 @@ def _normalize_partial(
     l0: tl.constexpr,
     l1: tl.constexpr,
     HEADS: tl.constexpr,
+    HBLOCK: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    lse = tl.load(LSE + row * l0 + head * l1)
+    h = tl.arange(0, HBLOCK)
+    h_mask = h < HEADS
+    lse = tl.load(LSE + row * l0 + h * l1, mask=h_mask, other=-float("inf"))
     valid = (lse != float("inf")) & (lse != -float("inf")) & (lse == lse)
     if HAS_LENGTHS:
         valid = valid & (tl.load(Lengths + row) > 0)
-    if not valid:
-        d = tl.arange(0, BLOCK).to(tl.int64)
-        tl.store(Output + row * o0 + head * o1 + d, 0, d < DIM)
     tl.store(
-        NormalLSE + row * HEADS + head,
+        NormalLSE + row * HEADS + h,
         tl.where(valid, lse * LSE_SCALE, -float("inf")),
+        mask=h_mask,
     )
+    any_invalid = tl.sum((h_mask & (~valid)).to(tl.int32), axis=0) > 0
+    if any_invalid:
+        d = tl.arange(0, BLOCK).to(tl.int64)
+        for hi in range(HEADS):
+            lv = tl.load(LSE + row * l0 + hi * l1)
+            ok = (lv != float("inf")) & (lv != -float("inf")) & (lv == lv)
+            if HAS_LENGTHS:
+                ok = ok & (tl.load(Lengths + row) > 0)
+            if not ok:
+                tl.store(Output + row * o0 + hi * o1 + d, 0, d < DIM)
 
 
 def normalize_sparse_partial(
@@ -163,7 +186,7 @@ def normalize_sparse_partial(
     if normal_lse.shape != (output.shape[0], heads):
         raise ValueError("partial attention LSE shape differs from its head layout")
     if output.shape[0]:
-        _normalize_partial[(output.shape[0], heads)](
+        _normalize_partial[(output.shape[0],)](
             output,
             lse,
             normal_lse,
@@ -174,7 +197,10 @@ def normalize_sparse_partial(
             lse.stride(0),
             lse.stride(1),
             heads,
+            triton.next_power_of_2(heads),
             output.shape[2],
             triton.next_power_of_2(output.shape[2]),
             lengths is not None,
+            launch_pdl=supports_pdl(output.device.index),
+            num_warps=2,
         )

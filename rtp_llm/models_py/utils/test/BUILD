@@ -1,3 +1,5 @@
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+
 py_test(
     name = "cutlass_import_path_test",
     srcs = ["cutlass_import_path_test.py"],
@@ -55,4 +57,13 @@ py_test (
         "gpu_count": "1",
     },
     tags = ["L20_CU13"],
+)
+
+cuda13_sm100_py_test(
+    name = "stream_dag_cuda_graph_test",
+    srcs = ["stream_dag_cuda_graph_test.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+        "//rtp_llm:triton",
+    ],
 )

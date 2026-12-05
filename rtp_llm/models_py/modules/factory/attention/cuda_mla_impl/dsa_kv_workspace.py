@@ -249,6 +249,7 @@ class DsaWorkspaceOwner:
         if any(n <= 0 for n in self.budgets.values()):
             raise ValueError("DSA phase memory budgets must be positive")
         self.phases = {}
+        self._direct_ingresses = []
         self.value_weights = {}
         self.prefill_query_cp = False
         self.query_layout = None
@@ -287,6 +288,8 @@ class DsaWorkspaceOwner:
         # peak. Keep capacities/plans at model scope, but relinquish eager
         # tensor leases between attention regions. PyTorch's allocator can
         # reuse that storage; captured bucket pointers are never released.
+        for ingress in self._direct_ingresses:
+            ingress.clear_direct_buffer()
         for (name, graph_key), phase in self.phases.items():
             if graph_key is None:
                 phase.release()

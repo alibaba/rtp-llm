@@ -71,13 +71,22 @@ class PageRRMegaTopK:
             torch.cuda.synchronize(device)
 
     def __call__(
-        self, logits, local_lens, positions, block_table, rows_per_request, out, count
+        self,
+        logits,
+        local_lens,
+        positions,
+        block_table,
+        rows_per_request,
+        out,
+        count,
+        *,
+        direct_slots: bool = False,
     ):
-        """Fill out [rows, topk] with this rank's selected global positions (then -1) and count [rows].
+        """Fill out [rows, topk] with this rank's selected positions/KV slots (then -1) and count [rows].
 
-        logits [rows, >= local len] float32 over this rank's local positions; local_lens [rows]
-        int32; positions [rows] int32, each row's global query position (-1 marks padding);
-        block_table [requests, pages] int32 kernel pages, row r of request r // rows_per_request.
+        When direct_slots=True, passes global_page_tokens=0 so mega_topk writes
+        physical KV slots via block_table directly, eliminating the separate
+        map_dsa_chunk_slots pass on single-block Decode.
         """
         rtp_llm_ops.mega_topk(
             logits,
@@ -96,7 +105,7 @@ class PageRRMegaTopK:
             self.topk,
             self.max_local_kvlen,
             self.resident,
-            self.page_tokens,
+            0 if direct_slots else self.page_tokens,
         )
         return out, count
 

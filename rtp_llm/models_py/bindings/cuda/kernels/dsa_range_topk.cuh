@@ -100,6 +100,7 @@ struct DsaRadixBase: base::TopKRadixBase<kBits> {
 // The GLM radix algorithm consumes this request-local span. Input holes and
 // non-finite scores are canonicalized in registers, never in the score matrix.
 struct DenseScoreInput {
+    static constexpr bool   kAlwaysNonNegativePos = false;
     const float*            scores;
     SGL_DEVICE const float* pointer(uint32_t index) const {
         return scores + index;
@@ -109,11 +110,24 @@ struct DenseScoreInput {
     }
 };
 
+struct MonotonicScoreInput {
+    static constexpr bool   kAlwaysNonNegativePos = true;
+    const float*            scores;
+    int32_t                 first_position;
+    SGL_DEVICE const float* pointer(uint32_t index) const {
+        return scores + index;
+    }
+    SGL_DEVICE int32_t position(const int32_t*, uint32_t index) const {
+        return first_position + static_cast<int32_t>(index);
+    }
+};
+
 struct PageRRScoreInput {
-    const float* scores;
-    uint64_t     owner_stride;
-    uint32_t     page_shift, owner_shift, page_mask, owner_mask;
-    int32_t      first_position;
+    static constexpr bool kAlwaysNonNegativePos = false;
+    const float*          scores;
+    uint64_t              owner_stride;
+    uint32_t              page_shift, owner_shift, page_mask, owner_mask;
+    int32_t               first_position;
 
     // Visit logical columns in the same order as the dense selector.
     SGL_DEVICE const float* pointer(uint32_t index) const {
@@ -142,7 +156,10 @@ struct TopKProblemWithInput {
         return input.position(positions, index);
     }
     SGL_DEVICE float normalize(float value, uint32_t idx) const {
-        const bool valid = (__float_as_uint(value) & 0x7fffffffu) < 0x7f800000u && position(idx) >= 0;
+        bool valid = (__float_as_uint(value) & 0x7fffffffu) < 0x7f800000u;
+        if constexpr (!Input::kAlwaysNonNegativePos) {
+            valid = valid && position(idx) >= 0;
+        }
         return valid ? (value == 0.0f ? 0.0f : value) : -CUDART_INF_F;
     }
     SGL_DEVICE float load(uint32_t idx) const {
@@ -150,22 +167,31 @@ struct TopKProblemWithInput {
     }
     SGL_DEVICE uint32_t tie_position(uint32_t idx) const {
         const float value = *score_ptr(idx);
-        return ((__float_as_uint(value) & 0x7fffffffu) < 0x7f800000u && position(idx) >= 0) ?
-                   static_cast<uint32_t>(position(idx)) :
-                   idx;
+        bool        valid = (__float_as_uint(value) & 0x7fffffffu) < 0x7f800000u;
+        if constexpr (!Input::kAlwaysNonNegativePos) {
+            valid = valid && position(idx) >= 0;
+        }
+        return valid ? static_cast<uint32_t>(position(idx)) : idx;
     }
-    SGL_DEVICE void emit(uint32_t slot, uint32_t idx) const {
+    SGL_DEVICE void emit_known(uint32_t slot, float raw_value, uint32_t idx) const {
         if (slot >= topk)
             return;
-        const float value   = *score_ptr(idx);
-        const bool  valid   = (__float_as_uint(value) & 0x7fffffffu) < 0x7f800000u && position(idx) >= 0;
-        out[slot]           = valid ? position(idx) : -1;
-        output_scores[slot] = valid ? value : -CUDART_INF_F;
+        const int32_t pos   = position(idx);
+        bool          valid = (__float_as_uint(raw_value) & 0x7fffffffu) < 0x7f800000u;
+        if constexpr (!Input::kAlwaysNonNegativePos) {
+            valid = valid && pos >= 0;
+        }
+        out[slot]           = valid ? pos : -1;
+        output_scores[slot] = valid ? raw_value : -CUDART_INF_F;
+    }
+    SGL_DEVICE void emit(uint32_t slot, uint32_t idx) const {
+        emit_known(slot, *score_ptr(idx), idx);
     }
 };
 
-using TopKProblem       = TopKProblemWithInput<DenseScoreInput>;
-using PageRRTopKProblem = TopKProblemWithInput<PageRRScoreInput>;
+using TopKProblem          = TopKProblemWithInput<DenseScoreInput>;
+using MonotonicTopKProblem = TopKProblemWithInput<MonotonicScoreInput>;
+using PageRRTopKProblem    = TopKProblemWithInput<PageRRScoreInput>;
 
 using base::TieValue;
 
@@ -469,7 +495,8 @@ SGL_DEVICE void stable_handle_tie(const TieValue*                           tie_
             problem.emit(base_out + i, tie_buffer[i].idx);
         }
         for (uint32_t i = num_ties + tx; i < remaining_topk; i += kBlockSize) {
-            problem.out[base_out + i] = -1;
+            problem.out[base_out + i]           = -1;
+            problem.output_scores[base_out + i] = -CUDART_INF_F;
         }
         return;
     }
@@ -794,10 +821,10 @@ struct TopKStreaming: TopKRegister<2> {
         const float    v_lo                        = bounds.x;
         const bool     exact_coarse_classification = needs_exact_coarse_classification<Base::kHistBits>(threshold_bin);
         const uint32_t topk                        = problem.topk;
-        const auto     collect_above               = [&](uint32_t idx) {
+        const auto collect_above = [&](float raw_value, uint32_t idx) {
             const uint32_t pos = atomicAdd(&smem->count_gt, 1u);
             if (pos < topk) {
-                problem.emit(pos, idx);
+                problem.emit_known(pos, raw_value, idx);
             }
         };
         const auto collect_equal = [&](float value, uint32_t idx) {
@@ -808,30 +835,23 @@ struct TopKStreaming: TopKRegister<2> {
         };
         if (__builtin_expect(exact_coarse_classification, false)) {
             Base::template for_each_input_address<kAlignedInput>(
-                address, problem.seq_len, [&](float value, uint32_t idx) {
-                    value              = problem.normalize(value, idx);
-                    const uint32_t bin = base::extract_coarse_bin<Base::kHistBits>(value);
+                address, problem.seq_len, [&](float raw_value, uint32_t idx) {
+                    const float    value = problem.normalize(raw_value, idx);
+                    const uint32_t bin   = base::extract_coarse_bin<Base::kHistBits>(value);
                     if (bin > threshold_bin) {
-                        collect_above(idx);
+                        collect_above(raw_value, idx);
                     } else if (bin == threshold_bin) {
                         collect_equal(value, idx);
                     }
                 });
         } else {
             Base::template for_each_input_address<kAlignedInput>(
-                address, problem.seq_len, [&](float value, uint32_t idx) {
-                    value = problem.normalize(value, idx);
+                address, problem.seq_len, [&](float raw_value, uint32_t idx) {
+                    const float value = problem.normalize(raw_value, idx);
                     if (value >= v_hi) {
-                        collect_above(idx);
+                        collect_above(raw_value, idx);
                     } else if (value >= v_lo) {
                         collect_equal(value, idx);
-                    } else if (base::is_nan(value)) {
-                        const uint32_t bin = base::extract_coarse_bin<Base::kHistBits>(value);
-                        if (bin > threshold_bin) {
-                            collect_above(idx);
-                        } else if (bin == threshold_bin) {
-                            collect_equal(value, idx);
-                        }
                     }
                 });
         }

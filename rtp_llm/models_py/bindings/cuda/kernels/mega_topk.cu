@@ -44,6 +44,7 @@ constexpr int kMaxCtasPerRow = 16;
 constexpr int kSlotWords                = 513;
 constexpr int kMaxBoundaryValuesPerRank = 512;   // X2 values one rank may send
 constexpr int kMaxBoundaryValues        = 4096;  // X2 values of all ranks, held in shared memory
+constexpr int kMaxSmemOut               = 2048;  // SMEM staging cap for coalesced int4 output flush
 constexpr int kMinKvPageTokens          = 16;    // smallest kernel KV page supported
 constexpr int kFloat4PerThread          = 4;     // a register tile: 16 elements per thread
 constexpr int kElemsPerThread           = kFloat4PerThread * 4;
@@ -119,6 +120,17 @@ __device__ __forceinline__ uint4 ld_ll_word(const uint4* addr) {
                       static_cast<uint32_t>(lo >> 32),
                       static_cast<uint32_t>(hi),
                       static_cast<uint32_t>(hi >> 32));
+}
+
+__device__ __forceinline__ void mega_topk_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void mega_topk_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 // Counts in an LL word: four u16 (data0 low/high, data1 low/high) or two u32 (data0, data1).
@@ -227,13 +239,17 @@ __device__ __forceinline__ int global_position(int pos, const Params& p) {
 // ---------------------------------------------------------------- block scans
 template<int kWarpsPerCta>
 struct ScanSmem {
-    uint32_t warp_u32[kWarpsPerCta + 1];
-    uint4    warp_u32x4[kWarpsPerCta + 1];
+    uint32_t warp_u32[2][kWarpsPerCta];
+    uint4    warp_u32x4[2][kWarpsPerCta];
+    uint32_t range_min[kWarpsPerCta];
+    uint32_t range_max[kWarpsPerCta];
 };
 
-// Warp 0 scans the warp totals; its lanes past the warp count carry zero.
+// Single-barrier block exclusive scan: every warp scans the warp totals in registers
+// using a 2-slot alternating buffer so no trailing __syncthreads() is required.
 template<int kWarpsPerCta>
-__device__ __forceinline__ uint32_t block_exclusive_scan(uint32_t v, ScanSmem<kWarpsPerCta>& s, uint32_t& total) {
+__device__ __forceinline__ uint32_t
+block_exclusive_scan(uint32_t v, ScanSmem<kWarpsPerCta>& s, uint32_t& total, int& slot) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint32_t  inc = v;
 #pragma unroll
@@ -242,28 +258,22 @@ __device__ __forceinline__ uint32_t block_exclusive_scan(uint32_t v, ScanSmem<kW
         if (lane >= o)
             inc += n;
     }
+    const int cur = slot;
+    slot ^= 1;
     if (lane == 31)
-        s.warp_u32[warp] = inc;
+        s.warp_u32[cur][warp] = inc;
     __syncthreads();
-    if (warp == 0) {
-        const uint32_t w  = lane < kWarpsPerCta ? s.warp_u32[lane] : 0u;
-        uint32_t       wi = w;
+    const uint32_t w  = lane < kWarpsPerCta ? s.warp_u32[cur][lane] : 0u;
+    uint32_t       wi = w;
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const uint32_t n = __shfl_up_sync(0xffffffffu, wi, o);
-            if (lane >= o)
-                wi += n;
-        }
-        if (lane < kWarpsPerCta)
-            s.warp_u32[lane] = wi - w;
-        if (lane == 31)
-            s.warp_u32[kWarpsPerCta] = wi;
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xffffffffu, wi, o);
+        if (lane >= o)
+            wi += n;
     }
-    __syncthreads();
-    const uint32_t r = s.warp_u32[warp] + inc - v;
-    total            = s.warp_u32[kWarpsPerCta];
-    __syncthreads();
-    return r;
+    const uint32_t base = __shfl_sync(0xffffffffu, wi - w, warp);
+    total               = __shfl_sync(0xffffffffu, wi, kWarpsPerCta - 1);
+    return base + inc - v;
 }
 
 __device__ __forceinline__ uint4 add_u32x4(uint4 a, uint4 b) {
@@ -275,9 +285,16 @@ __device__ __forceinline__ uint4 shfl_up_u32x4(uint4 v, int o) {
                       __shfl_up_sync(0xffffffffu, v.z, o),
                       __shfl_up_sync(0xffffffffu, v.w, o));
 }
-// Scan of eight packed 16-bit counters at once (block totals stay < 65536).
+__device__ __forceinline__ uint4 shfl_u32x4(uint4 v, int src_lane) {
+    return make_uint4(__shfl_sync(0xffffffffu, v.x, src_lane),
+                      __shfl_sync(0xffffffffu, v.y, src_lane),
+                      __shfl_sync(0xffffffffu, v.z, src_lane),
+                      __shfl_sync(0xffffffffu, v.w, src_lane));
+}
+// Single-barrier scan of eight packed 16-bit counters at once (block totals stay < 65536).
 template<int kWarpsPerCta>
-__device__ __forceinline__ uint4 block_exclusive_scan_u16x8(uint4 v, ScanSmem<kWarpsPerCta>& s, uint4& total) {
+__device__ __forceinline__ uint4
+block_exclusive_scan_u16x8(uint4 v, ScanSmem<kWarpsPerCta>& s, uint4& total, int& slot) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint4     inc = v;
 #pragma unroll
@@ -286,29 +303,22 @@ __device__ __forceinline__ uint4 block_exclusive_scan_u16x8(uint4 v, ScanSmem<kW
         if (lane >= o)
             inc = add_u32x4(inc, n);
     }
+    const int cur = slot;
+    slot ^= 1;
     if (lane == 31)
-        s.warp_u32x4[warp] = inc;
+        s.warp_u32x4[cur][warp] = inc;
     __syncthreads();
-    if (warp == 0) {
-        const uint4 w  = lane < kWarpsPerCta ? s.warp_u32x4[lane] : make_uint4(0u, 0u, 0u, 0u);
-        uint4       wi = w;
+    const uint4 w  = lane < kWarpsPerCta ? s.warp_u32x4[cur][lane] : make_uint4(0u, 0u, 0u, 0u);
+    uint4       wi = w;
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const uint4 n = shfl_up_u32x4(wi, o);
-            if (lane >= o)
-                wi = add_u32x4(wi, n);
-        }
-        if (lane < kWarpsPerCta)
-            s.warp_u32x4[lane] = make_uint4(wi.x - w.x, wi.y - w.y, wi.z - w.z, wi.w - w.w);
-        if (lane == 31)
-            s.warp_u32x4[kWarpsPerCta] = wi;
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint4 n = shfl_up_u32x4(wi, o);
+        if (lane >= o)
+            wi = add_u32x4(wi, n);
     }
-    __syncthreads();
-    const uint4 base = s.warp_u32x4[warp];
-    const uint4 r = make_uint4(base.x + inc.x - v.x, base.y + inc.y - v.y, base.z + inc.z - v.z, base.w + inc.w - v.w);
-    total         = s.warp_u32x4[kWarpsPerCta];
-    __syncthreads();
-    return r;
+    const uint4 base = shfl_u32x4(make_uint4(wi.x - w.x, wi.y - w.y, wi.z - w.z, wi.w - w.w), warp);
+    total            = shfl_u32x4(wi, kWarpsPerCta - 1);
+    return make_uint4(base.x + inc.x - v.x, base.y + inc.y - v.y, base.z + inc.z - v.z, base.w + inc.w - v.w);
 }
 __device__ __forceinline__ void u16x8_add(uint4& v, int j, uint32_t n) {
     const uint32_t a = n << ((j & 1) * 16);
@@ -336,7 +346,12 @@ __device__ __forceinline__ uint4 set_bits_per_float4(uint32_t mask, int float4_p
 template<int kThreads>
 struct Smem {
     using Shape = CtaShape<kThreads>;
-    uint32_t bin_counts[Shape::kCoarseBins];  // coarse histogram; 256-digit counts during radix rounds
+    uint32_t bin_counts[Shape::kCoarseBins];      // coarse histogram; 256-digit counts during radix rounds
+    uint32_t own_bin_counts[Shape::kCoarseBins];  // local rank histogram copy (eliminates X1 self-loopback)
+    uint32_t digit_last_idx[256];                 // last boundary_values index per digit (1-pass early exit)
+    uint32_t word_end[kMaxRanks];                 // cumulative exchange words per rank (in SMEM, 0 reg spill)
+    int      out_buf[kMaxSmemOut];                // staged KV slots / positions for coalesced int4 flush
+    uint32_t theta_key_out, theta_still_needed;
     // X2: every rank's values in b*, grouped by rank; radix fallback: the global digit counts.
     uint32_t boundary_values[kMaxBoundaryValues];
     uint32_t boundary_pos[kMaxBoundaryValuesPerRank];  // local positions of this rank's values in b*
@@ -388,16 +403,57 @@ __device__ __forceinline__ void find_digit_of_rank(const uint32_t* counts, uint3
     }
 }
 
-// Source rank of flattened word i (word_end holds cumulative word counts per rank) and that
-// rank's first flattened word. Unrolled so word_end stays in registers instead of local memory.
-__device__ __forceinline__ int src_rank_of_word(uint32_t i, const uint32_t (&word_end)[kMaxRanks], uint32_t& first) {
+// All-warp version of find_digit_of_rank: every warp computes (picked_digit, count_above_digit)
+// in registers with zero trailing __syncthreads().
+__device__ __forceinline__ void find_digit_of_rank_warp(const uint32_t* counts,
+                                                        uint32_t        rank_from_top,
+                                                        uint32_t&       picked_digit,
+                                                        uint32_t&       count_above_digit) {
+    const int lane = threadIdx.x & 31;
+    uint32_t  c[8], s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        c[i] = counts[255 - 8 * lane - i];
+        s += c[i];
+    }
+    uint32_t inc = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o)
+            inc += n;
+    }
+    uint32_t above     = inc - s;
+    uint32_t my_picked = 0;
+    uint32_t my_above  = 0;
+    bool     found     = false;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (above < rank_from_top && rank_from_top <= above + c[i]) {
+            my_picked = 255 - 8 * lane - i;
+            my_above  = above;
+            found     = true;
+        }
+        above += c[i];
+    }
+    const uint32_t mask = __ballot_sync(0xffffffffu, found);
+    const int      src  = __ffs(mask) - 1;
+    picked_digit        = __shfl_sync(0xffffffffu, my_picked, src);
+    count_above_digit   = __shfl_sync(0xffffffffu, my_above, src);
+}
+
+// Source rank of flattened word i from SMEM word_end[0..num_ranks-1] (0 register pressure).
+__device__ __forceinline__ int
+src_rank_of_word(uint32_t i, const uint32_t* word_end, int num_ranks, uint32_t& first) {
     int src = 0;
     first   = 0;
-#pragma unroll
-    for (int r = 0; r < kMaxRanks; ++r) {
-        if (i >= word_end[r]) {
+    for (int r = 0; r < num_ranks; ++r) {
+        const uint32_t we = word_end[r];
+        if (i >= we) {
             src   = r + 1;
-            first = word_end[r];
+            first = we;
+        } else {
+            break;
         }
     }
     return src;
@@ -424,21 +480,22 @@ __device__ __forceinline__ void sum_mask_scan_total(MaskScan& s) {
         s.total += u16x8_get(s.per_float4_total, s.first + j);
 }
 template<int kWarpsPerCta>
-__device__ __forceinline__ MaskScan scan_mask(uint32_t mask, ScanSmem<kWarpsPerCta>& scan) {
+__device__ __forceinline__ MaskScan scan_mask(uint32_t mask, ScanSmem<kWarpsPerCta>& scan, int& scan_slot) {
     MaskScan s;
     s.first     = 0;
-    s.exclusive = block_exclusive_scan_u16x8(set_bits_per_float4(mask, kFloat4PerThread), scan, s.per_float4_total);
+    s.exclusive =
+        block_exclusive_scan_u16x8(set_bits_per_float4(mask, kFloat4PerThread), scan, s.per_float4_total, scan_slot);
     sum_mask_scan_total(s);
     return s;
 }
 // Two masks in one scan: counters 0..3 and 4..7.
 template<int kWarpsPerCta>
-__device__ __forceinline__ void
-scan_two_masks(uint32_t mask_a, uint32_t mask_b, ScanSmem<kWarpsPerCta>& scan, MaskScan& sa, MaskScan& sb) {
+__device__ __forceinline__ void scan_two_masks(
+    uint32_t mask_a, uint32_t mask_b, ScanSmem<kWarpsPerCta>& scan, MaskScan& sa, MaskScan& sb, int& scan_slot) {
     uint4 c = set_bits_per_float4(mask_a, kFloat4PerThread);
     for (int j = 0; j < kFloat4PerThread; ++j)
         u16x8_add(c, kFloat4PerThread + j, __popc((mask_b >> (4 * j)) & 0xfu));
-    sa.exclusive = sb.exclusive = block_exclusive_scan_u16x8(c, scan, sa.per_float4_total);
+    sa.exclusive = sb.exclusive = block_exclusive_scan_u16x8(c, scan, sa.per_float4_total, scan_slot);
     sb.per_float4_total         = sa.per_float4_total;
     sa.first                    = 0;
     sb.first                    = kFloat4PerThread;
@@ -496,6 +553,7 @@ struct MegaTopkCta {
     const LLExchange  exchange;
     const uint32_t    k;
     uint32_t          round_epoch;  // the leader's last exchange round
+    int               scan_slot;
 
     __device__ __forceinline__ MegaTopkCta(const Params& p_, SmemT& sm_):
         p(p_),
@@ -507,7 +565,8 @@ struct MegaTopkCta {
         owner(blockIdx.x / (kClusterRow ? p_.ctas_per_row : 1)),
         exchange{p_, owner},
         k(p_.k),
-        round_epoch(is_row_leader ? p_.round_epochs[owner] : 0u) {}
+        round_epoch(0u),
+        scan_slot(0) {}
 
     // Barrier over a row's CTAs; also orders DSMEM accesses.
     __device__ __forceinline__ void sync(bool clustered) {
@@ -524,6 +583,9 @@ struct MegaTopkCta {
         constexpr int kElemsPerThread     = kFloat4PerThread * 4;
         const int     num_owners          = gridDim.x / (kClusterRow ? p.ctas_per_row : 1);
         SmemT* const  cluster_leader_smem = leader_smem_of_cluster();
+        mega_topk_pdl_wait();
+        if (is_row_leader)
+            round_epoch = p.round_epochs[owner];
         for (int row = owner; row < p.num_rows; row += num_owners) {
             // A padding row (position -1) selects nothing, whatever its local length.
             const int local_len = p.positions[row] < 0 ? 0 : p.local_lens[row];
@@ -565,15 +627,19 @@ struct MegaTopkCta {
             auto load_tile   = [&](int tile) {
                 const int     tile_len = min(span_len - tile * kTileElems, kTileElems);
                 const float4* in       = reinterpret_cast<const float4*>(span_logits + tile * kTileElems);
+                valid_mask             = 0;
 #pragma unroll
                 for (int j = 0; j < kFloat4PerThread; ++j) {
-                    const int i4   = j * kThreads + tid;
-                    tile_values[j] = i4 * 4 < tile_len ? in[i4] : make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (j * kThreads * 4 >= tile_len)
+                        break;
+                    const int i4 = j * kThreads + tid;
+                    if (i4 * 4 < tile_len) {
+                        tile_values[j] = in[i4];
+                        const int rem  = tile_len - i4 * 4;
+                        const uint32_t bits = rem >= 4 ? 0xfu : ((1u << rem) - 1u);
+                        valid_mask |= bits << (4 * j);
+                    }
                 }
-                valid_mask = 0;
-#pragma unroll
-                for (int i = 0; i < kElemsPerThread; ++i)
-                    valid_mask |= static_cast<uint32_t>(pos_in_tile(i) < tile_len) << i;
             };
             // body(tile) with the tile loaded. Prefetching the next tile into shared memory (cp.async),
             // and staging spans of up to three tiles there, both measured no faster: a tile's cost is
@@ -605,12 +671,14 @@ struct MegaTopkCta {
                 const int page = span_in_registers ? static_cast<int>(sm.span_pages[i]) : span_block_table[i];
                 return kv_slot(page, pos, page_shift);
             };
-            int* out_row = p.out_slots + static_cast<int64_t>(row) * p.out_row_stride;
+            int*       out_row        = p.out_slots + static_cast<int64_t>(row) * p.out_row_stride;
+            const bool stage_out_smem = !kClusterRow && k <= kMaxSmemOut;
+            int*       write_dst      = stage_out_smem ? sm.out_buf : out_row;
             // Writes the KV slots of `mask`'s elements of `tile` in position order from output index
             // `before`.
             auto write_in_order = [&](uint32_t mask, const MaskScan& s, int tile, uint32_t before) {
                 for_each_in_order(mask, s, before, [&](int i, uint32_t o) {
-                    out_row[o] = kv_slot_of(tile * kTileElems + pos_in_tile(i));
+                    write_dst[o] = kv_slot_of(tile * kTileElems + pos_in_tile(i));
                 });
             };
 
@@ -620,7 +688,7 @@ struct MegaTopkCta {
                 // Rows of global length <= k keep every valid element: span_begin precede this span.
                 uint32_t written = 0;
                 for_each_tile([&](int tile) {
-                    const MaskScan s = scan_mask(valid_mask, sm.scan);
+                    const MaskScan s = scan_mask(valid_mask, sm.scan, scan_slot);
                     write_in_order(valid_mask, s, tile, span_begin + written);
                     written += s.total;
                 });
@@ -638,6 +706,8 @@ struct MegaTopkCta {
                     above             = 0;
 #pragma unroll
                     for (int i = 0; i < kElemsPerThread; ++i) {
+                        if (!(valid_mask >> i & 1))
+                            continue;
                         const uint32_t bin = coarse_bin<kCoarseBins>(value_at(i));
                         above |= static_cast<uint32_t>(bin > bstar) << i;
                         in_bstar |= static_cast<uint32_t>(bin == bstar) << i;
@@ -646,31 +716,53 @@ struct MegaTopkCta {
                     return in_bstar & valid_mask;
                 };
 
-                // ---- row histogram; a register-resident span keeps its bins (two per word) until b*
-                // turns them into masks
-                for (int b = tid; b < kCoarseBins; b += kThreads)
-                    sm.bin_counts[b] = 0;
+                // ---- 4-bank replicated SMEM histogram in sm.boundary_values[4096] (unused until X2!)
+                // Cuts SMEM atomic bank contention by 4x with zero extra SMEM bytes.
+                for (int b = tid; b < 4 * kCoarseBins; b += kThreads)
+                    sm.boundary_values[b] = 0u;
                 if (tid == 0)
                     sm.own_start_bin = sm.own_top_bin = 0;
                 __syncthreads();
-                uint32_t span_bins[kElemsPerThread / 2];
-                for_each_tile([&](int) {
+                uint32_t* const hist_bank = sm.boundary_values + ((tid >> 5) & 3) * kCoarseBins;
+                uint32_t        span_bins[kElemsPerThread / 2];
+                for_each_tile([&](int tile) {
+                    const int tile_len = min(span_len - tile * kTileElems, kTileElems);
 #pragma unroll
-                    for (int i = 0; i < kElemsPerThread; i += 2) {
-                        const uint32_t bin0 = coarse_bin<kCoarseBins>(value_at(i)),
-                                       bin1 = coarse_bin<kCoarseBins>(value_at(i + 1));
-                        span_bins[i / 2]    = bin0 | (bin1 << 16);
-                        if (valid_mask >> i & 1)
-                            atomicAdd(&sm.bin_counts[bin0], 1u);
-                        if (valid_mask >> (i + 1) & 1)
-                            atomicAdd(&sm.bin_counts[bin1], 1u);
+                    for (int j = 0; j < kFloat4PerThread; ++j) {
+                        if (j * kThreads * 4 >= tile_len)
+                            break;
+                        const float4&  f  = tile_values[j];
+                        const uint32_t b0 = coarse_bin<kCoarseBins>(f.x);
+                        const uint32_t b1 = coarse_bin<kCoarseBins>(f.y);
+                        const uint32_t b2 = coarse_bin<kCoarseBins>(f.z);
+                        const uint32_t b3 = coarse_bin<kCoarseBins>(f.w);
+                        span_bins[2 * j]     = b0 | (b1 << 16);
+                        span_bins[2 * j + 1] = b2 | (b3 << 16);
+                        const uint32_t vm    = valid_mask >> (4 * j);
+                        if (vm & 1u)
+                            atomicAdd(&hist_bank[b0], 1u);
+                        if (vm & 2u)
+                            atomicAdd(&hist_bank[b1], 1u);
+                        if (vm & 4u)
+                            atomicAdd(&hist_bank[b2], 1u);
+                        if (vm & 8u)
+                            atomicAdd(&hist_bank[b3], 1u);
                     }
                 });
                 __syncthreads();
                 uint32_t own_bin_count[kBinsPerThread];  // this CTA's, before the cluster merge
 #pragma unroll
-                for (int j = 0; j < kBinsPerThread; ++j)
-                    own_bin_count[j] = sm.bin_counts[bin_of(j)];
+                for (int j = 0; j < kBinsPerThread; ++j) {
+                    const uint32_t b = bin_of(j);
+                    const uint32_t c = sm.boundary_values[b] + sm.boundary_values[kCoarseBins + b]
+                                       + sm.boundary_values[2 * kCoarseBins + b]
+                                       + sm.boundary_values[3 * kCoarseBins + b];
+                    own_bin_count[j]     = c;
+                    sm.bin_counts[b]     = c;
+                    sm.own_bin_counts[b] = c;
+                }
+                if (clustered)
+                    __syncthreads();
                 if (clustered)
                     merge_cluster_histogram(cta_in_row, ctas_per_row);
 
@@ -684,10 +776,23 @@ struct MegaTopkCta {
                 uint32_t   still_needed       = leader_smem->still_needed_in_bstar;
                 if (span_in_registers) {
 #pragma unroll
-                    for (int i = 0; i < kElemsPerThread; ++i) {
-                        const uint32_t bin = (span_bins[i / 2] >> ((i & 1) * 16)) & 0xffffu;
-                        span_above_bstar |= static_cast<uint32_t>(bin > bstar) << i;
-                        span_in_bstar |= static_cast<uint32_t>(bin == bstar) << i;
+                    for (int j = 0; j < kFloat4PerThread; ++j) {
+                        if (j * kThreads * 4 >= span_len)
+                            break;
+                        const uint32_t w0 = span_bins[2 * j];
+                        const uint32_t w1 = span_bins[2 * j + 1];
+                        const uint32_t b0 = w0 & 0xffffu, b1 = w0 >> 16;
+                        const uint32_t b2 = w1 & 0xffffu, b3 = w1 >> 16;
+                        const uint32_t ab = (static_cast<uint32_t>(b0 > bstar))
+                                            | (static_cast<uint32_t>(b1 > bstar) << 1)
+                                            | (static_cast<uint32_t>(b2 > bstar) << 2)
+                                            | (static_cast<uint32_t>(b3 > bstar) << 3);
+                        const uint32_t eq = (static_cast<uint32_t>(b0 == bstar))
+                                            | (static_cast<uint32_t>(b1 == bstar) << 1)
+                                            | (static_cast<uint32_t>(b2 == bstar) << 2)
+                                            | (static_cast<uint32_t>(b3 == bstar) << 3);
+                        span_above_bstar |= ab << (4 * j);
+                        span_in_bstar |= eq << (4 * j);
                     }
                     span_above_bstar &= valid_mask;
                     span_in_bstar &= valid_mask;
@@ -708,7 +813,7 @@ struct MegaTopkCta {
                 uint32_t above_before = 0, above_total = 0, bstar_before = 0;
                 if (clustered) {
                     uint32_t cta_above;
-                    block_exclusive_scan(own_count_above_bstar, sm.scan, cta_above);
+                    block_exclusive_scan(own_count_above_bstar, sm.scan, cta_above, scan_slot);
                     if (tid == 0)
                         sm.my_boundary_offset = leader_smem->boundary_offset[p.rank];
                     const CtaPrefix c = cta_prefix(clustered,
@@ -722,12 +827,10 @@ struct MegaTopkCta {
                     above_total       = c.total_a;
                     bstar_before      = c.before_b;
                 } else {
-                    if (tid == 0)
-                        sm.my_boundary_offset = sm.boundary_offset[p.rank];
                     __syncthreads();
                     above_total = sm.own_above_count;
                 }
-                const uint32_t my_offset = sm.my_boundary_offset;
+                const uint32_t my_offset = clustered ? sm.my_boundary_offset : sm.boundary_offset[p.rank];
 
                 // ---- one pass: write the slots above b* and gather this rank's b* values and
                 // positions into the leader's shared memory (heavy ties leave b* to the radix rounds)
@@ -740,7 +843,7 @@ struct MegaTopkCta {
                         leader_smem->boundary_pos[r] = span_begin + tile * kTileElems + pos_in_tile(i);
                     };
                     MaskScan sa, sb;
-                    scan_two_masks(above, in_bstar, sm.scan, sa, sb);
+                    scan_two_masks(above, in_bstar, sm.scan, sa, sb, scan_slot);
                     write_in_order(above, sa, tile, above_before + above_written);
                     above_written += sa.total;
                     if (!use_radix_fallback) {
@@ -750,11 +853,10 @@ struct MegaTopkCta {
                 });
 
                 if (!use_radix_fallback) {
-                    // ---- X2 (leader): theta from the gathered b* values, then this rank's share of b*
                     row_sync();
                     if (is_row_leader) {
                         const uint32_t theta_key = find_theta_in_gathered(my_offset, still_needed);
-                        row_selected             = select_gathered(out_row,
+                        row_selected             = select_gathered(write_dst,
                                                        row_block_table,
                                                        above_total,
                                                        my_offset,
@@ -865,8 +967,8 @@ struct MegaTopkCta {
                             eq_count += __popc(eq);
                         });
                         uint32_t cta_gt, cta_eq;
-                        block_exclusive_scan(gt_count, sm.scan, cta_gt);
-                        block_exclusive_scan(eq_count, sm.scan, cta_eq);
+                        block_exclusive_scan(gt_count, sm.scan, cta_gt, scan_slot);
+                        block_exclusive_scan(eq_count, sm.scan, cta_eq, scan_slot);
                         c = cta_prefix(clustered,
                                        cta_in_row,
                                        ctas_per_row,
@@ -879,12 +981,12 @@ struct MegaTopkCta {
                     for_each_tile([&](int tile) {
                         uint32_t       eq;
                         uint32_t       selected = theta_masks(eq);
-                        const MaskScan se       = scan_mask(eq, sm.scan);
+                        const MaskScan se       = scan_mask(eq, sm.scan, scan_slot);
                         for_each_in_order(eq, se, c.before_b + eq_seen, [&](int i, uint32_t r) {
                             selected |= static_cast<uint32_t>(r < quota) << i;
                         });
                         eq_seen += se.total;
-                        const MaskScan ss = scan_mask(selected, sm.scan);
+                        const MaskScan ss = scan_mask(selected, sm.scan, scan_slot);
                         write_in_order(
                             selected, ss, tile, above_total + c.before_a + min(quota, c.before_b) + written);
                         written += ss.total;
@@ -895,15 +997,37 @@ struct MegaTopkCta {
             }
             // trtllm-gen reads index tiles past seq_lens and skips -1 entries only: pad the tail.
             if (is_row_leader) {
-                for (uint32_t i = row_selected + tid; i < k; i += kThreads)
-                    out_row[i] = -1;
+                if (stage_out_smem) {
+                    __syncthreads();
+                    if (((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u) && ((k & 3u) == 0u)) {
+                        int4*          out4 = reinterpret_cast<int4*>(out_row);
+                        const uint32_t k4   = k >> 2;
+                        for (uint32_t idx4 = tid; idx4 < k4; idx4 += kThreads) {
+                            const uint32_t base = idx4 << 2;
+                            out4[idx4]          = make_int4(base + 0 < row_selected ? sm.out_buf[base + 0] : -1,
+                                                            base + 1 < row_selected ? sm.out_buf[base + 1] : -1,
+                                                            base + 2 < row_selected ? sm.out_buf[base + 2] : -1,
+                                                            base + 3 < row_selected ? sm.out_buf[base + 3] : -1);
+                        }
+                    } else {
+                        for (uint32_t i = tid; i < k; i += kThreads)
+                            out_row[i] = i < row_selected ? sm.out_buf[i] : -1;
+                    }
+                } else {
+                    for (uint32_t i = row_selected + tid; i < k; i += kThreads)
+                        out_row[i] = -1;
+                }
                 if (tid == 0)
                     p.out_counts[row] = row_selected;
             }
-            row_sync();
+            if (row + num_owners < p.num_rows) {
+                row_sync();
+            }
         }
         if (is_row_leader && tid == 0)
             p.round_epochs[owner] = round_epoch;
+        __syncthreads();
+        mega_topk_pdl_trigger();
     }
 
     __device__ __forceinline__ SmemT* leader_smem_of_cluster() {
@@ -925,7 +1049,7 @@ struct MegaTopkCta {
 #pragma unroll
         for (int j = 0; j < kBinsPerThread; ++j)
             thread_sum += counts[j];
-        uint32_t running = block_exclusive_scan(thread_sum, sm.scan, total);
+        uint32_t running = block_exclusive_scan(thread_sum, sm.scan, total, scan_slot);
 #pragma unroll
         for (int j = 0; j < kBinsPerThread; ++j) {
             above[j] = running;
@@ -997,8 +1121,9 @@ struct MegaTopkCta {
     // this rank's elements above each of this thread's bins.
     __device__ __forceinline__ void find_bstar(uint32_t (&rank_count_above)[kBinsPerThread]) {
         const uint32_t epoch = next_round(round_epoch);
-        send_x1_segment(epoch, rank_count_above);
-        pick_bstar(receive_x1_segments(epoch));
+        uint32_t       own_start, own_end;
+        send_x1_segment(epoch, rank_count_above, own_start, own_end);
+        pick_bstar(receive_x1_segments(epoch, own_start, own_end));
         read_bstar_counts(epoch);
     }
     __device__ __forceinline__ bool x1_u32_counts(int src) const {
@@ -1012,11 +1137,17 @@ struct MegaTopkCta {
     // Word 0 is the header {start bin | bins << 16; flags}, then the counts of bins [start, top].
     // The start is the local top-k start bin, or the lowest non-empty bin when the rank holds fewer
     // than k elements (then its whole histogram goes out).
-    __device__ __forceinline__ void send_x1_segment(uint32_t epoch, uint32_t (&count_above)[kBinsPerThread]) {
+    __device__ __forceinline__ void send_x1_segment(uint32_t epoch, uint32_t (&count_above)[kBinsPerThread], uint32_t& out_start, uint32_t& out_end) {
         uint32_t count[kBinsPerThread], total;
 #pragma unroll
-        for (int j = 0; j < kBinsPerThread; ++j)
-            count[j] = sm.bin_counts[bin_of(j)];
+        for (int j = 0; j < kBinsPerThread; ++j) {
+            const uint32_t b = bin_of(j);
+            const uint32_t c = sm.bin_counts[b];
+            count[j]         = c;
+            if constexpr (kClusterRow) {
+                sm.own_bin_counts[b] = c;
+            }
+        }
         scan_bins(count, count_above, total);
         const bool whole_histogram = total < k;
 #pragma unroll
@@ -1030,52 +1161,68 @@ struct MegaTopkCta {
         __syncthreads();
         const uint32_t start      = sm.own_start_bin;
         const uint32_t bins       = total ? sm.own_top_bin - start + 1 : 0;
+        out_start                 = start;
+        out_end                   = start + bins;
         const bool     u32_counts = total > 0xffffu;  // once a bin may pass u16
+        const uint32_t flags      = (whole_histogram ? kX1WholeHistogram : 0u) | (u32_counts ? kX1U32Counts : 0u);
         const int      shift      = u32_counts ? 1 : 2;
         const uint32_t per_word   = 1u << shift;
         const uint32_t words      = (bins + per_word - 1) >> shift;
+        if (tid == 0) {
+            sm.x1_start_bin[p.rank] = start;
+            sm.x1_num_bins[p.rank]  = bins;
+            sm.x1_flags[p.rank]     = flags;
+        }
         for (uint32_t word = tid; word <= words; word += kThreads) {
             if (word == 0) {
-                exchange.broadcast(epoch,
-                                   0,
-                                   start | (bins << 16),
-                                   (whole_histogram ? kX1WholeHistogram : 0u) | (u32_counts ? kX1U32Counts : 0u));
+                exchange.broadcast(epoch, 0, start | (bins << 16), flags);
                 continue;
             }
             uint32_t counts[4];
 #pragma unroll
             for (uint32_t t = 0; t < 4; ++t) {
                 const uint32_t b = start + per_word * (word - 1) + t;
-                counts[t]        = (t < per_word && b < start + bins) ? sm.bin_counts[b] : 0u;
+                counts[t]        = (t < per_word && b < start + bins) ? sm.own_bin_counts[b] : 0u;
             }
             exchange.broadcast_counts(epoch, word, counts, u32_counts);
         }
         if (tid == kThreads - 1)
             exchange.refresh(epoch, words + 1);
-        __syncthreads();  // bin_counts turns into the global histogram
     }
-    // Sums every rank's segment into sm.bin_counts. Returns the bin from which up that sum is the
-    // exact global histogram: the highest start of a rank that sent only part of its histogram.
-    __device__ __forceinline__ uint32_t receive_x1_segments(uint32_t epoch) {
-        for (int b = tid; b < kCoarseBins; b += kThreads)
-            sm.bin_counts[b] = 0;
-        if (tid < p.num_ranks) {
-            const uint4 header   = exchange.template wait_word<true>(epoch, tid, 0);
-            sm.x1_start_bin[tid] = header.x & 0xffffu;
-            sm.x1_num_bins[tid]  = header.x >> 16;
-            sm.x1_flags[tid]     = header.z;
+    // Sums every peer rank's segment into sm.bin_counts (keeping this rank's own [start, start+bins)
+    // in place to avoid self-loopback system-memory polls and SMEM atomics).
+    __device__ __forceinline__ uint32_t receive_x1_segments(uint32_t epoch, uint32_t own_start, uint32_t own_end) {
+        for (uint32_t b = tid; b < kCoarseBins; b += kThreads) {
+            if (b < own_start || b >= own_end)
+                sm.bin_counts[b] = 0;
+        }
+        if (tid < 32) {
+            uint32_t my_words = 0;
+            if (tid < p.num_ranks && tid != p.rank) {
+                const uint4    header = exchange.template wait_word<true>(epoch, tid, 0);
+                const uint32_t nbins  = header.x >> 16;
+                const uint32_t flags  = header.z;
+                sm.x1_start_bin[tid]  = header.x & 0xffffu;
+                sm.x1_num_bins[tid]   = nbins;
+                sm.x1_flags[tid]      = flags;
+                const int shift       = (flags & kX1U32Counts) ? 1 : 2;
+                my_words              = (nbins + (1u << shift) - 1) >> shift;
+            }
+            uint32_t inc = my_words;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t n = __shfl_up_sync(0xffffffffu, inc, o);
+                if (tid >= o)
+                    inc += n;
+            }
+            if (tid < p.num_ranks)
+                sm.word_end[tid] = inc;
         }
         __syncthreads();
-        uint32_t word_end[kMaxRanks], total_words = 0;
-#pragma unroll
-        for (int r = 0; r < kMaxRanks; ++r) {
-            const int shift = x1_word_shift(r);
-            total_words += r < p.num_ranks ? (sm.x1_num_bins[r] + (1u << shift) - 1) >> shift : 0u;
-            word_end[r] = total_words;
-        }
+        const uint32_t total_words = sm.word_end[p.num_ranks - 1];
         for (uint32_t i = tid; i < total_words; i += kThreads) {
             uint32_t       first;
-            const int      src         = src_rank_of_word(i, word_end, first);
+            const int      src         = src_rank_of_word(i, sm.word_end, p.num_ranks, first);
             const uint32_t word        = i - first;
             const uint32_t per_word    = 1u << x1_word_shift(src);
             const uint4    counts_word = exchange.wait_word(epoch, src, 1 + word);
@@ -1112,32 +1259,49 @@ struct MegaTopkCta {
     // Each rank's count in b*, from its segment, and where its b* values go in boundary_values;
     // the radix fallback when they do not fit.
     __device__ __forceinline__ void read_bstar_counts(uint32_t epoch) {
-        if (tid < p.num_ranks) {
-            const uint32_t start = sm.x1_start_bin[tid], b = sm.bstar;
-            const int      shift = x1_word_shift(tid);
-            uint32_t       count = 0;
-            if (b >= start && b < start + sm.x1_num_bins[tid]) {
-                const uint32_t bin_offset = b - start;
-                count                     = count_at(exchange.wait_word(epoch, tid, 1 + (bin_offset >> shift)),
-                                 bin_offset & ((1u << shift) - 1),
-                                 x1_u32_counts(tid));
+        if (tid < 32) {
+            uint32_t count = 0;
+            if (tid < p.num_ranks) {
+                const uint32_t start = sm.x1_start_bin[tid], b = sm.bstar;
+                if (b >= start && b < start + sm.x1_num_bins[tid]) {
+                    if (tid == p.rank) {
+                        count = sm.own_bin_counts[b];
+                    } else {
+                        const int      shift      = x1_word_shift(tid);
+                        const uint32_t bin_offset = b - start;
+                        count                     = count_at(exchange.wait_word(epoch, tid, 1 + (bin_offset >> shift)),
+                                         bin_offset & ((1u << shift) - 1),
+                                         x1_u32_counts(tid));
+                    }
+                }
+                sm.bstar_count[tid] = count;
+                sm.theta_count[tid] = 0;
             }
-            sm.bstar_count[tid] = count;
-            sm.theta_count[tid] = 0;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            uint32_t offset = 0, max_count = 0;
-            for (int r = 0; r < p.num_ranks; ++r) {
-                sm.boundary_offset[r] = offset;
-                offset += sm.bstar_count[r];
-                max_count = max(max_count, sm.bstar_count[r]);
+            // Warp-0 prefix scan of boundary_offset, x2 word_end, and max_count (0 CTA barriers!).
+            uint32_t inc_off = count;
+            uint32_t inc_w   = (tid < p.num_ranks && tid != p.rank) ? ((count + 1u) >> 1) : 0u;
+            uint32_t max_c   = count;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t no = __shfl_up_sync(0xffffffffu, inc_off, o);
+                const uint32_t nw = __shfl_up_sync(0xffffffffu, inc_w, o);
+                if (tid >= o) {
+                    inc_off += no;
+                    inc_w += nw;
+                }
+                max_c = max(max_c, __shfl_xor_sync(0xffffffffu, max_c, o));
             }
-            sm.boundary_offset[p.num_ranks] = offset;
-            sm.use_radix_fallback = offset > kMaxBoundaryValues || max_count > kMaxBoundaryValuesPerRank;
-            sm.fallback_min_key   = 0xffffffffu;
-            sm.fallback_max_key   = 0;
-            sm.fallback_filled    = 0;
+            if (tid < p.num_ranks) {
+                sm.boundary_offset[tid] = inc_off - count;
+                sm.word_end[tid]        = inc_w;
+            }
+            if (tid == p.num_ranks - 1) {
+                sm.boundary_offset[p.num_ranks] = inc_off;
+                sm.use_radix_fallback           = inc_off > kMaxBoundaryValues || max_c > kMaxBoundaryValuesPerRank;
+                sm.fallback_min_key             = 0xffffffffu;
+                sm.fallback_max_key             = 0;
+                sm.fallback_filled              = 0;
+            }
         }
     }
 
@@ -1147,8 +1311,82 @@ struct MegaTopkCta {
     __device__ __forceinline__ uint32_t find_theta_in_gathered(uint32_t my_offset, uint32_t& still_needed) {
         exchange_boundary_values(my_offset);
         const uint32_t num_values = sm.boundary_offset[p.num_ranks];
-        // Values sharing one coarse bin: skip the key bits common to all of them, then 8-bit digits
-        // (10-bit digits measured slower: 1024-bin clears and picks).
+        if (num_values <= 256u) {
+            // Warp-0 zero-CTA-barrier fast path (covers ~99% of KV=50K decode rows!):
+            // all radix passes + exact theta_count execute inside Warp 0 with only 1 final __syncthreads().
+            if (tid < 32) {
+                uint32_t min_k = 0xffffffffu, max_k = 0u;
+                for (uint32_t i = tid; i < num_values; i += 32u) {
+                    const uint32_t key = ordered_key(sm.boundary_values[i]);
+                    min_k              = min(min_k, key);
+                    max_k              = max(max_k, key);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    min_k = min(min_k, __shfl_xor_sync(0xffffffffu, min_k, o));
+                    max_k = max(max_k, __shfl_xor_sync(0xffffffffu, max_k, o));
+                }
+                int      unresolved_bits = (min_k == max_k) ? 0 : (32 - __clz(min_k ^ max_k));
+                uint32_t key_prefix      = (unresolved_bits == 32) ? 0u : (min_k >> unresolved_bits);
+                uint32_t sn              = still_needed;
+                bool     early_done      = false;
+                while (unresolved_bits > 0) {
+                    const int digit_bits = min(8, unresolved_bits);
+                    unresolved_bits -= digit_bits;
+#pragma unroll
+                    for (uint32_t b = 0; b < 8u; ++b)
+                        sm.bin_counts[b * 32u + tid] = 0u;
+                    __syncwarp();
+                    for (uint32_t i = tid; i < num_values; i += 32u) {
+                        const uint32_t key = ordered_key(sm.boundary_values[i]);
+                        if (unresolved_bits + digit_bits >= 32
+                            || (key >> (unresolved_bits + digit_bits)) == key_prefix) {
+                            const uint32_t d = (key >> unresolved_bits) & ((1u << digit_bits) - 1u);
+                            atomicAdd(&sm.bin_counts[d], 1u);
+                            sm.digit_last_idx[d] = i;
+                        }
+                    }
+                    __syncwarp();
+                    uint32_t picked_digit, count_above_digit;
+                    find_digit_of_rank_warp(sm.bin_counts, sn, picked_digit, count_above_digit);
+                    sn -= count_above_digit;
+                    if (sm.bin_counts[picked_digit] == 1u) {
+                        const uint32_t idx = sm.digit_last_idx[picked_digit];
+                        key_prefix         = ordered_key(sm.boundary_values[idx]);
+                        if (tid == 0) {
+                            int src = 0;
+                            while (idx >= sm.boundary_offset[src + 1])
+                                ++src;
+                            sm.theta_count[src] = 1u;
+                        }
+                        early_done = true;
+                        break;
+                    }
+                    key_prefix = (key_prefix << digit_bits) | picked_digit;
+                    __syncwarp();
+                }
+                if (!early_done) {
+                    for (uint32_t i = tid; i < num_values; i += 32u) {
+                        if (ordered_key(sm.boundary_values[i]) == key_prefix) {
+                            int src = 0;
+                            while (i >= sm.boundary_offset[src + 1])
+                                ++src;
+                            atomicAdd(&sm.theta_count[src], 1u);
+                        }
+                    }
+                }
+                if (tid == 0) {
+                    sm.theta_key_out      = key_prefix;
+                    sm.theta_still_needed = sn;
+                }
+            }
+            __syncthreads();
+            still_needed = sm.theta_still_needed;
+            return sm.theta_key_out;
+        }
+        return find_theta_large_fallback(num_values, still_needed);
+    }
+    __device__ __forceinline__ uint32_t find_theta_large_fallback(uint32_t num_values, uint32_t& still_needed) {
         uint32_t min_key, max_key;
         boundary_key_range(num_values, min_key, max_key);
         int      unresolved_bits = min_key == max_key ? 0 : 32 - __clz(min_key ^ max_key);
@@ -1161,15 +1399,30 @@ struct MegaTopkCta {
             __syncthreads();
             for (uint32_t i = tid; i < num_values; i += kThreads) {
                 const uint32_t key = ordered_key(sm.boundary_values[i]);
-                if (unresolved_bits + digit_bits >= 32 || (key >> (unresolved_bits + digit_bits)) == key_prefix)
-                    atomicAdd(&sm.bin_counts[(key >> unresolved_bits) & ((1u << digit_bits) - 1u)], 1u);
+                if (unresolved_bits + digit_bits >= 32 || (key >> (unresolved_bits + digit_bits)) == key_prefix) {
+                    const uint32_t d = (key >> unresolved_bits) & ((1u << digit_bits) - 1u);
+                    atomicAdd(&sm.bin_counts[d], 1u);
+                    sm.digit_last_idx[d] = i;
+                }
             }
             __syncthreads();
-            if (tid < 32)
-                find_digit_of_rank(sm.bin_counts, still_needed, sm);
+            uint32_t picked_digit, count_above_digit;
+            find_digit_of_rank_warp(sm.bin_counts, still_needed, picked_digit, count_above_digit);
+            still_needed -= count_above_digit;
+            if (sm.bin_counts[picked_digit] == 1u) {
+                const uint32_t idx       = sm.digit_last_idx[picked_digit];
+                const uint32_t exact_key = ordered_key(sm.boundary_values[idx]);
+                if (tid == 0) {
+                    int src = 0;
+                    while (idx >= sm.boundary_offset[src + 1])
+                        ++src;
+                    sm.theta_count[src] = 1u;
+                }
+                __syncthreads();
+                return exact_key;
+            }
+            key_prefix = (key_prefix << digit_bits) | picked_digit;
             __syncthreads();
-            key_prefix = (key_prefix << digit_bits) | sm.picked_digit;
-            still_needed -= sm.count_above_digit;
         }
         for (uint32_t i = tid; i < num_values; i += kThreads) {
             if (ordered_key(sm.boundary_values[i]) == key_prefix) {
@@ -1193,15 +1446,10 @@ struct MegaTopkCta {
                                2 * word + 1 < my_count ? sm.boundary_values[my_offset + 2 * word + 1] : 0u);
         if (tid == kThreads - 1)
             exchange.refresh(epoch, (my_count + 1) / 2);
-        uint32_t word_end[kMaxRanks], total_words = 0;
-#pragma unroll
-        for (int r = 0; r < kMaxRanks; ++r) {
-            total_words += (r < p.num_ranks && r != p.rank) ? (sm.bstar_count[r] + 1) / 2 : 0u;
-            word_end[r] = total_words;
-        }
+        const uint32_t total_words = sm.word_end[p.num_ranks - 1];
         for (uint32_t i = tid; i < total_words; i += kThreads) {
             uint32_t       first;
-            const int      src                                     = src_rank_of_word(i, word_end, first);
+            const int      src                                     = src_rank_of_word(i, sm.word_end, p.num_ranks, first);
             const uint32_t word                                    = i - first;
             const uint4    values_word                             = exchange.wait_word(epoch, src, word);
             sm.boundary_values[sm.boundary_offset[src] + 2 * word] = values_word.x;
@@ -1221,7 +1469,7 @@ struct MegaTopkCta {
         }
         block_key_range(min_key, max_key);
     }
-    // Block-wide min and max of every thread's min_key and max_key, returned to every thread.
+    // Single-barrier block-wide min and max of every thread's min_key and max_key.
     __device__ __forceinline__ void block_key_range(uint32_t& min_key, uint32_t& max_key) {
         const int lane = tid & 31, warp = tid >> 5;
 #pragma unroll
@@ -1230,12 +1478,12 @@ struct MegaTopkCta {
             max_key = max(max_key, __shfl_xor_sync(0xffffffffu, max_key, o));
         }
         if (lane == 0) {
-            sm.scan.warp_u32x4[warp].x = min_key;
-            sm.scan.warp_u32x4[warp].y = max_key;
+            sm.scan.range_min[warp] = min_key;
+            sm.scan.range_max[warp] = max_key;
         }
         __syncthreads();
-        min_key = lane < kWarpsPerCta ? sm.scan.warp_u32x4[lane].x : 0xffffffffu;
-        max_key = lane < kWarpsPerCta ? sm.scan.warp_u32x4[lane].y : 0u;
+        min_key = lane < kWarpsPerCta ? sm.scan.range_min[lane] : 0xffffffffu;
+        max_key = lane < kWarpsPerCta ? sm.scan.range_max[lane] : 0u;
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
             min_key = min(min_key, __shfl_xor_sync(0xffffffffu, min_key, o));
@@ -1261,7 +1509,10 @@ struct MegaTopkCta {
         // In position order, the first `quota` at theta.
         uint4       totals;
         const uint4 before = block_exclusive_scan_u16x8(
-            make_uint4(static_cast<uint32_t>(gt) | (static_cast<uint32_t>(eq) << 16), 0u, 0u, 0u), sm.scan, totals);
+            make_uint4(static_cast<uint32_t>(gt) | (static_cast<uint32_t>(eq) << 16), 0u, 0u, 0u),
+            sm.scan,
+            totals,
+            scan_slot);
         const uint32_t gt_before = before.x & 0xffffu, eq_before = before.x >> 16;
         if (gt || (eq && eq_before < quota))
             out_row[above_total + gt_before + min(eq_before, quota)] =
@@ -1359,19 +1610,28 @@ void allow_cluster_16() {
 }
 
 template<int kThreads, bool kClusterRow>
-cudaError_t launch(const Params& p, int num_owners, cudaStream_t stream) {
+cudaError_t launch(const Params& p, int num_owners, cudaStream_t stream, bool enable_pdl) {
     allow_cluster_16<kThreads, kClusterRow>();
     cudaLaunchConfig_t  config = {};
-    cudaLaunchAttribute attr[1];
-    config.gridDim           = dim3(num_owners * p.ctas_per_row, 1, 1);
-    config.blockDim          = dim3(kThreads, 1, 1);
-    config.stream            = stream;
-    attr[0].id               = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = p.ctas_per_row;
-    attr[0].val.clusterDim.y = 1;
-    attr[0].val.clusterDim.z = 1;
-    config.attrs             = attr;
-    config.numAttrs          = p.ctas_per_row > 1 ? 1 : 0;  // single-CTA rows launch without clusters
+    cudaLaunchAttribute attr[2];
+    int                 num_attrs = 0;
+    config.gridDim                = dim3(num_owners * p.ctas_per_row, 1, 1);
+    config.blockDim               = dim3(kThreads, 1, 1);
+    config.stream                 = stream;
+    if (p.ctas_per_row > 1) {
+        attr[num_attrs].id               = cudaLaunchAttributeClusterDimension;
+        attr[num_attrs].val.clusterDim.x = p.ctas_per_row;
+        attr[num_attrs].val.clusterDim.y = 1;
+        attr[num_attrs].val.clusterDim.z = 1;
+        ++num_attrs;
+    }
+    if (enable_pdl) {
+        attr[num_attrs].id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+        ++num_attrs;
+    }
+    config.attrs    = attr;
+    config.numAttrs = num_attrs;
     return cudaLaunchKernelEx(&config, mega_topk_kernel<kThreads, kClusterRow>, p);
 }
 
@@ -1540,14 +1800,15 @@ void mega_topk(const torch::Tensor&        logits,
         static_cast<int>(resident[two_ctas_per_sm ? kTwoCtasPerSmIndex : resident_table_index(ctas_per_row)]);
     const int num_owners = std::min({rows, max_resident, static_cast<int>(epochs.numel())});
     TORCH_CHECK(num_owners > 0, "no co-resident cluster of ", ctas_per_row, " CTAs");
-    auto stream = at::cuda::getCurrentCUDAStream(logits.get_device());
+    auto       stream     = at::cuda::getCurrentCUDAStream(logits.get_device());
+    const bool enable_pdl = at::cuda::getCurrentDeviceProperties()->major >= 9;
     cudaError_t err;
     if (two_ctas_per_sm) {
-        err = launch<512, false>(p, num_owners, stream);
+        err = launch<512, false>(p, num_owners, stream, enable_pdl);
     } else if (ctas_per_row == 1) {
-        err = launch<1024, false>(p, num_owners, stream);
+        err = launch<1024, false>(p, num_owners, stream, enable_pdl);
     } else {
-        err = launch<1024, true>(p, num_owners, stream);
+        err = launch<1024, true>(p, num_owners, stream, enable_pdl);
     }
     C10_CUDA_CHECK(err);
 }

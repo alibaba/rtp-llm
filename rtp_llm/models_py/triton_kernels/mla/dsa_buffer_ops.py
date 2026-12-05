@@ -4,11 +4,14 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.utils.arch import supports_pdl
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["ROWS"])
 def _suffix_and_head_padding(
     Q,
     O,
+    ROWS,
     QS0: tl.constexpr,
     QS1: tl.constexpr,
     QS2: tl.constexpr,
@@ -17,21 +20,60 @@ def _suffix_and_head_padding(
     NOPE: tl.constexpr,
     LATENT: tl.constexpr,
     SUFFIX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
-    BLOCK: tl.constexpr,
+    SUFFIX_BLOCK: tl.constexpr,
+    PAD_BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-    col = tl.arange(0, BLOCK)
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    r_mask = rows < ROWS
+    h_start = pid_h * HEAD_BLOCK
+    heads = h_start + tl.arange(0, HEAD_BLOCK)
     width = LATENT + SUFFIX
-    dst = O + (row * KHEADS + head[:, None]) * width
-    real = (head[:, None] < HEADS) & (col[None, :] < SUFFIX)
-    value = tl.load(
-        Q + row * QS0 + head[:, None] * QS1 + (NOPE + col[None, :]) * QS2, real, other=0
-    )
-    tl.store(dst + LATENT + col[None, :], value, real)
-    pad = (head[:, None] >= HEADS) & (head[:, None] < KHEADS) & (col[None, :] < width)
-    tl.store(dst + col[None, :], 0, pad)
+    if h_start < HEADS:
+        sc = tl.arange(0, SUFFIX_BLOCK)
+        m = (
+            r_mask[:, None, None]
+            & (heads[None, :, None] < HEADS)
+            & (sc[None, None, :] < SUFFIX)
+        )
+        val = tl.load(
+            Q
+            + rows[:, None, None] * QS0
+            + heads[None, :, None] * QS1
+            + (NOPE + sc[None, None, :]) * QS2,
+            mask=m,
+            other=0,
+        )
+        tl.store(
+            O
+            + (rows[:, None, None] * KHEADS + heads[None, :, None]) * width
+            + LATENT
+            + sc[None, None, :],
+            val,
+            mask=m,
+        )
+    if h_start + HEAD_BLOCK > HEADS:
+        pc = tl.arange(0, PAD_BLOCK)
+        pm = (
+            r_mask[:, None, None]
+            & (heads[None, :, None] >= HEADS)
+            & (heads[None, :, None] < KHEADS)
+            & (pc[None, None, :] < width)
+        )
+        tl.store(
+            O
+            + (rows[:, None, None] * KHEADS + heads[None, :, None]) * width
+            + pc[None, None, :],
+            0,
+            mask=pm,
+        )
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -53,6 +95,7 @@ def _absorb_query_with_suffix(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     tile = tl.program_id(1)
@@ -63,14 +106,26 @@ def _absorb_query_with_suffix(
     output = O + (row[:, None] * KHEADS + head) * (LATENT + SUFFIX)
 
     if head < HEADS:
+        # Static weight W does not depend on upstream q_b GEMM: pre-load tile 0
+        # before gdc_wait() so HBM weight fetch overlaps with q_b epilogue.
+        k0 = tl.arange(0, BLOCK_K)
+        w0 = tl.load(W + head * WS0 + k0[:, None] * WS1 + col[None, :] * WS2)
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-        for start in tl.static_range(0, NOPE, BLOCK_K):
+        q0 = tl.load(query + k0[None, :], valid_row, other=0)
+        acc = tl.dot(q0, w0, acc)
+        for start in tl.static_range(BLOCK_K, NOPE, BLOCK_K):
             k = start + tl.arange(0, BLOCK_K)
             q = tl.load(query + k[None, :], valid_row, other=0)
             w = tl.load(W + head * WS0 + k[:, None] * WS1 + col[None, :] * WS2)
             acc = tl.dot(q, w, acc)
         tl.store(output + col[None, :], acc, valid_row)
     else:
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+            tl.extra.cuda.gdc_launch_dependents()
         tl.store(output + col[None, :], 0, valid_row)
 
     # Only one tile per head owns the suffix columns.
@@ -104,8 +159,10 @@ def absorbed_query(q, weight, latent_dim, kernel_heads, *, fuse_suffix=False):
     )
     if not rows:
         return output
-    if fuse_suffix and (nope, latent_dim, suffix) == (128, 512, 64):
-        # Prefill Query-CP uses the fixed K3.1 geometry and one launch.
+    # Single-launch Triton absorption wins for small batches (rows <= 512) by
+    # avoiding a second kernel launch, while cuBLAS torch.bmm + suffix/pad is
+    # 2.2x-2.3x faster on SM103 for large prefill batches (e.g. rows=8960).
+    if fuse_suffix and rows <= 512 and (nope, latent_dim, suffix) == (128, 512, 64):
         block_m, block_n, block_k = 64, 128, 64
         grid = (triton.cdiv(rows, block_m), latent_dim // block_n, kernel_heads)
         _absorb_query_with_suffix[grid](
@@ -124,6 +181,7 @@ def absorbed_query(q, weight, latent_dim, kernel_heads, *, fuse_suffix=False):
             block_m,
             block_n,
             block_k,
+            launch_pdl=supports_pdl(q.device.index),
             num_warps=4,
         )
     else:
@@ -132,17 +190,25 @@ def absorbed_query(q, weight, latent_dim, kernel_heads, *, fuse_suffix=False):
             weight,
             out=output[:, :heads, :latent_dim].transpose(0, 1),
         )
-        _suffix_and_head_padding[(rows, triton.cdiv(kernel_heads, 8))](
+        block_m = 8
+        head_block = 16
+        _suffix_and_head_padding[
+            (triton.cdiv(rows, block_m), triton.cdiv(kernel_heads, head_block))
+        ](
             q,
             output,
+            rows,
             *q.stride(),
             heads,
             kernel_heads,
             nope,
             latent_dim,
             suffix,
-            8,
+            block_m,
+            head_block,
+            max(16, triton.next_power_of_2(max(suffix, 1))),
             triton.next_power_of_2(latent_dim + suffix),
+            launch_pdl=supports_pdl(q.device.index),
             num_warps=4,
         )
     return output

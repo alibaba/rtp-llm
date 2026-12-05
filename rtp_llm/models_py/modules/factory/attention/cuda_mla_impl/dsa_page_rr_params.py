@@ -262,6 +262,7 @@ class DsaPageRRParams:
                 self.workspace_owner.latent_dim + self.workspace_owner.suffix_dim,
             ),
         }
+        self.workspace_owner._direct_ingresses = list(self.ingress_plans.values())
 
     def prepare_execution(self, phase):
         from .dsa_kv_chunk_execution import DsaKVExecution

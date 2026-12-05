@@ -182,6 +182,7 @@ class TorchIndexerTopKBackend(IndexerTopKBackend):
         scores_are_sanitized=False,
         starts=None,
         ends=None,
+        first_position=None,
     ):
         """Direct selection of bounded score/global-position candidates.
 
@@ -330,6 +331,7 @@ class NativeExactIndexerTopKBackend(TorchIndexerTopKBackend):
         scores_are_sanitized=False,
         starts=None,
         ends=None,
+        first_position=None,
     ):
         if not score.is_cuda or not native_candidate_selection_supported(
             score.shape[-1], topk, prefix=prefix
@@ -382,9 +384,27 @@ class NativeExactIndexerTopKBackend(TorchIndexerTopKBackend):
             or selected_positions.dtype != torch.int32
         ):
             raise ValueError("incorrect bounded TopK output buffers")
-        rtp_llm_ops.dsa_select_topk_candidates(
-            score, positions, starts, ends, selected_scores, selected_positions, topk
-        )
+        if first_position is not None and positions.ndim == 1:
+            rtp_llm_ops.dsa_select_topk_candidates(
+                score,
+                positions,
+                starts,
+                ends,
+                selected_scores,
+                selected_positions,
+                topk,
+                int(first_position),
+            )
+        else:
+            rtp_llm_ops.dsa_select_topk_candidates(
+                score,
+                positions,
+                starts,
+                ends,
+                selected_scores,
+                selected_positions,
+                topk,
+            )
         return selected_scores, selected_positions
 
     def select_page_rr_candidates(

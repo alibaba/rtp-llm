@@ -422,6 +422,7 @@ def dsa_select_topk_candidates(
     output_scores: torch.Tensor,
     output_positions: torch.Tensor,
     topk: int,
+    first_position: typing.Optional[int] = None,
 ) -> None: ...
 
 

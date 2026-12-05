@@ -351,6 +351,21 @@ py_test(
 
 
 py_test(
+    name = "mega_topk_test",
+    srcs = ["mega_topk_test.py"],
+    deps = [
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    env = {"GPU_COUNT": "2"},
+    tags = ["SM103_CU13", "multi_device"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
+    target_compatible_with = _K31_VERIFY_PLATFORMS,
+    timeout = "moderate",
+)
+
+py_test(
     name = "push_reduce_scatter_test",
     srcs = ["push_reduce_scatter_test.py"],
     deps = [

@@ -2,7 +2,7 @@
 
 import torch
 
-from rtp_llm.models_py.kernels.cuda.fp8_indexer_cache import (
+from rtp_llm.models_py.triton_kernels.sparse_mla.fp8_indexer_cache import (
     canonical_indexer_views,
     pack_indexer_pages64,
     prepare_direct_indexer_cache,
@@ -69,9 +69,15 @@ class Fp8IndexerOp(IndexerKVOp):
             )
 
         if params.is_prefill and params.query_cp:
-            # Producer-to-owner transport retains the established BF16 ingress;
-            # only the owner quantizes/writes its persistent K and FP32 scale.
-            params.ingress_plans["indexer"].run(key, write)
+            ingress = params.ingress_plans["indexer"]
+            if ingress.use_fp8:
+                ingress.run_fp8_indexer(
+                    key,
+                    self.cache_view(cache, params.kernel_page_size),
+                    params.kernel_page_size,
+                )
+            else:
+                ingress.run(key, write)
         else:
             write(key, params.slot_mapping)
 
@@ -125,16 +131,28 @@ class Fp8IndexerOp(IndexerKVOp):
         workspace,
         score,
     ):
-        with profile_scope("RTP::attention.dsa.indexer.k_cache_read"):
-            raw = params.cache_adapter.read_prefix_chunk(
-                keys,
-                params.block_table,
-                block.descriptor,
-                workspace=workspace,
-                indexer_fp8=True,
-                allow_reserved_block_zero=params.is_warmup,
-            )
-            key, scales = canonical_indexer_views(raw)
+        ingress = params.ingress_plans.get("indexer") if params.query_cp else None
+        if ingress is not None and ingress.has_direct_buffer():
+            with profile_scope("RTP::attention.dsa.indexer.k_cache_direct"):
+                key, scales = ingress.materialize_indexer_block(
+                    block,
+                    keys,
+                    params.block_table,
+                    params.cache_adapter,
+                    workspace=workspace,
+                    allow_reserved_block_zero=params.is_warmup,
+                )
+        else:
+            with profile_scope("RTP::attention.dsa.indexer.k_cache_read"):
+                raw = params.cache_adapter.read_prefix_chunk(
+                    keys,
+                    params.block_table,
+                    block.descriptor,
+                    workspace=workspace,
+                    indexer_fp8=True,
+                    allow_reserved_block_zero=params.is_warmup,
+                )
+                key, scales = canonical_indexer_views(raw)
         with profile_scope("RTP::attention.dsa.indexer.mqa_logits"):
             return self.native_score.dense(
                 query[0],

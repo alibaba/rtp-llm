@@ -64,7 +64,8 @@ void dsa_select_topk_candidates(torch::Tensor                scores,
                                 c10::optional<torch::Tensor> ends,
                                 torch::Tensor                output_scores,
                                 torch::Tensor                output_positions,
-                                int64_t                      topk);
+                                int64_t                      topk,
+                                c10::optional<int64_t>       first_position = c10::nullopt);
 
 // Read the rank-major All-to-All receive buffer without materializing dense scores.
 void dsa_select_page_rr_candidates(torch::Tensor received,

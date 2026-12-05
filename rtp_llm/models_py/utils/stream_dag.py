@@ -18,7 +18,8 @@ only records and waits.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Tuple
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -33,13 +34,45 @@ class _Node:
     fn: Callable[[Any], None]
 
 
+@lru_cache(maxsize=None)
+def _cached_side_stream(device_index: int, name: str) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device_index)
+
+
+def shared_side_streams(
+    device, side_streams: Tuple[str, ...]
+) -> Dict[str, torch.cuda.Stream]:
+    """Return a device-cached pool of reusable side streams for sequential layers."""
+    device_index = (
+        device.index
+        if isinstance(device, torch.device) and device.index is not None
+        else int(device)
+        if isinstance(device, int)
+        else torch.cuda.current_device()
+    )
+    return {name: _cached_side_stream(device_index, name) for name in side_streams}
+
+
 class StreamDag:
-    def __init__(self, device, side_streams=()):
-        self._streams = {
-            name: torch.cuda.Stream(device=device) for name in side_streams
-        }
+    def __init__(
+        self,
+        device,
+        side_streams=(),
+        *,
+        streams: Optional[Dict[str, torch.cuda.Stream]] = None,
+    ):
+        if streams is not None:
+            missing = [name for name in side_streams if name not in streams]
+            if missing:
+                raise ValueError(f"missing shared side streams: {missing}")
+            self._streams = {name: streams[name] for name in side_streams}
+        else:
+            self._streams = {
+                name: torch.cuda.Stream(device=device) for name in side_streams
+            }
         self._nodes = []
         self._events = None
+        self._needs_fork = set()
 
     def add(self, name, fn, *, stream=MAIN, after=()):
         known = {node.name for node in self._nodes}
@@ -124,10 +157,24 @@ class StreamDag:
         needed.update(self._tails.values())
         self._streams_of = streams
         self._order = self._capture_order()
+        first_on_stream: Dict[str, _Node] = {}
+        for node in self._order:
+            if node.stream != MAIN and node.stream not in first_on_stream:
+                first_on_stream[node.stream] = node
+        # Side streams whose first node already waits on an ancestor event do not
+        # need an extra entry-fork edge from before the DAG's first main node.
+        self._needs_fork = {
+            s for s, node in first_on_stream.items() if not node.after
+        }
         self._events = {name: torch.cuda.Event() for name in needed}
-        self._fork = torch.cuda.Event()
+        self._fork = torch.cuda.Event() if self._needs_fork else None
         # Create the event handles outside capture.
-        for event in (*self._events.values(), self._fork):
+        events = (
+            (*self._events.values(), self._fork)
+            if self._fork is not None
+            else tuple(self._events.values())
+        )
+        for event in events:
             event.record()
         torch.cuda.current_stream().synchronize()
 
@@ -139,12 +186,13 @@ class StreamDag:
                 node.fn(state)
             return
         main = torch.cuda.current_stream()
-        self._fork.record(main)
+        if self._fork is not None:
+            self._fork.record(main)
         forked = set()
         for node in self._order:
             stream = main if node.stream == MAIN else self._streams[node.stream]
             with torch.cuda.stream(stream):
-                if node.stream != MAIN and node.stream not in forked:
+                if node.stream in self._needs_fork and node.stream not in forked:
                     stream.wait_event(self._fork)
                     forked.add(node.stream)
                 for dep in node.after:

@@ -404,7 +404,8 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("ends"),
                   py::arg("output_scores"),
                   py::arg("output_positions"),
-                  py::arg("topk"));
+                  py::arg("topk"),
+                  py::arg("first_position") = c10::nullopt);
     rtp_ops_m.def("dsa_select_page_rr_candidates",
                   &dsa_select_page_rr_candidates,
                   "Select exact K3.1 Decode candidates from rank-major PageRR scores",
