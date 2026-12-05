@@ -1871,6 +1871,9 @@ void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_
             {max_bs, found->second, sizeof(qsa::HostGatherPage)}, torch::TensorOptions(torch::kUInt8).device(device));
         attention.qsa_host_row_generations =
             torch::zeros({max_bs}, torch::TensorOptions(torch::kInt64).device(device));
+        attention.qsa_host_cache_slots = torch::full({max_bs}, -1, options_cuda_int32_);
+        attention.qsa_host_cache_slot_capacity =
+            qsa_host_cache_slot_capacity_ > 0 ? qsa_host_cache_slot_capacity_ : static_cast<int32_t>(max_bs);
     };
     if (kv_cache_group_tags_.size() == 1) {
         initialize_host_directory(kv_cache_group_tags_.front(), inputs.attention_inputs);
@@ -2057,28 +2060,31 @@ void CudaGraphRunner::initCapture() {
         // get real output data type (params already prepared in attn impl __init__/create_params)
         py::object     attn_pyobj;
         PyModelOutputs initial_outputs;
-        try {
-            attn_pyobj = prepareFmhaImpl(capture_mem_hold_.py_model_inputs_, true);
-        } catch (const py::error_already_set& e) {
-            RTP_LLM_LOG_ERROR("initCapture prepare_fmha_impl failed: %s", e.what());
-            throw;
-        }
-        RTP_LLM_LOG_INFO("initCapture forward for output datatype start");
-        try {
+        {
             // Distributed model implementations may rendezvous during this
-            // eager warmup forward. The flag is scoped so real graph capture
-            // and replay never contain that synchronization.
+            // eager warmup forward. Scope the warmup flag over prepareFmhaImpl
+            // as well so warmup-sized buffers never freeze oversized hot caches.
             ScopedEnvFlag cuda_graph_warmup("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD", "1");
-            initial_outputs = py_forward_method_(capture_mem_hold_.py_model_inputs_, attn_pyobj).cast<PyModelOutputs>();
-            if (!py_after_warmup_method_.is_none()) {
-                py_after_warmup_method_(capture_mem_hold_.py_model_inputs_);
+            try {
+                attn_pyobj = prepareFmhaImpl(capture_mem_hold_.py_model_inputs_, true);
+            } catch (const py::error_already_set& e) {
+                RTP_LLM_LOG_ERROR("initCapture prepare_fmha_impl failed: %s", e.what());
+                throw;
             }
-        } catch (const py::error_already_set& e) {
-            RTP_LLM_LOG_ERROR("initCapture forward for output datatype failed with Python exception: %s", e.what());
-            throw;
-        } catch (const std::exception& e) {
-            RTP_LLM_LOG_ERROR("initCapture forward for output datatype failed with C++ exception: %s", e.what());
-            throw;
+            RTP_LLM_LOG_INFO("initCapture forward for output datatype start");
+            try {
+                initial_outputs =
+                    py_forward_method_(capture_mem_hold_.py_model_inputs_, attn_pyobj).cast<PyModelOutputs>();
+                if (!py_after_warmup_method_.is_none()) {
+                    py_after_warmup_method_(capture_mem_hold_.py_model_inputs_);
+                }
+            } catch (const py::error_already_set& e) {
+                RTP_LLM_LOG_ERROR("initCapture forward for output datatype failed with Python exception: %s", e.what());
+                throw;
+            } catch (const std::exception& e) {
+                RTP_LLM_LOG_ERROR("initCapture forward for output datatype failed with C++ exception: %s", e.what());
+                throw;
+            }
         }
         RTP_LLM_LOG_INFO("initCapture forward for output datatype end");
         output = torch::zeros({max_num_token_, hidden_size_}, options_cuda_float_);
@@ -2340,6 +2346,9 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
             source.qsa_host_pages.slice(0, 0, batch_size) : torch::Tensor();
         destination.qsa_host_row_generations = source.qsa_host_row_generations.defined() ?
             source.qsa_host_row_generations.slice(0, 0, batch_size) : torch::Tensor();
+        destination.qsa_host_cache_slots = source.qsa_host_cache_slots.defined() ?
+            source.qsa_host_cache_slots.slice(0, 0, batch_size) : torch::Tensor();
+        destination.qsa_host_cache_slot_capacity = source.qsa_host_cache_slot_capacity;
         destination.qsa_host_row_errors = source.qsa_host_row_errors.defined() ?
             source.qsa_host_row_errors.slice(0, 0, batch_size) : torch::Tensor();
     };

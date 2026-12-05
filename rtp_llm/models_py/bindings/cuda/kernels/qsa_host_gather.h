@@ -9,6 +9,12 @@
 
 namespace rtp_llm::qsa {
 
+constexpr int32_t kHostGatherCounterCount = 4;
+constexpr int32_t kCounterResidentHits    = 0;
+constexpr int32_t kCounterHotCacheHits    = 1;
+constexpr int32_t kCounterHostMisses      = 2;
+constexpr int32_t kCounterHostMissBytes   = 3;
+
 // The publisher keeps all mapped host records and destination pages leased
 // through the completion of the attention that consumes the gathered atoms.
 struct HostGatherRow {
@@ -52,28 +58,49 @@ struct HostGatherPlan {
     int32_t               atom_tokens;
     int32_t               device_pages;
     int32_t               kv_planes;  // K and V planes times local KV heads.
-    int32_t               scratch_base = 0; // Virtual ID of scratch page zero.
-
+    int32_t               scratch_base = 0;  // Virtual ID of scratch page zero.
 };
 
-// The reader supplies packed query selections and leased scratch pages. Both
-// the input descriptors and output workspace have the CUDA Graph bucket shape.
-// rows[k].count is the number of live queries for request k.
+// Persistent per-request-slot, per-layer GPU hot-atom directory & exact LRU ring.
+// Each slot owns `hot_atoms` entries (<= 32767). A slot caches one immutable host
+// atom keyed by (mapped_record_addr, page_generation, atom_in_page).
+struct HostHotCacheState {
+    uint64_t* slot_addr         = nullptr;  // [max_slots, hot_atoms], 0 = empty
+    uint64_t* slot_generation   = nullptr;  // [max_slots, hot_atoms], HostGatherPage::generation
+    int32_t*  slot_atom_in_page = nullptr;  // [max_slots, hot_atoms], 0..atoms_per_page-1 or -1
+    int32_t*  slot_logical_atom = nullptr;  // [max_slots, hot_atoms], logical atom hint or -1
+    int16_t*  lru_slots         = nullptr;  // [max_slots, hot_atoms], oldest first -> MRU last
+    uint64_t* counters          = nullptr;  // [4]: resident_hits, hot_cache_hits, host_misses, host_miss_bytes
+    int32_t   hot_atoms         = 0;
+    int32_t   max_slots         = 0;        // <= 0 defaults to plan.batch (1:1 row == slot)
+};
+
+// The reader supplies packed query selections and leased hot/scratch pages.
+// Both the input descriptors and output workspace have the CUDA Graph bucket
+// shape. input_rows[k].count is the number of live queries for request k.
 struct HostGatherResolve {
     const HostGatherRow* input_rows;
     const int32_t*       selected;
     const int32_t*       visible_lengths;
     const int32_t*       device_table;
     const int32_t*       hot_pages;
-    HostGatherRow*      resolved_rows;
-    HostGatherAtom*     resolved_atoms;
-    int32_t*           directory;
-    int32_t*           locators;
-    int32_t            queries_per_row;
-    int32_t            selected_width;
-    int32_t            selected_stride;
-    int32_t            hot_pages_per_row;
-    bool               selected_has_count;
+    HostGatherRow*       resolved_rows;
+    HostGatherAtom*      resolved_atoms;
+    int32_t*             directory;
+    int32_t*             locators;
+    int32_t              queries_per_row;
+    int32_t              selected_width;
+    int32_t              selected_stride;
+    int32_t              hot_pages_per_row;
+    bool                 selected_has_count;
+    HostHotCacheState    hot_cache         = {};
+    int32_t*             unique_host_atoms = nullptr;  // [batch, hot_atoms]
+    int16_t*             lru_scratch       = nullptr;  // [batch, hot_atoms]
+    uint8_t*             slot_flags        = nullptr;  // [batch, hot_atoms]
+    int32_t*             hash_keys         = nullptr;  // optional global fallback when hash_capacity > SMEM cap
+    int32_t*             hash_vals         = nullptr;
+    int32_t              hash_capacity     = 0;        // power of 2
+    const int32_t*       cache_slots       = nullptr;  // optional [batch] stable slot in [0, hot_cache.max_slots)
 };
 
 inline bool validHostGatherPlane(const HostGatherPlane& plane, const HostGatherPlan& plan, size_t alignment) {
@@ -121,6 +148,32 @@ RTP_QSA_HD inline HostGatherStatus validateHostGatherRow(const HostGatherPlan& p
     return HostGatherStatus::READY;
 }
 
+RTP_QSA_HD inline HostGatherStatus validateHostGatherSourcePage(const HostGatherPlan& plan,
+                                                                int32_t row,
+                                                                int32_t logical_page,
+                                                                const HostGatherPlane& kv,
+                                                                const HostGatherPlane& scale) {
+    if (logical_page < 0 || logical_page >= plan.page_columns) {
+        return HostGatherStatus::INVALID;
+    }
+    const auto& source = plan.pages[static_cast<size_t>(row) * plan.page_columns + logical_page];
+    if (source.directory_generation != plan.expected_generations[row] || source.generation == 0) {
+        return HostGatherStatus::STALE;
+    }
+    const auto address = reinterpret_cast<uintptr_t>(source.mapped_record);
+    if (address == 0 || address % 16 != 0) {
+        return HostGatherStatus::INVALID;
+    }
+    const auto planeRows = static_cast<size_t>(plan.page_tokens) * plan.kv_planes;
+    if (kv.host_offset > source.payload_bytes
+        || planeRows > (source.payload_bytes - kv.host_offset) / kv.bytes_per_head_token
+        || (scale.device_base && (scale.host_offset > source.payload_bytes
+                                  || planeRows > (source.payload_bytes - scale.host_offset) / scale.bytes_per_head_token))) {
+        return HostGatherStatus::INVALID;
+    }
+    return HostGatherStatus::READY;
+}
+
 RTP_QSA_HD inline HostGatherStatus validateHostGatherAtom(const HostGatherPlan& plan,
                                                           int32_t row,
                                                           const HostGatherAtom& atom,
@@ -138,27 +191,36 @@ RTP_QSA_HD inline HostGatherStatus validateHostGatherAtom(const HostGatherPlan& 
         || source.generation != atom.page_generation) {
         return HostGatherStatus::STALE;
     }
-    const auto address = reinterpret_cast<uintptr_t>(source.mapped_record);
-    if (address == 0 || address % 16 != 0) {
-        return HostGatherStatus::INVALID;
-    }
-    const auto planeRows = static_cast<size_t>(plan.page_tokens) * plan.kv_planes;
-    if (kv.host_offset > source.payload_bytes
-        || planeRows > (source.payload_bytes - kv.host_offset) / kv.bytes_per_head_token
-        || (scale.device_base && (scale.host_offset > source.payload_bytes
-                                  || planeRows > (source.payload_bytes - scale.host_offset) / scale.bytes_per_head_token))) {
-        return HostGatherStatus::INVALID;
-    }
-    return HostGatherStatus::READY;
+    return validateHostGatherSourcePage(plan, row, page, kv, scale);
+}
+
+RTP_QSA_HD inline bool hotCacheSlotMatches(uint64_t slot_addr,
+                                           uint64_t slot_generation,
+                                           int32_t slot_atom_in_page,
+                                           const HostGatherPage& source,
+                                           int32_t expected_atom_in_page) {
+    return slot_addr != 0
+           && slot_addr == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(source.mapped_record))
+           && slot_generation != 0 && slot_generation == source.generation
+           && slot_atom_in_page == expected_atom_in_page;
+}
+
+RTP_QSA_HD inline uint64_t hostGatherAtomBytes(const HostGatherPlan& plan,
+                                               const HostGatherPlane& kv,
+                                               const HostGatherPlane& scale) {
+    const uint64_t row_bytes = static_cast<uint64_t>(kv.bytes_per_head_token)
+                               + (scale.device_base ? static_cast<uint64_t>(scale.bytes_per_head_token) : 0ULL);
+    return static_cast<uint64_t>(plan.atom_tokens) * static_cast<uint64_t>(plan.kv_planes) * row_bytes;
 }
 
 RTP_QSA_HD inline size_t hostGatherOffset(const HostGatherPlan& plan,
-                                         const HostGatherPlane& plane,
-                                         int32_t head_plane,
-                                         int32_t token) {
+                                          const HostGatherPlane& plane,
+                                          int32_t head_plane,
+                                          int32_t token) {
     return (static_cast<size_t>(head_plane) * plan.page_tokens + token % plan.page_tokens)
            * plane.bytes_per_head_token;
 }
+
 RTP_QSA_HD inline int32_t hostGatherLocator(int32_t physical_page, int32_t token, int32_t page_tokens) {
     return physical_page * page_tokens + token % page_tokens;
 }
@@ -222,6 +284,16 @@ RTP_QSA_HD inline int32_t resolvedHostGatherLocator(const HostGatherPlan& plan,
 
 #undef RTP_QSA_HD
 
+// CPU reference implementation of one row's persistent hot-cache LRU step,
+// sharing the exact structs and validation contract used by the CUDA kernel.
+// Used by host-side unit tests without requiring a GPU.
+void resolveHotCacheRowCpu(const HostGatherPlan& plan,
+                           const HostGatherResolve& resolve,
+                           const HostGatherPlane& kv,
+                           const HostGatherPlane& scale,
+                           int32_t row,
+                           bool validate_only = false);
+
 // Launch geometry comes from the bucket. Each live atom has a unique
 // destination, assigned by its resolver before calling this function. The
 // optional FP32 scale plane uses the same K/V, head and token ordering.
@@ -230,10 +302,10 @@ cudaError_t gatherHostAtoms(const HostGatherPlan& plan,
                             const HostGatherPlane& scale,
                             cudaStream_t stream);
 
-// Converts selected logical tokens to direct physical token locators. Host
-// atoms are deduplicated across each request's queries and staged into the
-// caller's disjoint scratch pages. Invalid rows emit only -1 locators, with
-// their status preserved for the writer/commit path.
+// Converts selected logical tokens to direct physical token locators using a
+// persistent per-request-slot, per-layer GPU hot-atom cache with exact LRU
+// eviction and compact miss-only transfers. Invalid rows emit only -1 locators,
+// with their status preserved for the writer/commit path.
 cudaError_t resolveAndGatherHostAtoms(HostGatherPlan plan,
                                       const HostGatherResolve& resolve,
                                       const HostGatherPlane& kv,

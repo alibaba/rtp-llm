@@ -20,6 +20,16 @@
 namespace rtp_llm {
 struct ServingPrefix;
 
+// Overflow-free positive 64-bit request key from unsigned (stream_uid, beam_idx).
+// Uses SplitMix64 over uint64_t (zero signed UB) and masks into [1, INT64_MAX].
+inline int64_t makeQsaServingRequestKey(uint64_t stream_uid, uint32_t beam_idx) {
+    uint64_t z = stream_uid ^ (static_cast<uint64_t>(beam_idx) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z          = z ^ (z >> 31);
+    return static_cast<int64_t>((z & 0x7FFFFFFFFFFFFFFFULL) | 1ULL);
+}
+
 enum class ParallelMode {
     TP = 0,
     DP = 1,
@@ -48,8 +58,12 @@ struct GptModelInputs {
     // Present only when this batch has a serving-prefix owner. When present,
     // indices match the cache-table rows, including rows without a prefix.
     std::vector<std::shared_ptr<const ServingPrefix>> serving_prefixes;
-    // TP transports page identities, never rank-local mapped pointers.
-    torch::Tensor serving_host_page_ids; // CPU int64 [record, {row,set,column,block,generation}].
+    // Per-row persistent request identity (e.g. (stream_id + 1) * 1024 + beam)
+    // used to assign stable GPU hot-KV cache slots across continuous-batching churn.
+    std::vector<int64_t> serving_request_keys;
+    // TP transports page identities and request keys, never rank-local mapped pointers.
+    torch::Tensor serving_host_page_ids;   // CPU int64 [record, {row,set,column,block,generation}].
+    torch::Tensor serving_request_key_ids; // CPU int64 [batch], 0 = no key.
     void bindServingPrefix(size_t row, const std::shared_ptr<const ServingPrefix>& prefix) {
         if (!prefix) {
             return;
@@ -59,6 +73,16 @@ struct GptModelInputs {
             serving_prefixes.resize(batch);
         }
         serving_prefixes.at(row) = prefix;
+    }
+    void bindServingRequestKey(size_t row, int64_t key) {
+        if (key <= 0) {
+            return;
+        }
+        const auto batch = static_cast<size_t>(input_lengths.size(0));
+        if (serving_request_keys.empty()) {
+            serving_request_keys.assign(batch, 0);
+        }
+        serving_request_keys.at(row) = key;
     }
     int64_t                        record_execution_id = 0;
     torch::Tensor engram_token_windows;

@@ -1107,23 +1107,24 @@ class Qwen4ExpModel(Qwen35Model):
         self._ple_graph_target_transactions: Dict[int, _PLETargetTransaction] = {}
         self._gdn_verify_graphs = {}
         self._gdn_verify_stages = ()
-        self._qsa_atom_graphs = {}
-        self._qsa_atom_counters = ()
-        # Default-OFF must short-circuit in O(1). Resolve the single QSA layer
-        # that owns the Host reader once here, so no per-step call walks the
-        # layer list looking for an indexer that HiSparse never installs.
-        self._qsa_host_reader_layer = (
-            next(
-                (
-                    index
-                    for index, layer in enumerate(self.layers)
-                    if getattr(getattr(layer, "self_attn", None), "qsa_indexer", None)
-                    is not None
-                ),
-                None,
+        self._qsa_layer_hot_caches = {}
+        self._qsa_hisparse_counters = None
+        self._qsa_stats_poller = None
+        self._qsa_max_persistent_queries = 1
+        # Default-OFF must short-circuit in O(1). Resolve the QSA layers once
+        # here so no per-step call walks the layer list when HiSparse is off.
+        self._qsa_host_reader_layers = (
+            tuple(
+                index
+                for index, layer in enumerate(self.layers)
+                if getattr(getattr(layer, "self_attn", None), "qsa_indexer", None)
+                is not None
             )
             if getattr(self.config, "qwen4_hisparse", False)
-            else None
+            else ()
+        )
+        self._qsa_host_reader_layer = (
+            self._qsa_host_reader_layers[0] if self._qsa_host_reader_layers else None
         )
         self._capture_mtp_target_hidden = bool(getattr(self.config, "is_mtp", False))
         if getattr(self.config, "enable_qwen4_ple", False):
@@ -1240,7 +1241,12 @@ class Qwen4ExpModel(Qwen35Model):
         self._closed = True
 
     def initialize(self, init_resource) -> bool:
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            apply_qsa_init_resource,
+        )
+
         initialized = super().initialize(init_resource)
+        apply_qsa_init_resource(self, init_resource)
         # The target and the draft both export their wide post-block residual:
         # target -> first draft step, draft -> subsequent draft steps.  Draft
         # configs carry is_mtp even if their wrapper does not inherit the
@@ -1416,28 +1422,85 @@ class Qwen4ExpModel(Qwen35Model):
         if hook is not None:
             hook(phase, int(self.parallelism_config.get_attn_tp_rank()))
 
-    @staticmethod
-    def _report_host_atoms(counters, is_graph):
-        if counters:
+    def clear_qsa_hot_cache(self) -> None:
+        """Invalidate all persistent per-layer GPU hot-KV caches in place."""
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            LayerHotCache,
+        )
+
+        for state in self._qsa_layer_hot_caches.values():
+            if isinstance(state, LayerHotCache):
+                state.clear()
+
+    def read_hisparse_stats(self, *, reset: bool = False) -> dict[str, int]:
+        """Read zero-sync GPU uint64[4] HiSparse counters outside CUDA Graph."""
+        counters = self._qsa_hisparse_counters
+        if counters is None:
+            return {
+                "resident_hits": 0,
+                "hot_cache_hits": 0,
+                "host_misses": 0,
+                "host_miss_bytes": 0,
+            }
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            read_counter_tensor,
+        )
+
+        return read_counter_tensor(counters, reset=reset)
+
+    def _poll_hisparse_stats_async(self, is_graph: bool) -> None:
+        """Zero-sync periodic diagnostic drain when QWEN4_QSA_HISPARSE_STATS=1."""
+        if (
+            self._qsa_hisparse_counters is None
+            or os.environ.get("QWEN4_QSA_HISPARSE_STATS", "0") != "1"
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        poller = self._qsa_stats_poller
+        if poller is None:
+            pinned = torch.zeros((4,), dtype=torch.int64, pin_memory=True)
+            event = torch.cuda.Event()
+            poller = [pinned, event, False]
+            self._qsa_stats_poller = poller
+        pinned, event, in_flight = poller
+        if in_flight:
+            if not event.query():
+                return
+            resident, hot_hits, misses, miss_bytes = [
+                int(v) & 0xFFFFFFFFFFFFFFFF for v in pinned.tolist()
+            ]
+            host_total = hot_hits + misses
+            hit_rate = (100.0 * hot_hits / host_total) if host_total > 0 else 0.0
             logging.getLogger(__name__).info(
-                "[qsa-hisparse] host_atom_hits=%d cuda_graph=%d",
-                sum(counter.item() for counter in counters),
-                is_graph,
+                "[qsa-hisparse] resident_hits=%d hot_cache_hits=%d host_misses=%d "
+                "host_miss_bytes=%d hot_hit_rate=%.2f%% cuda_graph=%d",
+                resident,
+                hot_hits,
+                misses,
+                miss_bytes,
+                hit_rate,
+                int(is_graph),
             )
+            poller[2] = False
+        pinned.copy_(self._qsa_hisparse_counters, non_blocking=True)
+        event.record()
+        poller[2] = True
 
     def on_cuda_graph_warmup(self, inputs: PyModelInputs) -> None:
         """Release eager-only state after each graph warmup forward."""
-        self._qsa_atom_counters = ()
         if get_primary_attention_inputs(inputs).is_target_verify:
             self._gdn_verify_stages = ()
             self._ple_coordinator().clear_speculative_target_graph_capture()
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Retain model-owned tensors for this captured graph instance."""
-        counters = getattr(self, "_qsa_atom_counters", ())
-        if counters:
-            self._qsa_atom_graphs[graph_key] = counters
-            self._qsa_atom_counters = ()
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            LayerHotCache,
+        )
+
+        for state in self._qsa_layer_hot_caches.values():
+            if isinstance(state, LayerHotCache):
+                state.freeze()
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         target_reduce = self.__dict__.get("_target_reduce")
@@ -1451,7 +1514,7 @@ class Qwen4ExpModel(Qwen35Model):
 
     def on_cuda_graph_replay(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Activate the model state belonging to the graph that just replayed."""
-        self._report_host_atoms(getattr(self, "_qsa_atom_graphs", {}).get(graph_key), True)
+        self._poll_hisparse_stats_async(True)
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         self._ple_coordinator().activate_speculative_target_graph_replay(graph_key)
@@ -1673,15 +1736,29 @@ class Qwen4ExpModel(Qwen35Model):
         tag = self._attention_tag(layer)
         impl = impls[tag]
         if getattr(getattr(impl, "attn_inputs", None), "qsa_host_pages", None) is not None:
-            graph_scratch = None
-            if is_cuda_graph:
-                graph_scratch = self.__dict__.setdefault("_qsa_graph_reader_scratch", {})
+            first_cache = self.kv_cache.get_layer_cache(layer, tag)
+            if self._qsa_hisparse_counters is None:
+                self._qsa_hisparse_counters = torch.zeros(
+                    (4,), dtype=torch.int64, device=first_cache.kv_cache_base.device
+                )
             impl.prepare_host_reader(
-                self.kv_cache.get_layer_cache(layer, tag),
+                first_cache,
                 inputs.input_ids.numel(),
                 decoder.self_attn.qsa_indexer.compress_ratio,
-                graph_scratch,
+                layer_hot_caches=self._qsa_layer_hot_caches,
+                stats_counters=self._qsa_hisparse_counters,
+                max_persistent_queries=getattr(self, "_qsa_max_persistent_queries", 1),
+                is_cuda_graph=is_cuda_graph,
             )
+            reader = getattr(impl, "_host_reader", None)
+            if reader is not None and is_cuda_graph and reader.persistent:
+                for qsa_layer in self._qsa_host_reader_layers:
+                    reader.preallocate_layer(
+                        self.kv_cache.get_layer_cache(
+                            qsa_layer, self._attention_tag(qsa_layer)
+                        ),
+                        freeze=True,
+                    )
         return impls
 
     def _layer_fmha_impl(self, decoder_layer, fmha_impl, layer_idx: int):
@@ -1832,13 +1909,64 @@ class Qwen4ExpModel(Qwen35Model):
                 "back before the next forward"
             )
         attention_inputs = get_attention_inputs_value(inputs)
+        preflight_validated_tags: set[str] = set()
+        preflight_validated_single = False
         if getattr(self.config, "qwen4_hisparse", False):
-            from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import validate_host_directory
+            from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+                required_host_payload_bytes,
+                validate_host_directory,
+                validate_host_preflight,
+            )
 
-            groups = attention_inputs.values() if isinstance(attention_inputs, Mapping) else (attention_inputs,)
-            for group in groups:
-                if getattr(group, "qsa_host_pages", None) is not None:
-                    validate_host_directory(group)
+            preflight_by_tag: dict[str, tuple[int, int, int]] = {}
+            if self.kv_cache is not None and self._qsa_host_reader_layers:
+                for qsa_layer in self._qsa_host_reader_layers:
+                    tag = self._attention_tag(qsa_layer)
+                    layer_cache = self.kv_cache.get_layer_cache(qsa_layer, tag)
+                    if getattr(layer_cache, "qsa_host_offsets", None) is None:
+                        continue
+                    decoder = self.layers[qsa_layer]
+                    req_bytes = required_host_payload_bytes(
+                        layer_cache,
+                        int(decoder.self_attn.attn_configs.kv_head_num),
+                        int(decoder.self_attn.attn_configs.size_per_head),
+                    )
+                    page_tokens = int(layer_cache.seq_size_per_block)
+                    resident_pages = int(layer_cache.kv_cache_base.shape[0])
+                    prev = preflight_by_tag.get(tag)
+                    if prev is None or req_bytes > prev[2]:
+                        preflight_by_tag[tag] = (page_tokens, resident_pages, req_bytes)
+            if isinstance(attention_inputs, Mapping):
+                for tag, group in attention_inputs.items():
+                    if getattr(group, "qsa_host_pages", None) is None:
+                        continue
+                    spec = preflight_by_tag.get(tag)
+                    if spec is not None:
+                        validate_host_preflight(
+                            group,
+                            page_tokens=spec[0],
+                            resident_pages=spec[1],
+                            required_payload_bytes=spec[2],
+                        )
+                        preflight_validated_tags.add(tag)
+                        if isinstance(fmha_impl, Mapping) and tag in fmha_impl:
+                            fmha_impl[tag]._host_preflight_validated = True
+                    else:
+                        validate_host_directory(group)
+            elif getattr(attention_inputs, "qsa_host_pages", None) is not None:
+                spec = next(iter(preflight_by_tag.values()), None)
+                if spec is not None:
+                    validate_host_preflight(
+                        attention_inputs,
+                        page_tokens=spec[0],
+                        resident_pages=spec[1],
+                        required_payload_bytes=spec[2],
+                    )
+                    preflight_validated_single = True
+                    if fmha_impl is not None and not isinstance(fmha_impl, Mapping):
+                        fmha_impl._host_preflight_validated = True
+                else:
+                    validate_host_directory(attention_inputs)
         has_side_caches = bool(self.ple_layers) or any(
             getattr(getattr(layer, "self_attn", None), "qsa_indexer", None) is not None
             for layer in self.layers
@@ -1913,15 +2041,12 @@ class Qwen4ExpModel(Qwen35Model):
 
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
-
-        host_atom_counters = []
-        if getattr(self.config, "qwen4_hisparse", False):
-            implementations = fmha_impl.values() if isinstance(fmha_impl, Mapping) else (fmha_impl,)
-            for impl in implementations:
-                counter = getattr(getattr(impl, "_host_reader", None), "host_atom_hits", None)
-                if counter is not None:
-                    counter.zero_()
-                    host_atom_counters.append(counter)
+            if isinstance(fmha_impl, Mapping):
+                for tag in preflight_validated_tags:
+                    if tag in fmha_impl:
+                        fmha_impl[tag]._host_preflight_validated = True
+            elif preflight_validated_single and fmha_impl is not None:
+                fmha_impl._host_preflight_validated = True
 
         # The target tiles token embeddings here.  The MTP draft overrides the
         # hook because its input projection has already produced one distinct
@@ -2057,11 +2182,8 @@ class Qwen4ExpModel(Qwen35Model):
         if attn_meta.is_target_verify:
             self._gdn_verify_stages = tuple(attn_meta.gdn_verify_stages)
 
-        if host_atom_counters:
-            if is_cuda_graph:
-                self._qsa_atom_counters = host_atom_counters
-            else:
-                self._report_host_atoms(host_atom_counters, False)
+        if getattr(self.config, "qwen4_hisparse", False) and not is_cuda_graph:
+            self._poll_hisparse_stats_async(False)
 
         # PLE and MTP/global-mixer consumers observe the materialized BF16 stream.
         if pending_injection is not None:

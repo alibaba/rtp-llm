@@ -95,6 +95,20 @@ py_test(
     ],
 )
 
+py_test(
+    name = "hisparse_phase_a_test",
+    srcs = ["qsa/hisparse_phase_a_test.py"],
+    main = "qsa/hisparse_phase_a_test.py",
+    env = {"TRITON_INTERPRET": "1"},
+    deps = [
+        "//rtp_llm:config_ops",
+        "//rtp_llm:lora",
+        "//rtp_llm:pydantic",
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:qsa_host_paged_reader_contract",
+    ],
+)
+
 models_py_test(
     name = "gdn_upstream_parity_test",
     src = "parity/gdn_upstream_parity_test.py",

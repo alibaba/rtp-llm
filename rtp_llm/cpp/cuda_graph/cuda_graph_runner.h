@@ -75,6 +75,7 @@ public:
         model_data_type_(graph_params.model_data_type),
         kv_cache_group_tags_(graph_params.kv_cache_group_tags),
         qsa_host_page_columns_(graph_params.qsa_host_page_columns),
+        qsa_host_cache_slot_capacity_(graph_params.qsa_host_cache_slot_capacity),
         private_linear_tags_(graph_params.private_linear_tags),
         position_id_len_factor_(graph_params.position_id_len_factor),
         metrics_reporter_(std::move(metrics_reporter)),
@@ -289,6 +290,7 @@ private:
 
     std::vector<std::string>                   kv_cache_group_tags_;
     std::unordered_map<std::string, int64_t>    qsa_host_page_columns_;
+    int32_t                                    qsa_host_cache_slot_capacity_{0};
     std::vector<std::string> private_linear_tags_;
     int                                        position_id_len_factor_ = 0;  // 0 = model has no combo_position_ids
     std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter_;

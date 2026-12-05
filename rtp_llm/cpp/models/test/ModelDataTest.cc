@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <type_traits>
 
@@ -106,6 +107,161 @@ TEST(QsaGraphMetadataTest, PrefixOwnersKeepTheirBatchRowAcrossColdRows) {
     EXPECT_EQ(input.serving_prefixes[1], prefix);
     EXPECT_FALSE(input.serving_prefixes[2]);
     EXPECT_EQ(input.serving_prefixes[3], prefix);
+}
+
+TEST(QsaGraphMetadataTest, StableCacheSlotsRefreshPreservesAddressAndClearsPadding) {
+    constexpr int64_t bytes = sizeof(qsa::HostGatherPage);
+    torch_ext::PyModelInputs captured;
+    auto& attention = captured.attention_inputs_by_tag["main"];
+    attention.qsa_host_pages = torch::zeros({3, 2, bytes}, torch::kUInt8);
+    attention.qsa_host_row_generations = torch::zeros({3}, torch::kInt64);
+    attention.qsa_host_cache_slots = torch::full({3}, -1, torch::kInt32);
+    attention.qsa_host_cache_slot_capacity = 3;
+    auto* slots_ptr = attention.qsa_host_cache_slots.data_ptr();
+
+    refreshTaggedAttentionInputs(captured);
+    EXPECT_EQ(attention.qsa_host_cache_slots.data_ptr(), slots_ptr);
+    EXPECT_EQ(attention.qsa_host_cache_slot_capacity, 3);
+
+    torch_ext::PyAttentionInputs incoming;
+    incoming.qsa_host_pages = torch::full({2, 2, bytes}, 7, torch::kUInt8);
+    incoming.qsa_host_row_generations = torch::tensor({11, 12}, torch::kInt64);
+    incoming.qsa_host_cache_slots = torch::tensor({1, 2}, torch::kInt32);
+    refreshQsaHostReplayInputs(incoming, attention);
+    EXPECT_EQ(attention.qsa_host_cache_slots.data_ptr(), slots_ptr);
+    EXPECT_TRUE(torch::equal(attention.qsa_host_cache_slots, torch::tensor({1, 2, -1}, torch::kInt32)));
+
+    refreshQsaHostReplayInputs({}, attention);
+    EXPECT_EQ(attention.qsa_host_cache_slots.data_ptr(), slots_ptr);
+    EXPECT_TRUE(torch::equal(attention.qsa_host_cache_slots, torch::tensor({-1, -1, -1}, torch::kInt32)));
+}
+
+TEST(QsaGraphMetadataTest, HotSlotAllocatorRetainsSurvivorsAcrossChurnAndEvictsLruInactive) {
+    QsaHotSlotAllocator alloc(/*capacity=*/3);
+    // Step 1: [A=101, B=202, C=303] -> [0, 1, 2]
+    const std::array<int64_t, 3> step1 = {101, 202, 303};
+    EXPECT_EQ(alloc.assign(step1.data(), 3), (std::vector<int32_t>{0, 1, 2}));
+
+    // Step 2: A finishes, survivors [B, C] compact to rows [0, 1] -> keep slots [1, 2]!
+    const std::array<int64_t, 2> step2 = {202, 303};
+    EXPECT_EQ(alloc.assign(step2.data(), 2), (std::vector<int32_t>{1, 2}));
+
+    // Step 3: D=404 arrives alongside [B, C, D] -> B, C keep [1, 2], D claims inactive slot 0!
+    const std::array<int64_t, 3> step3 = {202, 303, 404};
+    EXPECT_EQ(alloc.assign(step3.data(), 3), (std::vector<int32_t>{1, 2, 0}));
+
+    // Step 4: padding key 0 and overflow 4th live key receive -1 without evicting active survivors.
+    const std::array<int64_t, 5> step4 = {303, 404, 202, 505, 0};
+    EXPECT_EQ(alloc.assign(step4.data(), 5), (std::vector<int32_t>{2, 0, 1, -1, -1}));
+
+    // Step 5: duplicate keys in the same batch MUST receive strictly distinct slots (no cross-CTA race).
+    const std::array<int64_t, 3> dup_step = {202, 202, 404};
+    const auto dup_slots = alloc.assign(dup_step.data(), 3);
+    EXPECT_EQ(dup_slots[0], 1);  // Primary survivor 202 keeps slot 1.
+    EXPECT_EQ(dup_slots[2], 0);  // Survivor 404 keeps slot 0.
+    EXPECT_EQ(dup_slots[1], 2);  // Duplicate 202 isolated in distinct inactive slot 2 (NOT slot 1!).
+    // Next step preserves primary 202 -> slot 1 and 404 -> slot 0.
+    const std::array<int64_t, 2> after_dup = {202, 404};
+    EXPECT_EQ(alloc.assign(after_dup.data(), 2), (std::vector<int32_t>{1, 0}));
+}
+
+TEST(QsaGraphMetadataTest, ServingRequestKeyHandlesSnowflakeIdsWithoutOverflowOrNonPositive) {
+    const std::array<uint64_t, 5> uids = {
+        0ULL,
+        1ULL,
+        3670000000000000000ULL,       // 62-bit snowflake ID
+        9223372036854775807ULL,       // INT64_MAX
+        std::numeric_limits<uint64_t>::max(),
+    };
+    for (uint64_t uid : uids) {
+        const int64_t k0 = makeQsaServingRequestKey(uid, 0);
+        const int64_t k1 = makeQsaServingRequestKey(uid, 1);
+        EXPECT_GT(k0, 0);
+        EXPECT_GT(k1, 0);
+        EXPECT_NE(k0, k1);
+    }
+}
+
+TEST(QsaGraphMetadataTest, PersistentSlotPolicyCoversMtpDraftCommitAndCapacityOverride) {
+    // Decode -> persistent
+    EXPECT_TRUE(shouldAssignPersistentQsaSlots(/*is_prefill=*/false, false, true, false, false));
+    // Target verify -> persistent
+    EXPECT_TRUE(shouldAssignPersistentQsaSlots(/*is_prefill=*/true, true, true, false, false));
+    // MTP draft commit CUDA Graph (sp_prefill_draft_model_) -> persistent!
+    EXPECT_TRUE(shouldAssignPersistentQsaSlots(/*is_prefill=*/true, false, true, true, false));
+    // Eager non-verify prefill -> NOT persistent (must not evict decode slots)
+    EXPECT_FALSE(shouldAssignPersistentQsaSlots(/*is_prefill=*/true, false, true, false, false));
+    // Generation prefill CUDA Graph -> NOT persistent
+    EXPECT_FALSE(shouldAssignPersistentQsaSlots(/*is_prefill=*/true, false, true, true, true));
+
+    // CUDA Graph capacity bounded by max capture bucket for target (model_id == 0).
+    EXPECT_EQ(computeQsaHotSlotCapacity(128, true, false, {1, 8, 16, 32}, nullptr, /*is_ordinary_mtp_draft=*/false),
+              32);
+    // Ordinary MTP draft shares py_sp_model with sp_prefill_draft_model_ (1..concurrency_limit)
+    // and must NOT cap capacity at decode_capture_batch_sizes.
+    EXPECT_EQ(computeQsaHotSlotCapacity(128, true, false, {1, 8, 16, 32}, nullptr, /*is_ordinary_mtp_draft=*/true),
+              128);
+    // QWEN4_QSA_HISPARSE_MAX_SLOTS honored in CUDA Graph mode (floored at max_capture_bs) and eager mode.
+    EXPECT_EQ(computeQsaHotSlotCapacity(128, true, false, {1, 8, 16, 32}, "64"), 64);
+    EXPECT_EQ(computeQsaHotSlotCapacity(128, true, false, {1, 8, 16, 32}, "16"), 32);
+    EXPECT_EQ(computeQsaHotSlotCapacity(256, false, false, {}, nullptr), 128);
+    EXPECT_EQ(computeQsaHotSlotCapacity(256, false, false, {}, "48"), 48);
+}
+
+TEST(QsaGraphMetadataTest, SharedHotSlotAllocatorStaysCoherentAcrossSkippedDraftCommitAndThreads) {
+    // Shared allocator between draft_model_ and sp_prefill_draft_model_ on py_sp_model.
+    auto shared = std::make_shared<QsaHotSlotAllocator>(/*capacity=*/3);
+    auto draft_decode = shared;
+    auto draft_commit = shared;
+
+    // Round 1: draft_decode runs [A, B, C] -> [0, 1, 2]; early return skips draft_commit.
+    const std::array<int64_t, 3> r1 = {101, 202, 303};
+    EXPECT_EQ(draft_decode->assign(r1.data(), 3), (std::vector<int32_t>{0, 1, 2}));
+
+    // Round 2: A finishes, D arrives; draft_decode runs [B, C, D] -> [1, 2, 0].
+    const std::array<int64_t, 3> r2 = {202, 303, 404};
+    EXPECT_EQ(draft_decode->assign(r2.data(), 3), (std::vector<int32_t>{1, 2, 0}));
+
+    // Now draft_commit runs [B, C, D]: because it shares the allocator, it sees the
+    // exact same slots [1, 2, 0] instead of diverging on stale LRU history!
+    EXPECT_EQ(draft_commit->assign(r2.data(), 3), (std::vector<int32_t>{1, 2, 0}));
+
+    // Concurrent calls from async prepare runner + main thread stay race-free and coherent.
+    std::vector<std::thread> threads;
+    std::atomic<bool>        ok{true};
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 50; ++iter) {
+                const auto slots = shared->assign(r2.data(), 3);
+                if (slots != std::vector<int32_t>{1, 2, 0}) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_TRUE(ok.load());
+}
+
+TEST(QsaGraphMetadataTest, CaptureMemoryHoldPreservesSingleGroupQsaAndLinearFields) {
+    torch_ext::PyModelInputs inputs;
+    inputs.attention_inputs.qsa_host_pages               = torch::zeros({2, 3, sizeof(qsa::HostGatherPage)}, torch::kUInt8);
+    inputs.attention_inputs.qsa_host_row_generations     = torch::tensor({10, 11}, torch::kInt64);
+    inputs.attention_inputs.qsa_host_row_errors          = torch::zeros({2}, torch::kInt32);
+    inputs.attention_inputs.qsa_host_cache_slots         = torch::tensor({0, 1}, torch::kInt32);
+    inputs.attention_inputs.qsa_host_cache_slot_capacity = 8;
+    inputs.attention_inputs.linear_work_banks            = torch::full({2, 2}, -1, torch::kInt32);
+
+    CaptureMemoryHold hold(torch::empty({0}), inputs, /*is_embedding=*/false);
+    const auto& dst = hold.py_model_inputs_.attention_inputs;
+    EXPECT_EQ(dst.qsa_host_pages.data_ptr(), inputs.attention_inputs.qsa_host_pages.data_ptr());
+    EXPECT_EQ(dst.qsa_host_row_generations.data_ptr(), inputs.attention_inputs.qsa_host_row_generations.data_ptr());
+    EXPECT_EQ(dst.qsa_host_row_errors.data_ptr(), inputs.attention_inputs.qsa_host_row_errors.data_ptr());
+    EXPECT_EQ(dst.qsa_host_cache_slots.data_ptr(), inputs.attention_inputs.qsa_host_cache_slots.data_ptr());
+    EXPECT_EQ(dst.qsa_host_cache_slot_capacity, 8);
+    EXPECT_EQ(dst.linear_work_banks.data_ptr(), inputs.attention_inputs.linear_work_banks.data_ptr());
 }
 
 class SamplerDataBuilder {

@@ -253,8 +253,7 @@ def uses_paged_prefill(impl) -> bool:
         impl.is_prefill
         and not impl.is_target_verify
         and (
-            getattr(impl, "_host_reader", None) is not None
-            or getattr(impl, "batch_invariant", False)
+            getattr(impl, "batch_invariant", False)
             or impl._is_prefix_reuse_prefill()
         )
     )

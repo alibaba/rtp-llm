@@ -857,6 +857,12 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
         THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::decode_warm_up));
     }
     const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
+    if (!params.py_model.is_none()) {
+        // PyWrappedModel initializes the shared Python model in place, so destroying
+        // the warmup executor alone does not release Python-owned persistent caches.
+        pybind11::gil_scoped_acquire gil;
+        params.py_model.attr("initialize")(torch_ext::PyModelInitResources{});
+    }
     (void)executor_.reset(nullptr);
     cudaDeviceSynchronize();
     c10::cuda::CUDACachingAllocator::emptyCache();

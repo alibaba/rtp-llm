@@ -46,6 +46,7 @@ def _fill_paged_decode_indices_kernel(
     write_ptr,
     alog_in_ptr,
     alog_out_ptr,
+    row_errors_ptr,
     seq_size,
     map_stride,
     alog_stride,
@@ -54,6 +55,7 @@ def _fill_paged_decode_indices_kernel(
     hv,
     BLOCK: tl.constexpr,
     CAST_ALOG: tl.constexpr,
+    HAS_ROW_ERRORS: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < batch
@@ -66,7 +68,12 @@ def _fill_paged_decode_indices_kernel(
     row = offs.to(tl.int64) * map_stride
     read_idx = tl.load(map_ptr + row + read_page, mask=mask, other=0)
     write_idx = tl.load(map_ptr + row + write_page, mask=mask, other=0)
-    invalid = (seq <= 0) | (read_idx <= 0)
+    row_err = (
+        tl.load(row_errors_ptr + offs, mask=mask, other=0) != 0
+        if HAS_ROW_ERRORS
+        else False
+    )
+    invalid = (seq <= 0) | (read_idx <= 0) | row_err
     read_idx = tl.where(invalid, -1, read_idx)
     write_idx = tl.where(invalid | (write_idx <= 0), -1, write_idx)
     tl.store(read_ptr + offs, read_idx, mask=mask)
@@ -82,6 +89,7 @@ def fill_paged_decode_indices(
     sequence_lengths_plus_1: torch.Tensor,
     seq_size_per_block: int,
     A_log: Optional[torch.Tensor] = None,
+    row_errors: Optional[torch.Tensor] = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
@@ -89,12 +97,23 @@ def fill_paged_decode_indices(
 
     Matches fused_recurrent: read ``(L-2)//S``, write ``(L-1)//S``. Slot ids
     ``<= 0`` become ``-1`` (FI BF16 sacrificial slot 0, which is also RTP
-    padding). A non-positive read forces the write index to ``-1``.
+    padding). A non-positive read or non-zero ``row_errors`` entry forces both
+    read and write indices to ``-1`` (fail-closed without disabling FlashInfer
+    on clean rows).
 
     When ``A_log`` is given, also emit an fp32 copy in the same launch so FI
     does not pay a separate ``aten::copy_`` / ``.float()``.
     """
     batch = sequence_lengths_plus_1.shape[0]
+    if row_errors is not None and (
+        row_errors.device != block_map.device
+        or row_errors.dtype != torch.int32
+        or not row_errors.is_contiguous()
+        or row_errors.numel() < batch
+    ):
+        raise ValueError(
+            "row_errors must be a contiguous int32 tensor on block_map.device with >= batch elements"
+        )
     read_idx = torch.empty(batch, device=block_map.device, dtype=torch.int32)
     write_idx = torch.empty_like(read_idx)
     cast_alog = A_log is not None and A_log.dtype != torch.float32
@@ -120,6 +139,7 @@ def fill_paged_decode_indices(
         write_idx,
         alog_in,
         alog_out,
+        row_errors if row_errors is not None else read_idx,
         seq_size_per_block,
         block_map.stride(0),
         alog_stride,
@@ -128,6 +148,7 @@ def fill_paged_decode_indices(
         hv,
         BLOCK=256,
         CAST_ALOG=cast_alog,
+        HAS_ROW_ERRORS=row_errors is not None,
     )
     if A_log is None:
         return read_idx, write_idx
@@ -155,6 +176,7 @@ def flashinfer_gdn_decode(
     sequence_lengths_plus_1: torch.Tensor,
     seq_size_per_block: int,
     scale: Optional[float] = None,
+    row_errors: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run FlashInfer T=1 decode against a V-first paged SSM pool.
 
@@ -190,7 +212,11 @@ def flashinfer_gdn_decode(
     from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose
 
     read_idx, write_idx, alog = fill_paged_decode_indices(
-        block_map, sequence_lengths_plus_1, seq_size_per_block, A_log=A_log
+        block_map,
+        sequence_lengths_plus_1,
+        seq_size_per_block,
+        A_log=A_log,
+        row_errors=row_errors,
     )
     output, _ = gated_delta_rule_decode_pretranspose(
         q=q,

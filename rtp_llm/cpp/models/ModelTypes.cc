@@ -41,6 +41,16 @@ torch::Tensor servingHostPagesForTp(const GptModelInputs& inputs) {
     return result;
 }
 
+torch::Tensor servingRequestKeysForTp(const GptModelInputs& inputs) {
+    if (inputs.serving_request_keys.empty()) {
+        return {};
+    }
+    auto result = torch::empty({static_cast<int64_t>(inputs.serving_request_keys.size())},
+                               torch::TensorOptions(torch::kInt64).pinned_memory(true));
+    std::memcpy(result.data_ptr(), inputs.serving_request_keys.data(), result.nbytes());
+    return result;
+}
+
 struct KvBlockTableShapeHint {
     int64_t rank      = 0;
     int64_t group_num = 1;
@@ -168,6 +178,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
         inputs.kv_cache_copy_token_lengths.defined() ? inputs.kv_cache_copy_token_lengths.numel() : 0;
     shape_hints[GptModelInputIndex::servingHostPageCount] =
         inputs.serving_host_page_ids.defined() ? inputs.serving_host_page_ids.size(0) : 0;
+    shape_hints[GptModelInputIndex::servingRequestKeyCount] =
+        inputs.serving_request_key_ids.defined() ? inputs.serving_request_key_ids.numel() : 0;
     shape_hints[GptModelInputIndex::lmOutputIndexes] =
         inputs.lm_output_indexes.defined() ? inputs.lm_output_indexes.numel() : 0;
     shape_hints[GptModelInputIndex::comboPositionIds] =
@@ -350,7 +362,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     // skips the init and falls back to NCCL automatically inside execBroadcastCpu.
 
     if (parallelism_config.tp_rank == 0) {
-        inputs.serving_host_page_ids = inputs.skip_run ? torch::Tensor() : servingHostPagesForTp(inputs);
+        inputs.serving_host_page_ids   = inputs.skip_run ? torch::Tensor() : servingHostPagesForTp(inputs);
+        inputs.serving_request_key_ids = inputs.skip_run ? torch::Tensor() : servingRequestKeysForTp(inputs);
     }
 
     // first sync stage: shape hints
@@ -407,6 +420,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.kv_cache_update_mapping     = torch::Tensor();
         inputs.kv_cache_copy_token_lengths = torch::Tensor();
         inputs.serving_host_page_ids        = torch::Tensor();
+        inputs.serving_request_key_ids      = torch::Tensor();
         return;
     }
 
@@ -489,6 +503,9 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     if (is_non_root) {
         const auto pages = checkedHint(GptModelInputIndex::servingHostPageCount, "servingHostPageCount");
         inputs.serving_host_page_ids = pages ? allocBuf(rtp_llm::DataType::TYPE_INT64, {pages, 5}) : torch::Tensor();
+        const auto request_keys = checkedHint(GptModelInputIndex::servingRequestKeyCount, "servingRequestKeyCount");
+        inputs.serving_request_key_ids =
+            request_keys ? allocBuf(rtp_llm::DataType::TYPE_INT64, {request_keys}) : torch::Tensor();
     }
     if (is_non_root) {
         // Optional multimodal fields may disappear on the next batch. Clear
@@ -692,6 +709,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     collect(wire_copy_mapping);
     collect(inputs.kv_cache_copy_token_lengths);
     collect(inputs.serving_host_page_ids);
+    collect(inputs.serving_request_key_ids);
     collect(inputs.request_id);
     collect(inputs.request_pd_separation);
     collect(inputs.lm_output_indexes);

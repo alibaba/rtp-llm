@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <numeric>
+#include <unordered_set>
+#include <vector>
 
 #include "rtp_llm/models_py/bindings/cuda/kernels/qsa_host_gather.h"
 
@@ -174,6 +177,403 @@ TEST(QsaHostGatherContractTest, ScratchAllocationUsesItsOwnBoundsAndVirtualLocat
     EXPECT_EQ(validateHostGatherAtom(plan, 0, {8, 0, 4096, 4}, scratch, scale), HostGatherStatus::INVALID);
     EXPECT_EQ(validateHostGatherAtom(plan, 0, {8, 0, 5, 4}, scratch, scale), HostGatherStatus::INVALID);
     EXPECT_EQ(validateHostGatherAtom(plan, 0, {8, 0, 4099, 4}, scratch, scale), HostGatherStatus::INVALID);
+}
+
+struct HotCacheHarness {
+    static constexpr int32_t kAtomTokens    = 4;
+    static constexpr int32_t kAtomsPerPage  = kPageTokens / kAtomTokens;
+    static constexpr int32_t kResidentPages = 64;
+
+    int32_t batch;
+    int32_t columns;
+    int32_t queries;
+    int32_t width;
+    int32_t hot_pages_per_row;
+    int32_t hot_atoms;
+
+    std::vector<HostGatherRow>    input_rows;
+    std::vector<HostGatherRow>    resolved_rows;
+    std::vector<uint64_t>         expected_generations;
+    std::vector<HostGatherPage>   pages;
+    std::vector<HostGatherAtom>   resolved_atoms;
+    std::vector<HostGatherStatus> status;
+    std::vector<int32_t>          device_table;
+    std::vector<int32_t>          hot_pages;
+    std::vector<int32_t>          visible_lengths;
+    std::vector<int32_t>          selected;
+    std::vector<int32_t>          locators;
+
+    std::vector<uint64_t> slot_addr;
+    std::vector<uint64_t> slot_generation;
+    std::vector<int32_t>  slot_atom_in_page;
+    std::vector<int32_t>  slot_logical_atom;
+    std::vector<int16_t>  lru_slots;
+    std::array<uint64_t, kHostGatherCounterCount> counters{};
+
+    std::vector<uint8_t> scratch_storage;
+
+    HotCacheHarness(int32_t b, int32_t cols, int32_t q, int32_t w, int32_t hp):
+        batch(b),
+        columns(cols),
+        queries(q),
+        width(w),
+        hot_pages_per_row(hp),
+        hot_atoms(hp * kAtomsPerPage),
+        input_rows(b),
+        resolved_rows(b),
+        expected_generations(b, 1),
+        pages(static_cast<size_t>(b) * cols),
+        resolved_atoms(static_cast<size_t>(b) * hot_atoms),
+        status(b, HostGatherStatus::EMPTY),
+        device_table(static_cast<size_t>(b) * cols, 0),
+        hot_pages(static_cast<size_t>(b) * hp),
+        visible_lengths(static_cast<size_t>(b) * q, cols * kPageTokens),
+        selected(static_cast<size_t>(b) * q * w, -1),
+        locators(static_cast<size_t>(b) * q * w, -1),
+        slot_addr(static_cast<size_t>(b) * hot_atoms, 0),
+        slot_generation(static_cast<size_t>(b) * hot_atoms, 0),
+        slot_atom_in_page(static_cast<size_t>(b) * hot_atoms, -1),
+        slot_logical_atom(static_cast<size_t>(b) * hot_atoms, -1),
+        lru_slots(static_cast<size_t>(b) * hot_atoms, 0),
+        scratch_storage((1 + static_cast<size_t>(b) * hp) * kPageTokens * kKvPlanes * 256, 0) {
+        for (int32_t r = 0; r < batch; ++r) {
+            for (int32_t p = 0; p < hp; ++p) {
+                hot_pages[static_cast<size_t>(r) * hp + p] = kResidentPages + 1 + r * hp + p;
+            }
+            for (int32_t s = 0; s < hot_atoms; ++s) {
+                lru_slots[static_cast<size_t>(r) * hot_atoms + s] = static_cast<int16_t>(s);
+            }
+            for (int32_t c = 0; c < columns; ++c) {
+                // Distinct 16B-aligned synthetic mapped addresses per (row, col).
+                const auto fake_addr = reinterpret_cast<const uint8_t*>(
+                    uintptr_t{0x100000} + static_cast<uintptr_t>(r * columns + c) * 4096u);
+                pages[static_cast<size_t>(r) * columns + c] = {
+                    fake_addr, static_cast<uint64_t>(100 + r * columns + c), kPayloadBytes, expected_generations[r]};
+            }
+            input_rows[r] = {expected_generations[r], columns * kPageTokens, queries};
+        }
+    }
+
+    void setStepGeneration(int32_t row, uint64_t dir_gen) {
+        expected_generations[row] = dir_gen;
+        input_rows[row].generation = dir_gen;
+        for (int32_t c = 0; c < columns; ++c) {
+            pages[static_cast<size_t>(row) * columns + c].directory_generation = dir_gen;
+        }
+    }
+
+    void setSelectedAtoms(int32_t row, const std::vector<int32_t>& atom_ids) {
+        auto* dst = selected.data() + static_cast<size_t>(row) * queries * width;
+        std::fill(dst, dst + queries * width, -1);
+        int32_t pos = 0;
+        for (int32_t atom : atom_ids) {
+            for (int32_t t = 0; t < kAtomTokens && pos < width; ++t) {
+                dst[pos++] = atom * kAtomTokens + t;
+            }
+        }
+    }
+
+    void runStep(int32_t row, bool validate_only = false, const int32_t* cache_slots_ptr = nullptr,
+                 int32_t max_slots_override = 0) {
+        const int32_t effective_slots = max_slots_override > 0 ? max_slots_override : batch;
+        const size_t  kv_stride       = static_cast<size_t>(kPageTokens) * kKvPlanes * 256;
+        HostGatherPlane kv{scratch_storage.data(), 0, kv_stride, 256, scratch_storage.size()};
+        HostGatherPlane scale{};
+        HostGatherPlan  plan{resolved_rows.data(),
+                             expected_generations.data(),
+                             pages.data(),
+                             resolved_atoms.data(),
+                             status.data(),
+                             batch,
+                             columns,
+                             hot_atoms,
+                             kPageTokens,
+                             kAtomTokens,
+                             kResidentPages + 1 + effective_slots * hot_pages_per_row,
+                             kKvPlanes,
+                             kResidentPages};
+        HostGatherResolve resolve{};
+        resolve.input_rows        = input_rows.data();
+        resolve.selected          = selected.data();
+        resolve.visible_lengths   = visible_lengths.data();
+        resolve.device_table      = device_table.data();
+        resolve.hot_pages         = hot_pages.data();
+        resolve.resolved_rows     = resolved_rows.data();
+        resolve.resolved_atoms    = resolved_atoms.data();
+        resolve.locators          = locators.data();
+        resolve.queries_per_row   = queries;
+        resolve.selected_width    = width;
+        resolve.selected_stride   = width;
+        resolve.hot_pages_per_row = hot_pages_per_row;
+        resolve.selected_has_count = false;
+        resolve.hot_cache         = {slot_addr.data(),
+                                     slot_generation.data(),
+                                     slot_atom_in_page.data(),
+                                     slot_logical_atom.data(),
+                                     lru_slots.data(),
+                                     counters.data(),
+                                     hot_atoms,
+                                     effective_slots};
+        resolve.cache_slots       = cache_slots_ptr;
+        resolveHotCacheRowCpu(plan, resolve, kv, scale, row, validate_only);
+    }
+};
+
+TEST(QsaHostGatherContractTest, PersistentHotCacheMultiStepNinetyPercentOverlapAndGenerationBump) {
+    // 8 host pages (256 logical atoms), 4 hot pages (128 hot slots), K=60 atoms per step.
+    HotCacheHarness h(/*b=*/1, /*cols=*/8, /*q=*/1, /*w=*/240, /*hp=*/4);
+    const uint64_t  atom_bytes = uint64_t{4} * kKvPlanes * 256;
+
+    // Step 1: cold populate 60 atoms [0..59].
+    std::vector<int32_t> step1(60);
+    std::iota(step1.begin(), step1.end(), 0);
+    h.setSelectedAtoms(0, step1);
+    h.setStepGeneration(0, 1);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::READY);
+    EXPECT_EQ(h.resolved_rows[0].count, 60);
+    EXPECT_EQ(h.counters[kCounterResidentHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 60u);
+    EXPECT_EQ(h.counters[kCounterHostMissBytes], 60u * atom_bytes);
+    const std::vector<int32_t> step1_locators = h.locators;
+
+    // Step 2: new per-forward directory generation (as PyWrappedModel does every step),
+    // 90% overlap: 54 atoms from [0..53] + 6 new atoms [60..65].
+    std::vector<int32_t> step2;
+    for (int32_t a = 0; a < 54; ++a) step2.push_back(a);
+    for (int32_t a = 60; a < 66; ++a) step2.push_back(a);
+    h.counters.fill(0);
+    h.setSelectedAtoms(0, step2);
+    h.setStepGeneration(0, 2);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::READY);
+    EXPECT_EQ(h.resolved_rows[0].count, 6);
+    EXPECT_EQ(h.counters[kCounterResidentHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 54u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 6u);
+    EXPECT_EQ(h.counters[kCounterHostMissBytes], 6u * atom_bytes);
+    EXPECT_EQ(h.counters[kCounterResidentHits] + h.counters[kCounterHotCacheHits] + h.counters[kCounterHostMisses], 60u);
+    // All 54 hot hits reuse the exact GPU hot-slot physical locators populated in Step 1.
+    for (int32_t i = 0; i < 54 * 4; ++i) {
+        EXPECT_EQ(h.locators[i], step1_locators[i]);
+    }
+
+    // Step 3: host page lease generation bumps (simulating host page reallocation / rlClearCache).
+    // Must invalidate cleanly with ZERO stale hits.
+    for (auto& page : h.pages) {
+        page.generation += 1000;
+    }
+    h.counters.fill(0);
+    h.setStepGeneration(0, 3);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::READY);
+    EXPECT_EQ(h.resolved_rows[0].count, 60);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 60u);
+    EXPECT_EQ(h.counters[kCounterHostMissBytes], 60u * atom_bytes);
+}
+
+TEST(QsaHostGatherContractTest, LruEvictsOldestUnusedAndNeverEvictsActiveAtom) {
+    // Tight hot cache: 1 hot page = 32 hot atoms.
+    HotCacheHarness h(/*b=*/1, /*cols=*/4, /*q=*/1, /*w=*/128, /*hp=*/1);
+
+    // Step 1: fill all 32 slots with atoms [0..31].
+    std::vector<int32_t> s1(32);
+    std::iota(s1.begin(), s1.end(), 0);
+    h.setSelectedAtoms(0, s1);
+    h.setStepGeneration(0, 10);
+    h.runStep(0);
+    EXPECT_EQ(h.resolved_rows[0].count, 32);
+
+    // Step 2: touch atoms [0..15] so they move to MRU, leaving [16..31] as the oldest LRU slots.
+    std::vector<int32_t> s2(16);
+    std::iota(s2.begin(), s2.end(), 0);
+    h.counters.fill(0);
+    h.setSelectedAtoms(0, s2);
+    h.setStepGeneration(0, 11);
+    h.runStep(0);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 16u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 0u);
+
+    // Step 3: request active [0..15] + 16 brand new atoms [32..47].
+    // Must keep ALL of [0..15] (zero active evictions!) and evict ONLY [16..31].
+    std::vector<int32_t> s3;
+    for (int32_t a = 0; a < 16; ++a) s3.push_back(a);
+    for (int32_t a = 32; a < 48; ++a) s3.push_back(a);
+    h.counters.fill(0);
+    h.setSelectedAtoms(0, s3);
+    h.setStepGeneration(0, 12);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::READY);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 16u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 16u);
+    EXPECT_EQ(h.resolved_rows[0].count, 16);
+
+    // Every selected token in Step 3 maps to a distinct physical hot locator.
+    std::unordered_set<int32_t> unique_locs(h.locators.begin(), h.locators.end());
+    EXPECT_EQ(unique_locs.size(), 128u);
+    EXPECT_EQ(unique_locs.count(-1), 0u);
+
+    // Confirm [0..15] and [32..47] are resident in hot cache (100% hit on Step 4),
+    // while [16..31] were evicted.
+    h.counters.fill(0);
+    h.setStepGeneration(0, 13);
+    h.runStep(0);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 32u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 0u);
+}
+
+TEST(QsaHostGatherContractTest, MixedResidentHostExactCountersAndEmptyReleaseReset) {
+    // 4 pages: page 0 is GPU-resident (device_page=5), pages 1..3 are on Host.
+    HotCacheHarness h(/*b=*/1, /*cols=*/4, /*q=*/1, /*w=*/160, /*hp=*/2);
+    h.device_table[0] = 5;  // Page 0 resident on GPU (atoms 0..31).
+
+    // Select 10 resident atoms [0..9] + 20 host atoms [32..51] = 30 total atoms.
+    std::vector<int32_t> sel;
+    for (int32_t a = 0; a < 10; ++a) sel.push_back(a);
+    for (int32_t a = 32; a < 52; ++a) sel.push_back(a);
+    h.setSelectedAtoms(0, sel);
+    h.setStepGeneration(0, 20);
+    h.runStep(0);
+    EXPECT_EQ(h.counters[kCounterResidentHits], 10u);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 20u);
+    EXPECT_EQ(h.counters[kCounterResidentHits] + h.counters[kCounterHotCacheHits] + h.counters[kCounterHostMisses], 30u);
+
+    // Step 2: same selection -> 10 resident + 20 hot hits + 0 misses.
+    h.counters.fill(0);
+    h.setStepGeneration(0, 21);
+    h.runStep(0);
+    EXPECT_EQ(h.counters[kCounterResidentHits], 10u);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 20u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 0u);
+    EXPECT_EQ(h.counters[kCounterResidentHits] + h.counters[kCounterHotCacheHits] + h.counters[kCounterHostMisses], 30u);
+
+    // Step 3: row becomes EMPTY (released/padded slot) -> resets persistent tags.
+    h.input_rows[0].count = 0;
+    h.setStepGeneration(0, 22);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::EMPTY);
+    for (int32_t loc : h.locators) {
+        EXPECT_EQ(loc, -1);
+    }
+    for (uint64_t addr : h.slot_addr) {
+        EXPECT_EQ(addr, 0u);
+    }
+
+    // Step 4: slot re-acquired -> must miss cleanly (0 stale hits).
+    h.counters.fill(0);
+    h.input_rows[0].count = 1;
+    h.setStepGeneration(0, 23);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::READY);
+    EXPECT_EQ(h.counters[kCounterResidentHits], 10u);
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 0u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 20u);
+}
+
+TEST(QsaHostGatherContractTest, ContinuousBatchingChurnRetainsSurvivorHotCacheViaStableSlots) {
+    // 3 concurrent requests [A, B, C], each with 8 host pages (256 atoms), 4 hot pages (128 hot slots).
+    HotCacheHarness h(/*b=*/3, /*cols=*/8, /*q=*/1, /*w=*/240, /*hp=*/4);
+    const std::vector<HostGatherPage> orig_pages = h.pages;
+
+    std::vector<int32_t> req_atoms(60);
+    std::iota(req_atoms.begin(), req_atoms.end(), 0);
+    const std::array<int32_t, 3> step1_slots = {0, 1, 2};
+    for (int32_t r = 0; r < 3; ++r) {
+        h.setSelectedAtoms(r, req_atoms);
+        h.setStepGeneration(r, static_cast<uint64_t>(10 + r));
+        h.runStep(r, false, step1_slots.data(), /*max_slots=*/3);
+        EXPECT_EQ(h.status[r], HostGatherStatus::READY);
+        EXPECT_EQ(h.resolved_rows[r].count, 60);
+    }
+    const std::vector<int32_t> b_step1_locators(h.locators.begin() + 240, h.locators.begin() + 480);
+    const std::vector<int32_t> c_step1_locators(h.locators.begin() + 480, h.locators.begin() + 720);
+
+    // Step 2: request A finishes; NormalModelInputGatherer packs survivors [B, C]
+    // into batch rows [0, 1] while row 2 is EMPTY/padded (slot = -1).
+    // Copy B's host page descriptors to row 0 and C's to row 1.
+    std::copy_n(orig_pages.data() + 1 * 8, 8, h.pages.data() + 0 * 8);
+    std::copy_n(orig_pages.data() + 2 * 8, 8, h.pages.data() + 1 * 8);
+    // Survivors request 56 overlapping atoms [0..55] + 4 new atoms [60..63] (93.3% overlap).
+    std::vector<int32_t> step2_atoms;
+    for (int32_t a = 0; a < 56; ++a) step2_atoms.push_back(a);
+    for (int32_t a = 60; a < 64; ++a) step2_atoms.push_back(a);
+
+    const std::array<int32_t, 3> step2_slots = {1, 2, -1};
+    h.counters.fill(0);
+    for (int32_t r = 0; r < 2; ++r) {
+        h.setSelectedAtoms(r, step2_atoms);
+        h.setStepGeneration(r, static_cast<uint64_t>(20 + r));
+        h.runStep(r, false, step2_slots.data(), /*max_slots=*/3);
+        EXPECT_EQ(h.status[r], HostGatherStatus::READY);
+        EXPECT_EQ(h.resolved_rows[r].count, 4);
+    }
+    // Padded row 2 with slot=-1 must NOT wipe B's or C's hot slots.
+    h.input_rows[2].count = 0;
+    h.setStepGeneration(2, 0);
+    h.runStep(2, false, step2_slots.data(), /*max_slots=*/3);
+    EXPECT_EQ(h.status[2], HostGatherStatus::EMPTY);
+
+    // Survivors B and C retained 56/60 = 93.3% hot-cache hit rate (112 hits / 120 host atoms).
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 112u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 8u);
+    for (int32_t i = 0; i < 56 * 4; ++i) {
+        EXPECT_EQ(h.locators[i], b_step1_locators[i]);
+        EXPECT_EQ(h.locators[240 + i], c_step1_locators[i]);
+    }
+    // Verify padded row 2 left slot 1 and slot 2 intact on Step 3 (100% hit on [0..55]).
+    h.counters.fill(0);
+    for (int32_t r = 0; r < 2; ++r) {
+        h.setStepGeneration(r, static_cast<uint64_t>(30 + r));
+        h.runStep(r, false, step2_slots.data(), /*max_slots=*/3);
+        EXPECT_EQ(h.status[r], HostGatherStatus::READY);
+        EXPECT_EQ(h.resolved_rows[r].count, 0);
+    }
+    EXPECT_EQ(h.counters[kCounterHotCacheHits], 120u);
+    EXPECT_EQ(h.counters[kCounterHostMisses], 0u);
+}
+
+TEST(QsaHostGatherContractTest, InvalidDestinationHotPagesAndOutOfRangeSlotFailClosed) {
+    HotCacheHarness h(/*b=*/1, /*cols=*/4, /*q=*/1, /*w=*/16, /*hp=*/2);
+    h.setSelectedAtoms(0, {0, 1, 2, 3});
+    h.setStepGeneration(0, 50);
+
+    // Case 1: hot_pages <= scratch_base -> INVALID and all -1 locators.
+    h.hot_pages[0] = HotCacheHarness::kResidentPages;
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::INVALID);
+    EXPECT_EQ(h.resolved_rows[0].count, 0);
+    for (int32_t loc : h.locators) {
+        EXPECT_EQ(loc, -1);
+    }
+
+    // Case 2: hot_pages >= device_pages -> INVALID and all -1 locators.
+    h.hot_pages[0] = HotCacheHarness::kResidentPages + 1 + 2;
+    h.setStepGeneration(0, 51);
+    h.runStep(0);
+    EXPECT_EQ(h.status[0], HostGatherStatus::INVALID);
+    for (int32_t loc : h.locators) {
+        EXPECT_EQ(loc, -1);
+    }
+
+    // Case 3: live row with out-of-range cache_slot (-1 or >= max_slots) -> INVALID fail-closed.
+    h.hot_pages[0] = HotCacheHarness::kResidentPages + 1;
+    const int32_t bad_neg = -1;
+    h.setStepGeneration(0, 52);
+    h.runStep(0, false, &bad_neg, /*max_slots=*/1);
+    EXPECT_EQ(h.status[0], HostGatherStatus::INVALID);
+    for (int32_t loc : h.locators) {
+        EXPECT_EQ(loc, -1);
+    }
+    const int32_t bad_oob = 1;
+    h.setStepGeneration(0, 53);
+    h.runStep(0, false, &bad_oob, /*max_slots=*/1);
+    EXPECT_EQ(h.status[0], HostGatherStatus::INVALID);
+    for (int32_t loc : h.locators) {
+        EXPECT_EQ(loc, -1);
+    }
 }
 
 }  // namespace

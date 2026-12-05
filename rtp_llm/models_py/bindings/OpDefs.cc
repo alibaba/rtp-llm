@@ -95,7 +95,8 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readonly("kv_cache", &PyModelInitResources::kv_cache, "KV cache for all layers")
         .def_readonly("is_speculative", &PyModelInitResources::is_speculative)
         .def_readonly("is_decode_role", &PyModelInitResources::is_decode_role)
-        .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size);
+        .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size)
+        .def_readonly("max_persistent_queries", &PyModelInitResources::max_persistent_queries);
 
     pybind11::class_<caffe2::TypeMeta>(m, "TypeMeta").def(pybind11::init<>());
 
@@ -166,6 +167,8 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readonly("qsa_host_pages", &PyAttentionInputs::qsa_host_pages)
         .def_readonly("qsa_host_row_generations", &PyAttentionInputs::qsa_host_row_generations)
         .def_readonly("qsa_host_row_errors", &PyAttentionInputs::qsa_host_row_errors)
+        .def_readonly("qsa_host_cache_slots", &PyAttentionInputs::qsa_host_cache_slots)
+        .def_readonly("qsa_host_cache_slot_capacity", &PyAttentionInputs::qsa_host_cache_slot_capacity)
         .def_readonly("linear_work_banks", &PyAttentionInputs::linear_work_banks)
         .def_readwrite("kv_cache_block_id", &PyAttentionInputs::kv_cache_block_id)
         .def_readwrite("kv_cache_block_id_device", &PyAttentionInputs::kv_cache_block_id_device)

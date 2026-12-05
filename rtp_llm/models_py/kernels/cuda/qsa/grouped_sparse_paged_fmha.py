@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental SM120 grouped QSA with compensated BF16 probability MMA."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -22,9 +24,15 @@ _GROUPED_DEV_CAPABILITY = (12, 0)
 _GROUPED_SM10X = ((10, 0), (10, 3))
 
 
-def _capability_domain_supported(q, cache, group_heads) -> bool:
+def _capability_domain_supported(
+    q, cache, group_heads, *, physical_locators: bool = False
+) -> bool:
     capability = torch.cuda.get_device_capability(q.device)
     if capability == _GROUPED_DEV_CAPABILITY:
+        # Keep FP8 physical-locator HiSparse on the general FP32-dequant path
+        # rather than BF16-rounded grouped attention.
+        if physical_locators and cache.dtype == torch.float8_e4m3fn:
+            return False
         return True
     if capability in _GROUPED_SM10X:
         return (
@@ -72,8 +80,14 @@ def is_supported(
     block_k,
     scale=None,
     selected_has_count=False,
+    physical_locators=False,
+    scratch=None,
 ):
     if cache.ndim != 5 or q.ndim != 4:
+        return False
+    if physical_locators and selected_has_count:
+        return False
+    if scratch is not None and not physical_locators:
         return False
     heads, kv_heads = q.shape[1], cache.shape[2]
     if kv_heads not in (1, 2) or heads % kv_heads:
@@ -93,7 +107,31 @@ def is_supported(
         or tuple(scale.shape) != (cache.shape[0], 2, kv_heads, 128)
     ):
         return False
-    tensors = (q, cache, table, lengths, selected, partial) + ((scale,) if fp8 else ())
+    scratch_tensors = ()
+    if scratch is not None:
+        scratch_kv, scratch_scale = scratch
+        if (
+            scratch_kv is None
+            or scratch_kv.ndim != 5
+            or scratch_kv.shape[0] <= 1
+            or scratch_kv.shape[1:] != cache.shape[1:]
+            or scratch_kv.stride()[1:] != cache.stride()[1:]
+            or scratch_kv.dtype != cache.dtype
+            or scratch_kv.device != q.device
+        ):
+            return False
+        scratch_tensors = (scratch_kv,)
+        if fp8:
+            if (
+                scratch_scale is None
+                or scratch_scale.dtype != torch.float32
+                or scratch_scale.device != q.device
+                or tuple(scratch_scale.shape) != (scratch_kv.shape[0], 2, kv_heads, 128)
+                or scratch_scale.stride()[1:] != scale.stride()[1:]
+            ):
+                return False
+            scratch_tensors = (scratch_kv, scratch_scale)
+    tensors = (q, cache, table, lengths, selected, partial) + ((scale,) if fp8 else ()) + scratch_tensors
     if torch.version.hip is not None or not all(
         t.is_cuda and t.device == q.device for t in tensors
     ):
@@ -130,7 +168,9 @@ def is_supported(
             )
         )
         and block_k == 64
-        and _capability_domain_supported(q, cache, group_heads)
+        and _capability_domain_supported(
+            q, cache, group_heads, physical_locators=physical_locators
+        )
     )
 
 
@@ -174,6 +214,16 @@ def _grouped_sparse_paged_split_kernel(
     DRAFT_QS: tl.constexpr = 0,
     DRAFT_LENGTHS=None,
     DRAFT_PREFIX=None,
+    scratch_cache=None,
+    scratch_scale=None,
+    scratch_pages=0,
+    SCP=0,
+    SSP=0,
+    scratch_delta=0,
+    scratch_scale_delta=0,
+    PHYSICAL_LOCATORS: tl.constexpr = False,
+    SEPARATE_SCRATCH: tl.constexpr = False,
+    USE_SCRATCH_DELTA: tl.constexpr = False,
 ):
     batch = tl.program_id(0)
     group_query = tl.program_id(1)
@@ -222,29 +272,68 @@ def _grouped_sparse_paged_split_kernel(
             offset = (split * NB + step) * BK + cols
         token = tl.load(row + offset, mask=offset < count, other=-1)
         logical = token // PAGE
-        physical = tl.load(
-            table + batch * BTW + logical,
-            mask=(token >= 0) & (token < length) & (logical < BTW),
-            other=0,
-        ).to(tl.int64)
-        valid = (
-            (offset < count)
-            & (token >= 0)
-            & (token < length)
-            & (logical < BTW)
-            & (physical > 0)
-            & (physical < PAGES)
-        )
-        kp = (
-            cache
-            + physical[:, None] * CP
-            + group * CH
-            + (token % PAGE)[:, None] * CT
-            + dim[None, :]
-        )
+        if PHYSICAL_LOCATORS:
+            physical = logical.to(tl.int64)
+            valid = (
+                (offset < count)
+                & (token >= 0)
+                & (physical > 0)
+                & (physical < PAGES + scratch_pages)
+                & ((scratch_pages == 0) | (physical != PAGES))
+            )
+        else:
+            physical = tl.load(
+                table + batch * BTW + logical,
+                mask=(token >= 0) & (token < length) & (logical < BTW),
+                other=0,
+            ).to(tl.int64)
+            valid = (
+                (offset < count)
+                & (token >= 0)
+                & (token < length)
+                & (logical < BTW)
+                & (physical > 0)
+                & (physical < PAGES)
+            )
+        row_off = group * CH + (token % PAGE) * CT
+        if SEPARATE_SCRATCH:
+            staged = physical >= PAGES
+            if USE_SCRATCH_DELTA:
+                page_off = tl.where(
+                    staged, scratch_delta + (physical - PAGES) * SCP, physical * CP
+                )
+                kp = cache + page_off[:, None] + row_off[:, None] + dim[None, :]
+            else:
+                row_ptr = tl.where(
+                    staged,
+                    scratch_cache + (physical - PAGES) * SCP + row_off,
+                    cache + physical * CP + row_off,
+                )
+                kp = row_ptr[:, None] + dim[None, :]
+        else:
+            kp = cache + physical[:, None] * CP + row_off[:, None] + dim[None, :]
         key = tl.load(kp, mask=valid[:, None], other=0.0)
         if FP8_CACHE:
-            sp = scale + physical * SP + group * SH + (token % PAGE) * ST
+            scale_row = group * SH + (token % PAGE) * ST
+            if SEPARATE_SCRATCH:
+                if USE_SCRATCH_DELTA:
+                    sp = (
+                        scale
+                        + tl.where(
+                            staged,
+                            scratch_scale_delta + (physical - PAGES) * SSP,
+                            physical * SP,
+                        )
+                        + scale_row
+                    )
+                else:
+                    sp = tl.where(
+                        staged,
+                        scratch_scale + (physical - PAGES) * SSP + scale_row,
+                        scale + physical * SP + scale_row,
+                    )
+            else:
+                sp = scale + physical * SP + scale_row
             kscale = tl.load(sp, mask=valid, other=1.0)
             key = (key.to(tl.float32) * kscale[:, None]).to(tl.bfloat16)
         score = tl.dot(query_values, tl.trans(key)) * (1.0 / 16.0)
@@ -298,6 +387,8 @@ def grouped_sparse_paged_split(
     scale=None,
     selected_has_count=False,
     fp16_pv=False,
+    physical_locators=False,
+    scratch=None,
 ):
     """Write FP32 split states using the original merge layout.
 
@@ -311,6 +402,35 @@ def grouped_sparse_paged_split(
     kv_heads = cache.shape[2]
     fp8 = cache.dtype == torch.float8_e4m3fn
     strides = scale.stride() if fp8 else (0, 0, 0, 0)
+    separate_scratch = scratch is not None
+    use_scratch_delta = False
+    scratch_delta = 0
+    scratch_scale_delta = 0
+    if separate_scratch:
+        scratch_kv, scratch_scale = scratch
+        scratch_pages = int(scratch_kv.shape[0])
+        scp = int(scratch_kv.stride(0))
+        ssp = int(scratch_scale.stride(0)) if (fp8 and scratch_scale is not None) else 0
+        scratch_scale_ptr = scratch_kv if (not fp8 or scratch_scale is None) else scratch_scale
+        if os.environ.get("TRITON_INTERPRET", "0") != "1" and cache.is_cuda:
+            kv_byte_diff = scratch_kv.data_ptr() - cache.data_ptr()
+            scale_ok = (not fp8) or (
+                scratch_scale is not None
+                and (scratch_scale.data_ptr() - scale.data_ptr()) % scale.element_size() == 0
+            )
+            if kv_byte_diff % cache.element_size() == 0 and scale_ok:
+                use_scratch_delta = True
+                scratch_delta = kv_byte_diff // cache.element_size()
+                if fp8:
+                    scratch_scale_delta = (
+                        scratch_scale.data_ptr() - scale.data_ptr()
+                    ) // scale.element_size()
+    else:
+        scratch_kv = cache
+        scratch_scale_ptr = cache if scale is None else scale
+        scratch_pages = 0
+        scp = 0
+        ssp = 0
     tuned = fp8 and splits == preferred_splits(
         q, cache, selected, page_size=page_size, block_k=64
     )
@@ -353,6 +473,16 @@ def grouped_sparse_paged_split(
         ST=strides[3],
         ROTATE_TILES=tuned,
         FP16_PV=fp16_pv,
+        scratch_cache=scratch_kv,
+        scratch_scale=scratch_scale_ptr,
+        scratch_pages=scratch_pages,
+        SCP=scp,
+        SSP=ssp,
+        scratch_delta=scratch_delta,
+        scratch_scale_delta=scratch_scale_delta,
+        PHYSICAL_LOCATORS=physical_locators,
+        SEPARATE_SCRATCH=separate_scratch,
+        USE_SCRATCH_DELTA=use_scratch_delta,
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,

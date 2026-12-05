@@ -216,6 +216,7 @@ public:
     std::vector<int>                 textTokensMask() const;
     bool                             isStreaming() const;
     int64_t                          streamId() const;
+    uint64_t                         hotCacheStreamUid() const { return hot_cache_stream_uid_; }
     std::string                      streamLogTag() const;
     std::string                      adapterName() const;
     rtp_llm::SpecialTokens           specialTokens() const;
@@ -1010,6 +1011,12 @@ protected:
     bool last_block_aligned_ = false;
 
     bool gen_timeline_ = false;
+    uint64_t hot_cache_stream_uid_ = nextHotCacheStreamUid();
+
+    static uint64_t nextHotCacheStreamUid() {
+        static std::atomic<uint64_t> next_uid{1};
+        return next_uid.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // The number of times this stream has been interfered by prefills
     int32_t batch_with_prefill_times_ = 0;

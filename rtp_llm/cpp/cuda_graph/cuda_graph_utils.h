@@ -74,6 +74,13 @@ public:
         py_model_inputs_.attention_inputs.decode_cu_seqlens        = inputs.attention_inputs.decode_cu_seqlens;
         py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device =
             inputs.attention_inputs.sequence_lengths_plus_1_device;
+        py_model_inputs_.attention_inputs.qsa_host_pages                 = inputs.attention_inputs.qsa_host_pages;
+        py_model_inputs_.attention_inputs.qsa_host_row_generations = inputs.attention_inputs.qsa_host_row_generations;
+        py_model_inputs_.attention_inputs.qsa_host_row_errors      = inputs.attention_inputs.qsa_host_row_errors;
+        py_model_inputs_.attention_inputs.qsa_host_cache_slots     = inputs.attention_inputs.qsa_host_cache_slots;
+        py_model_inputs_.attention_inputs.qsa_host_cache_slot_capacity =
+            inputs.attention_inputs.qsa_host_cache_slot_capacity;
+        py_model_inputs_.attention_inputs.linear_work_banks = inputs.attention_inputs.linear_work_banks;
     }
 
 public:

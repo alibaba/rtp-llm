@@ -587,6 +587,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
 
         for (auto i = 0; i < current_batch_size; ++i) {
             model_input.bindServingPrefix(ctx.batch_idx, stream->streamCacheResource().servingPrefix(i));
+            model_input.bindServingRequestKey(
+                ctx.batch_idx, makeQsaServingRequestKey(stream->hotCacheStreamUid(), static_cast<uint32_t>(i)));
             model_input.trace_ids.push_back(stream->traceId());
             if (use_mtp_cache_snapshot) {
                 // MtpBatchStreamProcessor replaces every model-semantic field
@@ -737,6 +739,8 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
 
         for (auto i = 0; i < current_batch_size; ++i) {
             model_input.bindServingPrefix(ctx.batch_idx, stream->streamCacheResource().servingPrefix(i));
+            model_input.bindServingRequestKey(
+                ctx.batch_idx, makeQsaServingRequestKey(stream->hotCacheStreamUid(), static_cast<uint32_t>(i)));
             const auto prefill_batch_idx = ctx.batch_idx - ctx.total_decode_batch_size;
             model_input.trace_ids.push_back(stream->traceId());
             auto      input_tokens = stream->currentExecuteTokens(i);

@@ -335,8 +335,7 @@ class Qwen4FlashInferGdnPrefill(Qwen4Sm120GdnPrefill):
 class Qwen4FlashInferGdnDecode(Qwen3NextGatedDeltaNetDecode):
     def _fla(self, mixed_qkv, b, a, kv_cache_tensor, seq_size_per_block, inputs, meta):
         if not (
-            getattr(inputs, "qsa_host_row_errors", None) is None
-            and mixed_qkv.is_cuda
+            mixed_qkv.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
             and mixed_qkv.dtype == torch.bfloat16
@@ -366,6 +365,7 @@ class Qwen4FlashInferGdnDecode(Qwen3NextGatedDeltaNetDecode):
             inputs.kv_cache_kernel_block_id_device,
             inputs.sequence_lengths_plus_1_device,
             seq_size_per_block,
+            row_errors=getattr(inputs, "qsa_host_row_errors", None),
         ).squeeze(1)
 
 

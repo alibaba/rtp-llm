@@ -252,6 +252,7 @@ struct PyModelInitResources {
     bool                   is_speculative         = false;
     bool                   is_decode_role         = false;
     int64_t                max_context_batch_size = 1;
+    int32_t                max_persistent_queries = 1;
 };
 
 struct PyCacheStoreInputs {
@@ -309,6 +310,8 @@ struct PyAttentionInputs {
     torch::Tensor    qsa_host_pages;
     torch::Tensor    qsa_host_row_generations;
     torch::Tensor    qsa_host_row_errors; // [B], sticky for one forward.
+    torch::Tensor    qsa_host_cache_slots; // [B] int32, stable slot in [0, qsa_host_cache_slot_capacity) or -1.
+    int32_t          qsa_host_cache_slot_capacity = 0;
     torch::Tensor    linear_work_banks;
     caffe2::TypeMeta dtype;
     // Cumulative sequence lengths for attention kernels (e.g. FusedRopeKVCacheDecodeOp).

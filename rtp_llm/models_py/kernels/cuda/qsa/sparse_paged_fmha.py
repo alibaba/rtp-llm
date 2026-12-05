@@ -612,7 +612,12 @@ def sparse_paged_gqa_attn(
         is_supported,
     )
 
-    grouped = not _physical_locators and (
+    grouped_scratch = (
+        (scratch_kv, None if scale_view is None else scratch_scale)
+        if _scratch is not None
+        else None
+    )
+    grouped = (
         _prepare_grouped_splits is not None
         or is_supported(
             q,
@@ -626,6 +631,8 @@ def sparse_paged_gqa_attn(
             block_k=block_k,
             scale=scale_view,
             selected_has_count=selected_has_count,
+            physical_locators=_physical_locators,
+            scratch=grouped_scratch,
         )
     )
     if grouped:
@@ -641,6 +648,8 @@ def sparse_paged_gqa_attn(
             scale=scale_view,
             selected_has_count=selected_has_count,
             fp16_pv=fp16_pv,
+            physical_locators=_physical_locators,
+            scratch=grouped_scratch,
         )
     if not grouped:
         _sparse_paged_online_split_kernel[(query_len * splits, batch, q_heads)](

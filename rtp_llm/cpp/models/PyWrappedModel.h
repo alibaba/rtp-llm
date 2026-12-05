@@ -15,8 +15,10 @@
 #include <string>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -66,6 +68,149 @@ inline void syncCudaGraphCaptureRanks(const ParallelismConfig& parallelism_confi
 
 class KVCacheManager;  // Forward declaration
 
+// Deterministic per-engine stable hot-cache slot allocator for continuous batching.
+// Maps each live request key (non-zero int64) to a stable slot in [0, capacity).
+// Surviving requests keep their exact slot across batch compactions when other
+// requests finish and shift batch row indices; new requests claim free slots
+// first, then evict the least-recently-used inactive slot (never evicting a
+// slot active in the current step). Identical inputs across TP ranks produce
+// identical slot assignments.
+class QsaHotSlotAllocator {
+public:
+    explicit QsaHotSlotAllocator(int32_t capacity = 0) {
+        reset(capacity);
+    }
+
+    void reset(int32_t capacity) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        capacity_ = std::max<int32_t>(0, capacity);
+        slot_keys_.assign(static_cast<size_t>(capacity_), 0);
+        slot_last_step_.assign(static_cast<size_t>(capacity_), 0);
+        key_to_slot_.clear();
+        step_ = 0;
+    }
+
+    int32_t capacity() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return capacity_;
+    }
+
+    // Assign stable hot-cache slots for `keys[0..rows-1]`.
+    // Non-positive keys (padding/synthetic rows) receive -1.
+    // Excess live keys beyond `capacity_` receive -1 so the caller falls back
+    // cleanly without clobbering active slots.
+    std::vector<int32_t> assign(const int64_t* keys, int64_t rows) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<int32_t> slots(static_cast<size_t>(std::max<int64_t>(0, rows)), -1);
+        if (capacity_ <= 0 || keys == nullptr || rows <= 0) {
+            return slots;
+        }
+        ++step_;
+        // Pass 1: preserve every surviving request's existing slot and mark active.
+        // Never assign the same slot to two rows in the same batch (cross-CTA race).
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t key = keys[r];
+            if (key <= 0) {
+                continue;
+            }
+            const auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                const int32_t slot = it->second;
+                if (slot_last_step_[slot] != step_) {
+                    slots[r]              = slot;
+                    slot_last_step_[slot] = step_;
+                }
+            }
+        }
+        // Pass 2: allocate free or LRU inactive slots for newly arriving (or
+        // duplicate-key) rows so every row in a batch receives a distinct slot.
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t key = keys[r];
+            if (key <= 0 || slots[r] >= 0) {
+                continue;
+            }
+            int32_t  victim      = -1;
+            uint64_t oldest_step = std::numeric_limits<uint64_t>::max();
+            for (int32_t s = 0; s < capacity_; ++s) {
+                if (slot_last_step_[s] == step_) {
+                    continue;
+                }
+                if (slot_keys_[s] == 0) {
+                    victim = s;
+                    break;
+                }
+                if (slot_last_step_[s] < oldest_step) {
+                    oldest_step = slot_last_step_[s];
+                    victim      = s;
+                }
+            }
+            if (victim < 0) {
+                continue;
+            }
+            if (slot_keys_[victim] != 0) {
+                const auto old_it = key_to_slot_.find(slot_keys_[victim]);
+                if (old_it != key_to_slot_.end() && old_it->second == victim) {
+                    key_to_slot_.erase(old_it);
+                }
+            }
+            slot_last_step_[victim] = step_;
+            if (key_to_slot_.find(key) == key_to_slot_.end()) {
+                slot_keys_[victim] = key;
+                key_to_slot_[key]  = victim;
+            } else {
+                // Duplicate key in the same batch: isolate in an exclusive slot
+                // for this step without overwriting the primary key mapping.
+                slot_keys_[victim] = 0;
+            }
+            slots[r] = victim;
+        }
+        return slots;
+    }
+
+private:
+    mutable std::mutex                   mutex_;
+    int32_t                              capacity_ = 0;
+    uint64_t                             step_     = 0;
+    std::vector<int64_t>                 slot_keys_;
+    std::vector<uint64_t>                slot_last_step_;
+    std::unordered_map<int64_t, int32_t> key_to_slot_;
+};
+
+inline bool shouldAssignPersistentQsaSlots(bool is_prefill,
+                                           bool is_target_verify,
+                                           bool enable_cuda_graph,
+                                           bool is_prefill_cuda_graph_mode,
+                                           bool owns_generation_prefill_cuda_graph) {
+    return !is_prefill || is_target_verify
+           || (enable_cuda_graph && is_prefill_cuda_graph_mode && !owns_generation_prefill_cuda_graph);
+}
+
+inline int32_t computeQsaHotSlotCapacity(int32_t                 concurrency_limit,
+                                         bool                    enable_cuda_graph,
+                                         bool                    is_prefill_cuda_graph_mode,
+                                         const std::vector<int>& decode_capture_batch_sizes,
+                                         const char*             env_override,
+                                         bool                    is_ordinary_mtp_draft = false) {
+    int32_t max_capture_bs = std::max<int32_t>(1, concurrency_limit);
+    // Ordinary MTP draft shares py_sp_model with sp_prefill_draft_model_, which
+    // captures 1..concurrency_limit regardless of decode_capture_batch_sizes.
+    if (enable_cuda_graph && !is_prefill_cuda_graph_mode && !is_ordinary_mtp_draft
+        && !decode_capture_batch_sizes.empty()) {
+        const int max_bucket = *std::max_element(decode_capture_batch_sizes.begin(), decode_capture_batch_sizes.end());
+        if (max_bucket > 0) {
+            max_capture_bs = std::min<int32_t>(max_capture_bs, max_bucket);
+        }
+    }
+    int32_t capacity = enable_cuda_graph ? max_capture_bs : std::min<int32_t>(max_capture_bs, 128);
+    if (env_override != nullptr && env_override[0] != '\0') {
+        const int parsed = std::atoi(env_override);
+        if (parsed > 0) {
+            capacity = enable_cuda_graph ? std::max<int32_t>(parsed, max_capture_bs) : parsed;
+        }
+    }
+    return std::max<int32_t>(1, capacity);
+}
+
 // Fixed construction-time role of a DSpARK Python-model wrapper. This is not
 // per-call phase metadata: propose and commit own different model wrappers and
 // different CUDA-graph input widths for the lifetime of the executor.
@@ -78,14 +223,19 @@ enum class DSparkModelRole : uint8_t {
 class PyWrappedModel: public ModelBase {
 public:
     // py_instance is `py_model` indeedly.
-    PyWrappedModel(const GptModelInitParams& params,
-                   py::object                py_instance,
-                   bool                      is_prefill_cuda_graph_mode   = false,
-                   bool                      use_spec_decoding            = false,
-                   DSparkModelRole           dspark_model_role            = DSparkModelRole::NONE,
-                   bool                      allow_cuda_graph             = true,
-                   bool                      track_cache_store_completion = false);
+    PyWrappedModel(const GptModelInitParams&            params,
+                   py::object                           py_instance,
+                   bool                                 is_prefill_cuda_graph_mode    = false,
+                   bool                                 use_spec_decoding             = false,
+                   DSparkModelRole                      dspark_model_role             = DSparkModelRole::NONE,
+                   bool                                 allow_cuda_graph              = true,
+                   bool                                 track_cache_store_completion  = false,
+                   std::shared_ptr<QsaHotSlotAllocator> shared_qsa_hot_slot_allocator = nullptr);
     ~PyWrappedModel();
+
+    std::shared_ptr<QsaHotSlotAllocator> qsaHotSlotAllocator() const {
+        return qsa_hot_slot_allocator_;
+    }
 
     GptModelOutputs            forward(const GptModelInputs& inputs) override;
     PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
@@ -205,18 +355,20 @@ private:
     std::atomic<bool>               prepared_attention_inputs_{false};
     torch_ext::PyAttentionInputs    attention_inputs_;
     torch_ext::AttentionInputsByTag attention_inputs_by_tag_;
-    CudaGraphState                  graph_state_;
-    CudaGraphState                  generation_prefill_cuda_graph_state_;
+    CudaGraphState                       graph_state_;
+    CudaGraphState                       generation_prefill_cuda_graph_state_;
+    std::shared_ptr<QsaHotSlotAllocator> qsa_hot_slot_allocator_;
 };
 
 // NOTE(wangyin): constructor can not be compiled correctly when placed in cc file.
-inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
-                                      py::object                py_instance,
-                                      bool                      is_prefill_cuda_graph_mode,
-                                      bool                      use_spec_decoding,
-                                      DSparkModelRole           dspark_model_role,
-                                      bool                      allow_cuda_graph,
-                                      bool                      track_cache_store_completion):
+inline PyWrappedModel::PyWrappedModel(const GptModelInitParams&            params,
+                                      py::object                           py_instance,
+                                      bool                                 is_prefill_cuda_graph_mode,
+                                      bool                                 use_spec_decoding,
+                                      DSparkModelRole                      dspark_model_role,
+                                      bool                                 allow_cuda_graph,
+                                      bool                                 track_cache_store_completion,
+                                      std::shared_ptr<QsaHotSlotAllocator> shared_qsa_hot_slot_allocator):
     device_props_(buildExecProperties(params.parallelism_config)),
     // Every prefill-shaped forward of a CP-enabled model goes through the
     // standard split/gather path — including the DSpARK draft commit, whose
@@ -247,6 +399,20 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     check_nan_(params.profile_debug_logging_config.check_nan) {
 
     c10::InferenceMode inference_guard(true);
+
+    if (shared_qsa_hot_slot_allocator != nullptr) {
+        qsa_hot_slot_allocator_ = std::move(shared_qsa_hot_slot_allocator);
+    } else {
+        const bool is_ordinary_mtp_draft =
+            params.sp_config.type != SP_TYPE_NONE && params.model_id != 0 && dspark_model_role == DSparkModelRole::NONE;
+        qsa_hot_slot_allocator_ = std::make_shared<QsaHotSlotAllocator>(computeQsaHotSlotCapacity(
+            static_cast<int32_t>(params.concurrency_config.concurrency_limit),
+            enable_cuda_graph_,
+            is_prefill_cuda_graph_mode_,
+            params.hw_kernel_config.decode_capture_batch_sizes,
+            std::getenv("QWEN4_QSA_HISPARSE_MAX_SLOTS"),
+            is_ordinary_mtp_draft));
+    }
 
     const auto& generation_prefill_cuda_graph_buckets =
         params.hw_kernel_config.generation_prefill_capture_token_buckets;
@@ -360,6 +526,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     init_resources.is_speculative         = (params.sp_config.type != SP_TYPE_NONE);
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
     init_resources.max_context_batch_size = params.runtime_config.fifo_scheduler_config.max_context_batch_size;
+    init_resources.max_persistent_queries =
+        (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0) ?
+            static_cast<int32_t>(params.sp_config.gen_num_per_cycle + 1) :
+            1;
 
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
@@ -473,6 +643,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                         group.tag, params.kernel_block_table_width / group.kernelBlocksPerKvBlock());
                 }
             }
+            graph_params.qsa_host_cache_slot_capacity = qsa_hot_slot_allocator_->capacity();
         }
         // Most models transport explicit positions only for MRoPE. A model
         // that consumes those positions with Base RoPE (Qwen4 MTP's indexer)

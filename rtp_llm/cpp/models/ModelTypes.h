@@ -140,6 +140,7 @@ enum GptModelInputIndex : size_t {
     kvCacheCopyTokenLengths,
     recordExecutionId,
     servingHostPageCount,
+    servingRequestKeyCount,
     gptModelInputLength,
 };
 

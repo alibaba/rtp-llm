@@ -187,6 +187,7 @@ py_library(
 py_library(
     name = "qsa_host_paged_reader_contract",
     srcs = [
+        "kernels/cuda/qsa/grouped_sparse_paged_fmha.py",
         "kernels/cuda/qsa/sparse_paged_fmha.py",
         "modules/qwen4_exp/qsa/host_paged_reader.py",
     ],

@@ -62,6 +62,7 @@ struct GraphParams {
     // require an exact tag -> AttentionInputs mapping at replay time.
     std::vector<std::string> kv_cache_group_tags;
     std::unordered_map<std::string, int64_t> qsa_host_page_columns;
+    int32_t qsa_host_cache_slot_capacity = 0;
     std::vector<std::string> private_linear_tags;
     // Final kernel block-table width, in kernel block IDs per row. Callers
     // compute it from model topology and actual reserve/fake bounds before

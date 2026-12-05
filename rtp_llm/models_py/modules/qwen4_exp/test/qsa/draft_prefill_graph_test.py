@@ -246,6 +246,9 @@ class DraftPrefillGraphTest(unittest.TestCase):
     def test_fused_rope_padding_sentinel_routes_live_and_tail_writes_without_corruption(
         self,
     ):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.host_paged_reader import (
+            suppress_live_writes,
+        )
         from rtp_llm.ops import fused_rope_kvcache_op
         from rtp_llm.ops.fused_rope_kvcache_op import FusedRopeKVCachePrefillOpQKVOut
 
@@ -392,6 +395,16 @@ class DraftPrefillGraphTest(unittest.TestCase):
                             self.assertEqual(batch_idx, graph_batch)
                             self.assertEqual((seq_idx, dst_kv_seq_idx), (0, 0))
                             self.assertEqual((k_off, v_off), (0, 1))
+
+            # Verify HiSparse row-error masking preserves sentinel block-0 routing.
+            row_errors = torch.tensor([0, 2], dtype=torch.int32)
+            masked = suppress_live_writes(params.kv_cache_offset, row_errors)
+            self.assertEqual(masked.shape, params.kv_cache_offset.shape)
+            torch.testing.assert_close(masked[0], params.kv_cache_offset[0])
+            self.assertTrue(torch.all(masked[1, :, 0, :] == 0))
+            self.assertTrue(torch.all(masked[1, :, 1, :] == 1))
+            self.assertTrue(torch.all(masked[graph_batch, :, 0, :] == 0))
+            self.assertTrue(torch.all(masked[graph_batch, :, 1, :] == 1))
 
 
 if __name__ == "__main__":

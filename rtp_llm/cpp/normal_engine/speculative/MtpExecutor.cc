@@ -866,13 +866,15 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
             const bool draft_graph_allowed = dsparkDraftGraphAllowed(is_dspark_, role_type_);
             // PREFILL descriptors omit every proposal-only tensor, so do not
             // instantiate a PROPOSE wrapper for that graph.
+            PyWrappedModel* draft_py_model = nullptr;
             if (!dspark_prefill_commit_only_) {
-                draft_model_.reset(new PyWrappedModel(model_params,
-                                                      params.py_sp_model,
-                                                      false,
-                                                      false,
-                                                      is_dspark_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
-                                                      draft_graph_allowed));
+                draft_py_model = new PyWrappedModel(model_params,
+                                                    params.py_sp_model,
+                                                    false,
+                                                    false,
+                                                    is_dspark_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
+                                                    draft_graph_allowed);
+                draft_model_.reset(draft_py_model);
             }
             /** MTP separates prefill/decode graph shapes; DSpARK separates fixed PROPOSE/COMMIT entry points. */
             if (enable_cuda_graph || is_dspark_) {
@@ -886,7 +888,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        false,
                                        is_dspark_ ? DSparkModelRole::COMMIT : DSparkModelRole::NONE,
                                        draft_graph_allowed,
-                                       dspark_prefill_commit_only_));
+                                       dspark_prefill_commit_only_,
+                                       draft_py_model ? draft_py_model->qsaHotSlotAllocator() : nullptr));
             }
         }
         break;  // NOTE: only support one mtp model now

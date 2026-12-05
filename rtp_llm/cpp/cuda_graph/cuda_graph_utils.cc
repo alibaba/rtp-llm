@@ -26,8 +26,10 @@ torch::Tensor collectQsaHostRowErrors(const torch_ext::PyModelInputs& inputs, in
 void refreshQsaHostReplayInputs(const torch_ext::PyAttentionInputs& source, torch_ext::PyAttentionInputs& capture) {
     auto& pages = capture.qsa_host_pages;
     auto& generations = capture.qsa_host_row_generations;
+    auto& cache_slots = capture.qsa_host_cache_slots;
     const auto& incoming_pages = source.qsa_host_pages;
     const auto& incoming_generations = source.qsa_host_row_generations;
+    const auto& incoming_cache_slots = source.qsa_host_cache_slots;
     auto& banks = capture.linear_work_banks;
     const auto& incoming_banks = source.linear_work_banks;
     if (banks.defined()) {
@@ -64,9 +66,20 @@ void refreshQsaHostReplayInputs(const torch_ext::PyAttentionInputs& source, torc
     }
     pages.zero_();
     generations.zero_();
+    if (cache_slots.defined()) {
+        cache_slots.fill_(-1);
+    }
     if (incoming_pages.defined()) {
         pages.narrow(0, 0, incoming_pages.size(0)).narrow(1, 0, incoming_pages.size(1)).copy_(incoming_pages, true);
         generations.narrow(0, 0, incoming_generations.size(0)).copy_(incoming_generations, true);
+        if (cache_slots.defined() && incoming_cache_slots.defined()) {
+            TORCH_CHECK(incoming_cache_slots.dim() == 1
+                            && incoming_cache_slots.size(0) == incoming_pages.size(0)
+                            && incoming_cache_slots.device() == cache_slots.device()
+                            && incoming_cache_slots.scalar_type() == cache_slots.scalar_type(),
+                        "QSA Host replay cache slots exceed capture capacity or have an invalid layout");
+            cache_slots.narrow(0, 0, incoming_cache_slots.size(0)).copy_(incoming_cache_slots, true);
+        }
     }
 }
 
@@ -79,7 +92,9 @@ void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {
         auto block_id_device                          = tagged_inputs.kv_cache_block_id_device;
         auto host_pages                               = tagged_inputs.qsa_host_pages;
         auto host_generations                         = tagged_inputs.qsa_host_row_generations;
-        auto linear_banks                            = tagged_inputs.linear_work_banks;
+        auto host_cache_slots                         = tagged_inputs.qsa_host_cache_slots;
+        auto host_cache_slot_capacity                 = tagged_inputs.qsa_host_cache_slot_capacity;
+        auto linear_banks                             = tagged_inputs.linear_work_banks;
         auto host_errors                              = tagged_inputs.qsa_host_row_errors;
         tagged_inputs                                 = inputs.attention_inputs;
         tagged_inputs.kv_cache_kernel_block_id        = std::move(kernel_block_id);
@@ -88,6 +103,8 @@ void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {
         tagged_inputs.kv_cache_block_id_device        = std::move(block_id_device);
         tagged_inputs.qsa_host_pages                  = std::move(host_pages);
         tagged_inputs.qsa_host_row_generations        = std::move(host_generations);
+        tagged_inputs.qsa_host_cache_slots            = std::move(host_cache_slots);
+        tagged_inputs.qsa_host_cache_slot_capacity    = host_cache_slot_capacity;
         tagged_inputs.linear_work_banks               = std::move(linear_banks);
         tagged_inputs.qsa_host_row_errors             = std::move(host_errors);
     }

@@ -641,6 +641,39 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
     /** Match payload rows by tag: a PP stage's local group order can differ from the incoming plan. */
     torch_ext::AttentionInputsByTag by_tag;
     torch::Tensor row_errors;
+    torch::Tensor shared_qsa_cache_slots;
+    int32_t       shared_qsa_slot_capacity = 0;
+    const bool    has_host_prefix_group    = cache_manager_ && cache_manager_->blockTreeCache()
+                                          && std::any_of(model_groups.begin(), model_groups.end(), [](const auto& g) {
+                                                 return g.policy.host_prefix_source;
+                                             });
+    if (has_host_prefix_group) {
+        const auto rows = inputs.kv_cache_kernel_block_id.size(1);
+        auto slots_host = torch::full({rows}, -1, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+        auto* slot_data = slots_host.data_ptr<int32_t>();
+        const int64_t* key_ptr = nullptr;
+        if (!inputs.serving_request_keys.empty()
+            && static_cast<int64_t>(inputs.serving_request_keys.size()) == rows) {
+            key_ptr = inputs.serving_request_keys.data();
+        } else if (inputs.serving_request_key_ids.defined() && inputs.serving_request_key_ids.numel() == rows) {
+            key_ptr = inputs.serving_request_key_ids.const_data_ptr<int64_t>();
+        }
+        shared_qsa_slot_capacity = qsa_hot_slot_allocator_->capacity();
+        const bool is_persistent_step = shouldAssignPersistentQsaSlots(py_attn_inputs.is_prefill,
+                                                                       py_attn_inputs.is_target_verify,
+                                                                       enable_cuda_graph_,
+                                                                       is_prefill_cuda_graph_mode_,
+                                                                       owns_generation_prefill_cuda_graph_);
+        if (is_persistent_step && key_ptr != nullptr && !inputs.is_fake_stream && !inputs.warmup) {
+            const auto assigned = qsa_hot_slot_allocator_->assign(key_ptr, rows);
+            std::memcpy(slot_data, assigned.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+        } else if (is_persistent_step) {
+            for (int64_t row = 0; row < rows; ++row) {
+                slot_data[row] = row < shared_qsa_slot_capacity ? static_cast<int32_t>(row) : -1;
+            }
+        }
+        shared_qsa_cache_slots = tensorHoldHostAndToCuda(slots_host);
+    }
     for (const auto& group : model_groups) {
         const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
         auto       group_inputs = py_attn_inputs;
@@ -713,6 +746,8 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
             }
             group_inputs.qsa_host_pages = tensorHoldHostAndToCuda(records);
             group_inputs.qsa_host_row_generations = tensorHoldHostAndToCuda(generations);
+            group_inputs.qsa_host_cache_slots = shared_qsa_cache_slots;
+            group_inputs.qsa_host_cache_slot_capacity = shared_qsa_slot_capacity;
             row_errors = torch::zeros({rows}, group_inputs.kv_cache_kernel_block_id_device.options().dtype(torch::kInt32));
         }
         if (const auto work = inputs.linear_work_banks.find(group.tag); work != inputs.linear_work_banks.end()) {
