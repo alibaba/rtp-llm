@@ -92,14 +92,6 @@ bool shouldUseDeviceMallocKVCacheBacking(const PDSepConfig&      pd_sep_config,
     return cache_store_rdma || remote_cache_gdr;
 }
 
-// Must keep the same parsing semantics as NormalExecutor::useDeviceInput()
-// (RTP_LLM_DEVICE_INPUT == "1"); the guard below rejects combinations that
-// the executor's device-input path cannot handle.
-bool deviceInputEnabled() {
-    const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-    return env != nullptr && std::strcmp(env, "1") == 0;
-}
-
 #if USING_CUDA
 size_t positiveDelta(size_t larger, size_t smaller) {
     return larger > smaller ? larger - smaller : 0;
@@ -301,11 +293,6 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         // would reach sampling. Reject the combination until that path narrows as well.
         RTP_LLM_CHECK_WITH_INFO(!parallelism_config.prefill_cp_config.is_enabled(),
                                 "output vocabulary pruning does not support prefill context parallelism");
-        // publishNormalDeviceState stores sampler token ids as the next step's device
-        // input without restoration; under pruning those are compact ids, which would
-        // be fed to the embedding lookup as-is. Reject until that path restores them.
-        RTP_LLM_CHECK_WITH_INFO(!deviceInputEnabled(),
-                                "output vocabulary pruning does not support device-input mode (RTP_LLM_DEVICE_INPUT)");
         const auto& output_vocab_ids = model_config_.output_vocab_ids;
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(output_vocab_ids.begin(), output_vocab_ids.end())
                                     && std::adjacent_find(output_vocab_ids.begin(), output_vocab_ids.end())

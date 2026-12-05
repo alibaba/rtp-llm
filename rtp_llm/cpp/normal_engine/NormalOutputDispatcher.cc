@@ -24,15 +24,6 @@
 namespace rtp_llm {
 namespace {
 
-const bool kAsyncDebugEnabled = []() {
-    const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
-    return env != nullptr && std::string(env) == "1";
-}();
-
-bool asyncDebugEnabled() {
-    return kAsyncDebugEnabled;
-}
-
 torch::Tensor copyToPinnedCpuAsync(const torch::Tensor& tensor, bool& need_sync) {
     if (!tensor.defined() || !tensor.is_cuda()) {
         return tensor;
@@ -763,23 +754,6 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
     if (custom_output_batch_idx >= 0 && !model_output.custom_output_error.empty() && !error_info.has_value()) {
         error_info = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION,
                                "custom output processor failed: " + model_output.custom_output_error);
-    }
-    if (asyncDebugEnabled() && success_cpu.defined()) {
-        for (int i = 0; i < cur_batch_size; ++i) {
-            if (!(success_cpu.data_ptr<bool>()[batch_idx_in + i])) {
-                const auto& state = stream->getNormalAsyncDeviceState();
-                RTP_LLM_LOG_ERROR("[async-debug] sampler success=false: stream=%ld pd_sep=%d status=%s "
-                                  "pending=%d seq_len=%d state_next_real=%d batch_idx_in=%d token_stride=%zu",
-                                  stream->streamId(),
-                                  stream->queryPdSep(),
-                                  StreamStateToString(stream->getStatus()).c_str(),
-                                  stream->hasPendingAsyncBookkeeping(),
-                                  stream->seqLength(),
-                                  state.next_real_seq_len,
-                                  batch_idx_in + i,
-                                  token_stride);
-            }
-        }
     }
 
     if (!restoreCurrentTokenIds(stream, batch_new_all_token_ids, new_tokens, token_position)) {

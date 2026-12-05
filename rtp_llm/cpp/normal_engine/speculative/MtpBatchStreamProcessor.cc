@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpTargetLogprobs.h"
@@ -614,22 +615,12 @@ bool shouldLogFallback(uint64_t count) {
 }
 
 bool useMtpDeviceInput() {
-    static const bool enabled = []() {
-        const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-        bool        on  = (env != nullptr && std::string(env) == "1");
-        RTP_LLM_LOG_INFO("[mtp-device-input] RTP_LLM_DEVICE_INPUT=%s -> processor enabled=%d",
-                         env ? env : "(unset)",
-                         static_cast<int>(on));
-        return on;
-    }();
-    return enabled;
+    return isDeviceInputSupported();
 }
 
-bool useMtpDeviceState() {
+bool useMtpStreamAsync() {
     const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
-    const char* device_state = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
-    return (stream_async != nullptr && std::string(stream_async) == "1")
-           || (device_state != nullptr && std::string(device_state) == "1");
+    return stream_async != nullptr && std::string(stream_async) == "1";
 }
 
 torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape) {
@@ -825,7 +816,7 @@ torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
     const auto  state         = stream->getMtpAsyncDeviceState();
     const auto& accept_tokens = state.accept_tokens_gpu;
     const auto& accept_len    = state.accept_len_gpu;
-    if (useMtpDeviceState() && accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined()
+    if (useMtpStreamAsync() && accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined()
         && accept_len.is_cuda()) {
         auto idx_t = (accept_len - 1).to(torch::kLong);
         return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
@@ -840,7 +831,7 @@ torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
 
 torch::Tensor pickOneStepDraftToken(const GenerateStreamPtr& stream) {
     const auto& state_propose = stream->getProposeTokensGpu();
-    if (useMtpDeviceState() && state_propose.defined()) {
+    if (useMtpStreamAsync() && state_propose.defined()) {
         return lastColumnAsFlat(state_propose);
     }
 
@@ -1801,7 +1792,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
 bool MtpBatchStreamProcessor::gatherMtpDecodeModelInputFromDeviceState(const StreamGroups& stream_groups,
                                                                        GptModelInputs&     model_input,
                                                                        TensorHolder&       host_holder) const {
-    if (!useMtpDeviceState()) {
+    if (!useMtpStreamAsync()) {
         return false;
     }
     const size_t batch_size = stream_groups.size();
@@ -2145,7 +2136,7 @@ void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs& 
 }
 
 mtp::DraftInputLayout MtpBatchStreamProcessor::draftInputLayout() const {
-    return mtp::selectDraftInputLayout(useMtpDeviceState());
+    return mtp::selectDraftInputLayout(useMtpStreamAsync());
 }
 
 void MtpBatchStreamProcessor::updateDecodePostDraftModelInput(
@@ -2188,7 +2179,7 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
         // Prefer main-thread device-state all_probs; fallback is safe after
         // worker clear because clear runs after specUpdate writes all_probs.
         const auto& dev_probs     = stream->getDraftAllProbsGpu();
-        const bool  use_dev_probs = useMtpDeviceState() && dev_probs.defined();
+        const bool  use_dev_probs = useMtpStreamAsync() && dev_probs.defined();
         RTP_LLM_CHECK_WITH_INFO(use_dev_probs || (sp_output_buffer && sp_output_buffer->all_probs.defined()),
                                 "one-step MTP draft all_probs missing for stream %ld",
                                 stream->streamId());
@@ -2222,7 +2213,7 @@ void MtpBatchStreamProcessor::updateMultiStepDraftSamplerOutput(const StreamGrou
         // Prefer device-state draft_all_probs (see comment in
         // updateOneStepDraftSamplerOutput for the same fallback contract).
         const auto& dev_probs = stream->getDraftAllProbsGpu();
-        prev_draft_token_probs_list.push_back(useMtpDeviceState() && dev_probs.defined() ? dev_probs :
+        prev_draft_token_probs_list.push_back(useMtpStreamAsync() && dev_probs.defined() ? dev_probs :
                                                                                            sp_output_buffer->all_probs);
     }
 

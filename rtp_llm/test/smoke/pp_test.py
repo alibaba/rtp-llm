@@ -575,7 +575,6 @@ class PPSmokeTest(unittest.TestCase):
             "WORLD_SIZE": str(world_size),
             "LOCAL_WORLD_SIZE": str(world_size),
             "RTP_LLM_STREAM_ASYNC": "0",
-            "RTP_LLM_DEVICE_INPUT": "0",
         }
         if dp > 1:
             args.extend(

@@ -184,8 +184,8 @@ torch::Tensor ZigZagProcessor::computeLocalLastHidden(const torch::Tensor&      
 
     // Equivalent to nonzero(padding_mask)[lm_output_indexes], but keeps the
     // output shape fixed and avoids the CUDA nonzero host sync.
-    // lm_output_indexes lives on host (pinned) unless RTP_LLM_DEVICE_INPUT is
-    // on; searchsorted needs it on the padding mask's device.
+    // lm_output_indexes may live on host (pinned) or CUDA (device input);
+    // searchsorted needs it on the padding mask's device.
     torch::Tensor lm_output_indexes = inputs.lm_output_indexes.to(
         cp_params.prefill_qkv_padding_mask.options().dtype(torch::kLong), /*non_blocking=*/true);
     torch::Tensor valid_indices = at::searchsorted(cp_params.prefill_qkv_padding_mask.cumsum(0),

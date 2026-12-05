@@ -750,7 +750,7 @@ def forward_prefill(
     #    (the field the dev branch called ``position_ids``; it is only populated
     #    when the model declares a position-id length factor, so the synthesize
     #    branch below stays the live path for DSV4).
-    # CP prefill (and RTP_LLM_DEVICE_INPUT) can leave the host mirror empty, so
+    # CP prefill (and device-input gathering) can leave the host mirror empty, so
     # fall back to the device mirror. Existing boundaries are normalized to
     # CPU because downstream shape logic gates its dense-layout fast path on
     # host residency. During CUDA Graph capture, however, keep an existing

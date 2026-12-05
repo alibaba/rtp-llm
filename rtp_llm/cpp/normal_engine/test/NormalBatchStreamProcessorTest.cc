@@ -921,18 +921,6 @@ TEST_F(NormalBatchStreamProcessorTest, testWarmUpWithoutCacheManager) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInputEnabled) {
-    const char* previous = std::getenv("RTP_LLM_DEVICE_INPUT");
-    struct RestoreDeviceInputEnv {
-        std::optional<std::string> previous;
-        ~RestoreDeviceInputEnv() {
-            if (previous.has_value()) {
-                setenv("RTP_LLM_DEVICE_INPUT", previous->c_str(), 1);
-            } else {
-                unsetenv("RTP_LLM_DEVICE_INPUT");
-            }
-        }
-    } restore{previous ? std::optional<std::string>(previous) : std::nullopt};
-    setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
 
     ModelConfig model_config;
     model_config.max_seq_len      = 128;
@@ -1942,7 +1930,6 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testRecordedDeviceLengthsUseCpuMirror) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     const auto      model_config = makeLogprobsModelConfig(128);
     auto            processor    = makeLogprobsProcessor(model_config);
     auto            stream       = makeLogprobsStream(model_config, 8, true);
@@ -1969,7 +1956,6 @@ TEST_F(NormalBatchStreamProcessorTest, testRecordedDeviceLengthsUseCpuMirror) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceLengthsAllowMissingCpuMirror) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     const auto      model_config = makeLogprobsModelConfig(128);
     auto            processor    = makeLogprobsProcessor(model_config);
     auto            stream       = makeLogprobsStream(model_config, 8, true);
@@ -1996,7 +1982,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceLengthsAllowMissingCpuMirror) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testEngramDeviceStatePlanRejectsUnsafeWindowOrPendingKvMapping) {
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ModelConfig  model_config;
     model_config.max_seq_len                         = 128;
     model_config.vocab_size                          = 128;
@@ -2052,7 +2037,6 @@ TEST_F(NormalBatchStreamProcessorTest, testEngramDeviceStatePlanRejectsUnsafeWin
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testEngramGatherKeepsSelectedDeviceSnapshotAcrossStreams) {
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ModelConfig  model_config;
     model_config.max_seq_len                         = 128;
     model_config.vocab_size                          = 128;
@@ -2143,7 +2127,6 @@ TEST_F(NormalBatchStreamProcessorTest, EngramDeviceHistoryAdvancesWithoutHostBoo
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2186,7 +2169,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLo
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsProcessorState) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2223,7 +2205,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsP
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathRejectsPendingKvCacheMapping) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2278,7 +2259,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
         {"malformed_numel", 1, 1, InvalidState::BAD_NUMEL},
     };
 
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2344,8 +2324,9 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
     EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream, invalid_stream}).empty());
 
     {
-        ScopedEnvVar disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
-        EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream}).empty());
+        NormalBatchStreamProcessor disabled_processor(
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, 0, nullptr, false);
+        EXPECT_TRUE(disabled_processor.prepareDeviceStateInputs({valid_stream}).empty());
     }
 }
 
@@ -2362,7 +2343,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathFallsBackWhenPosit
     // this conservative fallback check.
     const PositionIdCase cases[] = {{"absolute_position_encoding", PositionIdsStyle::DEFAULT, true, 1}};
 
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
         ResourceContext resource_context;
@@ -2420,7 +2400,6 @@ TEST_F(NormalBatchStreamProcessorTest, testMropeDeviceSnapshotKeepsDecodeRowsCoh
     // Host histories are one output step behind (token 3), while the normal
     // device snapshots already describe the next decode rows. The selected
     // plan supplies one epoch to both StreamGroups and gather.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -2607,9 +2586,7 @@ static void checkProcessOverlapsMropeSnapshotButJoinsBeforeSampler() {
     // A real previous-worker task is held on NormalExecutor's AsyncRunner.
     // Snapshot decode may reach model forward before release; it still must
     // join at the pre-sampler boundary, where host sampler metadata is read.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ScopedEnvVar    stream_async_env("RTP_LLM_STREAM_ASYNC", "1");
-    ScopedEnvVar    drop_broad_sync_env("RTP_LLM_DROP_BROAD_SYNC", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -2729,9 +2706,7 @@ static void checkProcessJoinsBeforeFallbackGatherWithoutMropeAnchor() {
     // The no-anchor case cannot derive a safe snapshot position. It must not
     // enter model forward while the previous worker is blocked; after release
     // it follows ordinary host gather and reaches the controlled sampler stop.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ScopedEnvVar    stream_async_env("RTP_LLM_STREAM_ASYNC", "1");
-    ScopedEnvVar    drop_broad_sync_env("RTP_LLM_DROP_BROAD_SYNC", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -4198,7 +4173,6 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testChunkedPrefillSamplerInputSki
 }
 
 TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkDoesNotAdvanceNormalDeviceState) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     auto stream = makeRunningStream({1, 2, 3, 4, 5, 6, 7, 8});
     stream->setChunkSize(4);
     setKvCacheBlocks(stream, {1});

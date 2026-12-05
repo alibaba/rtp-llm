@@ -235,8 +235,7 @@ protected:
     // history uploads on one stream so allocator reuse stays stream-ordered.
 
     // Decode-round constants are grow-only device buffers.  Keeping them on
-    // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
-    // introduced on the scheduling thread.
+    // device avoids accept-length D2H on the scheduling thread.
     mtp::DSparkProposeInputBuffers dspark_propose_input_buffers_;
 };
 }  // namespace rtp_llm

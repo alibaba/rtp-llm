@@ -98,7 +98,6 @@ public:
                                                        int                    vocab_size,
                                                        bool                   is_dspark = false);
     static bool              mustWaitBeforeStreamPreparation(bool stream_async,
-                                                             bool drop_broad_sync,
                                                              bool linear_attention,
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
@@ -158,10 +157,8 @@ protected:
     void
     launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size, bool geometry_ready = false);
     // Fork draft prepare only when the attention metadata is already final.
-    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
+    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
-    void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
-                                                         const StreamGroups&   stream_groups) const;
     void            broadcastPostRejectionInputs(GptModelInputs& model_input);
     GptModelOutputs runDSparkProposeForward(GptModelInputs& model_input);
     // Pre-norm hidden projection [B*gamma,1], FP32. Undefined in off mode.
@@ -234,9 +231,7 @@ protected:
                           int64_t&                    model_forward_us);
 
     bool useDeviceInput() const;
-    bool checkDeviceInput() const;
     void ensureModelInputsOnCuda(GptModelInputs& model_input, const char* tag);
-    void checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const;
 
     AcceptLenMetricsSnapshot consumePendingAcceptLenMetrics();
     void                     collectPendingDecodeMetrics(MtpMetricsCollector& metrics_collector);
@@ -260,29 +255,22 @@ protected:
                         std::list<GenerateStreamPtr>&       decode_streams);
 
     // Env-gated stream-async switch. Default off unless
-    // RTP_LLM_STREAM_ASYNC=1 is exported at server start.
+    // RTP_LLM_STREAM_ASYNC=1 is exported at server start. When enabled,
+    // skips the decodeStep-entry broad sync (waiting only at narrow
+    // pre-spec-logits / pre-sampler boundaries, or before stream preparation
+    // on linear-attention models without a ready cache snapshot).
     bool useStreamAsync() const;
 
-    // Device-state feature gates. Defaults stay off; each consumer keeps its
-    // own runtime guard before taking an async path.
-    bool useAsyncDeviceState() const;
-
+    // Only enable RTP_LLM_MTP_ASYNC_PREPARE=1 when prepareAttentionInputs
+    // contains host/device synchronization (e.g. D2H/H2D or CPU planning sync).
+    // When prepare is already fully asynchronous, enabling it adds background
+    // worker/event overhead without benefit. Unsupported on PPU decode CUDA graphs.
     bool useAsyncPrepare() const;
     void recordLinearReplayLastUse(const std::vector<GenerateStream::LinearReplayRound>& rounds);
     void publishLinearReplayWindows(const StreamGroups&                                   stream_groups,
                                     const LinearReplayInputs&                             replay,
                                     const std::vector<GenerateStream::LinearReplayRound>& rounds,
                                     const torch::Tensor&                                  accept_lengths);
-
-    // Opt-in to overlap post-rejection draft prepare with the TP broadcast
-    // when an earlier prepare was not launched.
-    // Enable with RTP_LLM_MTP_ASYNC_DRAFT_PREPARE_POST_REJECTION=1.
-    bool useAsyncDraftPreparePostRejection() const;
-
-    // Opt-in gate to skip the broad sync at decodeStep start.
-    // Device state, epoch-guarded clears, and single-slotted workers preserve
-    // correctness while bookkeeping overlaps the next step.
-    bool useDropBroadSync() const;
 
     // Attach next-step device state, then fork a worker that waits on caller-
     // recorded rejection/draft events and runs D2H/specUpdate/KV release off
@@ -300,13 +288,6 @@ protected:
                                      std::shared_ptr<torch::Event>                         draft_event,
                                      const torch::Tensor&                                  engram_anchor,
                                      torch::Tensor&                                        engram_output);
-
-    // Synchronous dispatch also publishes the same per-stream device state as
-    // the async path, using the host seqLength after specUpdate as truth.
-    void publishSyncMtpDeviceState(const StreamGroups&                          stream_groups,
-                                   const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                   const torch::Tensor&                         verify_position_ids,
-                                   const MergedOutput&                          draft_prefill_output);
 
     static torch::Tensor advanceDSparkPositionIds(const torch::Tensor& verify_position_ids,
                                                   const torch::Tensor& accept_len,

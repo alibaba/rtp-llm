@@ -9,14 +9,6 @@
 using namespace std;
 
 namespace rtp_llm {
-namespace {
-
-bool asyncDebugEnabled() {
-    const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
-    return env != nullptr && std::string(env) == "1";
-}
-
-}  // namespace
 // ============================================================================
 // GenerateStateMachine method implementations
 // ============================================================================
@@ -206,19 +198,6 @@ void GenerateStateMachine::handleRunning() {
             } else if (mtp_state.next_seq_len_upper_bound > 0) {
                 seq_len_override = mtp_state.next_seq_len_upper_bound;
             }
-        }
-        if (asyncDebugEnabled() && stream->hasPendingAsyncBookkeeping()) {
-            RTP_LLM_LOG_WARNING("[async-debug] handleRunning while async bookkeeping pending: stream=%ld pd_sep=%d "
-                                "status=%s published_seq_upper=%d normal_last_real=%d normal_next_real=%d "
-                                "mtp_next_real=%d override=%d",
-                                stream->streamId(),
-                                stream->queryPdSep(),
-                                StreamStateToString(status.load(std::memory_order_acquire)).c_str(),
-                                mtp_state.next_seq_len_upper_bound,
-                                stream->getNormalAsyncDeviceState().last_real_seq_len,
-                                stream->getNormalAsyncDeviceState().next_real_seq_len,
-                                mtp_state.next_seq_len_upper_bound,
-                                seq_len_override);
         }
     }
     // incrKVBlock may append or compact host block slots even when no new

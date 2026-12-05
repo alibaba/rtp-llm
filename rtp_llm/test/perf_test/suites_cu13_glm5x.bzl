@@ -162,8 +162,6 @@ def cu13_glm5x_perf_suites():
                    "MOE_STRATEGY": "mega_moe_se",
                    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                    "RTP_LLM_STREAM_ASYNC": "1",
-                   "RTP_LLM_DROP_BROAD_SYNC": "1",
-                   "RTP_LLM_DEVICE_INPUT": "1",
                    "ENABLE_FP32_LM_HEAD": "0",
                    "PREFILL_CP_KV_CACHE_SHARDED": "true",
                    "PREFILL_CP_SIZE": "4",

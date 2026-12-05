@@ -45,7 +45,7 @@ public:
         }
         if (forward_shapes_) {
             const int64_t prefix = inputs.prefix_lengths.defined() && inputs.prefix_lengths.numel() > 0 ?
-                                       inputs.prefix_lengths.data_ptr<int32_t>()[0] :
+                                       inputs.prefix_lengths[0].item<int32_t>() :
                                        -1;
             forward_shapes_->push_back({inputs.combo_tokens.numel(), prefix, inputs.input_lengths.numel()});
         }
@@ -227,7 +227,8 @@ std::shared_ptr<NormalEngine> createMockEngine(const CustomConfig& config, bool 
     rtp_llm::KVCacheConfig kv_cache_config;
     EngineInitParams rtp_llm_params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
     // Set test model factory before engine construction so the model is available during startLoop()
-    size_t vocab                       = model_config.vocab_size;
+    size_t vocab =
+        config.output_vocab_ids.empty() ? model_config.vocab_size : model_config.output_vocab_padded_size;
     NormalExecutor::test_model_factory = [vocab, forward_shapes = config.forward_shapes](const GptModelInitParams&) {
         return std::make_unique<MockModel>(vocab, forward_shapes);
     };
