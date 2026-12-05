@@ -817,9 +817,11 @@ void NaviSchedScheduleContext::setSchedulerInfo(
     autil::legacy::json::JsonMap schedulerInfo)
 {
     if (_replay) {
-        const auto pending = _replay->schedulerInfo.find("pending_state");
-        if (pending != _replay->schedulerInfo.end()) {
-            schedulerInfo["pending_state"] = pending->second;
+        for (const auto *key : {"pending_state", "admission_utilization_nodes"}) {
+            const auto captured = _replay->schedulerInfo.find(key);
+            if (captured != _replay->schedulerInfo.end()) {
+                schedulerInfo[key] = captured->second;
+            }
         }
         _replay->schedulerInfo = std::move(schedulerInfo);
     }
