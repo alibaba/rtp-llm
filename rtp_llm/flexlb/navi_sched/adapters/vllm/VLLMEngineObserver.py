@@ -2942,6 +2942,16 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     [(request_id, touch.engine_request)]
                 )
                 entry.cancelled = request_id in cancelled
+                if entry.cancelled:
+                    self._early_requests.pop(request_id, None)
+                    self._preprocessed_cache_touches.pop(request_id, None)
+                    self._remove_response_requests((request_id,))
+                    # Native cancellation may suppress the ready callback.
+                    # Keep only the existing late-arrival tombstone, never
+                    # a decoded request or an unowned response route.
+                    with self._response_lock:
+                        self._cancelled_before_decode.add(request_id)
+                    return True
                 if entry.claim_submission():
                     request = touch.preprocessed_request[0]
                     request._navi_early_forwarded = True
