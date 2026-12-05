@@ -49,7 +49,7 @@ struct CostSchedulerConfig : public autil::legacy::Jsonizable {
     int32_t minLoopCount = 2;
     int64_t optimizationTimeBudgetUs = 0;
     int32_t parallelism = 0;
-    double latencyWeightConcavity = 128.0;
+    double latencyWeightConcavity = 0.0;
     double latencyTokenNormalizationPower = 1.0;
     uint64_t initialWeightSeed = 0;
     int32_t discreteCheckInterval = 5;

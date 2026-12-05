@@ -242,7 +242,7 @@ public:
         size_t minLoopCount = 2;
         int64_t optimizationTimeBudgetUs = 0;
         size_t parallelism = 1;
-        double latencyWeightConcavity = 128.0;
+        double latencyWeightConcavity = 0.0;
         double latencyTokenNormalizationPower = 1.0;
         uint64_t initialWeightSeed = 0;
         size_t discreteCheckInterval = 5;
