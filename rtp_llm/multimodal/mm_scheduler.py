@@ -281,6 +281,8 @@ class MMScheduler:
         # Orders submit's (stopped-check + enqueue) against close's set-stopped
         # so a submission can't slip in after close has drained the queue.
         self._lock = threading.Lock()
+        self._reported_inflight_lock = threading.Lock()
+        self._reported_inflight_inputs = 0
 
         # Startup handshake: the executor binds the device before signaling ready,
         # so a bad device fails construction fast instead of stranding every
@@ -529,8 +531,21 @@ class MMScheduler:
         request.remaining_chunks = len(chunks)
         request.next_chunk_index = 1
 
+    def reported_inflight_inputs(self) -> int:
+        """Return admitted media inputs counted here for ViT load reporting."""
+        with self._reported_inflight_lock:
+            return self._reported_inflight_inputs
+
+    def _release_reported_inputs(self, count: int) -> None:
+        with self._reported_inflight_lock:
+            self._reported_inflight_inputs -= count
+
     def submit_and_wait(
-        self, work_items: List[MMWorkItem], deadline: Optional[float] = None
+        self,
+        work_items: List[MMWorkItem],
+        deadline: Optional[float] = None,
+        *,
+        report_inflight: bool = False,
     ) -> None:
         req = _EmbeddingRequest(work_items)
         self._build_chunks(req)
@@ -562,6 +577,14 @@ class MMScheduler:
                 kmonitor.report(AccMetrics.VIT_EMBEDDING_OVERLOAD_QPS_METRIC, 1)
                 raise MMSchedulerOverloadError(
                     f"MMScheduler queue full (max_queue_size={self._max_queue_size}), request rejected"
+                )
+            if report_inflight:
+                count = len(work_items)
+                with self._reported_inflight_lock:
+                    self._reported_inflight_inputs += count
+                # A running forward can outlive the caller's timeout.
+                req.future.add_done_callback(
+                    lambda _: self._release_reported_inputs(count)
                 )
             self._enqueue_chunk(req.chunks[0])
 
@@ -788,8 +811,7 @@ class MMScheduler:
                 self._report_queue_depth()
             if not first.request.cancelled.is_set():
                 break
-            first.request.chunks = []
-            first.request.work_items = []
+            self._discard_chunk(first)
         batch = [first]
         n_images = first.n_images
         batch_work = first.work_estimate
@@ -808,8 +830,7 @@ class MMScheduler:
                 continue
             self._report_queue_depth()
             if chunk.request.cancelled.is_set():
-                chunk.request.chunks = []
-                chunk.request.work_items = []
+                self._discard_chunk(chunk)
                 continue  # caller already timed out; don't spend budget on it
 
             image_overflow = n_images + chunk.n_images > self._max_batch_images
@@ -840,12 +861,21 @@ class MMScheduler:
             for chunk in batch:
                 req = chunk.request
                 if req.cancelled.is_set() or req.future.done():
-                    req.chunks = []
-                    req.work_items = []
+                    self._discard_chunk(chunk)
                     continue
                 if req.future.running() or req.future.set_running_or_notify_cancel():
                     claimed.append(chunk)
             return claimed
+
+    @staticmethod
+    def _discard_chunk(chunk: _EmbeddingChunk) -> None:
+        req = chunk.request
+        req.chunks = []
+        req.work_items = []
+        # A continuation's Future is already running and cannot be cancelled by
+        # the caller. No forward is active for it here, so finish it on discard.
+        if req.future.running():
+            req.future.set_result(None)
 
     def _execute_batch(self, batch: List[_EmbeddingChunk]) -> None:
         """Run the batched forward and write results back.

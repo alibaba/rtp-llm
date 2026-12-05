@@ -717,6 +717,8 @@ class MMProcessEngineGpuBatchTest(TestCase):
             MMWorkEstimate,
         )
 
+        inflight_during_forward = []
+
         class TypedPart(FakeBatchMMPart):
             def validate_prepared_images(self, images):
                 return images
@@ -728,6 +730,7 @@ class MMProcessEngineGpuBatchTest(TestCase):
                 return MMWorkEstimate(input_patches=3)
 
             def embedding(self, data, **kwargs):
+                inflight_during_forward.append(engine.get_inflight_input_count())
                 value = torch.tensor([[float(data[0])]])
                 return value, value.clone(), value.flatten()
 
@@ -735,6 +738,7 @@ class MMProcessEngineGpuBatchTest(TestCase):
         result = engine.submit_v41([7, 3])
         self.assertEqual([value.item() for value in result.embeddings], [7, 3])
         self.assertEqual(part.batch_sizes, [1, 1])
+        self.assertEqual(inflight_during_forward, [2, 2])
 
     def test_gpu_batch_order_and_outputs(self):
         """Single multi-image request: emb/pos/extra preserve input order."""

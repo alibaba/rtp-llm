@@ -487,6 +487,54 @@ class MMSchedulerTest(TestCase):
         self.assertEqual(large_error, [])
         self.assertEqual(fake.call_values, [[1.0], [3.0], [2.0]])
 
+    def test_split_request_timeout_finishes_future_and_releases_inflight_inputs(self):
+        fake = _FakeMMPart(work_budget=MMWorkEstimate(input_patches=10))
+        sched = MMScheduler(fake, batch_wait_ms=0, max_batch_size=1)
+        items = [
+            _FakeWorkItem(
+                preprocess_result=torch.tensor([value]),
+                input_patches=6,
+                timeout_ms=1000,
+            )
+            for value in (1.0, 2.0)
+        ]
+        continuation_queued = threading.Event()
+        release_executor = threading.Event()
+        continuations = []
+        enqueue = sched._enqueue_chunk
+
+        def enqueue_and_pause(chunk):
+            enqueue(chunk)
+            if chunk.work_items[0] is items[1]:
+                continuations.append(chunk.request.future)
+                continuation_queued.set()
+                release_executor.wait(timeout=5.0)
+
+        try:
+            with mock.patch.object(
+                sched, "_enqueue_chunk", side_effect=enqueue_and_pause
+            ):
+                with self.assertRaisesRegex(TimeoutError, "timeout"):
+                    sched.submit_and_wait(items, report_inflight=True)
+                self.assertTrue(continuation_queued.is_set())
+                future = continuations[0]
+                self.assertTrue(future.running())
+                self.assertEqual(sched.reported_inflight_inputs(), 2)
+
+                release_executor.set()
+                other_item = _FakeWorkItem(
+                    preprocess_result=torch.tensor([3.0]), input_patches=1
+                )
+                sched.submit_and_wait([other_item])
+
+                self.assertTrue(future.done())
+                self.assertIsNone(future.result(timeout=0))
+                self.assertEqual(sched.reported_inflight_inputs(), 0)
+                self.assertEqual(fake.call_values, [[1.0], [3.0]])
+        finally:
+            release_executor.set()
+            sched.close()
+
     def test_cost_aware_model_requires_work_estimate(self):
         """Opting into cost admission requires every preprocessed item to estimate."""
         fake = _FakeMMPart(work_budget=MMWorkEstimate(input_patches=10))
