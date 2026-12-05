@@ -4,7 +4,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Collection, Dict, Generator, List, Optional, Tuple, Union
 
 import torch
 from tqdm.auto import tqdm
@@ -190,10 +190,25 @@ class CkptDatabase(BaseDatabase):
     def ft_weight_params(self) -> Optional[Dict[str, Any]]:
         return self._ft_weight_params
 
-    def get_max_file_size(self) -> int:
-        if not self.pretrain_file_list:
+    def _fastsafetensors_files(
+        self, excluded_keys: Optional[Collection[str]] = None
+    ) -> List[CkptFileInfo]:
+        if not excluded_keys:
+            return list(self.pretrain_file_list)
+        excluded_key_set = frozenset(excluded_keys)
+        return [
+            file
+            for file in self.pretrain_file_list
+            if not set(file.get_tensor_names()).issubset(excluded_key_set)
+        ]
+
+    def get_max_file_size(
+        self, excluded_keys: Optional[Collection[str]] = None
+    ) -> int:
+        files = self._fastsafetensors_files(excluded_keys)
+        if not files:
             return 0
-        return max([file.file_size for file in self.pretrain_file_list])
+        return max([file.file_size for file in files])
 
     def filter_by_tensor_name_regexes(
         self, required_tensor_patterns: List[re.Pattern[str]]
@@ -360,6 +375,7 @@ class CkptDatabase(BaseDatabase):
         device: str,
         use_tqdm_on_load: bool,
         stacked_key_config: Optional[Dict[str, str]] = None,
+        excluded_keys: Optional[Collection[str]] = None,
     ):
         from fastsafetensors import ParallelLoader, SingleGroup
 
@@ -367,15 +383,25 @@ class CkptDatabase(BaseDatabase):
             PerExpertParallelLoader,
         )
 
+        excluded_key_set = frozenset(excluded_keys) if excluded_keys else frozenset()
+
         def iterator(device: str, use_tqdm_on_load: bool):
+            selected_files = self._fastsafetensors_files(excluded_key_set)
+            skipped_files = len(self.pretrain_file_list) - len(selected_files)
+            if skipped_files:
+                logging.info(
+                    f"fastsafetensors: skipped {skipped_files}/{len(self.pretrain_file_list)} "
+                    f"checkpoint files containing only excluded tensors"
+                )
+            hf_weights_files = sorted([file.file_name for file in selected_files])
+            if not hf_weights_files:
+                return
+
             if torch.distributed.is_initialized():
                 pg = torch.distributed.group.WORLD
             else:
                 pg = SingleGroup()
 
-            hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
-            )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
                 logging.debug(f"origin device is cuda, set to {device}")
@@ -391,18 +417,36 @@ class CkptDatabase(BaseDatabase):
                 hf_weights_files=hf_weights_files,
                 use_tqdm_on_load=use_tqdm_on_load,
                 device=device,
+                set_numa=False,
                 bbuf_size_kb=1024 * 1024 * 2,
                 use_shm=not use_nogds,
                 nogds=use_nogds,
             )
-            if stacked_key_config:
-                loader = PerExpertParallelLoader(stacked_key_config, **loader_kwargs)
+            if stacked_key_config or excluded_key_set:
+                loader = PerExpertParallelLoader(
+                    stacked_key_config or {},
+                    excluded_keys=excluded_key_set,
+                    **loader_kwargs,
+                )
+                try:
+                    yield from loader.iterate_weights()
+                finally:
+                    loader.loader.close()
             else:
                 loader = ParallelLoader(**loader_kwargs)
-            try:
-                yield from loader.iterate_weights()
-            finally:
-                loader.loader.close()
+                pg_size = pg.size()
+                try:
+                    for key, tensor in loader.iterate_weights():
+                        if PerExpertParallelLoader._needs_storage_detach(
+                            tensor, pg_size
+                        ):
+                            # Detach tensors backed by a larger safetensors shard
+                            # buffer before batch.fb.close() so the shard
+                            # allocation is not pinned in HBM.
+                            tensor = tensor.clone().detach()
+                        yield key, tensor
+                finally:
+                    loader.loader.close()
 
         return iterator(device, use_tqdm_on_load)
 

@@ -113,3 +113,13 @@ py_test(
     env = {"CUDA_VISIBLE_DEVICES": ""},
     deps = py_test_deps + ["//rtp_llm/model_loader:loader", "//rtp_llm:models"],
 )
+
+py_test(
+    name = "test_qwen4_fastsafetensors",
+    srcs = ["test_qwen4_fastsafetensors.py"],
+    data = [
+        "//rtp_llm/models/qwen4_exp/test:reference/config.json",
+    ],
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+    deps = ["//rtp_llm:testlib"],
+)

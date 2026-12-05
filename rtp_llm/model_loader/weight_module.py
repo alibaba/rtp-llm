@@ -20,9 +20,14 @@ class WeightModule(ABC):
     _registry = weakref.WeakValueDictionary()
     _cache = weakref.WeakKeyDictionary()
     # The fastsafetensors iterator reads every tensor before Python-side key
-    # filtering. Descriptors that must select checkpoint keys *before* I/O (for
-    # example a rank-local table) opt out and make ModelLoader use scratch load.
+    # filtering. Descriptors that cannot participate in fastsafetensors loading
+    # set ``supports_fastsafetensors_iteration = False`` to force scratch load.
+    # Descriptors that instead load directly via DatabaseTensorSource while the
+    # rest of the model uses fastsafetensors set ``bypass_fastsafetensors_iteration
+    # = True`` and return their full rank-independent checkpoint keys from
+    # ``get_fastsafetensors_excluded_tensor_names``.
     supports_fastsafetensors_iteration = True
+    bypass_fastsafetensors_iteration = False
     # Descriptors may keep their output on a fixed device independently of the
     # loader's temporary conversion device and the model's execution device.
     resident_device: Optional[str] = None
@@ -56,6 +61,16 @@ class WeightModule(ABC):
 
     def get_components(self):
         return [self]
+
+    def get_fastsafetensors_excluded_tensor_names(
+        self, layer_id: Optional[int]
+    ) -> set[str]:
+        """Return all checkpoint keys owned by this descriptor across all ranks.
+
+        Used by fastsafetensors bypass descriptors to exclude their files and
+        keys uniformly across every WORLD rank (independent of tp/ep/pp rank).
+        """
+        return set()
 
     @property
     def lora_a_name(self):

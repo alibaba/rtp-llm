@@ -306,14 +306,16 @@ class ModelLoader:
             convert_device = self._choose_weight_convert_device(device)
             tensors_name = self._load_config.database.get_pretrain_tensor_names()
             not_same_name_tensors = len(set(tensors_name)) == len(tensors_name)
-            if (
+            use_fast = (
                 is_safetensor
                 and convert_device != "cpu"
                 and not_same_name_tensors
                 and self._is_memory_enough_for_fastsafetensor()
                 and has_module("fastsafetensors")
                 and supports_fast_iteration
-            ):
+            )
+            use_fast = self._agree_world_fastsafetensors(use_fast, device)
+            if use_fast:
                 load_method = LoadMethod.FASTSAFETENSORS
             else:
                 load_method = LoadMethod.SCRATCH
@@ -334,6 +336,36 @@ class ModelLoader:
             return self._load_from_scratch(device)
         else:
             raise ValueError(f"Unknown load method: {load_method}")
+
+    @staticmethod
+    def _agree_world_fastsafetensors(local_eligible: bool, device: str) -> bool:
+        """Agree across WORLD so AUTO never mixes fastsafetensors and scratch ranks."""
+        if (
+            not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size() <= 1
+        ):
+            return bool(local_eligible)
+        backend = torch.distributed.get_backend(torch.distributed.group.WORLD)
+        if backend == "nccl":
+            reduce_device = (
+                device
+                if str(device).startswith("cuda")
+                else f"cuda:{torch.cuda.current_device()}"
+            )
+        else:
+            reduce_device = "cpu"
+        flag = torch.tensor(
+            [1 if local_eligible else 0], dtype=torch.int32, device=reduce_device
+        )
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=torch.distributed.group.WORLD
+        )
+        agreed = bool(flag.item())
+        if local_eligible and not agreed:
+            logging.info(
+                "fastsafetensors AUTO downgraded to scratch because another WORLD rank was ineligible"
+            )
+        return agreed
 
     def _supports_fastsafetensors_iteration(self) -> bool:
         """Whether every active descriptor permits unfiltered tensor iteration."""
@@ -375,17 +407,34 @@ class ModelLoader:
             else self._load_config.ep_size
         )
         model_config = self._weights_info.model_config
+        expert_num = getattr(self._load_config, "expert_num", 0) or 0
+        phy_exp_num = getattr(self._load_config, "phy_exp_num", 0) or 0
+        replica_scale = (
+            phy_exp_num / expert_num
+            if expert_num > 0 and phy_exp_num > expert_num
+            else 1.0
+        )
         return (
             (non_expert_size - model_config._extra_weight_bytes)
             / non_expert_parallel_size
             + model_config._replicated_extra_weight_bytes,
-            expert_size / expert_parallel_size,
+            (expert_size * replica_scale) / expert_parallel_size,
         )
 
     def _is_memory_enough_for_fastsafetensor(self):
         non_expert_mem, expert_mem = self._eval_local_model_weight_memory()
         device_mem_info = self._load_config.exported_device.get_mem_info()
-        max_file_size = self._load_config.database.get_max_file_size()
+        database = self._load_config.database
+        if (
+            isinstance(database, CkptDatabase)
+            and getattr(self, "_model_weights_info", None) is not None
+        ):
+            excluded_keys = self._build_fastsafetensors_excluded_keys(
+                self._model_weights_info, getattr(self, "_misc_weights_info", ())
+            )
+            max_file_size = database.get_max_file_size(excluded_keys=excluded_keys)
+        else:
+            max_file_size = database.get_max_file_size()
         if device_mem_info is None:
             return False
         else:
@@ -428,6 +477,8 @@ class ModelLoader:
         stacked_key_config = {}
 
         def add_weight(weight: WeightModule, layer_id: Optional[int]):
+            if getattr(weight, "bypass_fastsafetensors_iteration", False):
+                return
             for moe_weight in iter_stacked_moe_weights(weight):
                 for idx, ckpt_weight in enumerate(moe_weight.weights):
                     if ckpt_weight.merge_fun is not identity:
@@ -451,6 +502,36 @@ class ModelLoader:
         for weight in misc_weights_info:
             add_weight(weight, None)
         return stacked_key_config
+
+    @staticmethod
+    def _build_fastsafetensors_excluded_keys(
+        model_weights_info: ModelWeightInfo,
+        misc_weights_info: Iterable[WeightModule] = (),
+    ) -> set[str]:
+        """Collect all checkpoint keys owned by bypass descriptors across the full model.
+
+        Uses full-model descriptors (independent of tp/ep/pp rank) so every WORLD
+        rank excludes the exact same files and keys during fastsafetensors collectives.
+        """
+        excluded_keys: set[str] = set()
+
+        def add_weight(weight: WeightModule, layer_id: Optional[int]):
+            for component in weight.get_components():
+                if getattr(component, "bypass_fastsafetensors_iteration", False):
+                    excluded_keys.update(
+                        component.get_fastsafetensors_excluded_tensor_names(layer_id)
+                    )
+
+        for layer_id, layer_weights in enumerate(model_weights_info.layer_weights):
+            if isinstance(layer_weights, WeightModule):
+                layer_weights = [layer_weights]
+            for weight in layer_weights:
+                add_weight(weight, layer_id)
+        for weight in model_weights_info.weights:
+            add_weight(weight, None)
+        for weight in misc_weights_info:
+            add_weight(weight, None)
+        return excluded_keys
 
     def _is_online_ptpc(self) -> bool:
         quant_config = getattr(self._weights_info, "_quant_config", None)
@@ -487,7 +568,7 @@ class ModelLoader:
         logging.info(f"load weight by device: {device}")
         model_weights = self._create_model_weights(device)
 
-        # All PP stages must use the same split rules for WORLD-wide broadcasts.
+        # All PP stages must use the same split/exclusion rules for WORLD-wide broadcasts.
         stacked_key_config = self._build_stacked_key_config(
             self._model_weights_info, self._misc_weights_info
         )
@@ -495,11 +576,33 @@ class ModelLoader:
             logging.info(
                 f"fastsafetensors per-expert split enabled for {len(stacked_key_config)} stacked keys"
             )
+        excluded_keys = self._build_fastsafetensors_excluded_keys(
+            self._model_weights_info, self._misc_weights_info
+        )
+        if excluded_keys:
+            logging.info(
+                f"fastsafetensors bypass enabled: excluding {len(excluded_keys)} checkpoint keys from GPU iteration"
+            )
 
         # Collect and load only the weights needed by this PP stage.
         tensor_to_local_weight_map, local_weight_info_list = (
             self._generate_weight_info()
         )
+        bypass_weight_infos = []
+        fast_weight_infos = []
+        for weight_info in local_weight_info_list:
+            if getattr(weight_info.weight, "bypass_fastsafetensors_iteration", False):
+                weight_info.collector.clear()
+                bypass_weight_infos.append(weight_info)
+            else:
+                fast_weight_infos.append(weight_info)
+        if bypass_weight_infos:
+            bypass_ids = {id(w) for w in bypass_weight_infos}
+            tensor_to_local_weight_map = {
+                k: v
+                for k, v in tensor_to_local_weight_map.items()
+                if id(v) not in bypass_ids
+            }
 
         inline_fp8 = self._is_online_ptpc()
         if inline_fp8:
@@ -513,10 +616,13 @@ class ModelLoader:
                 "during fastsafetensors loading to reduce peak GPU memory"
             )
 
+        iter_kwargs = {"stacked_key_config": stacked_key_config}
+        if excluded_keys:
+            iter_kwargs["excluded_keys"] = excluded_keys
         all_tensors = self._load_config.database.fastsafetensors_weights_iterator(
             device,
             True,
-            stacked_key_config=stacked_key_config,
+            **iter_kwargs,
         )
 
         _inline_count = 0
@@ -571,9 +677,10 @@ class ModelLoader:
                 if inline_fp8:
                     torch.cuda.empty_cache()
                     gc.collect()
+        loaded_tensor = None
 
         _fallback_count = 0
-        for weight_info in local_weight_info_list:
+        for weight_info in fast_weight_infos:
             weight_info.collector.clear()
             if weight_info.collector.is_collection_complete():
                 continue
@@ -596,6 +703,34 @@ class ModelLoader:
                     model_weights.set_layer_weight(weight_info.layer_id, name, tensor)
                 else:
                     model_weights.set_global_weight(name, tensor)
+
+        if bypass_weight_infos:
+            db_source = DatabaseTensorSource(self._load_config.database)
+            for weight_info in bypass_weight_infos:
+                weight_name = getattr(weight_info.weight, "name", "") or str(
+                    type(weight_info.weight).__name__
+                )
+                logging.info(
+                    f"fastsafetensor bypass: loading {weight_name} "
+                    f"layer={weight_info.layer_id} directly from database"
+                )
+                tensors = weight_info.weight.load(
+                    tensor_source=db_source,
+                    layer_id=weight_info.layer_id,
+                    device=device,
+                    load_config=self._load_config,
+                )
+                for name, tensor in tensors.items():
+                    if weight_info.layer_id is not None:
+                        model_weights.set_layer_weight(
+                            weight_info.layer_id, name, tensor
+                        )
+                    else:
+                        model_weights.set_global_weight(name, tensor)
+                self._load_config.database.finish_loading_layer()
+        if torch.cuda.is_available():
+            gc.collect()
+            torch.cuda.empty_cache()
         return model_weights
 
     def prepare_weights(self, device: str):

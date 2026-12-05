@@ -1,20 +1,30 @@
+import json
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from safetensors.torch import save_file
 
+from rtp_llm.model_loader.fp8_weight import Fp8StorageWeight
 from rtp_llm.model_loader.load_config import LoadMethod
 from rtp_llm.model_loader.loader import ModelLoader
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.model_loader.model_weight_info import ModelWeightInfo, ModelWeights
 from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.qwen4_exp.qwen4_exp_weight import (
     Qwen4ExpPleNgramWeight,
     Qwen4ExpWeight,
+    _shared_ple_table,
 )
 from rtp_llm.models_py.modules.qwen4_exp.ple.ple import Qwen4ExpNGramEmbedding
+from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import CkptWeightInfo, W
+from rtp_llm.utils.qwen4_ple import stage_qwen4_ple_for_server
 
 _SHARD_COUNT = 128
 
@@ -356,14 +366,29 @@ class Qwen4ExpPleNgramWeightTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not divisible by tp_size=3"):
             _ngram_weight().get_tensor_names(1, _load_config(3, 0))
 
-    def test_rank_local_descriptor_disables_unfiltered_fast_iteration(self):
+    def test_ple_ngram_descriptor_uses_fastsafetensors_bypass_with_full_exclusion(self):
+        weight = _ngram_weight(
+            scale_weight=CkptWeightInfo(
+                "model.layers.{i}.ple.ngram_embedding.weight_scale"
+            )
+        )
         loader = object.__new__(ModelLoader)
-        loader._model_weights_info = SimpleNamespace(
-            weights=[], layer_weights=[[_ngram_weight()]]
+        loader._model_weights_info = ModelWeightInfo(
+            weights=[], layer_weights=[[weight]]
         )
         loader._misc_weights_info = []
 
-        self.assertFalse(loader._supports_fastsafetensors_iteration())
+        self.assertTrue(weight.bypass_fastsafetensors_iteration)
+        self.assertTrue(loader._supports_fastsafetensors_iteration())
+        excluded = loader._build_fastsafetensors_excluded_keys(
+            loader._model_weights_info, loader._misc_weights_info
+        )
+        expected = {
+            f"model.layers.0.ple.ngram_embedding.shard_{i}.weight"
+            for i in range(_SHARD_COUNT)
+        }
+        expected.add("model.layers.0.ple.ngram_embedding.weight_scale")
+        self.assertEqual(excluded, expected)
 
     def test_plain_descriptors_remain_fast_iteration_compatible(self):
         loader = object.__new__(ModelLoader)
@@ -375,16 +400,327 @@ class Qwen4ExpPleNgramWeightTest(unittest.TestCase):
 
         self.assertTrue(loader._supports_fastsafetensors_iteration())
 
-    def test_explicit_fast_iteration_is_rejected_before_loading(self):
+    def test_unsupported_descriptor_is_still_rejected_for_explicit_fast_iteration(self):
         loader = object.__new__(ModelLoader)
         loader._load_method = LoadMethod.FASTSAFETENSORS
         loader._model_weights_info = SimpleNamespace(
-            weights=[], layer_weights=[[_ngram_weight()]]
+            weights=[],
+            layer_weights=[
+                [Fp8StorageWeight(AtomicWeight("plain", [CkptWeightInfo("plain.weight")]))]
+            ],
         )
         loader._misc_weights_info = []
 
+        self.assertFalse(loader._supports_fastsafetensors_iteration())
         with self.assertRaisesRegex(ValueError, "use load_method=scratch"):
             loader._load_weight("cpu")
+
+    def test_fastsafetensors_skips_ple_files_and_keys_and_matches_scratch_byte_for_byte(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ple_only_tensors = {}
+            weight_map = {}
+            for shard_id in range(_SHARD_COUNT - 2):
+                key = f"model.layers.0.ple.ngram_embedding.shard_{shard_id}.weight"
+                ple_only_tensors[key] = torch.full(
+                    (2, 4), float(shard_id), dtype=torch.bfloat16
+                )
+                weight_map[key] = "ple-only.safetensors"
+            save_file(ple_only_tensors, root / "ple-only.safetensors")
+
+            mixed_tensors = {
+                "model.layers.0.dense.weight": torch.arange(
+                    8, dtype=torch.bfloat16
+                ).reshape(2, 4),
+            }
+            weight_map["model.layers.0.dense.weight"] = "mixed.safetensors"
+            for shard_id in range(_SHARD_COUNT - 2, _SHARD_COUNT):
+                key = f"model.layers.0.ple.ngram_embedding.shard_{shard_id}.weight"
+                mixed_tensors[key] = torch.full(
+                    (2, 4), float(shard_id), dtype=torch.bfloat16
+                )
+                weight_map[key] = "mixed.safetensors"
+            save_file(mixed_tensors, root / "mixed.safetensors")
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+
+            def build_loader(tp_rank: int):
+                db = CkptDatabase(str(root), release_safetensor_handles_per_layer=True)
+                dense = AtomicWeight(
+                    "dense", [CkptWeightInfo("model.layers.{i}.dense.weight")]
+                )
+                ple = _ngram_weight()
+                loader = object.__new__(ModelLoader)
+                loader._model_weights_info = ModelWeightInfo(
+                    weights=[], layer_weights=[[dense, ple]]
+                )
+                loader._misc_weights_info = []
+                loader._global_weight_aliases = {}
+                loader._is_attn_model = False
+                loader._weights_info = SimpleNamespace(_quant_config=None)
+                loader._load_config = SimpleNamespace(
+                    database=db,
+                    num_layers=1,
+                    layer_range=range(1),
+                    tp_size=8,
+                    tp_rank=tp_rank,
+                    dp_size=1,
+                    dp_rank=0,
+                    ep_size=1,
+                    ep_rank=0,
+                    ffn_tp_size=8,
+                    ffn_tp_rank=tp_rank,
+                    lm_head_tp_size=8,
+                    lm_head_tp_rank=tp_rank,
+                    hidden_size=4,
+                    head_num=1,
+                    head_num_kv=1,
+                    size_per_head=4,
+                    moe_pure_tp_mode=False,
+                    bit=16,
+                    merge_lora=False,
+                    compute_dtype=torch.bfloat16,
+                    use_swizzleA=False,
+                    exported_device=SimpleNamespace(
+                        maybe_rewrite_weight_by_key=lambda key, value, **kw: value
+                    ),
+                )
+                # Keep AtomicWeight._split simple (unsharded dense weight).
+                dense._get_split_func = lambda: (lambda t, **kw: t)
+                return loader, db
+
+            # Check rank 7 so its local shard range [112..127] spans BOTH
+            # ple-only.safetensors (112..125) and mixed.safetensors (126..127).
+            fast_loader, fast_db = build_loader(tp_rank=7)
+            scratch_loader, _ = build_loader(tp_rank=7)
+
+            excluded = fast_loader._build_fastsafetensors_excluded_keys(
+                fast_loader._model_weights_info
+            )
+            # Pure-PLE file must be excluded from fastsafetensors file list and max_file_size.
+            fast_files = [
+                Path(f.file_name).name for f in fast_db._fastsafetensors_files(excluded)
+            ]
+            self.assertEqual(fast_files, ["mixed.safetensors"])
+            self.assertEqual(
+                fast_db.get_max_file_size(excluded_keys=excluded),
+                (root / "mixed.safetensors").stat().st_size,
+            )
+
+            yielded_keys = []
+            orig_iter = fast_db.fastsafetensors_weights_iterator
+
+            def spy_iter(*args, **kwargs):
+                for k, v in orig_iter(*args, **kwargs):
+                    yielded_keys.append(k)
+                    yield k, v
+
+            with (
+                mock.patch.dict(os.environ, {"FASTSAFETENSORS_NOGDS": "1"}),
+                mock.patch.object(
+                    fast_db, "fastsafetensors_weights_iterator", side_effect=spy_iter
+                ),
+                mock.patch.object(
+                    scratch_loader, "_choose_weight_convert_device", return_value="cpu"
+                ),
+            ):
+                fast_weights = fast_loader._load_from_fastsafetensor("cpu")
+                scratch_weights = scratch_loader._load_from_scratch("cpu")
+
+            # PLE shard keys must NEVER be yielded during fastsafetensors iteration.
+            self.assertEqual(yielded_keys, ["model.layers.0.dense.weight"])
+            self.assertEqual(
+                set(fast_weights.weights[0]), set(scratch_weights.weights[0])
+            )
+            for name, fast_tensor in fast_weights.weights[0].items():
+                scratch_tensor = scratch_weights.weights[0][name]
+                self.assertEqual(fast_tensor.device.type, "cpu")
+                self.assertEqual(fast_tensor.dtype, scratch_tensor.dtype)
+                self.assertTrue(
+                    torch.equal(fast_tensor, scratch_tensor),
+                    f"Mismatch for {name}",
+                )
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memfd")
+    def test_fastsafetensors_with_shared_ple_table_matches_scratch_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            quant = {
+                "quant_method": "mxfp4",
+                "ple_quant_scheme": "fp8_pertensor",
+            }
+            (root / "config.json").write_text(json.dumps({"quantization_config": quant}))
+            weight_map = {}
+            for part in range(2):
+                tensors = {}
+                filename = f"ple-{part}.safetensors"
+                for shard in range(part * 64, (part + 1) * 64):
+                    key = (
+                        "model.language_model.layers.0.ple.ple_embedding."
+                        f"ngram_embedding.shard_{shard}.weight"
+                    )
+                    tensors[key] = torch.full((2, 2), shard, dtype=torch.uint8).view(
+                        torch.float8_e4m3fn
+                    )
+                    weight_map[key] = filename
+                save_file(tensors, root / filename)
+            scale_key = (
+                "model.language_model.layers.0.ple.ple_embedding."
+                "ngram_embedding.weight_scale"
+            )
+            dense_key = "model.language_model.layers.0.dense.weight"
+            save_file(
+                {
+                    dense_key: torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
+                    scale_key: torch.tensor([0.5], dtype=torch.float32),
+                },
+                root / "dense.safetensors",
+            )
+            weight_map[dense_key] = "dense.safetensors"
+            weight_map[scale_key] = "dense.safetensors"
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+
+            model_args = SimpleNamespace(model_type="qwen4_exp", ckpt_path=str(root))
+            self.addCleanup(_shared_ple_table.cache_clear)
+
+            with (
+                mock.patch("rtp_llm.utils.qwen4_ple._check_staging_memory"),
+                stage_qwen4_ple_for_server(
+                    model_args, shutdown_requested=lambda: False
+                ) as table_path,
+            ):
+                assert table_path is not None
+
+                def build_loader():
+                    db = CkptDatabase(str(root))
+                    dense = AtomicWeight("dense", [CkptWeightInfo(dense_key)])
+                    dense._get_split_func = lambda: (lambda t, **kw: t)
+                    ple = Qwen4ExpPleNgramWeight(
+                        W.qwen4_ple_ngram_shards,
+                        [
+                            CkptWeightInfo(
+                                "model.language_model.layers.{i}.ple.ple_embedding."
+                                f"ngram_embedding.shard_{shard}.weight"
+                            )
+                            for shard in range(_SHARD_COUNT)
+                        ],
+                        scale_weight=CkptWeightInfo(
+                            "model.language_model.layers.{i}.ple.ple_embedding."
+                            "ngram_embedding.weight_scale"
+                        ),
+                        preserve_fp8=True,
+                        shared_ple_checkpoint=str(root),
+                        shared_ple_table_path=table_path,
+                    )
+                    loader = object.__new__(ModelLoader)
+                    loader._model_weights_info = ModelWeightInfo(
+                        weights=[], layer_weights=[[dense, ple]]
+                    )
+                    loader._misc_weights_info = []
+                    loader._global_weight_aliases = {}
+                    loader._is_attn_model = False
+                    loader._weights_info = SimpleNamespace(_quant_config=None)
+                    loader._load_config = SimpleNamespace(
+                        database=db,
+                        num_layers=1,
+                        layer_range=range(1),
+                        tp_size=1,
+                        tp_rank=0,
+                        dp_size=1,
+                        dp_rank=0,
+                        ep_size=1,
+                        ep_rank=0,
+                        ffn_tp_size=1,
+                        ffn_tp_rank=0,
+                        lm_head_tp_size=1,
+                        lm_head_tp_rank=0,
+                        hidden_size=4,
+                        head_num=1,
+                        head_num_kv=1,
+                        size_per_head=4,
+                        moe_pure_tp_mode=False,
+                        bit=16,
+                        merge_lora=False,
+                        compute_dtype=torch.bfloat16,
+                        use_swizzleA=False,
+                        exported_device=SimpleNamespace(
+                            maybe_rewrite_weight_by_key=lambda key, value, **kw: value
+                        ),
+                    )
+                    return loader, db
+
+                fast_loader, fast_db = build_loader()
+                scratch_loader, _ = build_loader()
+                excluded = fast_loader._build_fastsafetensors_excluded_keys(
+                    fast_loader._model_weights_info
+                )
+                self.assertEqual(
+                    [
+                        Path(f.file_name).name
+                        for f in fast_db._fastsafetensors_files(excluded)
+                    ],
+                    ["dense.safetensors"],
+                )
+
+                yielded_keys = []
+                orig_iter = fast_db.fastsafetensors_weights_iterator
+
+                def spy_iter(*args, **kwargs):
+                    for k, v in orig_iter(*args, **kwargs):
+                        yielded_keys.append(k)
+                        yield k, v
+
+                with (
+                    mock.patch.dict(os.environ, {"FASTSAFETENSORS_NOGDS": "1"}),
+                    mock.patch.object(
+                        fast_db, "fastsafetensors_weights_iterator", side_effect=spy_iter
+                    ),
+                    mock.patch.object(
+                        scratch_loader,
+                        "_choose_weight_convert_device",
+                        return_value="cpu",
+                    ),
+                ):
+                    fast_weights = fast_loader._load_from_fastsafetensor("cpu")
+                    scratch_weights = scratch_loader._load_from_scratch("cpu")
+
+                # Neither PLE shards nor PLE scale are yielded by fastsafetensors.
+                self.assertEqual(yielded_keys, [dense_key])
+                self.assertEqual(
+                    set(fast_weights.weights[0]), set(scratch_weights.weights[0])
+                )
+                for shard in range(_SHARD_COUNT):
+                    key = f"{W.qwen4_ple_ngram_shards}.{shard}"
+                    t_fast = fast_weights.weights[0][key]
+                    t_scratch = scratch_weights.weights[0][key]
+                    self.assertEqual(t_fast.device.type, "cpu")
+                    self.assertEqual(t_fast.dtype, torch.float8_e4m3fn)
+                    self.assertTrue(
+                        getattr(t_fast.untyped_storage(), "_qwen4_ple_shared", False)
+                    )
+                    self.assertTrue(
+                        torch.equal(t_fast.view(torch.uint8), t_scratch.view(torch.uint8))
+                    )
+                self.assertEqual(
+                    fast_weights.weights[0][W.qwen4_ple_ngram_scale].device.type, "cpu"
+                )
+                self.assertTrue(
+                    torch.equal(
+                        fast_weights.weights[0][W.qwen4_ple_ngram_scale],
+                        scratch_weights.weights[0][W.qwen4_ple_ngram_scale],
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        fast_weights.weights[0]["dense"],
+                        scratch_weights.weights[0]["dense"],
+                    )
+                )
 
 
 class Qwen4ExpPleWeightGateTest(unittest.TestCase):

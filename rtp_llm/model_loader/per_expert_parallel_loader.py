@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Generator, Tuple
+from typing import Collection, Dict, Generator, Optional, Tuple
 
 import fastsafetensors
 import torch
@@ -10,7 +10,8 @@ _SUPPORTED_FST_VERSIONS = ("0.1.19", "0.1.20+ali")
 
 
 class PerExpertParallelLoader(ParallelLoader):
-    """ParallelLoader subclass that splits stacked MoE tensors before NCCL broadcast.
+    """ParallelLoader subclass that splits stacked MoE tensors before NCCL broadcast
+    and skips excluded checkpoint keys without materializing or broadcasting them.
 
     Instead of broadcasting the full stacked tensor [num_experts, ...] to every
     rank, this loader splits on the source rank and broadcasts individual expert
@@ -21,9 +22,18 @@ class PerExpertParallelLoader(ParallelLoader):
         stacked_key_config: Mapping from stacked checkpoint key to a per-expert
             name template containing ``{expert_id}``.  Keys not in this dict
             are handled by the normal broadcast path.
+        excluded_keys: Optional set of checkpoint keys to skip completely (never
+            instantiated, broadcast, or yielded). Must be identical across all
+            ranks in the process group.
     """
 
-    def __init__(self, stacked_key_config: Dict[str, str], *args, **kwargs):
+    def __init__(
+        self,
+        stacked_key_config: Dict[str, str],
+        *args,
+        excluded_keys: Optional[Collection[str]] = None,
+        **kwargs,
+    ):
         fst_ver = getattr(fastsafetensors, "__version__", "unknown")
         if not fst_ver.startswith(_SUPPORTED_FST_VERSIONS):
             raise RuntimeError(
@@ -33,6 +43,7 @@ class PerExpertParallelLoader(ParallelLoader):
             )
         super().__init__(*args, **kwargs)
         self.stacked_key_config = stacked_key_config or {}
+        self.excluded_keys = frozenset(excluded_keys) if excluded_keys else frozenset()
 
     def _consume_single_batch(self):
         # Mirrors ParallelLoader._consume_single_batch; only the key iteration
@@ -69,10 +80,19 @@ class PerExpertParallelLoader(ParallelLoader):
             ) as timer:
                 # --- BEGIN CUSTOM LOGIC (differs from ParallelLoader) ---
                 for key in batch.keys:
+                    if key in self.excluded_keys:
+                        self._mark_skipped_key(batch.fb, key)
+                        continue
                     if key in self.stacked_key_config:
                         yield from self._broadcast_per_expert(batch, key)
                     else:
                         tensor = batch.fb.get_tensor(key)
+                        if self._needs_storage_detach(tensor, batch.fb.pg.size()):
+                            # Detach tensors backed by a larger safetensors shard
+                            # buffer (always on pg_size==1, and on source ranks
+                            # at pg_size>1) before batch.fb.close() so the shard
+                            # allocation is not pinned in HBM.
+                            tensor = tensor.clone().detach()
                         yield key, tensor
                 # --- END CUSTOM LOGIC ---
             get_tensor_time = timer.elapsed_ms
@@ -92,6 +112,27 @@ class PerExpertParallelLoader(ParallelLoader):
 
         if self.queue_size < 0 and self.consumer_processed is not None:
             self.consumer_processed.set()
+
+    @staticmethod
+    def _needs_storage_detach(tensor, pg_size: int) -> bool:
+        if pg_size == 1:
+            return True
+        if not isinstance(tensor, torch.Tensor):
+            return False
+        untyped_storage = getattr(tensor, "untyped_storage", None)
+        if untyped_storage is None:
+            return False
+        return untyped_storage().nbytes() > tensor.numel() * tensor.element_size()
+
+    @staticmethod
+    def _mark_skipped_key(fb, key: str) -> None:
+        if not fb.auto_mem_delete:
+            return
+        (rank, lidx) = fb._get_rank_lidx(key)
+        factory = fb.rank_loaders[rank][lidx]
+        fb.instantiated[rank][lidx][key] = True
+        if len(fb.instantiated[rank][lidx]) == len(factory.metadata.tensors):
+            factory.free_dev_ptrs()
 
     def _broadcast_per_expert(
         self, batch, key: str

@@ -85,7 +85,7 @@ class Qwen4ExpPleNgramWeight(AtomicWeight):
     routes rank-local lookups and combines results across the TP group.
     """
 
-    supports_fastsafetensors_iteration = False
+    bypass_fastsafetensors_iteration = True
 
     def __init__(
         self,
@@ -136,6 +136,14 @@ class Qwen4ExpPleNgramWeight(AtomicWeight):
             self.weights[index].tensor_name(layer_id)
             for index in self._local_shard_range(load_config)
         }
+        if self.scale_weight is not None:
+            names.add(self.scale_weight.tensor_name(layer_id))
+        return names
+
+    def get_fastsafetensors_excluded_tensor_names(
+        self, layer_id: Optional[int]
+    ) -> set[str]:
+        names = {weight.tensor_name(layer_id) for weight in self.weights}
         if self.scale_weight is not None:
             names.add(self.scale_weight.tensor_name(layer_id))
         return names
@@ -235,7 +243,6 @@ class _PackedExpertWeight(MoeAtomicWeight):
     writes them.
     """
 
-    supports_fastsafetensors_iteration = False
     rl_static_component = True
 
     def _postprocess(self, tensor, device, load_config):
