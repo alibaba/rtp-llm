@@ -41,6 +41,7 @@
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
 #include "rtp_llm/cpp/models/logits_processor/ThinkModeLogitsProcessor.h"
+#include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
@@ -2993,6 +2994,69 @@ TEST_F(MtpBatchStreamProcessorTest, testDevicePrefixPositionUploadsSurvivePinned
 }
 #endif
 
+#if USING_CUDA
+TEST_F(MtpBatchStreamProcessorTest, PinnedHandoffInputsJoinAnExistingDecodeBatch) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 32;
+    model_config.vocab_size  = 4;
+    model_config.num_layers  = 1;
+    ResourceContext resource_context;
+    auto            pending = createContextStream(model_config, {}, resource_context, {1, 2}, 1);
+    auto            running = createContextStream(model_config, {}, resource_context, {1, 2}, 1);
+    pending->setIsContextStream(false);
+    running->setIsContextStream(false);
+    auto hidden = torch::tensor({{1.0f, 2.0f}}, torch::kBFloat16);
+    auto probs  = torch::tensor({{0.0f, 1.0f, 0.0f, 0.0f}}, torch::kFloat32);
+
+    TensorPB hidden_pb;
+    TensorPB probs_pb;
+    TensorPbConvert::torchToPb(&hidden_pb, hidden);
+    TensorPbConvert::torchToPb(&probs_pb, probs);
+    auto pending_output           = pending->getSPOutputBuffer();
+    pending_output->hidden_states = TensorPbConvert::pbToTorch(hidden_pb, /*pin_memory=*/true);
+    pending_output->all_probs     = TensorPbConvert::pbToTorch(probs_pb, /*pin_memory=*/true);
+    pending_output->tokens        = torch::tensor({{1, 2}}, torch::kInt32);
+    ASSERT_TRUE(pending_output->hidden_states.is_pinned());
+    ASSERT_TRUE(pending_output->all_probs.is_pinned());
+    hidden_pb.Clear();
+    probs_pb.Clear();
+
+    const c10::cuda::CUDAStreamGuard guard(c10::cuda::getStreamFromPool());
+    auto                             running_output = running->getSPOutputBuffer();
+    running_output->hidden_states                   = (hidden + 2).to(torch::kCUDA);
+    running_output->all_probs                       = probs.flip(1).to(torch::kCUDA);
+    running_output->tokens                          = torch::tensor({{1, 3}}, torch::kInt32);
+    StreamGroups groups({pending, running});
+    TensorHolder holder;
+    for (int gamma : {1, 3}) {
+        SCOPED_TRACE(gamma);
+        SpeculativeExecutionConfig speculative;
+        speculative.gen_num_per_cycle = gamma;
+        MtpBatchStreamProcessor processor(model_config, {}, {}, makeProcessorCacheConfig(), speculative, false);
+        SamplerOutput           sampler_output;
+        torch::Tensor           draft_probs;
+        if (gamma == 1) {
+            processor.updateOneStepDraftSamplerOutput(groups, sampler_output, draft_probs, holder);
+        } else {
+            GptModelInputs input;
+            processor.gatherHiddenStates(groups, input);
+            ASSERT_TRUE(input.last_hidden_states.is_cuda());
+            EXPECT_TRUE(torch::equal(input.last_hidden_states.cpu(), torch::cat({hidden, hidden + 2})));
+
+            auto                       draft_ids = torch::zeros({2, gamma + 1}, torch::kInt32).to(torch::kCUDA);
+            torch::Tensor              spec_token_ids;
+            std::vector<torch::Tensor> next_probs = {
+                torch::zeros({2, gamma - 1, 4}, running_output->all_probs.options())};
+            processor.updateMultiStepDraftSamplerOutput(
+                groups, sampler_output, draft_ids, spec_token_ids, draft_probs, next_probs);
+        }
+        ASSERT_TRUE(sampler_output.all_probs.is_cuda());
+        EXPECT_TRUE(torch::equal(sampler_output.all_probs.select(1, 0).cpu(), torch::cat({probs, probs.flip(1)})));
+        EXPECT_TRUE(pending_output->all_probs.is_pinned());
+    }
+}
+#endif
+
 TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsUsesDeviceReceiverForDeviceState) {
     ModelConfig                 model_config;
     PDSepConfig                 pd_sep_config;
@@ -3196,6 +3260,10 @@ TEST_F(MtpBatchStreamProcessorTest, updateMultiStepDraftSamplerOutput) {
         torch::tensor({1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f}, torch::kFloat32).reshape({2, 1, 4});
     auto output_token_probs_2 =
         torch::tensor({2.1f, 2.2f, 2.3f, 2.4f, 2.5f, 2.6f, 2.7f, 2.8f}, torch::kFloat32).reshape({2, 1, 4});
+#if USING_CUDA || USING_ROCM
+    output_token_probs_1 = output_token_probs_1.to(torch::kCUDA);
+    output_token_probs_2 = output_token_probs_2.to(torch::kCUDA);
+#endif
 
     auto draft_token_ids_t = torch::tensor({2, 0, 1, 2, 3, 1, 2, 3}, torch::kInt32).reshape({2, 4});
 
