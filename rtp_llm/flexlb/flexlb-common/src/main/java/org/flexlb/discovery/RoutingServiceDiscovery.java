@@ -23,16 +23,26 @@ public class RoutingServiceDiscovery implements ServiceDiscovery {
 
     private final Map<ServiceDiscoveryType, ServiceDiscoveryProvider> providers;
     private final Supplier<ServiceDiscoveryRuntimeConfig> runtimeConfigSupplier;
+    private final Supplier<Integer> defaultWorkerStatusPortOffsetSupplier;
 
     public RoutingServiceDiscovery(List<ServiceDiscoveryProvider> discoveryProviders) {
-        this(discoveryProviders, ServiceDiscoveryRuntimeConfig::new);
+        this(discoveryProviders, ServiceDiscoveryRuntimeConfig::new, () -> null);
     }
 
     public RoutingServiceDiscovery(
             List<ServiceDiscoveryProvider> discoveryProviders,
             Supplier<ServiceDiscoveryRuntimeConfig> runtimeConfigSupplier) {
+        this(discoveryProviders, runtimeConfigSupplier, () -> null);
+    }
+
+    public RoutingServiceDiscovery(
+            List<ServiceDiscoveryProvider> discoveryProviders,
+            Supplier<ServiceDiscoveryRuntimeConfig> runtimeConfigSupplier,
+            Supplier<Integer> defaultWorkerStatusPortOffsetSupplier) {
         this.providers = new EnumMap<>(ServiceDiscoveryType.class);
         this.runtimeConfigSupplier = Objects.requireNonNull(runtimeConfigSupplier);
+        this.defaultWorkerStatusPortOffsetSupplier =
+                Objects.requireNonNull(defaultWorkerStatusPortOffsetSupplier);
         for (ServiceDiscoveryProvider provider : discoveryProviders) {
             ServiceDiscoveryProvider previous = providers.putIfAbsent(provider.getType(), provider);
             if (previous != null) {
@@ -123,21 +133,27 @@ public class RoutingServiceDiscovery implements ServiceDiscovery {
         boolean grpcEndpoint =
                 BackendServiceProtocolEnum.GRPC.getName().equals(endpoint.getProtocol());
         int multiEngineNum = endpoint.getMultiEngineNum();
+        Integer defaultWorkerStatusPortOffset = defaultWorkerStatusPortOffsetSupplier.get();
         List<WorkerHost> normalizedHosts = new ArrayList<>(discoveredHosts.size() * multiEngineNum);
         for (WorkerHost host : discoveredHosts) {
             int discoveredPort = host.getPort();
             int httpPort = grpcEndpoint ? discoveredPort - 1 : discoveredPort;
             int grpcPort = grpcEndpoint ? discoveredPort : discoveredPort + 1;
-            int workerStatusBasePort =
-                    endpoint.getWorkerStatusPort() == null
-                            ? grpcPort
-                            : endpoint.getWorkerStatusPort();
+            long workerStatusBasePortLong;
+            if (endpoint.getWorkerStatusPort() != null) {
+                workerStatusBasePortLong = endpoint.getWorkerStatusPort();
+            } else if (defaultWorkerStatusPortOffset != null) {
+                workerStatusBasePortLong = (long) httpPort + defaultWorkerStatusPortOffset;
+            } else {
+                workerStatusBasePortLong = grpcPort;
+            }
             requireValidPort(httpPort, "httpPort");
             requireValidPort(grpcPort, "grpcPort");
             requireValidPort(httpPort + 5, "httpServerPort");
-            requireValidPort(workerStatusBasePort, "workerStatusPort");
+            requireValidPort(workerStatusBasePortLong, "workerStatusPort");
             requireValidPort(
-                    (long) workerStatusBasePort + multiEngineNum - 1, "lastWorkerStatusPort");
+                    workerStatusBasePortLong + multiEngineNum - 1, "lastWorkerStatusPort");
+            int workerStatusBasePort = (int) workerStatusBasePortLong;
             for (int engineIndex = 0; engineIndex < multiEngineNum; engineIndex++) {
                 normalizedHosts.add(
                         new WorkerHost(

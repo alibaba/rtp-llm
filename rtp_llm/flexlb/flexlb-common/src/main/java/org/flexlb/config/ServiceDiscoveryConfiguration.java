@@ -32,6 +32,18 @@ public class ServiceDiscoveryConfiguration {
                     return configService == null
                             ? defaults
                             : configService.loadBalanceConfig().getServiceDiscovery();
+                },
+                () -> {
+                    ConfigService configService = configServiceProvider.getIfAvailable();
+                    if (configService == null
+                            || configService.loadBalanceConfig() == null
+                            || configService.loadBalanceConfig().getEmbeddingWeight() == null) {
+                        return null;
+                    }
+                    return configService
+                            .loadBalanceConfig()
+                            .getEmbeddingWeight()
+                            .resolveDefaultWorkerStatusPortOffset();
                 });
     }
 }

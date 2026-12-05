@@ -278,6 +278,43 @@ class EngineAddressResolverTest {
         verify(listener).onAddressUpdate(argThat(hosts -> hosts.size() == 2));
     }
 
+    @Test
+    void allowsEmptyInitialEndpointsWhenConfiguredForDynamicMultiDeploymentDiscovery() {
+        Endpoint readyPool = endpoint("vip-mi308x");
+        Endpoint emptyPool = endpoint("vip-ppu-zw810e");
+        Endpoint unreachablePool = endpoint("vip-ppu-zw610");
+        WorkerHost hostA = workerHost("10.0.0.1", 28930);
+        WorkerHost hostB = workerHost("10.0.0.2", 28930);
+
+        ServiceDiscovery discovery = mock(ServiceDiscovery.class);
+        when(discovery.getHosts(readyPool)).thenReturn(List.of(hostA));
+        when(discovery.getHosts(emptyPool)).thenReturn(List.of(), List.of(hostB));
+        when(discovery.getHosts(unreachablePool))
+                .thenThrow(new IllegalStateException("pool scaling up"))
+                .thenReturn(List.of());
+
+        EngineAddressResolver resolver =
+                new EngineAddressResolver(
+                        discovery, modelConfig(readyPool, emptyPool, unreachablePool), true);
+
+        verify(discovery).listen(eq(readyPool), any());
+        verify(discovery).listen(eq(emptyPool), any());
+        verify(discovery).listen(eq(unreachablePool), any());
+
+        EngineAddressResolver.Listener listener = mock(EngineAddressResolver.Listener.class);
+        resolver.subscribe(listener);
+        verify(listener).onAddressUpdate(argThat(hosts -> hosts.equals(List.of(hostA))));
+
+        // Periodic refresh picks up newly started deployment pool dynamically.
+        assertDoesNotThrow(resolver::periodicHostUpdate);
+        verify(listener)
+                .onAddressUpdate(
+                        argThat(
+                                hosts ->
+                                        hosts.size() == 2
+                                                && hosts.containsAll(List.of(hostA, hostB))));
+    }
+
     private ModelMetaConfig modelConfig(Endpoint... endpoints) {
         ServiceRoute route = mock(ServiceRoute.class);
         when(route.getAllEndpoints()).thenReturn(List.of(endpoints));

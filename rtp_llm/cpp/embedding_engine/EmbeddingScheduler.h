@@ -23,8 +23,8 @@ public:
     absl::Status stop();
 
 public:
-    // for test
-    int waitingStreamsSize();
+    // Thread-safe snapshot of currently queued streams waiting for scheduling.
+    int waitingStreamsSize() const;
 
 private:
     void reportMetrics(size_t new_stream_size);
@@ -33,6 +33,7 @@ private:
     const ConcurrencyConfig       concurrency_config_;
     const RuntimeConfig           runtime_config_;
     std::list<EmbeddingStreamPtr> waiting_streams_;
+    std::atomic<int>              waiting_streams_size_{0};
     std::atomic<bool>             stop_ = false;
     std::mutex                    lock_;
     std::condition_variable       cond_;

@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import grpc
 import numpy as np
@@ -12,12 +12,24 @@ import rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 as pb2
 import rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc as pb2_grpc
 from rtp_llm.async_decoder_engine.embedding.interface import EngineInputs, EngineOutputs
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.embedding.embedding_master_client import (
+    EmbeddingMasterRouter,
+    EmbeddingMasterRouterConfig,
+)
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.models.downstream_modules.utils import create_custom_module
 from rtp_llm.ops import RoleType
 from rtp_llm.server.host_service import HostService, HostServiceArgs
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
 from rtp_llm.utils.grpc_util import trans_from_tensor
+
+_RETRYABLE_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.UNKNOWN,
+    }
+)
 
 
 def tensor_pb_to_torch(tensor_pb) -> Optional[torch.Tensor]:
@@ -74,16 +86,48 @@ class EmbeddingEndpoint(object):
         self._channel_pool = GrpcHostChannelPool(
             options=self.options, cleanup_interval=60
         )
+        self.master_router: Optional[EmbeddingMasterRouter] = None
+        if EmbeddingMasterRouterConfig.should_enable(self.host_service):
+            # Do not default ?model= to model_config.model_name: FlexLB Master uses
+            # MODEL_SERVICE_CONFIG's route suffix (e.g. "engine_service") as snapshot.model,
+            # so only pass ?model= when EMBEDDING_MASTER_MODEL_NAME is explicitly configured.
+            router_cfg = EmbeddingMasterRouterConfig.from_env()
+            self.master_router = EmbeddingMasterRouter(
+                config=router_cfg,
+                host_service=self.host_service,
+            )
+            logging.info(
+                "embedding endpoint enabled FlexLB master auto-weight snapshot routing "
+                "(master_addrs=%s, refresh_interval_s=%.2f, max_retries=%d)",
+                router_cfg.master_addrs,
+                router_cfg.refresh_interval_s,
+                router_cfg.max_retries,
+            )
 
     async def health_check(self) -> bool:
         """Liveness probe for the embedding backend over gRPC."""
+        router = getattr(self, "master_router", None)
+        if router is not None:
+            if router.has_healthy_targets():
+                return True
+            target = router.select_target()
+            if target is None:
+                logging.warning(
+                    "embedding backend health check failed: no targets in master snapshot"
+                )
+                return False
+            probe_addr = target.address
+        else:
+            probe_addr = self.address
         try:
-            channel = await self._channel_pool.get(self.address)
+            channel = await self._channel_pool.get(probe_addr)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
             await stub.health(pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3)
+            if router is not None:
+                router.mark_success(probe_addr)
             return True
         except Exception as e:
-            logging.warning("embedding backend health check failed: %s", e)
+            logging.warning("embedding backend health check failed (%s): %s", probe_addr, e)
             return False
 
     async def start_profile(self, req: Any) -> Dict[str, Any]:
@@ -100,15 +144,28 @@ class EmbeddingEndpoint(object):
                     req.get("enable_all_rank", req.get("all_tp", False))
                 ),
             )
-            channel = await self._channel_pool.get(self.address)
+            target_addr = str(req.get("target_address") or "").strip()
+            if not target_addr:
+                router = getattr(self, "master_router", None)
+                if router is not None:
+                    selected = router.select_target()
+                    if selected is None:
+                        return {"error": "No embedding backend target available from master"}
+                    target_addr = selected.address
+                else:
+                    target_addr = self.address
+            channel = await self._channel_pool.get(target_addr)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
             await stub.StartProfile(request, timeout=3)
-            return {"status": "ok"}
+            return {"status": "ok", "target_address": target_addr}
         except Exception as e:
             logging.error("Start embedding profile failed: %s", e)
             return {"error": f"Failed to start profile: {e}"}
 
     async def close(self) -> None:
+        router = getattr(self, "master_router", None)
+        if router is not None:
+            router.close()
         await self._channel_pool.close()
 
     async def embedding(
@@ -183,8 +240,6 @@ class EmbeddingEndpoint(object):
         profile_config: Optional[Dict[str, Any]] = None,
     ):
         profile_config = profile_config or {}
-        channel = await self._channel_pool.get(self.address)
-        stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
         multimodal_features = []
 
         vit_role_addr = ""
@@ -230,8 +285,68 @@ class EmbeddingEndpoint(object):
             profile_step=profile_config.get("profile_step", 1),
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )
+
+        router = getattr(self, "master_router", None)
+        if router is None:
+            return await self._invoke_embedding_rpc(
+                self.address, request, input, output, timeout=None
+            )
+
+        max_attempts = 1 + router.config.max_retries
+        tried: Set[str] = set()
+        last_error: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            target = router.select_target(exclude=tried)
+            if target is None:
+                if last_error is not None:
+                    raise last_error
+                raise FtRuntimeException(
+                    ExceptionType.ADMISSION_UNAVAILABLE,
+                    "No available embedding backend in FlexLB master weight snapshot",
+                )
+            tried.add(target.address)
+            with router.track_inflight(target.address):
+                try:
+                    result = await self._invoke_embedding_rpc(
+                        target.address,
+                        request,
+                        input,
+                        output,
+                        timeout=router.config.rpc_timeout_s,
+                    )
+                    router.mark_success(target.address)
+                    return result
+                except grpc.RpcError as e:
+                    last_error = e
+                    code = e.code() if hasattr(e, "code") else None
+                    if code in _RETRYABLE_GRPC_CODES:
+                        router.mark_failure(target.address)
+                        if attempt + 1 < max_attempts:
+                            logging.warning(
+                                "Embedding RPC to %s failed (%s), retrying another backend (%d/%d)",
+                                target.address,
+                                code,
+                                attempt + 1,
+                                max_attempts,
+                            )
+                            continue
+                    raise
+        if last_error is not None:
+            raise last_error
+
+    async def _invoke_embedding_rpc(
+        self,
+        address: str,
+        request,
+        input: EngineInputs,
+        output: EngineOutputs,
+        timeout: Optional[float],
+    ):
+        channel = await self._channel_pool.get(address)
+        stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
         try:
-            response = await stub.embedding(request)
+            call_kwargs = {"timeout": timeout} if timeout is not None else {}
+            response = await stub.embedding(request, **call_kwargs)
             if response.output_is_tensor:
                 tensor_pb = response.output_t
                 result = tensor_pb_to_torch(tensor_pb)
@@ -247,5 +362,5 @@ class EmbeddingEndpoint(object):
             output.input_length = input.input_length
             return result
         except grpc.RpcError as e:
-            logging.warning(f"RPC failed: {e.code()}: {e.details()}")
+            logging.warning(f"RPC failed ({address}): {e.code()}: {e.details()}")
             raise

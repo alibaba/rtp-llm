@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include "absl/status/status.h"
@@ -17,6 +19,21 @@
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
 
 namespace rtp_llm {
+
+struct EmbeddingWorkerStatusSnapshot {
+    bool    alive                       = false;
+    int32_t waiting_query_len           = 0;
+    int32_t running_query_len           = 0;
+    double  step_latency_ms             = 0.0;
+    int64_t iterate_count               = 0;
+    int32_t dp_size                     = 1;
+    int32_t tp_size                     = 1;
+    int32_t dp_rank                     = 0;
+    int64_t max_seq_len                 = 0;
+    int64_t last_step_request_count     = 0;
+    int64_t last_step_total_tokens      = 0;
+    int64_t last_step_completed_time_ms = 0;
+};
 
 class EmbeddingEngine {
 public:
@@ -55,6 +72,9 @@ public:
                                 bool               enable_all_rank = false,
                                 bool               profile_light   = false);
 
+    bool                          isRunning() const { return running_.load(std::memory_order_relaxed); }
+    EmbeddingWorkerStatusSnapshot getWorkerStatusSnapshot() const;
+
 private:
     absl::Status trySaveStepError() const;
     void         loop();
@@ -70,6 +90,14 @@ private:
     ResourceContext                     resource_context_;
     kmonitor::MetricsReporterPtr        metrics_reporter_ = nullptr;
     StepWindowProfiler                  step_profiler_;
+
+    mutable std::mutex   step_stats_mutex_;
+    std::atomic<int32_t> running_query_len_{0};
+    double               last_step_latency_ms_        = 0.0;
+    int64_t              iterate_count_               = 0;
+    int64_t              last_step_request_count_     = 0;
+    int64_t              last_step_total_tokens_      = 0;
+    int64_t              last_step_completed_time_ms_ = 0;
 };
 
 }  // namespace rtp_llm

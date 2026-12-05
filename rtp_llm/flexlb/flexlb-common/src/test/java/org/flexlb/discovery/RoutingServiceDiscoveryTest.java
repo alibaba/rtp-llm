@@ -93,6 +93,47 @@ class RoutingServiceDiscoveryTest {
     }
 
     @Test
+    void appliesDefaultWorkerStatusPortOffsetWhenEndpointDoesNotOverride() {
+        WorkerHost discoveredHost = WorkerHost.of("10.0.0.1", 28930);
+        RecordingProvider provider = new RecordingProvider(List.of(discoveredHost));
+        RoutingServiceDiscovery discovery =
+                new RoutingServiceDiscovery(
+                        List.of(provider), ServiceDiscoveryRuntimeConfig::new, () -> 7);
+        Endpoint endpoint = endpoint();
+        endpoint.setProtocol("http");
+
+        WorkerHost normalizedHost = discovery.getHosts(endpoint).getFirst();
+
+        assertEquals(28930, normalizedHost.getHttpPort());
+        assertEquals(28931, normalizedHost.getGrpcPort());
+        assertEquals(28937, normalizedHost.getWorkerStatusPort());
+
+        endpoint.setMultiEngineNum(2);
+        List<WorkerHost> multiHosts = discovery.getHosts(endpoint);
+        assertIterableEquals(
+                List.of(28937, 28938),
+                multiHosts.stream().map(WorkerHost::getWorkerStatusPort).toList());
+
+        // Explicit endpoint.workerStatusPort still takes precedence over default offset.
+        endpoint.setWorkerStatusPort(18002);
+        endpoint.setMultiEngineNum(1);
+        assertEquals(18002, discovery.getHosts(endpoint).getFirst().getWorkerStatusPort());
+    }
+
+    @Test
+    void rejectsOutOfRangeDefaultWorkerStatusPortOffset() {
+        WorkerHost discoveredHost = WorkerHost.of("10.0.0.1", 65530);
+        RecordingProvider provider = new RecordingProvider(List.of(discoveredHost));
+        RoutingServiceDiscovery discovery =
+                new RoutingServiceDiscovery(
+                        List.of(provider), ServiceDiscoveryRuntimeConfig::new, () -> 7);
+        Endpoint endpoint = endpoint();
+        endpoint.setProtocol("http");
+
+        assertThrows(IllegalArgumentException.class, () -> discovery.getHosts(endpoint));
+    }
+
+    @Test
     void exposesCurrentFlexlbRuntimePolicyToDiscoveryProviders() {
         AtomicReference<ServiceDiscoveryRuntimeConfig> current =
                 new AtomicReference<>(runtimeConfig(700));

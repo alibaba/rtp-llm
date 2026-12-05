@@ -120,7 +120,8 @@ public final class MasterEngineSynchronizer {
                                 syncRequestTimeoutMs,
                                 syncCount,
                                 syncEngineStatusInterval,
-                                flexlbConfig.isKvcmCacheMatching(),
+                                flexlbConfig.isKvcmCacheMatching()
+                                        || flexlbConfig.getEmbeddingWeight().isSkipCacheStatusPoll(),
                                 flexlbConfig
                                         .getWorkerRegistry()
                                         .getCacheStatus()

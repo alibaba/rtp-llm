@@ -41,4 +41,29 @@ private:
     bool                                 need_post_process_ = false;
 };
 
+/**
+ * Lightweight RpcService adapter registered alongside EmbeddingRpcServiceImpl on the same
+ * embedding gRPC port so FlexLB Master can poll WorkerStatusPB without any proto changes.
+ */
+class EmbeddingWorkerStatusRpcServiceImpl: public RpcService::Service {
+public:
+    explicit EmbeddingWorkerStatusRpcServiceImpl(std::shared_ptr<EmbeddingEngine> engine):
+        embedding_engine_(std::move(engine)) {}
+
+    grpc::Status GetWorkerStatus(grpc::ServerContext*   context,
+                                 const StatusVersionPB* request,
+                                 WorkerStatusPB*        response) override;
+
+    grpc::Status GetCacheStatus(grpc::ServerContext*  context,
+                                const CacheVersionPB* request,
+                                CacheStatusPB*        response) override;
+
+    grpc::Status CheckHealth(grpc::ServerContext*   context,
+                             const EmptyPB*         request,
+                             CheckHealthResponsePB* response) override;
+
+private:
+    std::shared_ptr<EmbeddingEngine> embedding_engine_ = nullptr;
+};
+
 }  // namespace rtp_llm

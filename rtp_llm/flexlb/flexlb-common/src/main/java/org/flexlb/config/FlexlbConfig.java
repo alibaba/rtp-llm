@@ -27,6 +27,7 @@ public final class FlexlbConfig {
     private CacheMatchingConfig cacheMatching = new LocalSyncCacheMatchingConfig();
     private OptimizerRuntimeConfig optimizer = new OptimizerRuntimeConfig();
     private ConsistencyConfig consistency = new NoConsistencyConfig();
+    private EmbeddingWeightConfig embeddingWeight = new EmbeddingWeightConfig();
 
     private boolean enableFallback;
     private long fallbackBatchTokenCapacity = 1_048_576L;

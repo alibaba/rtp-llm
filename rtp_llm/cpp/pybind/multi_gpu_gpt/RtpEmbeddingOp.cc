@@ -144,6 +144,7 @@ void RtpEmbeddingOp::initGrpcServer(int64_t                              embeddi
     {
         embedding_grpc_service_.reset(
             new EmbeddingRpcServiceImpl(embedding_engine, py_render, py_handler, mm_processor, need_post_process));
+        worker_status_grpc_service_.reset(new EmbeddingWorkerStatusRpcServiceImpl(embedding_engine));
     }
     grpc::ServerBuilder builder;
     auto                server_config = grpc_config.get_server_config();
@@ -157,6 +158,7 @@ void RtpEmbeddingOp::initGrpcServer(int64_t                              embeddi
     }
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(embedding_grpc_service_.get());
+    builder.RegisterService(worker_status_grpc_service_.get());
     grpc_server_ = builder.BuildAndStart();
     RTP_LLM_CHECK_WITH_INFO(grpc_server_ != nullptr, "grpc server start failed at address " + server_address);
 
@@ -181,6 +183,7 @@ void RtpEmbeddingOp::stop() {
         grpc_server_.reset();
     }
     embedding_grpc_service_.reset();
+    worker_status_grpc_service_.reset();
     stopKmonitorFactory();
 }
 

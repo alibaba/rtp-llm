@@ -28,6 +28,7 @@ absl::Status EmbeddingScheduler::stop() {
 absl::Status EmbeddingScheduler::enqueue(EmbeddingStreamPtr stream) {
     lock_guard<mutex> lock(lock_);
     waiting_streams_.emplace_back(stream);
+    waiting_streams_size_.store(static_cast<int>(waiting_streams_.size()), std::memory_order_relaxed);
     cond_.notify_all();
     return absl::OkStatus();
 }
@@ -55,6 +56,7 @@ absl::StatusOr<list<EmbeddingStreamPtr>> EmbeddingScheduler::scheduleNew() {
         stream->setError("long prompt error, not scheduled");
         it = waiting_streams_.erase(it);
     }
+    waiting_streams_size_.store(static_cast<int>(waiting_streams_.size()), std::memory_order_relaxed);
     reportMetrics(new_streams.size());
     return new_streams;
 }
@@ -68,8 +70,8 @@ void EmbeddingScheduler::reportMetrics(size_t new_stream_size) {
     }
 }
 
-int EmbeddingScheduler::waitingStreamsSize() {
-    return waiting_streams_.size();
+int EmbeddingScheduler::waitingStreamsSize() const {
+    return waiting_streams_size_.load(std::memory_order_relaxed);
 }
 
 }  // namespace rtp_llm

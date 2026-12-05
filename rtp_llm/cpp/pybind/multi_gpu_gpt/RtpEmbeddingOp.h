@@ -61,8 +61,9 @@ private:
     std::atomic<bool>            is_server_shutdown_{false};
     kmonitor::MetricsReporterPtr metrics_reporter_ = nullptr;
 
-    std::unique_ptr<EmbeddingRpcServiceImpl> embedding_grpc_service_;
-    std::unique_ptr<grpc::Server>            grpc_server_;
+    std::unique_ptr<EmbeddingRpcServiceImpl>             embedding_grpc_service_;
+    std::unique_ptr<EmbeddingWorkerStatusRpcServiceImpl> worker_status_grpc_service_;
+    std::unique_ptr<grpc::Server>                        grpc_server_;
     std::thread                              grpc_server_thread_;
 
     std::atomic<bool> is_server_ready_{false};

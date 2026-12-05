@@ -8,6 +8,7 @@ import org.flexlb.balance.scheduler.RequestState;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.TrafficPolicyConfig;
 import org.flexlb.consistency.LBStatusConsistencyService;
+import org.flexlb.dao.embedding.EmbeddingWeightSnapshot;
 import org.flexlb.dao.loadbalance.LogLevelUpdateRequest;
 import org.flexlb.dao.loadbalance.QueueSnapshotResponse;
 import org.flexlb.dao.loadbalance.Request;
@@ -21,9 +22,12 @@ import org.flexlb.domain.consistency.SyncLBStatusReq;
 import org.flexlb.domain.consistency.SyncLBStatusResp;
 import org.flexlb.sync.status.WorkerDirectory;
 import org.flexlb.sync.synchronizer.MasterEngineSynchronizer;
+import org.flexlb.sync.weight.EmbeddingWeightSnapshotService;
 import org.flexlb.util.JsonUtils;
 import org.flexlb.util.Logger;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
@@ -64,6 +68,7 @@ public class HttpLoadBalanceServer {
     private final WorkerDirectory workerDirectory;
     private final MasterEngineSynchronizer masterEngineSynchronizer;
     private final ServerScheduleLatencyRecorder serverLatencyRecorder;
+    private final EmbeddingWeightSnapshotService embeddingWeightSnapshotService;
 
     public HttpLoadBalanceServer(
             LBStatusConsistencyService lbStatusConsistencyService,
@@ -71,9 +76,30 @@ public class HttpLoadBalanceServer {
             RequestScheduler requestScheduler,
             EndpointRegistry endpointRegistry,
             WorkerDirectory workerDirectory,
-            @org.springframework.beans.factory.annotation.Autowired(required = false)
-                    MasterEngineSynchronizer masterEngineSynchronizer,
+            MasterEngineSynchronizer masterEngineSynchronizer,
             ServerScheduleLatencyRecorder serverLatencyRecorder) {
+        this(
+                lbStatusConsistencyService,
+                configService,
+                requestScheduler,
+                endpointRegistry,
+                workerDirectory,
+                masterEngineSynchronizer,
+                serverLatencyRecorder,
+                null);
+    }
+
+    @Autowired
+    public HttpLoadBalanceServer(
+            LBStatusConsistencyService lbStatusConsistencyService,
+            ConfigService configService,
+            RequestScheduler requestScheduler,
+            EndpointRegistry endpointRegistry,
+            WorkerDirectory workerDirectory,
+            @Autowired(required = false) MasterEngineSynchronizer masterEngineSynchronizer,
+            ServerScheduleLatencyRecorder serverLatencyRecorder,
+            @Autowired(required = false)
+                    EmbeddingWeightSnapshotService embeddingWeightSnapshotService) {
         this.lbStatusConsistencyService = lbStatusConsistencyService;
         this.configService = configService;
         this.requestScheduler = requestScheduler;
@@ -81,6 +107,7 @@ public class HttpLoadBalanceServer {
         this.workerDirectory = workerDirectory;
         this.masterEngineSynchronizer = masterEngineSynchronizer;
         this.serverLatencyRecorder = serverLatencyRecorder;
+        this.embeddingWeightSnapshotService = embeddingWeightSnapshotService;
     }
 
     @Bean
@@ -115,6 +142,7 @@ public class HttpLoadBalanceServer {
                         this::inflightStatus)
                 .GET("/rtp_llm/server_latency", this::serverLatency)
                 .POST("/rtp_llm/server_latency/reset", this::resetServerLatency)
+                .GET("/rtp_llm/embedding/weight_snapshot", this::embeddingWeightSnapshot)
                 .build();
     }
 
@@ -379,5 +407,40 @@ public class HttpLoadBalanceServer {
         return ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(Map.of("reset", true));
+    }
+
+    private Mono<ServerResponse> embeddingWeightSnapshot(ServerRequest request) {
+        if (embeddingWeightSnapshotService == null) {
+            return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(Map.of("error", "embedding weight snapshot service unavailable"));
+        }
+        EmbeddingWeightSnapshot snapshot = embeddingWeightSnapshotService.getSnapshot();
+        String requestedModel = request.queryParam("model").orElse("").trim();
+        if (!requestedModel.isEmpty()
+                && !snapshot.model().isEmpty()
+                && !requestedModel.equals(snapshot.model())) {
+            return ServerResponse.status(HttpStatus.NOT_FOUND)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(
+                            Map.of(
+                                    "error", "model mismatch",
+                                    "requested_model", requestedModel,
+                                    "master_model", snapshot.model()));
+        }
+        String sinceParam = request.queryParam("since_version").orElse("").trim();
+        if (!sinceParam.isEmpty() && snapshot.version() > 0L) {
+            try {
+                long sinceVersion = Long.parseLong(sinceParam);
+                if (sinceVersion == snapshot.version()) {
+                    return ServerResponse.status(HttpStatus.NOT_MODIFIED).build();
+                }
+            } catch (NumberFormatException ignored) {
+                // Ignore malformed since_version and return the current full snapshot.
+            }
+        }
+        return ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(snapshot);
     }
 }

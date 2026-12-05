@@ -2,6 +2,7 @@ package org.flexlb.engine.grpc.nameresolver;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.flexlb.config.ConfigService;
 import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.dao.master.WorkerHost;
 import org.flexlb.dao.route.DiscoveryConfig;
@@ -10,6 +11,8 @@ import org.flexlb.discovery.ServiceDiscovery;
 import org.flexlb.discovery.ServiceDiscoveryType;
 import org.flexlb.discovery.ServiceHostListener;
 import org.flexlb.util.Logger;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -40,14 +43,54 @@ public class EngineAddressResolver {
     private volatile List<WorkerHost> allHosts = List.of();
 
     private final List<Endpoint> serviceEndpoints;
+    private final boolean allowEmptyInitialHosts;
 
     public EngineAddressResolver(
             ServiceDiscovery serviceDiscovery, ModelMetaConfig modelMetaConfig) {
+        this(serviceDiscovery, modelMetaConfig, false);
+    }
+
+    @Autowired
+    public EngineAddressResolver(
+            ServiceDiscovery serviceDiscovery,
+            ModelMetaConfig modelMetaConfig,
+            ObjectProvider<ConfigService> configServiceProvider) {
+        this(
+                serviceDiscovery,
+                modelMetaConfig,
+                resolveAllowEmptyInitialHosts(configServiceProvider));
+    }
+
+    EngineAddressResolver(
+            ServiceDiscovery serviceDiscovery,
+            ModelMetaConfig modelMetaConfig,
+            boolean allowEmptyInitialHosts) {
         this.serviceDiscovery = serviceDiscovery;
         this.serviceEndpoints = initServiceEndpoints(modelMetaConfig);
-        log.info("EngineAddressResolver start subscribe endpoints:{} ", serviceEndpoints);
+        this.allowEmptyInitialHosts = allowEmptyInitialHosts;
+        log.info(
+                "EngineAddressResolver start subscribe endpoints:{}, allowEmptyInitialHosts:{} ",
+                serviceEndpoints,
+                allowEmptyInitialHosts);
         initializeDomainHosts();
         setupListeners(serviceDiscovery, serviceEndpoints);
+    }
+
+    private static boolean resolveAllowEmptyInitialHosts(
+            ObjectProvider<ConfigService> configServiceProvider) {
+        if (configServiceProvider == null) {
+            return false;
+        }
+        ConfigService configService = configServiceProvider.getIfAvailable();
+        if (configService == null
+                || configService.loadBalanceConfig() == null
+                || configService.loadBalanceConfig().getEmbeddingWeight() == null) {
+            return false;
+        }
+        return configService
+                .loadBalanceConfig()
+                .getEmbeddingWeight()
+                .resolveAllowEmptyInitialHosts();
     }
 
     @Scheduled(fixedDelay = 30000) // Execute every 30 seconds
@@ -115,12 +158,27 @@ public class EngineAddressResolver {
             try {
                 hosts = serviceDiscovery.getHosts(endpoint);
             } catch (Exception e) {
+                if (allowEmptyInitialHosts) {
+                    log.warn(
+                            "Initial engine host discovery failed for endpoint {}, continuing"
+                                    + " because allowEmptyInitialHosts=true: {}",
+                            endpoint.getAddress(),
+                            e.getMessage());
+                    continue;
+                }
                 throw new IllegalStateException(
                         "Failed to fetch initial engine hosts for endpoint: "
                                 + endpoint.getAddress(),
                         e);
             }
             if (hosts == null || hosts.isEmpty()) {
+                if (allowEmptyInitialHosts) {
+                    log.warn(
+                            "No initial engine hosts discovered for endpoint {}, waiting for"
+                                    + " listener or periodic refresh",
+                            endpoint.getAddress());
+                    continue;
+                }
                 throw new IllegalStateException(
                         "No initial engine hosts discovered for endpoint: "
                                 + endpoint.getAddress());

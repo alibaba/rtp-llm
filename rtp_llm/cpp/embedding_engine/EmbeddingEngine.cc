@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 #include <c10/core/InferenceMode.h>
 #include <c10/util/ScopeExit.h>
 #include <exception>
@@ -124,6 +125,23 @@ absl::Status EmbeddingEngine::step() {
         }
     }
 
+    int64_t step_total_tokens = 0;
+    for (const auto& stream : streams) {
+        if (stream) {
+            step_total_tokens += stream->inputLength();
+        }
+    }
+    const int64_t step_request_count = static_cast<int64_t>(streams.size());
+    running_query_len_.store(static_cast<int32_t>(step_request_count), std::memory_order_relaxed);
+    struct RunningLenGuard {
+        std::atomic<int32_t>& counter;
+        ~RunningLenGuard() {
+            counter.store(0, std::memory_order_relaxed);
+        }
+    } running_len_guard{running_query_len_};
+
+    const auto step_start_tp = std::chrono::steady_clock::now();
+    bool       step_ok       = false;
     {
         [[maybe_unused]] auto profile_step = step_profiler_.stepScope();
         try {
@@ -135,6 +153,8 @@ absl::Status EmbeddingEngine::step() {
                                         stream->inputLength(),
                                         status.ToString().c_str());
                 }
+            } else {
+                step_ok = true;
             }
         } catch (const exception& e) {
             std::string error_msg = e.what();
@@ -150,7 +170,39 @@ absl::Status EmbeddingEngine::step() {
         }
         cudaSyncAndCheck();
     }
+    if (step_ok) {
+        const auto   step_end_tp = std::chrono::steady_clock::now();
+        const double step_ms =
+            std::chrono::duration<double, std::milli>(step_end_tp - step_start_tp).count();
+        const int64_t completed_ms = currentTimeMs();
+        std::lock_guard<std::mutex> lock(step_stats_mutex_);
+        last_step_latency_ms_        = step_ms;
+        iterate_count_              += 1;
+        last_step_request_count_     = step_request_count;
+        last_step_total_tokens_      = step_total_tokens;
+        last_step_completed_time_ms_ = completed_ms;
+    }
     return absl::OkStatus();
+}
+
+EmbeddingWorkerStatusSnapshot EmbeddingEngine::getWorkerStatusSnapshot() const {
+    EmbeddingWorkerStatusSnapshot snapshot;
+    snapshot.alive             = running_.load(std::memory_order_relaxed);
+    snapshot.running_query_len = running_query_len_.load(std::memory_order_relaxed);
+    snapshot.waiting_query_len = scheduler_ ? scheduler_->waitingStreamsSize() : 0;
+    snapshot.dp_size           = parallelism_config.dp_size;
+    snapshot.tp_size           = parallelism_config.tp_size;
+    snapshot.dp_rank           = parallelism_config.dp_rank;
+    snapshot.max_seq_len       = model_config_.max_seq_len;
+    {
+        std::lock_guard<std::mutex> lock(step_stats_mutex_);
+        snapshot.step_latency_ms             = last_step_latency_ms_;
+        snapshot.iterate_count               = iterate_count_;
+        snapshot.last_step_request_count     = last_step_request_count_;
+        snapshot.last_step_total_tokens      = last_step_total_tokens_;
+        snapshot.last_step_completed_time_ms = last_step_completed_time_ms_;
+    }
+    return snapshot;
 }
 
 }  // namespace rtp_llm

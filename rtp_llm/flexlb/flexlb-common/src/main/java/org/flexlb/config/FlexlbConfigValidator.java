@@ -79,6 +79,7 @@ public final class FlexlbConfigValidator {
         require(config.getCacheMatching() != null, "cacheMatching", "is required");
         require(config.getOptimizer() != null, "optimizer", "is required");
         require(config.getConsistency() != null, "consistency", "is required");
+        require(config.getEmbeddingWeight() != null, "embeddingWeight", "is required");
         positive(config.getFallbackBatchTokenCapacity(), "fallbackBatchTokenCapacity");
 
         if (!config.isDirect()) {
@@ -93,6 +94,7 @@ public final class FlexlbConfigValidator {
         validateCacheMatching(config.getCacheMatching());
         validateOptimizer(config.getOptimizer());
         validateConsistency(config.getConsistency());
+        validateEmbeddingWeight(config.getEmbeddingWeight());
         FlexlbConfig.GrpcServerConfig grpc = config.getGrpcServer();
         require(grpc != null, "grpcServer", "is required");
         nonNegative(grpc.getExecutorCoreSize(), "grpcServer.executorCoreSize");
@@ -494,5 +496,52 @@ public final class FlexlbConfigValidator {
         positive(zookeeper.getSessionTimeoutMs(), "consistency.sessionTimeoutMs");
         positive(zookeeper.getConnectionTimeoutMs(), "consistency.connectionTimeoutMs");
         positive(zookeeper.getMasterRefreshIntervalMs(), "consistency.masterRefreshIntervalMs");
+    }
+
+    private static void validateEmbeddingWeight(EmbeddingWeightConfig cfg) {
+        positive(cfg.getRefreshIntervalMs(), "embeddingWeight.refreshIntervalMs");
+        positive(cfg.getSnapshotTtlMs(), "embeddingWeight.snapshotTtlMs");
+        require(
+                Double.isFinite(cfg.getEwmaAlpha())
+                        && cfg.getEwmaAlpha() > 0.0
+                        && cfg.getEwmaAlpha() <= 1.0,
+                "embeddingWeight.ewmaAlpha",
+                "must be finite and in (0, 1]");
+        require(
+                Double.isFinite(cfg.getQueuePenaltyBeta()) && cfg.getQueuePenaltyBeta() >= 0.0,
+                "embeddingWeight.queuePenaltyBeta",
+                "must be finite and non-negative");
+        require(
+                Double.isFinite(cfg.getQueueThreshold()) && cfg.getQueueThreshold() >= 0.0,
+                "embeddingWeight.queueThreshold",
+                "must be finite and non-negative");
+        require(
+                Double.isFinite(cfg.getMaxStepChangeRatio())
+                        && cfg.getMaxStepChangeRatio() > 0.0
+                        && cfg.getMaxStepChangeRatio() <= 1.0,
+                "embeddingWeight.maxStepChangeRatio",
+                "must be finite and in (0, 1]");
+        require(
+                Double.isFinite(cfg.getMinWeightRatio()) && cfg.getMinWeightRatio() > 0.0,
+                "embeddingWeight.minWeightRatio",
+                "must be finite and positive");
+        require(
+                Double.isFinite(cfg.getMaxWeightRatio())
+                        && cfg.getMaxWeightRatio() >= cfg.getMinWeightRatio(),
+                "embeddingWeight.maxWeightRatio",
+                "must be finite and >= minWeightRatio");
+        nonNegative(cfg.getWarmupSteps(), "embeddingWeight.warmupSteps");
+        require(
+                Double.isFinite(cfg.getMinStepLatencyMs()) && cfg.getMinStepLatencyMs() > 0.0,
+                "embeddingWeight.minStepLatencyMs",
+                "must be finite and positive");
+        nonNegative(cfg.getTargetPortOffset(), "embeddingWeight.targetPortOffset");
+        if (cfg.getWorkerStatusPortOffset() != null) {
+            require(
+                    cfg.getWorkerStatusPortOffset() >= 0
+                            && cfg.getWorkerStatusPortOffset() <= 65535,
+                    "embeddingWeight.workerStatusPortOffset",
+                    "must be in [0, 65535]");
+        }
     }
 }

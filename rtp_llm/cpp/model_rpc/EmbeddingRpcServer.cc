@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/model_rpc/EmbeddingRpcServer.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 namespace py = pybind11;
 namespace th = torch;
 
@@ -127,5 +128,54 @@ grpc::Status EmbeddingRpcServiceImpl::health(grpc::ServerContext*            con
                                              EmptyPB*                        writer) {
     RTP_LLM_LOG_DEBUG("Received embedding health check request");
     return grpc::Status::OK;
+}
+
+grpc::Status EmbeddingWorkerStatusRpcServiceImpl::GetWorkerStatus(grpc::ServerContext*   context,
+                                                                  const StatusVersionPB* request,
+                                                                  WorkerStatusPB*        response) {
+    const EmbeddingWorkerStatusSnapshot snapshot =
+        embedding_engine_ ? embedding_engine_->getWorkerStatusSnapshot() : EmbeddingWorkerStatusSnapshot{};
+    response->set_role("RoleType.PDFUSION");
+    response->set_role_type(ROLE_TYPE_PDFUSION);
+    response->set_alive(snapshot.alive);
+    response->set_waiting_query_len(snapshot.waiting_query_len);
+    response->set_running_query_len(snapshot.running_query_len);
+    response->set_step_latency_ms(snapshot.step_latency_ms);
+    response->set_iterate_count(static_cast<int32_t>(snapshot.iterate_count));
+    response->set_dp_size(snapshot.dp_size);
+    response->set_tp_size(snapshot.tp_size);
+    response->set_dp_rank(snapshot.dp_rank);
+    response->set_status_version(currentTimeUs());
+    response->set_latest_finished_version(0);
+    response->set_max_seq_len(snapshot.max_seq_len);
+    response->set_available_kv_cache(0);
+    response->set_total_kv_cache(0);
+    if (snapshot.iterate_count > 0) {
+        WorkerStepMetricsPB* step = response->mutable_last_step_metrics();
+        step->set_step_id(snapshot.iterate_count);
+        step->set_completed_time_ms(snapshot.last_step_completed_time_ms);
+        step->set_total_scheduled_tokens(snapshot.last_step_total_tokens);
+        step->set_prefill_request_count(snapshot.last_step_request_count);
+        step->set_prefill_tokens(snapshot.last_step_total_tokens);
+    }
+    return grpc::Status::OK;
+}
+
+grpc::Status EmbeddingWorkerStatusRpcServiceImpl::GetCacheStatus(grpc::ServerContext*  context,
+                                                                 const CacheVersionPB* request,
+                                                                 CacheStatusPB*        response) {
+    response->set_available_kv_cache(0);
+    response->set_total_kv_cache(0);
+    response->set_block_size(0);
+    response->set_version(0);
+    return grpc::Status::OK;
+}
+
+grpc::Status EmbeddingWorkerStatusRpcServiceImpl::CheckHealth(grpc::ServerContext*   context,
+                                                              const EmptyPB*         request,
+                                                              CheckHealthResponsePB* response) {
+    const bool alive = embedding_engine_ && embedding_engine_->isRunning();
+    response->set_health(alive ? "ok" : "unhealthy");
+    return alive ? grpc::Status::OK : grpc::Status(grpc::StatusCode::UNAVAILABLE, "embedding engine not running");
 }
 }  // namespace rtp_llm
