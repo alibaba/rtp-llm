@@ -268,7 +268,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
         self.assertEqual(config.local_expert_start, 27)
         self.assertEqual(config.local_expert_end, 36)
 
-    def test_fp8_fp4_strategy_rejects_redundant_experts(self):
+    def test_fp8_fp4_strategy_accepts_redundant_experts(self):
         config = SimpleNamespace(
             moe_strategy="mega_moe",
             moe_quant_method="FP8_FP4",
@@ -279,17 +279,17 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
 
         CudaMegaMoeStrategy.check_conditions(checker, config)
 
-        self.assertFalse(checker.all_passed())
+        self.assertTrue(checker.all_passed())
 
-    def test_fp8_fp4_eplb_failure_explains_expert_counts(self):
+    def test_non_ep_fp8_fp4_eplb_failure_explains_expert_counts(self):
         config = SimpleNamespace(
-            moe_strategy="mega_moe",
+            moe_strategy="grouped_fp4",
             moe_quant_method="FP8_FP4",
             expert_num=64,
             physical_expert_num=72,
             has_redundant_experts=True,
-            ep_size=8,
-            world_size=8,
+            ep_size=1,
+            world_size=1,
             tp_size=1,
         )
 
@@ -401,6 +401,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
             "executor",
             expert_num=8,
             strategy_name="UnnamedStrategy",
+            eplb_layer=None,
         )
 
     def test_package_import_does_not_eagerly_import_deep_gemm(self):

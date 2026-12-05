@@ -73,7 +73,6 @@ class CudaBf16MegaMoeStrategy(MoeStrategy):
         # change than this strategy has been validated for; engine_config
         # selects it by name for the configurations that have been.
         checker.check(config.moe_strategy == cls.strategy_name)
-        checker.check(not config.has_redundant_experts)
         checker.check(config.ep_size > 1)
         checker.check(config.world_size == config.ep_size)
         checker.check(_mega_moe_available())

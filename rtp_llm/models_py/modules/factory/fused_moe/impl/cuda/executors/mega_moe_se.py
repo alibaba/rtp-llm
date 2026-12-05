@@ -131,7 +131,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         self._mega_group = group
         self._mega_buf = _get_or_create_mega_se_buf(
             group=group,
-            num_experts=cfg.n_routed_experts,
+            num_experts=cfg.physical_expert_num,
             num_max_tokens_per_rank=max(cfg.max_tokens_per_rank, 1),
             num_topk=cfg.n_activated_experts,
             hidden=D,
@@ -257,11 +257,8 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         gates = ensure_shared_gate_capacity(device, max_tokens)
         gates[:max_tokens].fill_(1.0)
         hidden = torch.zeros((max_tokens, cfg.dim), dtype=torch.bfloat16, device=device)
-        logits = torch.zeros(
-            (max_tokens, cfg.n_routed_experts), dtype=torch.bfloat16, device=device
-        )
-        # Exercise the actual normalized softmax route. Distribute synthetic
-        # tokens across local experts so warmup does not overload expert zero.
+        # Distribute synthetic tokens across local experts so warmup does not
+        # overload expert zero.
         local_ids = (
             cfg.local_expert_start
             + (
@@ -270,7 +267,16 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             )
             % cfg.n_local_experts
         )
-        logits.scatter_(1, local_ids, 1.0)
+        warmup_gate_pack = (
+            self.supports_gate_pack
+            and cfg.physical_expert_num == cfg.n_routed_experts
+        )
+        logits = None
+        if warmup_gate_pack:
+            logits = torch.zeros(
+                (max_tokens, cfg.n_routed_experts), dtype=torch.bfloat16, device=device
+            )
+            logits.scatter_(1, local_ids, 1.0)
         weights = torch.full(
             (max_tokens, cfg.n_activated_experts),
             1.0 / cfg.n_activated_experts,
@@ -283,7 +289,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
                 hidden[:count], weights[:count], local_ids[:count], gates[:count]
             )
             torch.cuda.synchronize(device)
-            if self.supports_gate_pack:
+            if warmup_gate_pack:
                 self.forward_gate_pack(
                     hidden[:count],
                     ExpertGatePayload(
@@ -357,7 +363,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         return int(
             deep_gemm.get_block_m_for_mega_moe(
                 self.cfg.ep_size,
-                self.cfg.n_routed_experts,
+                self.cfg.physical_expert_num,
                 self._mega_buf.num_max_tokens_per_rank,
                 int(tokens),
                 self.cfg.n_activated_experts,
@@ -378,7 +384,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         if callable(get_block_m):
             block_m_resolver = lambda tokens: get_block_m(
                 cfg.ep_size,
-                cfg.n_routed_experts,
+                cfg.physical_expert_num,
                 max_tokens_per_rank,
                 tokens,
                 cfg.n_activated_experts,
@@ -386,7 +392,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             )
         return generate_mega_moe_se_jit_token_counts(
             num_ranks=cfg.ep_size,
-            num_experts=cfg.n_routed_experts,
+            num_experts=cfg.physical_expert_num,
             num_experts_per_rank=cfg.n_local_experts,
             num_topk=cfg.n_activated_experts,
             intermediate_hidden=_mega_intermediate_size(cfg),
@@ -415,7 +421,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
         warmup_key = (
             "mega_moe_se",
             cfg.ep_size,
-            cfg.n_routed_experts,
+            cfg.physical_expert_num,
             cfg.n_local_experts,
             cfg.n_activated_experts,
             cfg.dim,
@@ -444,7 +450,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
                 format_token_counts(token_counts),
                 cfg.max_tokens_per_rank,
                 cfg.ep_size,
-                cfg.n_routed_experts,
+                cfg.physical_expert_num,
                 cfg.n_activated_experts,
                 cfg.dim,
                 cfg.moe_inter_dim,

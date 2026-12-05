@@ -141,6 +141,9 @@ class Bf16MegaMoeExecutor(MegaMoeExecutor):
         )
         return self._mega_l1_w.device
 
+    def get_eplb_weights(self) -> tuple[torch.Tensor, ...]:
+        return (self._mega_l1_w, self._mega_l2_w)
+
     def _build_routed_l1(self, layer_weights: Dict, deep_gemm, inter: int):
         w13 = layer_weights.pop(W.moe_w1)
         w2 = layer_weights[W.moe_w2]

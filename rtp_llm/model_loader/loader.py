@@ -845,6 +845,10 @@ class ModelLoader:
                 frozen_table_keys.add((layer_id, key))
             for key in meta_names:
                 frozen_meta_keys.add((layer_id, key))
+        for layer_id, entries in enumerate(model_weights.weights):
+            for key in (W.log2phy, W.logic_expert_cnt):
+                if key in entries:
+                    frozen_meta_keys.add((layer_id, key))
         return frozen_table_keys, frozen_meta_keys
 
     class _FrozenSourceGroup(NamedTuple):
@@ -1459,7 +1463,11 @@ class ModelLoader:
         if (
             weights_info.moe_style_ == 0
             or expert_num == 0
-            or (not weights_info.enable_eplb_ and redundant_expert == 0)
+            or (
+                not weights_info.enable_eplb_
+                and redundant_expert == 0
+                and not getattr(self.model_config, "phy2log_path", "")
+            )
         ):
             logging.info("don't need to init eplb weight, skip...")
             return

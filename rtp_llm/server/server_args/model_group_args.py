@@ -54,6 +54,14 @@ def init_model_group_args(parser, model_args):
         help="PTuning路径",
     )
     model_group.add_argument(
+        "--phy2log_path",
+        env_name="PHY2LOG_PATH",
+        bind_to=(model_args, "phy2log_path"),
+        type=str,
+        default="",
+        help="EPLB物理专家到逻辑专家映射文件路径",
+    )
+    model_group.add_argument(
         "--json_model_override_args",
         env_name="JSON_MODEL_OVERRIDE_ARGS",
         bind_to=(model_args, "json_model_override_args"),

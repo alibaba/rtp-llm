@@ -60,6 +60,7 @@ class GenericMoeLayer(nn.Module):
         enable_cuda_graph: bool = False,
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         linear_factory=None,
+        layer_id: int = -1,
     ):
         super().__init__()
         self.linear_factory = linear_factory or LinearFactory
@@ -83,6 +84,8 @@ class GenericMoeLayer(nn.Module):
         )
         self.select_topk = SelectTopk(config=config)
         if moe_config.fake_balance_expert:
+            if W.log2phy in weights:
+                raise ValueError("fake_balance_expert cannot be combined with EPLB")
             self.fake_balance_expert = FakeBalanceExpert(
                 expert_num=config.expert_num,
                 moe_k=config.moe_k,
@@ -100,6 +103,7 @@ class GenericMoeLayer(nn.Module):
             enable_cuda_graph=enable_cuda_graph,
             batch_invariant=self.batch_invariant,
         )
+        config_adapter.layer_id = layer_id
         config_adapter.has_shared_expert_gate = W.shared_expert_gate in weights
         self.fused_moe = FusedMoeFactory().create_fused_moe(config_adapter, weights)
         self._uses_shared_expert_gates = getattr(
@@ -433,6 +437,7 @@ class GenericMoeDecoderLayer(nn.Module):
                 max_generate_batch_size,
                 enable_cuda_graph=enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
+                layer_id=layer_idx,
             )
 
         # 使用 RMSResNorm 来 fuse residual add 和 layernorm

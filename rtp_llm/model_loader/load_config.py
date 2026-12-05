@@ -154,13 +154,28 @@ class LoadConfig(BaseModel):
         if phy2log_path:
             with open(phy2log_path, "r") as f:
                 phy2log = json.load(f)
+            check_with_info(
+                isinstance(phy2log, list) and len(phy2log) == layer_num,
+                f"phy2log len {len(phy2log) if isinstance(phy2log, list) else type(phy2log)} != layer_num {layer_num}",
+            )
+            for layer_id, layer_phy2log in enumerate(phy2log):
                 check_with_info(
-                    len(phy2log) == layer_num,
-                    f"phy2log len {len(phy2log)} != layer_num {layer_num}",
+                    isinstance(layer_phy2log, list)
+                    and len(layer_phy2log) == phy_exp_num,
+                    f"phy2log[{layer_id}] len {len(layer_phy2log) if isinstance(layer_phy2log, list) else type(layer_phy2log)} != phy_exp_num {phy_exp_num}",
                 )
+                seen: set[int] = set()
+                for slot, expert_id in enumerate(layer_phy2log):
+                    check_with_info(
+                        isinstance(expert_id, int)
+                        and not isinstance(expert_id, bool)
+                        and 0 <= expert_id < expert_num,
+                        f"phy2log[{layer_id}][{slot}]={expert_id!r} out of range [0, {expert_num})",
+                    )
+                    seen.add(expert_id)
                 check_with_info(
-                    len(phy2log[0]) == phy_exp_num,
-                    f"phy2log[0] len {len(phy2log[0])} != phy_exp_num {phy_exp_num}",
+                    len(seen) == expert_num,
+                    f"phy2log[{layer_id}] covers {len(seen)} logical experts, expected all {expert_num}",
                 )
         elif redundant_expert == 0:
             phy2log = [list(range(expert_num)) for _ in range(layer_num)]
