@@ -84,6 +84,23 @@ class CudaMegaMoeStrategy(_CudaFp8Fp4Strategy):
         return MegaMoeExecutor
 
 
+class CudaMegaMoeK3Strategy(CudaMegaMoeStrategy):
+    """Routed MXFP4 MegaMoE strategy for K3/K3.1 SiTU models."""
+
+    supported_moe_quant_method = "FP8_FP4"
+    strategy_name = "mega_moe"
+    requires_ep = True
+    requires_policy = False
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_k3 import (
+            MegaMoeK3Executor,
+        )
+
+        return MegaMoeK3Executor
+
+
 class CudaMegaMoeSEStrategy(CudaMegaMoeStrategy):
     strategy_name = "mega_moe_se"
     requires_shared = True

@@ -49,6 +49,8 @@ class LinearReplayDispatchTest(unittest.TestCase):
                 decode = object.__new__(decode_type)
                 torch.nn.Module.__init__(decode)
                 decode._linear_replay = None
+                if vector_gate:
+                    decode.gate_lower_bound = -5.0
                 decode._is_target_verify = lambda *args: target_verify
                 tokens = torch.zeros(1, 3)
                 raw_gate = torch.zeros(1, 1)
@@ -91,6 +93,7 @@ class LinearReplayDispatchTest(unittest.TestCase):
                                 cache,
                                 vector_gate=vector_gate,
                                 state_v_first=not vector_gate,
+                                **({"lower_bound": -5.0} if vector_gate else {}),
                             )
                             bound.assert_called_once_with(
                                 tokens, raw_gate, raw_beta, inputs.linear_replay

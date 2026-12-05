@@ -610,6 +610,9 @@ cuda-core==1.2.2 \
     # via
     #   nccl-extensions
     #   nccl4py
+cuda-linear-attention==0.1.dev88+dcce4719.cu132 \
+    --hash=sha256:aad30390809c5d4b4e017a779f046e383407c0add52f700b43917e7c5ecdc4d4
+    # via -r deps/requirements_torch_gpu_cuda13.txt
 cuda-pathfinder==1.8.3 \
     --hash=sha256:e29e59829c297a7a5233bd9cc71094fc5bddbd076951482670178f9eade39b1f
     # via
@@ -674,9 +677,9 @@ decord==0.6.0 \
 deep-ep==2.1.0+a56d615 \
     --hash=sha256:76c04452cfbd8acf363ceeea1b59dc95b970fc945f86dec5b39bbb1b200dfcf0
     # via -r deps/requirements_torch_gpu_cuda13.txt
-deep-gemm==2.8.2+341b656.cu132 \
-    --hash=sha256:4ec4f82f3ccdf4cfbe6c7674d917d1bd6dd5793fce468c8892aa8fdbbdde99c9
-    # via -r internal_source/deps/requirements_torch_gpu_cuda13.txt
+deep-gemm==2.8.2+104db9e.cu132 \
+    --hash=sha256:1a1f80edf8bdf5bc81e34ecb7c56d968d0897b0a75c82f88bff98c77c2432d15
+    # via -r deps/requirements_torch_gpu_cuda13.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
     --hash=sha256:7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2
@@ -720,11 +723,13 @@ flash-attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1 \
 flash-attn-4 @ https://files.pythonhosted.org/packages/44/1c/7ee1a5949e9b275eb62017d6fcc70e385db161b5341b686a29beb94ea181/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949 \
     --hash=sha256:8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949
     # via -r deps/requirements_torch_gpu_cuda13.txt
-flash-mla @ https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/20261013/x86-cuda132/flash_mla-1.0.0%2B2e5429f-cp310-cp310-linux_x86_64.whl \
-    --hash=sha256:047ea42f62f8a7057dfcf376f521aa53ecc5d7d1731b9491cc75b70863e96ce1
-    # via -r deps/requirements_torch_gpu_cuda13.txt
-flash-mla-legacy @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/miji/whl/eplb-20261023-01a16309/flash_mla_legacy-1.0.0%2B9241ae3.rtp1-cp310-cp310-linux_x86_64.whl \
-    --hash=sha256:42cd4e4980f913a294b010b9c6125621f1398ea84d6c0b064c7ccf4e40f3f1fc
+flash-linear-attention==0.5.0+rtp.3a9ce1c.6 \
+    --hash=sha256:20db1cc279f59abf8f18d20cc9fa575eeb152cf781cc4bff78e5a1d8a77141de
+    # via
+    #   -r deps/requirements_torch_gpu_cuda13.txt
+    #   cuda-linear-attention
+flash-mla==1.0.0+db0745d.cu132 \
+    --hash=sha256:f71a7d28f5508e0e0a43cbd540327fddbbc659a32c94b11f50492dd8aac36260
     # via -r deps/requirements_torch_gpu_cuda13.txt
 flashinfer-cubin==0.7.5+57f949b8.cu132 \
     --hash=sha256:2fa84c29f933f6086512d3426b19456ea4e4cf3ed7120003b0e7f3d9a93c73c2
@@ -3763,7 +3768,7 @@ tomli==2.4.1 \
     --hash=sha256:ff18e6a727ee0ab0388507b89d1bc6a22b138d1e2fa56d1ad494586d61d2eae9 \
     --hash=sha256:ff2983983d34813c1aeb0fa89091e76c3a22889ee83ab27c5eeb45100560c049
     # via huggingface-hub
-torch @ https://rtp-maga.cn-zhangjiakou.oss.aliyuncs.com/miji/0430/torch-2.11.0%2Bcu130-cp310-cp310-manylinux_2_28_x86_64.whl \
+torch==2.11.0+cu130 \
     --hash=sha256:4c5be01584b7fee22d3c0d04062fd28026044acd07ffd0ee64cbd54b60e62d39
     # via
     #   -r deps/requirements_torch_gpu_cuda13.txt
@@ -3808,7 +3813,7 @@ torch-c-dlpack-ext==0.1.5 \
     --hash=sha256:e6f9da4bb9af70e27facc777458be62e10dbbbddda7672d16138db0553c5a524 \
     --hash=sha256:fba674110e1fab0b176bb5a28223e157db65c90767d4ba74abdbee9f537b0e9d
     # via tilelang
-torchvision @ https://rtp-maga.cn-zhangjiakou.oss.aliyuncs.com/miji/0430/torchvision-0.26.0%2Bcu130-cp310-cp310-manylinux_2_28_x86_64.whl \
+torchvision==0.26.0+cu130 \
     --hash=sha256:7d820708732d2467caf2ef16c3ad60c8ff402bd05bd246b108ee080f3fbfdc6e
     # via
     #   -r deps/requirements_torch_gpu_cuda13.txt

@@ -74,6 +74,7 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
             moe_strategy="mega_moe",
         )
         executor._mega_l1_w = torch.empty(1)
+        executor.activation = "swiglu"
         executor._input_packer = FusedMegaMoEInputPacker()
         executor._mega_l1_w = torch.empty(1)
         executor._mega_group = object()
@@ -99,6 +100,7 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
             self.addCleanup(_MEGA_MOE_JIT_WARMED_KEYS.clear)
             with self.assertRaisesRegex(RuntimeError, "compile failed"):
                 executor._maybe_warmup_jit_once()
+            executor.warmup_jit.assert_called_once()
             self.assertFalse(_MEGA_MOE_JIT_WARMED_KEYS)
             self.assertEqual(os.environ["TMPDIR"], "/old/tmp")
             self.assertTrue(
@@ -125,6 +127,10 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
         executor._mega_l1_w = torch.empty(1)
         executor._input_packer = FusedMegaMoEInputPacker()
 
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_k3 import (
+            MegaMoeK3Executor,
+        )
+
         with mock.patch.dict(
             os.environ,
             {
@@ -138,7 +144,12 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
         ) as barrier, mock.patch(
             "torch.cuda.synchronize"
         ):
+            executor.cfg.activation_type = "silu"
             executor.warmup_jit([1, 4])
+            self.assertEqual(
+                [call.args[2].dtype for call in forward.call_args_list],
+                [torch.int64, torch.int64],
+            )
 
         self.assertEqual(forward.call_count, 2)
         self.assertEqual(forward_gate_pack.call_count, 4)
@@ -149,7 +160,31 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
         self.assertEqual(len(hashed), 2)
         self.assertTrue(all(payload.route_scale == 2.5 for payload in payloads))
         self.assertTrue(all(payload.input_ids is not None for payload in hashed))
+        self.assertTrue(all(payload.tid2eid.dtype == torch.int64 for payload in hashed))
         self.assertEqual(barrier.call_count, 3)
+
+        k3_executor = MegaMoeK3Executor.__new__(MegaMoeK3Executor)
+        torch.nn.Module.__init__(k3_executor)
+        k3_executor.cfg = executor.cfg
+        k3_executor.cfg.activation_type = "situ"
+        k3_executor._mega_l1_w = torch.empty(1)
+        k3_executor._input_packer = FusedMegaMoEInputPacker()
+        with mock.patch.dict(
+            os.environ, {"MODEL_WARM_UP": "1"}, clear=True
+        ), mock.patch.object(k3_executor, "forward") as k3_forward, mock.patch.object(
+            k3_executor, "forward_gate_pack"
+        ) as k3_gate_pack, mock.patch(
+            "torch.distributed.barrier"
+        ) as k3_barrier, mock.patch(
+            "torch.cuda.synchronize"
+        ):
+            k3_executor.warmup_jit([1, 4])
+        self.assertEqual(
+            [call.args[2].dtype for call in k3_forward.call_args_list],
+            [torch.int32, torch.int32],
+        )
+        k3_gate_pack.assert_not_called()
+        self.assertEqual(k3_barrier.call_count, 3)
 
     def test_unchunked_generated_counts_use_bucket_representative(self):
         tokens = generate_mega_moe_jit_token_counts(
@@ -298,9 +333,8 @@ class MegaMoeJitWarmupTest(unittest.TestCase):
         )
         for executor_type, generator_path in cases:
             with self.subTest(executor=executor_type.__name__):
-                executor = executor_type.__new__(executor_type)
-                torch.nn.Module.__init__(executor)
-                executor.cfg = config
+                with mock.patch.object(executor_type, "setup_weights"):
+                    executor = executor_type(config, quant_config=None, weights={})
                 with mock.patch(generator_path, return_value=[1]) as generator:
                     self.assertEqual(
                         executor._resolve_jit_warmup_token_counts(128), [1]

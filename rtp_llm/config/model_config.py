@@ -164,6 +164,7 @@ class ModelConfig(CppModelConfig):
 
     # Python-only fields that are allowed to be set
     _python_fields = {
+        "default_moe_strategy",
         "is_mtp",
         "is_deepseek_v41",
         "deepseek_v41_config",
@@ -779,6 +780,7 @@ class ModelConfig(CppModelConfig):
         super().__init__(*args, **kwargs)
         # Additional Python-only fields
         self.indexer_types: Optional[list[str]] = None
+        self.default_moe_strategy: str = "auto"
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None

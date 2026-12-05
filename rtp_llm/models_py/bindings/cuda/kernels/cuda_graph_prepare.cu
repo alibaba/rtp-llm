@@ -11,6 +11,7 @@
 #if USING_ROCM
 #include <hip/hip_runtime.h>
 #else
+#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #endif
 
@@ -20,11 +21,12 @@ namespace {
 
 struct PrepareTask {
     CudaGraphPrepareFillRegion fill;
-    const char*                src        = nullptr;
-    size_t                     rows       = 0;
-    size_t                     row_bytes  = 0;
-    size_t                     src_stride = 0;
-    size_t                     dst_stride = 0;
+    bool*                      valid_token_mask = nullptr;
+    const char*                src              = nullptr;
+    size_t                     rows             = 0;
+    size_t                     row_bytes        = 0;
+    size_t                     src_stride       = 0;
+    size_t                     dst_stride       = 0;
 };
 
 struct PrepareTasks {
@@ -51,6 +53,13 @@ __global__ void cudaGraphPrepareKernel(PrepareTasks params) {
     }
     const auto& task = params.tasks[blockIdx.y];
     const auto& fill = task.fill;
+    if (task.valid_token_mask != nullptr) {
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < static_cast<size_t>(fill.count);
+             i += gridDim.x * blockDim.x) {
+            task.valid_token_mask[i] = i < task.rows;
+        }
+        return;
+    }
     if (task.src == nullptr) {
         const uint32_t value =
             (fill.value_ptr ? static_cast<uint32_t>(*fill.value_ptr) : static_cast<uint32_t>(fill.value))
@@ -114,10 +123,13 @@ bool prepareRange(const void* ptr, size_t rows, size_t stride, size_t bytes, Pre
     return true;
 }
 
-#if USING_ROCM
 __global__ void cudaGraphPrepareFillKernel(CudaGraphPrepareFillParams params) {
     const int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+
+    for (int64_t i = tid; params.valid_token_mask && i < params.mask_count; i += stride) {
+        params.valid_token_mask[i] = i < params.valid_token_count;
+    }
 
     for (int32_t region_idx = 0; region_idx < params.region_count; ++region_idx) {
         const auto region = params.regions[region_idx];
@@ -131,49 +143,6 @@ __global__ void cudaGraphPrepareFillKernel(CudaGraphPrepareFillParams params) {
         }
     }
 }
-
-__global__ void prepareFlashInferDecodeParamsKernel(const int32_t* sequence_lengths_plus_1,
-                                                    const int32_t* block_ids,
-                                                    int32_t*       batch_indice,
-                                                    int32_t*       page_indice,
-                                                    int32_t*       decode_page_indptr,
-                                                    int32_t*       paged_kv_last_page_len,
-                                                    int32_t*       qo_indptr,
-                                                    int32_t*       kvlen,
-                                                    int32_t*       positions,
-                                                    int32_t        batch_size,
-                                                    int32_t        max_blocks_per_batch,
-                                                    int32_t        seq_size_per_block) {
-    // Replay path is small-batch metadata; one CUDA block avoids any host prefix-sum.
-    if (threadIdx.x != 0 || blockIdx.x != 0) {
-        return;
-    }
-
-    int32_t page_offset        = 0;
-    decode_page_indptr[0]      = 0;
-    qo_indptr[0]               = 0;
-    const int32_t safe_page_sz = seq_size_per_block > 0 ? seq_size_per_block : 1;
-
-    for (int32_t batch = 0; batch < batch_size; ++batch) {
-        const int32_t seq_len = sequence_lengths_plus_1[batch] > 1 ? sequence_lengths_plus_1[batch] : 1;
-        const int32_t pages   = (seq_len + safe_page_sz - 1) / safe_page_sz;
-
-        batch_indice[batch]           = batch;
-        positions[batch]              = seq_len - 1;
-        kvlen[batch]                  = seq_len;
-        paged_kv_last_page_len[batch] = (seq_len - 1) % safe_page_sz + 1;
-
-        const int32_t pages_to_copy = pages < max_blocks_per_batch ? pages : max_blocks_per_batch;
-        for (int32_t page = 0; page < pages_to_copy; ++page) {
-            page_indice[page_offset + page] = block_ids[batch * max_blocks_per_batch + page];
-        }
-        page_offset += pages_to_copy;
-        decode_page_indptr[batch + 1] = page_offset;
-        qo_indptr[batch + 1]          = batch + 1;
-    }
-}
-
-#endif
 
 dim3 prepareGrid(const PrepareTasks& params, size_t max_bytes) {
     const auto blocks = std::min<size_t>(64, std::max<size_t>(8, 1 + (max_bytes - 1) / 4096));
@@ -317,6 +286,21 @@ bool tryInvokeCudaGraphPrepare(const CudaGraphPrepareFillParams& fills,
             params.tasks[params.count++].fill = fill;
         }
     }
+    if (fills.valid_token_mask != nullptr && fills.mask_count > 0) {
+        if (params.count == kMaxCudaGraphPrepareFillRegions) {
+            return false;
+        }
+        PrepareRange range;
+        if (!prepareRange(fills.valid_token_mask, 1, 0, static_cast<size_t>(fills.mask_count), range)) {
+            return false;
+        }
+        const int index       = params.count++;
+        auto&     task        = params.tasks[index];
+        task.valid_token_mask = fills.valid_token_mask;
+        task.fill.count       = fills.mask_count;
+        task.rows             = fills.valid_token_count > 0 ? static_cast<size_t>(fills.valid_token_count) : 0;
+        writes[index]         = range;
+    }
     // Independent destinations are required. Conservatively retain the old
     // ordered launches for aliases, including device-sourced fill values.
     size_t max_bytes = 0;
@@ -379,13 +363,12 @@ bool tryInvokeCudaGraphPrepare(const CudaGraphPrepareFillParams& fills,
     return true;
 }
 
-#if USING_ROCM
 void invokeCudaGraphPrepareFill(CudaGraphPrepareFillParams params, CudaGraphPrepareStream stream) {
     TORCH_CHECK(params.region_count >= 0 && params.region_count <= kMaxCudaGraphPrepareFillRegions,
                 "invalid cuda graph prepare fill region count: ",
                 params.region_count);
 
-    int64_t total_count = 0;
+    int64_t total_count = params.mask_count;
     for (int32_t i = 0; i < params.region_count; ++i) {
         total_count += params.regions[i].count > 0 ? params.regions[i].count : 0;
     }
@@ -404,6 +387,53 @@ void invokeCudaGraphPrepareFill(CudaGraphPrepareFillParams params, CudaGraphPrep
     TORCH_CHECK(result == cudaSuccess, "cuda graph prepare fill kernel failed: ", cudaGetErrorString(result));
 #endif
 }
+
+#if USING_ROCM
+
+namespace {
+
+__global__ void prepareFlashInferDecodeParamsKernel(const int32_t* sequence_lengths_plus_1,
+                                                    const int32_t* block_ids,
+                                                    int32_t*       batch_indice,
+                                                    int32_t*       page_indice,
+                                                    int32_t*       decode_page_indptr,
+                                                    int32_t*       paged_kv_last_page_len,
+                                                    int32_t*       qo_indptr,
+                                                    int32_t*       kvlen,
+                                                    int32_t*       positions,
+                                                    int32_t        batch_size,
+                                                    int32_t        max_blocks_per_batch,
+                                                    int32_t        seq_size_per_block) {
+    // Replay path is small-batch metadata; one CUDA block avoids any host prefix-sum.
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    int32_t page_offset        = 0;
+    decode_page_indptr[0]      = 0;
+    qo_indptr[0]               = 0;
+    const int32_t safe_page_sz = seq_size_per_block > 0 ? seq_size_per_block : 1;
+
+    for (int32_t batch = 0; batch < batch_size; ++batch) {
+        const int32_t seq_len = sequence_lengths_plus_1[batch] > 1 ? sequence_lengths_plus_1[batch] : 1;
+        const int32_t pages   = (seq_len + safe_page_sz - 1) / safe_page_sz;
+
+        batch_indice[batch]           = batch;
+        positions[batch]              = seq_len - 1;
+        kvlen[batch]                  = seq_len;
+        paged_kv_last_page_len[batch] = (seq_len - 1) % safe_page_sz + 1;
+
+        const int32_t pages_to_copy = pages < max_blocks_per_batch ? pages : max_blocks_per_batch;
+        for (int32_t page = 0; page < pages_to_copy; ++page) {
+            page_indice[page_offset + page] = block_ids[batch * max_blocks_per_batch + page];
+        }
+        page_offset += pages_to_copy;
+        decode_page_indptr[batch + 1] = page_offset;
+        qo_indptr[batch + 1]          = batch + 1;
+    }
+}
+
+}  // namespace
 
 void invokePrepareFlashInferDecodeParams(const int32_t*         sequence_lengths_plus_1,
                                          const int32_t*         block_ids,
@@ -450,38 +480,9 @@ void invokePrepareFlashInferDecodeParams(const int32_t*         sequence_lengths
 #endif
 }
 
-#endif
-
-}  // namespace rtp_llm
-
-#if !USING_ROCM
-#include "rtp_llm/models_py/bindings/cuda/kernels/cuda_graph_prepare.h"
-
-#include <algorithm>
-#include <c10/util/Exception.h>
-#include <cub/cub.cuh>
-#include <cuda_runtime.h>
-
-namespace rtp_llm {
+#else
 
 namespace {
-
-__global__ void cudaGraphPrepareFillKernel(CudaGraphPrepareFillParams params) {
-    const int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
-
-    for (int32_t region_idx = 0; region_idx < params.region_count; ++region_idx) {
-        const auto region = params.regions[region_idx];
-        if (region.ptr == nullptr || region.count <= 0) {
-            continue;
-        }
-        for (int64_t i = tid; i < region.count; i += stride) {
-            const int32_t fill_value =
-                (region.value_ptr != nullptr ? *region.value_ptr : region.value) + region.value_offset;
-            region.ptr[i] = fill_value + region.step * i;
-        }
-    }
-}
 
 __global__ void prepareFlashInferDecodeParamsKernel(const int32_t* sequence_lengths_plus_1,
                                                     const int32_t* block_ids,
@@ -838,26 +839,6 @@ __global__ void prepareTargetVerifyWriteKernel(const int32_t* __restrict__ input
 
 }  // namespace
 
-void invokeCudaGraphPrepareFill(CudaGraphPrepareFillParams params, cudaStream_t stream) {
-    TORCH_CHECK(params.region_count >= 0 && params.region_count <= kMaxCudaGraphPrepareFillRegions,
-                "invalid cuda graph prepare fill region count: ",
-                params.region_count);
-
-    int64_t total_count = 0;
-    for (int32_t i = 0; i < params.region_count; ++i) {
-        total_count += params.regions[i].count > 0 ? params.regions[i].count : 0;
-    }
-    if (total_count <= 0) {
-        return;
-    }
-
-    constexpr int block_size = 256;
-    const int     blocks     = static_cast<int>(std::min<int64_t>((total_count + block_size - 1) / block_size, 1024));
-    cudaGraphPrepareFillKernel<<<blocks, block_size, 0, stream>>>(params);
-    const auto result = cudaGetLastError();
-    TORCH_CHECK(result == cudaSuccess, "cuda graph prepare fill kernel failed: ", cudaGetErrorString(result));
-}
-
 void invokePrepareFlashInferDecodeParams(const int32_t* sequence_lengths_plus_1,
                                          const int32_t* block_ids,
                                          int32_t*       batch_indice,
@@ -1015,6 +996,6 @@ void invokePrepareFlashInferDecodeParams(const int32_t*         sequence_lengths
                                         stream);
 }
 
-}  // namespace rtp_llm
-
 #endif
+
+}  // namespace rtp_llm

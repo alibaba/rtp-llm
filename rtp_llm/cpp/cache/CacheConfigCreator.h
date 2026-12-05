@@ -45,9 +45,7 @@ public:
                                     const ParallelismConfig&                         parallelism_config,
                                     const KVCacheConfig&                             kv_cache_config,
                                     const std::optional<SpeculativeExecutionConfig>& sp_config          = std::nullopt,
-                                    const ModelConfig*                               draft_model_config = nullptr,
-                                    bool                                             is_mtp             = false,
-                                    bool                                             is_eagle           = false);
+                                    const ModelConfig*                               draft_model_config = nullptr);
 
     static void configureLinearReplay(CacheConfig&                                      config,
                                       const ModelConfig&                                model_config,

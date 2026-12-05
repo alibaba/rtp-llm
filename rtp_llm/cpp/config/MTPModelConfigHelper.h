@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -66,41 +65,11 @@ inline void validateActiveMTPCacheLayout(const ModelConfig& active_module_config
                             "MTP module 0 must have at least one cache descriptor");
 }
 
-inline MTPModuleConfigPlan buildMTPModuleConfigPlan(const ModelConfig& model_config,
-                                                    size_t             weight_count,
-                                                    size_t             gen_num_per_cycle,
-                                                    SpeculativeType    sp_type) {
+inline MTPModuleConfigPlan buildMTPModuleConfigPlan(const ModelConfig& model_config, size_t weight_count) {
     RTP_LLM_CHECK_WITH_INFO(weight_count > 0, "MTP module config plan requires at least one layer weight");
-
-    size_t model_num = weight_count;
-    if (gen_num_per_cycle > 1 && weight_count == 1) {
-        model_num = gen_num_per_cycle;
-    } else if (gen_num_per_cycle != weight_count) {
-        model_num = std::min(weight_count, gen_num_per_cycle);
-    }
-    if (sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3) {
-        model_num = 1;
-    }
-    RTP_LLM_CHECK_WITH_INFO(model_num > 0,
-                            "MTP module config plan produced no modules: weights=%zu gen_num_per_cycle=%zu",
-                            weight_count,
-                            gen_num_per_cycle);
-
-    MTPModuleConfigPlan plan;
-    plan.source_layer_indices.reserve(model_num);
-    plan.module_configs.reserve(model_num);
-    // Runtime execution and cache loading currently use module 0 only. Keep a
-    // physical slot and its own weight for every configured module, but make
-    // inactive slots share module 0's cache layout so heterogeneous checkpoint
-    // metadata cannot change allocation or trigger an unused-module fail-fast.
     const auto active_module_config = makeSingleLayerMTPModelConfig(model_config, /*source_layer=*/0);
     validateActiveMTPCacheLayout(active_module_config);
-    for (size_t module_index = 0; module_index < model_num; ++module_index) {
-        const size_t source_layer = weight_count == 1 ? 0 : module_index;
-        plan.source_layer_indices.push_back(source_layer);
-        plan.module_configs.push_back(active_module_config);
-    }
-    return plan;
+    return {{0}, {active_module_config}};
 }
 
 }  // namespace rtp_llm

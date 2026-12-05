@@ -749,6 +749,10 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
     const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
     const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
+    // When the target runs Query-CP and the draft has no prefill CP split,
+    // restore the target's rank-local hidden states to global token order before draft prefill.
+    draft_requires_global_prefill_hidden_ = !is_block_draft_ && params.parallelism_config.prefill_cp_config.is_enabled()
+                                            && !draft_parallel.prefill_cp_config.is_enabled();
     // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
     // not share the target MTP indexer.
     mtp_indexer_share_enabled_ =
@@ -1034,6 +1038,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         }
 #endif
 
+        const bool packed_mtp_draft_update =
+            !is_block_draft_ && batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::COMPACT;
         if (!params.py_sp_model.is_none()) {
             RTP_LLM_LOG_INFO("[speculative decoding] using py model");
             const bool enable_cuda_graph = params.hw_kernel_config.enable_cuda_graph;
@@ -1058,7 +1064,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        draft_graph_allowed,
                                        false,
                                        /*enable_cache_store=*/true,
-                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::REUSE : MtpIndexerRole::NORMAL));
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::REUSE : MtpIndexerRole::NORMAL,
+                                       packed_mtp_draft_update));
             }
             /** MTP separates prefill/decode graph shapes; DSpARK/DFlash block drafts separate fixed PROPOSE/COMMIT
              * entry points. */
@@ -1083,7 +1090,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        draft_graph_allowed,
                                        dspark_prefill_commit_only_,
                                        /*enable_cache_store=*/true,
-                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL));
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL,
+                                       packed_mtp_draft_update));
             }
         }
         if (mtp_indexer_share_enabled_) {
@@ -1102,7 +1110,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               true,
                                                               false,
                                                               true,
-                                                              MtpIndexerRole::SEED));
+                                                              MtpIndexerRole::SEED,
+                                                              packed_mtp_draft_update));
         }
         break;  // NOTE: only support one mtp model now
     }
@@ -1291,7 +1300,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     GptModelOutputs   draft_model_output;
     SamplerOutput     draft_sampler_output;
     torch::Tensor     draft_last_hidden_states;
-    const bool        cp_enabled = parallelism_config_.prefill_cp_config.is_enabled();
+    const bool        cp_enabled                        = parallelism_config_.prefill_cp_config.is_enabled();
+    const bool        draft_needs_global_prefill_hidden = draft_model_ && draft_requires_global_prefill_hidden_;
     MtpTargetLogprobs target_logprobs;
 
     // placeholder for some tensors
@@ -1476,9 +1486,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     // draft model prefill
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(draft_model_forward)");
-        // CP and DSpARK target hidden states are rank-local. Do not broadcast
+        // CP and block draft target hidden states are rank-local. Do not broadcast
         // rank 0's copy; after syncing the remaining inputs, every rank binds
-        // the normalized output produced by its own target forward.
+        // the hidden states produced by its own target forward.
         if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = torch::Tensor();
         }
@@ -1492,6 +1502,11 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
         if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = model_output.all_hidden_states;
+        }
+        if (draft_needs_global_prefill_hidden) {
+            RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(restore_target_hidden_for_draft)");
+            model_input.last_hidden_states =
+                model_->restoreMtpPrefillHiddenStates(model_input.last_hidden_states, model_input);
         }
         if (is_block_draft_) {
             batch_stream_processor_->validatePrefillDSparkCommitInput(model_input);
@@ -1551,7 +1566,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         return absl::OkStatus();
     }
 
-    if (cp_enabled && !is_block_draft_) {
+    if (cp_enabled && !is_block_draft_ && !draft_needs_global_prefill_hidden) {
         draft_last_hidden_states = draft_model_->getMtpLastHiddenStates(stream_groups.totalSamplerBatchSizeOut());
         RTP_LLM_CHECK_WITH_INFO(draft_last_hidden_states.defined() && draft_last_hidden_states.numel() > 0,
                                 "CP MTP draft last-hidden buffer must contain per-request rows");
@@ -2034,6 +2049,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         } else {
             run_target_forward();
         }
+
         mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -2106,7 +2122,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         if (spec_logits_processor_present && !spec_logits_result->has_active_processor) {
             return absl::InternalError(
                 "MTP async spec logits processor is present but no verify artifact was produced; "
-                         "disable MTP/async or implement spec verify for this processor");
+                "disable MTP/async or implement spec verify for this processor");
         }
 
         if (isTpRank0()) {
@@ -3631,13 +3647,13 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         // model_input.combo_tokens assignments do not mutate this storage.
         pre_propose_token_t_raw = to_cuda_i32_flat(model_input.combo_tokens);
     }
-    const auto all_streams = stream_groups.allStreams();
 
     // Seeds remain request-scoped and TP-local. Seed/reuse decode models share
     // MegaMoE communication buffers, so DP peers can independently choose their
     // indexer path while entering the same EP collective. TP peers still agree.
     bool use_seed_graph = false;
     if (mtp_indexer_share_enabled_) {
+        const auto                 all_streams = stream_groups.allStreams();
         std::vector<torch::Tensor> seed_rows;
         bool                       all_seeded = isTpRank0() && all_streams.size() == batch_size;
         if (all_seeded) {
@@ -3719,14 +3735,12 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.draft_model_decode(build_spec_decode_input)");
         // prepare spec decode input
-        const auto tokens_per_batch = static_cast<int32_t>(propose_step_ + 1);
-        (void)tokens_per_batch;  // consumed only by the USING_CUDA fused path
         torch::Tensor input_lengths;
 #if USING_CUDA
+        const auto tokens_per_batch = static_cast<int32_t>(propose_step_ + 1);
         if (tokens_per_batch <= 8) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.draft_model_decode(build_spec_tokens_metadata_fused)");
-            draft_token_ids_t =
-                torch::empty({static_cast<int64_t>(batch_size), static_cast<int64_t>(tokens_per_batch)}, cuda_i32);
+            draft_token_ids_t = torch::empty({static_cast<int64_t>(batch_size), tokens_per_batch}, cuda_i32);
             input_lengths = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
             model_input.lm_output_indexes =
                 torch::empty({static_cast<int64_t>(batch_size * tokens_per_batch)}, cuda_i32);
@@ -4277,11 +4291,16 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         ++idx;
     }
 
-    // --- Launch async worker (unchanged) ---
+    // --- Launch async worker ---
     auto* processor                      = batch_stream_processor_.get();
     auto  spec_decode_copy               = spec_decode_output;
+    // The existing host wait must cover the last KV consumer before the worker
+    // clears pending bookkeeping and releases a finished request's cache pages.
+    // Rejection D2H was submitted on this stream before the draft update.
     spec_decode_copy.transfer_done_event = bookkeepingReadyEvent(
-        v41_async_cache_reservation_ && useDeviceInput(), spec_decode_output.transfer_done_event, draft_event);
+        (v41_async_cache_reservation_ && useDeviceInput()) || draft_event != nullptr,
+        spec_decode_output.transfer_done_event,
+        draft_event);
     auto target_logprobs_copy = std::move(target_logprobs);
     auto draft_prefill_copy   = std::move(draft_prefill_output);
     auto stream_groups_copy   = stream_groups;

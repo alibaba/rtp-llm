@@ -23,6 +23,8 @@ class WeightModule(ABC):
     # filtering. Descriptors that must select checkpoint keys *before* I/O (for
     # example a rank-local table) opt out and make ModelLoader use scratch load.
     supports_fastsafetensors_iteration = True
+    is_quant_weight: bool = False
+    is_composite_weight: bool = False
     # Descriptors may keep their output on a fixed device independently of the
     # loader's temporary conversion device and the model's execution device.
     resident_device: Optional[str] = None
@@ -721,6 +723,8 @@ class AtomicWeight(WeightModule):
 
 
 class QuantWeight(WeightModule):
+    is_quant_weight: bool = True
+
     def __init__(self, name: str, quant_config, *args, **kwargs):
         super().__init__(name)
         self.quant_config = quant_config
@@ -749,6 +753,8 @@ class CustomAtomicWeight(AtomicWeight):
 
 class CompositeWeight(WeightModule):
     """复合权重组件（如MoE、FFN）"""
+
+    is_composite_weight: bool = True
 
     def __init__(self, sub_weights: Dict[str, WeightModule], *args, **kwargs):
         super().__init__(*args, **kwargs)

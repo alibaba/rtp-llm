@@ -42,7 +42,7 @@ try:
             )
 
             _FLASH_MLA_AVAILABLE = True
-except (ImportError, AttributeError, ValueError) as e:
+except (ImportError, OSError, AttributeError, ValueError) as e:
     logging.warning(
         "[dsv4-fp8] flash_mla not available (%s); FP8 sparse attn fast path "
         "will fail unless reference is called explicitly",

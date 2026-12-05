@@ -486,6 +486,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
         .def_readwrite("indexer_native_mtp", &FMHAConfig::indexer_native_mtp)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
+        .def_readwrite("prefill_kv_workspace_budget_bytes", &FMHAConfig::prefill_kv_workspace_budget_bytes)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
             [](const FMHAConfig& self) {
@@ -501,11 +502,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
                                       self.deterministic_gemm,
-                                      self.indexer_native_mtp);
+                                      self.indexer_native_mtp,
+                                      self.prefill_kv_workspace_budget_bytes);
             },
             [](py::tuple t) {
-                if (t.size() < 11 || t.size() > 13)
-                    throw std::runtime_error("FMHAConfig: expected 11- to 13-element state, got "
+                if (t.size() < 11 || t.size() > 14)
+                    throw std::runtime_error("FMHAConfig: expected 11- to 14-element state, got "
                                              + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
@@ -522,8 +524,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
                     if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
-                    if (t.size() == 13)
+                    if (t.size() >= 13)
                         c.indexer_native_mtp = t[12].cast<bool>();
+                    if (t.size() >= 14 && !t[13].is_none())
+                        c.prefill_kv_workspace_budget_bytes = t[13].cast<int64_t>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -1246,6 +1250,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("ll_num_max_token", &MoeConfig::ll_num_max_token)
         .def_readwrite("moe_strategy", &MoeConfig::moe_strategy)
         .def_readwrite("fp4_moe_op", &MoeConfig::fp4_moe_op)
+        .def_readwrite("shared_expert_weight_shard", &MoeConfig::shared_expert_weight_shard)
         .def("to_string", &MoeConfig::to_string)
         .def(py::pickle(
             [](const MoeConfig& self) {
@@ -1261,10 +1266,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.use_all_gather,
                                       self.ll_num_max_token,
                                       self.moe_strategy,
-                                      self.fp4_moe_op);
+                                      self.fp4_moe_op,
+                                      self.shared_expert_weight_shard);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13)
+                if (t.size() < 12 || t.size() > 14)
                     throw std::runtime_error("Invalid state!");
                 MoeConfig c;
                 try {
@@ -1280,8 +1286,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.use_all_gather             = t[9].cast<bool>();
                     c.ll_num_max_token           = t[10].cast<int>();
                     c.moe_strategy               = t[11].cast<std::string>();
-                    if (t.size() == 13) {
+                    if (t.size() >= 13) {
                         c.fp4_moe_op = t[12].cast<std::string>();
+                    }
+                    if (t.size() == 14) {
+                        c.shared_expert_weight_shard = t[13].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MoeConfig unpickle error: ") + e.what());
@@ -2144,6 +2153,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("v_head_dim", &AttentionConfigs::v_head_dim)
         .def_readwrite("softmax_extra_scale", &AttentionConfigs::softmax_extra_scale)
         .def_readwrite("kv_cache_dtype", &AttentionConfigs::kv_cache_dtype)
+        .def_readwrite("mla_fp8_compute", &AttentionConfigs::mla_fp8_compute)
         .def_readwrite("need_rope_kv_cache", &AttentionConfigs::need_rope_kv_cache)
         .def_readwrite("is_sparse", &AttentionConfigs::is_sparse)
         .def_readwrite("use_sparse_gqa_fmha", &AttentionConfigs::use_sparse_gqa_fmha)

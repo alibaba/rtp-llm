@@ -249,11 +249,10 @@ def _tp_worker(rank, rendezvous):
         return buffer
 
     def gather(recv, mode, send, inplace):
-        assert mode == 0 and len(recv) == 1 and not send
+        assert mode == 0 and len(recv) == 1 and not send and inplace
         dest = recv[0].view(-1)
-        size = dest.numel() // 2
-        local = dest[rank * size : (rank + 1) * size].clone()
-        dist.all_gather_into_tensor(dest, local)
+        size = dest.numel() // dist.get_world_size()
+        dist.all_gather_into_tensor(dest, dest.narrow(0, rank * size, size))
 
     _extension.register_comm_ops(unexpected, startup_allreduce, gather, unexpected, unexpected)
     try:

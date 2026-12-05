@@ -43,6 +43,14 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
     ##############################################################################################################
     moe_group = parser.add_argument_group("MOE 专家并行")
     moe_group.add_argument(
+        "--shared_expert_weight_shard",
+        env_name="SHARED_EXPERT_WEIGHT_SHARD",
+        bind_to=(moe_config, "shared_expert_weight_shard"),
+        type=str2bool,
+        default=False,
+        help="Prefill shared expert 权重分片驻留，默认关闭",
+    )
+    moe_group.add_argument(
         "--use_deepep_moe",
         env_name="USE_DEEPEP_MOE",
         bind_to=(deep_ep_config, "use_deepep_moe"),

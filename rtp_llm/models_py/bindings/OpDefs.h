@@ -265,6 +265,7 @@ struct PyModelInitResources {
     bool                   is_speculative         = false;
     bool                   is_decode_role         = false;
     int64_t                max_context_batch_size = 1;
+    bool                   packed_mtp_draft_update = false;
 };
 
 struct PyCacheStoreInputs {
@@ -350,13 +351,19 @@ struct PyAttentionInputs {
 
     std::optional<PyPrefillCudaGaphCopyParams> prefill_cuda_graph_copy_params;
     bool                                       is_s_padded = false;
+    // Warmup/fake inputs may alias reserved block zero; graph padding alone may not.
+    bool is_warmup = false;
     // Device-side mirrors of host tensors, managed by C++ for fused D2D copy in CUDA graph.
     torch::Tensor prefix_lengths_device;
     torch::Tensor sequence_lengths_plus_1_device;
     torch::Tensor input_lengths_device;
     torch::Tensor decode_cu_seqlens_device;
 
-    // CUDA Graph mode flags
+    // SP padding / CUDA Graph valid-row metadata:
+    // valid_token_count is the host-side logical token prefix (-1 means all tokens valid);
+    // valid_token_mask is populated for captured SP graphs and padded eager inputs.
+    torch::Tensor valid_token_mask;
+    int64_t       valid_token_count = -1;
     bool is_cuda_graph = false;  // True when running in CUDA graph mode (capture or replay)
 
     std::optional<PyContextParallelParams> context_parallel_info;

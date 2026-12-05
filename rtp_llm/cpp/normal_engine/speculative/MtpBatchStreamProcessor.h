@@ -93,8 +93,9 @@ public:
 
     // Produce the next round's immutable page table by applying the exact
     // state-block permutation used by GenerateStream::specUpdate. Other
-    // cache groups are copied unchanged.  Keeping this operation tensor-native lets
-    // proposal/verify overlap host bookkeeping without a per-round D2H join.
+    // cache groups are copied unchanged. Each state group uses its own token
+    // span; non-state spans may be zero. Keeping this operation tensor-native
+    // lets proposal/verify overlap host bookkeeping without a per-round D2H join.
     static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
                                                       const torch::Tensor&               previous_seq_lengths,
                                                       const torch::Tensor&               accept_lengths,
