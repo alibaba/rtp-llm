@@ -8,6 +8,7 @@ from torch import nn
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
+from rtp_llm.models_py.utils import arm_legacy_mqa
 from rtp_llm.models_py.utils.arch import is_sm10x
 from rtp_llm.ops.compute_ops import LayerKVCache, rtp_llm_ops
 
@@ -31,10 +32,21 @@ from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
 )
 
 
-def _fp8_mqa_logits_compat(*args, **kwargs):
-    if deep_gemm is not None and hasattr(deep_gemm, "fp8_mqa_logits"):
-        return deep_gemm.fp8_mqa_logits(*args, **kwargs)
-    return legacy_fp8_mqa_logits(*args, **kwargs)
+def _query_num_heads(q: torch.Tensor) -> Optional[int]:
+    try:
+        return q.size(-2)
+    except IndexError:
+        return None
+
+
+def _fp8_mqa_logits_compat(q, *args, **kwargs):
+    if (
+        hasattr(deep_gemm, "fp8_mqa_logits")
+        and arm_legacy_mqa.restored_support(deep_gemm, q.device, _query_num_heads(q))
+        is not False
+    ):
+        return deep_gemm.fp8_mqa_logits(q, *args, **kwargs)
+    return legacy_fp8_mqa_logits(q, *args, **kwargs)
 
 
 _paged_mqa_context_lens_dim: Optional[int] = None
@@ -42,8 +54,13 @@ _paged_mqa_context_lens_dim: Optional[int] = None
 
 def _get_paged_mqa_logits_metadata_compat(
     context_lens: torch.Tensor, block_kv: int, num_sms: int
-) -> torch.Tensor:
+) -> Optional[torch.Tensor]:
     """Prepare a schedule before the logits call has resolved the vendor ABI."""
+    get_metadata = arm_legacy_mqa.group128_metadata(
+        deep_gemm, context_lens.device, block_kv
+    )
+    if get_metadata is None:
+        return None
     flat = context_lens.reshape(-1).contiguous()
     cached_dim = _paged_mqa_context_lens_dim
     lengths = (
@@ -54,12 +71,12 @@ def _get_paged_mqa_logits_metadata_compat(
     # Metadata acceptance alone does not establish the logits ABI. Only the
     # complete logits call below may publish _paged_mqa_context_lens_dim.
     try:
-        return deep_gemm.get_paged_mqa_logits_metadata(lengths, block_kv, num_sms)
+        return get_metadata(lengths, block_kv, num_sms)
     except (AssertionError, RuntimeError) as error:
         if cached_dim is not None:
             raise
         try:
-            return deep_gemm.get_paged_mqa_logits_metadata(flat, block_kv, num_sms)
+            return get_metadata(flat, block_kv, num_sms)
         except (AssertionError, RuntimeError) as fallback_error:
             raise error from fallback_error
 
@@ -83,7 +100,20 @@ def _fp8_paged_mqa_logits_compat(
     rank only after the complete logits call succeeds, instead of coupling
     RTP-LLM to a vendor package version string.
     """
-    if deep_gemm is None or not hasattr(deep_gemm, "fp8_paged_mqa_logits"):
+    get_metadata = (
+        arm_legacy_mqa.group128_metadata(deep_gemm, q.device, block_kv)
+        if schedule_metadata is None
+        else None
+    )
+    if (
+        deep_gemm is None
+        or not hasattr(deep_gemm, "fp8_paged_mqa_logits")
+        or (schedule_metadata is None and get_metadata is None)
+        or arm_legacy_mqa.restored_support(
+            deep_gemm, q.device, _query_num_heads(q), block_kv
+        )
+        is False
+    ):
         return legacy_fp8_paged_mqa_logits(
             q, kv_cache, weights, context_lens, block_table, max_context_len
         )
@@ -104,7 +134,8 @@ def _fp8_paged_mqa_logits_compat(
         try:
             metadata = schedule_metadata
             if metadata is None:
-                metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                assert get_metadata is not None
+                metadata = get_metadata(
                     adapted_context_lens,
                     block_kv,
                     deep_gemm.get_num_sms(),

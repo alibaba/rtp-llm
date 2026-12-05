@@ -99,14 +99,16 @@ def _count_mqa_dispatch():
         _legacy_fallback_mod.legacy_fp8_mqa_logits = original_fallback
 
 
-def _assert_mqa_path(counted, fallback, expected_calls: int) -> None:
+def _assert_mqa_path(
+    counted, fallback, expected_calls: int, num_heads: int = 64
+) -> None:
     """DeepGEMM-path assertion: the dispatch must match the shared predicate.
 
     Predicate true → the numeric assertions above ran on DeepGEMM and the
     entry point was called ``expected_calls`` times; predicate false → they ran
     on the Triton fallback instead.
     """
-    expects_deepgemm = supports_mqa_logits(torch.device("cuda"))
+    expects_deepgemm = supports_mqa_logits(torch.device("cuda"), num_heads)
     expected_deepgemm = expected_calls if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else expected_calls
     assert counted.mqa == expected_deepgemm, (
@@ -373,9 +375,7 @@ def test_prefill_chunked():
 
     ref = _bf16_reference(q_bf16, k_recon, weights, qpos_full, ratio)
     with _count_mqa_dispatch() as (counted, fallback):
-        cand_single = _fp8_path(
-            q_bf16, weights, pool_uint8, T_live, qpos_full, ratio
-        )
+        cand_single = _fp8_path(q_bf16, weights, pool_uint8, T_live, qpos_full, ratio)
 
         # Chunked: split S → [0, mid), [mid, S). Each chunk's own qpos / output.
         mid = S // 2

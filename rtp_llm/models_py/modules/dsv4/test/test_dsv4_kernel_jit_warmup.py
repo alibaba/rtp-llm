@@ -708,6 +708,69 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
         self.assertEqual(sorted(shapes.keys()), [(64, 128)])
         self.assertEqual(shapes[(64, 128)]["name"], "indexer")
 
+    def test_fp8_mqa_logits_warmup_respects_runtime_support_predicate(self):
+        from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as score_mod
+
+        shapes = {
+            (6, 128): {"name": "unsupported_heads"},
+            (64, 128): {"name": "supported_heads"},
+        }
+        launched = []
+
+        with mock.patch.object(
+            warmup_module, "model_warm_up_enabled", return_value=True
+        ), mock.patch.object(
+            warmup_module, "_is_cuda_device", return_value=True
+        ), mock.patch.object(
+            warmup_module, "_assert_not_capturing"
+        ), mock.patch.object(
+            warmup_module, "_dist_rank", return_value=0
+        ), mock.patch.object(
+            warmup_module, "_sync_cuda"
+        ), mock.patch.object(
+            warmup_module, "_release_cuda_cache"
+        ), mock.patch.object(
+            warmup_module,
+            "_run_deepgemm_warmup_launches_serialized",
+            side_effect=lambda _label, fn: fn(),
+        ), mock.patch.object(
+            warmup_module,
+            "_launch_dummy_fp8_mqa_logits",
+            side_effect=lambda *, key, device: launched.append(key),
+        ):
+            # Non-restored >=2.8.1 wheel on SM100 uses Triton fallback at runtime,
+            # so JIT warmup must not launch DeepGEMM fp8_mqa_logits.
+            non_restored = SimpleNamespace(fp8_mqa_logits=mock.Mock())
+            warmup_module._FP8_MQA_LOGITS_JIT_WARMED_KEYS.clear()
+            with mock.patch.object(
+                torch.cuda, "get_device_capability", return_value=(10, 0)
+            ), mock.patch.multiple(
+                score_mod,
+                _deep_gemm=non_restored,
+                _HAS_DEEP_GEMM_MQA=True,
+                _DEEP_GEMM_SM100_LEGACY_OK=False,
+            ):
+                warmup_fp8_mqa_logits_jit(shapes, device=torch.device("cuda"))
+            self.assertEqual(launched, [])
+
+            # Restored wheel on SM100 warms only valid group-128 head counts.
+            restored = SimpleNamespace(
+                fp8_mqa_logits=mock.Mock(),
+                get_legacy_paged_mqa_logits_metadata=mock.Mock(),
+            )
+            warmup_module._FP8_MQA_LOGITS_JIT_WARMED_KEYS.clear()
+            with mock.patch.object(
+                torch.cuda, "get_device_capability", return_value=(10, 0)
+            ), mock.patch.multiple(
+                score_mod,
+                _deep_gemm=restored,
+                _HAS_DEEP_GEMM_MQA=True,
+                _DEEP_GEMM_SM100_LEGACY_OK=False,
+            ):
+                warmup_fp8_mqa_logits_jit(shapes, device=torch.device("cuda"))
+            self.assertEqual(launched, [(64, 128)])
+            warmup_module._FP8_MQA_LOGITS_JIT_WARMED_KEYS.clear()
+
     def test_dense_warmup_m_grid_covers_sm100_non_power_of_two_layouts(self):
         grid = _generate_dense_gemm_warmup_m_grid(
             max_m=500000,
