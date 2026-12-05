@@ -155,6 +155,14 @@ class Qwen4RuntimeSnapshot:
 
 
 def freeze_runtime_config(config, parallelism):
+    quant_config = config.quant_config
+    try:
+        model_recipe = quant_config.model_recipe
+    except AttributeError:
+        model_recipe = None
+    model_recipe = model_recipe or (
+        quant_config.get_method() if quant_config else None
+    )
     snapshot = Qwen4RuntimeSnapshot(
         Qwen4Options(config.qwen4_ple_prefetch_mb),
         CheckpointGeometry.from_config(config),
@@ -163,10 +171,7 @@ def freeze_runtime_config(config, parallelism):
             if getattr(config, "_qwen4_nvfp4_source", False)
             else "FP8" if getattr(config, "_qwen4_fp8_source", False) else "BF16"
         ),
-        (
-            getattr(config.quant_config, "model_recipe", None)
-            or (config.quant_config.get_method() if config.quant_config else None)
-        ),
+        model_recipe,
         int(parallelism.get_attn_tp_size()),
         bool(config.is_mtp),
         (
@@ -254,7 +259,7 @@ def build_qwen4_quant_config(quantization, source_fp8, source_nvfp4=False):
             source_fp8
             or requested is not None
             and (
-                not isinstance(requested, ModelOptFp4Config)
+                type(requested) is not ModelOptFp4Config
                 or requested.model_recipe != QWEN4_NVFP4_RECIPE
                 or not requested.is_quanted()
                 or requested.bits != 4
@@ -279,7 +284,7 @@ def build_qwen4_quant_config(quantization, source_fp8, source_nvfp4=False):
     # The official checkpoint already carries routed E4M3 + block128 scales.
     # Preserve that format by default, including on SM90 where NVFP4 is absent.
     if full_fp8 and (
-        requested is None or isinstance(requested, Fp8BlockWiseQuantConfig)
+        requested is None or type(requested) is Fp8BlockWiseQuantConfig
     ):
         if requested is not None and (
             requested.bits != 8 or requested.group_size() != 128
@@ -334,18 +339,30 @@ def validate_qwen4_runtime(config, parallelism):
         raise RuntimeError("qwen4_exp requires complete checkpoint PLE/QSA geometry")
     full_fp8 = bool(getattr(config, "_qwen4_full_fp8_nvfp4", False))
     quant = getattr(config, "quant_config", None)
-    if getattr(config, "_qwen4_nvfp4_mixed_source", False):
+    try:
+        full_fp8_source = bool(config._qwen4_full_fp8)
+    except AttributeError:
+        full_fp8_source = False
+    try:
+        nvfp4_mixed_source = config._qwen4_nvfp4_mixed_source
+    except AttributeError:
+        nvfp4_mixed_source = False
+    if nvfp4_mixed_source:
         if (
-            not isinstance(quant, ModelOptFp4Config)
+            type(quant) is not ModelOptFp4Config
             or quant.model_recipe != QWEN4_NVFP4_RECIPE
             or not quant.is_quanted()
             or quant.bits != 4
             or quant.group_size() != 16
             or full_fp8
-            or getattr(config, "_qwen4_full_fp8", False)
+            or full_fp8_source
         ):
             raise RuntimeError("qwen4_exp requires the offline NVFP4 precision recipe")
-        if config.is_mtp or int(getattr(config, "gen_num_per_cycle", 0)) > 0:
+        try:
+            gen_num_per_cycle = int(config.gen_num_per_cycle)
+        except AttributeError:
+            gen_num_per_cycle = 0
+        if config.is_mtp or gen_num_per_cycle > 0:
             raise RuntimeError(
                 "qwen4_exp offline NVFP4 currently requires MTP disabled"
             )
@@ -369,18 +386,26 @@ def validate_qwen4_runtime(config, parallelism):
             raise RuntimeError(
                 "qwen4_exp offline NVFP4 TP shards must preserve 16-element blocks"
             )
-    native_fp8 = bool(getattr(config, "_qwen4_full_fp8", False)) and not full_fp8
-    if (full_fp8 or native_fp8) and getattr(config, "tie_word_embeddings", False):
-        raise RuntimeError("qwen4_exp FP8/NVFP4 requires untied word embeddings")
+    native_fp8 = full_fp8_source and not full_fp8
+    if full_fp8 or native_fp8:
+        try:
+            tie_word_embeddings = config.tie_word_embeddings
+        except AttributeError:
+            tie_word_embeddings = False
+        if tie_word_embeddings:
+            raise RuntimeError("qwen4_exp FP8/NVFP4 requires untied word embeddings")
     if full_fp8 and not is_qwen4_precision_recipe(quant):
         raise RuntimeError("qwen4_exp requires the complete FP8/NVFP4 precision recipe")
-    if (full_fp8 or native_fp8) and int(getattr(parallelism, "ep_size", 1)) > int(
-        parallelism.get_attn_tp_size()
-    ):
-        raise RuntimeError(
-            "qwen4_exp FP8/NVFP4 requires ep_size <= attention TP; "
-            "rejecting before PLE weight loading"
-        )
+    if full_fp8 or native_fp8:
+        try:
+            ep_size = parallelism.ep_size
+        except AttributeError:
+            ep_size = 1
+        if int(ep_size) > int(parallelism.get_attn_tp_size()):
+            raise RuntimeError(
+                "qwen4_exp FP8/NVFP4 requires ep_size <= attention TP; "
+                "rejecting before PLE weight loading"
+            )
     source_nvfp4 = bool(getattr(config, "_qwen4_nvfp4_source", False))
     if source_nvfp4 and not (
         isinstance(quant, ModelOptFp4Config)
@@ -389,14 +414,19 @@ def validate_qwen4_runtime(config, parallelism):
         and quant.group_size() == 16
     ):
         raise RuntimeError("Qwen4 NVFP4 source requires prequantized group-16 experts")
-    if native_fp8 and (
-        not isinstance(quant, Fp8BlockWiseQuantConfig)
-        or not quant.is_quanted()
-        or quant.bits != 8
-        or quant.group_size() != 128
-        or not getattr(config, "_qwen4_fp8_source", False)
-    ):
-        raise RuntimeError("qwen4_exp requires native official block128 FP8 weights")
+    if native_fp8:
+        try:
+            fp8_source = config._qwen4_fp8_source
+        except AttributeError:
+            fp8_source = False
+        if (
+            type(quant) is not Fp8BlockWiseQuantConfig
+            or not quant.is_quanted()
+            or quant.bits != 8
+            or quant.group_size() != 128
+            or not fp8_source
+        ):
+            raise RuntimeError("qwen4_exp requires native official block128 FP8 weights")
     if not (full_fp8 or native_fp8 or source_nvfp4) and quant is not None:
         raise RuntimeError(
             "qwen4_exp BF16 execution requires an unquantized checkpoint"
@@ -448,8 +478,14 @@ def validate_qwen4_runtime(config, parallelism):
             ple_short_conv_state_len,
         )
 
-        conv_kernel = int(getattr(config, "_qwen4_ple_conv_kernel_size", 0))
-        ngram_size = int(getattr(config, "_qwen4_ngram_size", 0))
+        try:
+            conv_kernel = int(config._qwen4_ple_conv_kernel_size)
+        except AttributeError:
+            conv_kernel = 0
+        try:
+            ngram_size = int(config._qwen4_ngram_size)
+        except AttributeError:
+            ngram_size = 0
         if conv_kernel > 0 and ngram_size > 0:
             state_len = ple_short_conv_state_len(conv_kernel, ngram_size)
             if state_len + (gamma + 1) > PLE_CONV_RING_SIZE:
@@ -458,5 +494,5 @@ def validate_qwen4_runtime(config, parallelism):
                     f"<= {PLE_CONV_RING_SIZE}; got {state_len} + ({gamma} + 1) > "
                     f"{PLE_CONV_RING_SIZE}"
                 )
-        if attn_config is not None and not getattr(config, "is_mtp", False):
+        if attn_config is not None and not config.is_mtp:
             attn_config.enable_engram_token_windows = True

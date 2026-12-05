@@ -48,16 +48,23 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             )
         )
         quant_config = config.model_config.quant_config
-        checker.check(
-            quant_config is not None
-            and (
-                not quant_config.is_quanted()
-                or (
-                    getattr(quant_config, "model_recipe", None) == QWEN4_NVFP4_RECIPE
-                    and getattr(config.model_config, "_qwen4_nvfp4_mixed_source", False)
+        quant_ok = False
+        if quant_config is not None:
+            if not quant_config.is_quanted():
+                quant_ok = True
+            else:
+                try:
+                    model_recipe = quant_config.model_recipe
+                except AttributeError:
+                    model_recipe = None
+                try:
+                    mixed_nvfp4_source = config.model_config._qwen4_nvfp4_mixed_source
+                except AttributeError:
+                    mixed_nvfp4_source = False
+                quant_ok = bool(
+                    model_recipe == QWEN4_NVFP4_RECIPE and mixed_nvfp4_source
                 )
-            )
-        )
+        checker.check(quant_ok)
         checker.check(not config.has_redundant_experts)
         checker.check(not config.model_config.eplb_config.enable_eplb())
         checker.check(config.tp_size == config.ep_size or tensor_parallel)

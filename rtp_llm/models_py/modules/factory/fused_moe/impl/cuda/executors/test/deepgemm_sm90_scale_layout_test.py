@@ -153,13 +153,10 @@ class DeepGemmSM90ScaleLayoutTest(unittest.TestCase):
                     graphs.append(graph)
                 for routing, offset in (("uniform", 13), ("skewed", 31)):
                     fresh = make_payload(rows, routing, offset)
-                    for attr in (
-                        "expert_x",
-                        "expert_x_scale",
-                        "expert_topk_ids",
-                        "expert_topk_weights",
-                    ):
-                        getattr(payload, attr).copy_(getattr(fresh, attr))
+                    payload.expert_x.copy_(fresh.expert_x)
+                    payload.expert_x_scale.copy_(fresh.expert_x_scale)
+                    payload.expert_topk_ids.copy_(fresh.expert_topk_ids)
+                    payload.expert_topk_weights.copy_(fresh.expert_topk_weights)
                     payload.expert_tokens_meta.expert_num_tokens.copy_(
                         fresh.expert_tokens_meta.expert_num_tokens
                     )

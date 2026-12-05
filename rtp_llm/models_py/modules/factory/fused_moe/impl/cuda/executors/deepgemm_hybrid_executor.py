@@ -75,7 +75,10 @@ from rtp_llm.ops import compute_ops
 from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
 from rtp_llm.utils.model_weight import W
 
-_native_contiguous_silu_fp8 = getattr(compute_ops, "sm90_contiguous_silu_fp8", None)
+try:
+    _native_contiguous_silu_fp8 = compute_ops.sm90_contiguous_silu_fp8
+except AttributeError:
+    _native_contiguous_silu_fp8 = None
 
 _SM120_TRITON_MIN_TOKENS = 1
 _SM120_TRITON_MAX_TOKENS = 32
@@ -356,12 +359,28 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             self._sm90_mn_major_scales
             and _native_contiguous_silu_fp8 is not None
         )
+        try:
+            dp_size = config.dp_size
+        except AttributeError:
+            dp_size = 0
+        try:
+            model_config = config.model_config
+        except AttributeError:
+            model_config = None
+        try:
+            qwen4_full_fp8 = model_config._qwen4_full_fp8
+        except AttributeError:
+            qwen4_full_fp8 = False
+        try:
+            qwen4_full_fp8_nvfp4 = model_config._qwen4_full_fp8_nvfp4
+        except AttributeError:
+            qwen4_full_fp8_nvfp4 = False
         self._h20_compact_fp8 = (
             self._sm90_mn_major_scales
             and config.tp_size == config.ep_size == 2
-            and getattr(config, "dp_size", 0) == 1
-            and getattr(getattr(config, "model_config", None), "_qwen4_full_fp8", False)
-            and not getattr(config.model_config, "_qwen4_full_fp8_nvfp4", False)
+            and dp_size == 1
+            and bool(qwen4_full_fp8)
+            and not qwen4_full_fp8_nvfp4
             and self.w13_weight.dtype == self.w2_weight.dtype == torch.float8_e4m3fn
             and self.w13_weight_scale_inv.dtype
             == self.w2_weight_scale_inv.dtype
@@ -646,8 +665,11 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         hidden_states_scale = payload.expert_x_scale
         topk_idx = payload.expert_topk_ids
         topk_weights = payload.expert_topk_weights
-        global_context = getattr(payload, "router_context", None)
-        if isinstance(global_context, GlobalExpertIdsContext):
+        try:
+            global_context = payload.router_context
+        except AttributeError:
+            global_context = None
+        if type(global_context) is GlobalExpertIdsContext:
             phase = h20_compact_moe_phase.get()
             if _is_cuda_graph_warmup_or_capture():
                 use_compact = self._qwen4_sm90_mixed_graph and phase in (

@@ -32,12 +32,14 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 
 def is_enabled(env=None):
     source = os.environ if env is None else env
-    return source.get("RTP_DUMMY_SERVE", "").strip().lower() in ENABLE_VALUES
+    raw = source["RTP_DUMMY_SERVE"] if "RTP_DUMMY_SERVE" in source else ""
+    return raw.strip().lower() in ENABLE_VALUES
 
 
 def _resolve_start_port(env=None):
     source = os.environ if env is None else env
-    raw = source.get("START_PORT", "").strip() or str(DEFAULT_START_PORT)
+    raw_env = source["START_PORT"] if "START_PORT" in source else ""
+    raw = raw_env.strip() or str(DEFAULT_START_PORT)
     try:
         port = int(raw)
     except ValueError:
@@ -151,7 +153,11 @@ class _DummyHandler(BaseHTTPRequestHandler):
         )
 
     def _read_json_body(self):
-        header = self.headers.get("Content-Length")
+        header = (
+            self.headers["Content-Length"]
+            if "Content-Length" in self.headers
+            else None
+        )
         if header is None:
             return None, "missing Content-Length"
         try:
@@ -186,12 +192,21 @@ class _DummyHandler(BaseHTTPRequestHandler):
         )
 
     def _chat_reply(self, request):
-        messages = request.get("messages") if isinstance(request, dict) else None
+        messages = (
+            request["messages"]
+            if type(request) is dict and "messages" in request
+            else None
+        )
         user_text = None
-        if isinstance(messages, list):
+        if type(messages) is list:
             for message in messages:
-                if isinstance(message, dict) and message.get("role") == "user":
-                    user_text = str(message.get("content"))
+                if (
+                    type(message) is dict
+                    and "role" in message
+                    and message["role"] == "user"
+                ):
+                    content = message["content"] if "content" in message else None
+                    user_text = str(content)
                     break
         suffix = (
             "last user message: %r" % user_text
@@ -204,12 +219,13 @@ class _DummyHandler(BaseHTTPRequestHandler):
         )
 
     def _send_chat_completion(self, request):
-        model = request.get("model") if isinstance(request, dict) else None
-        if not isinstance(model, str) or not model:
+        is_dict = type(request) is dict
+        model = request["model"] if is_dict and "model" in request else None
+        if type(model) is not str or not model:
             model = DUMMY_MODEL_ID
         reply = self._chat_reply(request)
         created = int(time.time())
-        if request.get("stream") is True:
+        if is_dict and "stream" in request and request["stream"] is True:
             chunks = [
                 {
                     "id": "chatcmpl-dummy",

@@ -42,9 +42,12 @@ from rtp_llm.ops import RopeStyle
 def _variant_total(fn):
     """Compiled variant count across devices (triton>=3.6 ``device_caches``)."""
     total = 0
-    caches = getattr(fn, "device_caches", None) or {}
+    try:
+        caches = fn.device_caches or {}
+    except AttributeError:
+        caches = {}
     for cache in caches.values():
-        entry = cache[0] if isinstance(cache, tuple) else cache
+        entry = cache[0] if type(cache) is tuple else cache
         total += len(entry)
     return total
 
@@ -326,10 +329,13 @@ class QsaRopeFusedSM90Test(unittest.TestCase):
         fused = self._geometry(self._context([8], [5]), 5, config)
         with patch(MODULE + ".try_build_text_rope", return_value=None):
             eager = self._geometry(self._context([8], [5]), 5, config)
-        for name in ("current_cos", "current_sin", "rope_cos", "rope_sin"):
-            torch.testing.assert_close(
-                getattr(fused, name), getattr(eager, name), rtol=0, atol=0
-            )
+        for fused_val, eager_val in (
+            (fused.current_cos, eager.current_cos),
+            (fused.current_sin, eager.current_sin),
+            (fused.rope_cos, eager.rope_cos),
+            (fused.rope_sin, eager.rope_sin),
+        ):
+            torch.testing.assert_close(fused_val, eager_val, rtol=0, atol=0)
         # MTP draft prefix reuse (equal-axis text MRoPE): the block-start
         # rope goes through build_qsa_rope_from_logical_positions fused.
         mrope = self.config("Mrope")
@@ -346,10 +352,15 @@ class QsaRopeFusedSM90Test(unittest.TestCase):
                 mrope,
                 draft_prefix_reuse=True,
             )
-        for name in ("current_cos", "current_sin", "rope_cos", "rope_sin"):
+        for fused_val, eager_val in (
+            (fused_draft.current_cos, eager_draft.current_cos),
+            (fused_draft.current_sin, eager_draft.current_sin),
+            (fused_draft.rope_cos, eager_draft.rope_cos),
+            (fused_draft.rope_sin, eager_draft.rope_sin),
+        ):
             torch.testing.assert_close(
-                getattr(fused_draft, name),
-                getattr(eager_draft, name),
+                fused_val,
+                eager_val,
                 rtol=0,
                 atol=0,
             )

@@ -29,10 +29,13 @@ from rtp_llm.models_py.kernels.cuda.qwen4_ple import page_quant as ple_page_proj
 
 
 def _variant_total(fn):
-    caches = getattr(fn, "device_caches", None) or {}
+    try:
+        caches = fn.device_caches or {}
+    except AttributeError:
+        caches = {}
     total = 0
     for cache in caches.values():
-        entry = cache[0] if isinstance(cache, tuple) else cache
+        entry = cache[0] if type(cache) is tuple else cache
         total += len(entry)
     return total
 

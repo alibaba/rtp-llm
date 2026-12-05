@@ -44,8 +44,8 @@ class Qwen4ServingContractTest(unittest.TestCase):
         generation = json.loads(
             (Path(self.model_path) / "generation_config.json").read_text()
         )
-        eos = generation.get("eos_token_id", [])
-        self.eos_token_ids = set(eos if isinstance(eos, list) else [eos])
+        eos = generation["eos_token_id"] if "eos_token_id" in generation else []
+        self.eos_token_ids = set(eos if type(eos) is list else [eos])
         self.eos_token_ids.add(self.tokenizer.eos_token_id)
         self.eos_token_ids.discard(None)
         devices = list(get_gpu_ids())
@@ -256,7 +256,9 @@ class Qwen4ServingContractTest(unittest.TestCase):
                 ),
             ),
         )
-        self.assertIs(actual.get("finished"), True, actual)
+        self.assertIs(
+            actual["finished"] if "finished" in actual else None, True, actual
+        )
         self.assertEqual(len(actual["output_ids"]), 1)
         self.assertEqual(len(actual["output_ids"][0]), new_tokens)
         self.assertTrue(

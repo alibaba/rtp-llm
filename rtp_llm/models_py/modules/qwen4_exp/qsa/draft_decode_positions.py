@@ -21,14 +21,22 @@ def _decode_positions_config(
 
     sections = (0, 0, 0)
     if target_mrope:
-        sections = tuple(
-            int(getattr(config, name, -1))
-            for name in ("mrope_dim1", "mrope_dim2", "mrope_dim3")
-        )
+        try:
+            sections = (
+                int(config.mrope_dim1),
+                int(config.mrope_dim2),
+                int(config.mrope_dim3),
+            )
+        except AttributeError:
+            return None
+        try:
+            mrope_interleaved = bool(config.mrope_interleaved)
+        except AttributeError:
+            mrope_interleaved = False
         if not (
             is_qsa_rope_style(config, "Mrope")
             and int(config.index_factor) == 3
-            and bool(getattr(config, "mrope_interleaved", False))
+            and mrope_interleaved
             and sum(sections) == 32
             and min(sections) >= 0
             and sections[1] <= 11

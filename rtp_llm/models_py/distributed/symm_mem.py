@@ -159,6 +159,7 @@ class TorchSymmMemCommunicator:
     }
     # One-shot avoids separate staging and output copies for small TP2 tensors.
     _H20_TP2_ONE_SHOT_MAX_BYTES = 320 * 1024
+    _has_multicast: bool = True
 
     def __init__(self, group: ProcessGroup, device: Union[int, str, torch.device]):
         """
@@ -270,27 +271,36 @@ class TorchSymmMemCommunicator:
         requires_multicast = (
             self.world_size in self._WORLD_SIZES_MULTIMEM[self.device_capability]
         )
-        local_multicast_ok = (
-            handle.multicast_ptr != 0
-            and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
-        )
+        symm_mem_ops = torch.ops.symm_mem
+        try:
+            _ = symm_mem_ops.multimem_all_gather_out
+            has_multimem_all_gather = True
+        except AttributeError:
+            has_multimem_all_gather = False
+        local_multicast_ok = handle.multicast_ptr != 0 and has_multimem_all_gather
         local_ok = True
         if requires_multicast:
             if handle.multicast_ptr == 0:
                 local_ok = False
                 reason = "torch symmetric memory multicast operations are not supported"
-            elif not hasattr(torch.ops.symm_mem, "multimem_all_gather_out"):
+            elif not has_multimem_all_gather:
                 local_ok = False
                 reason = (
                     "torch.ops.symm_mem.multimem_all_gather_out is not available in "
                     "this PyTorch build"
                 )
-        elif not hasattr(torch.ops.symm_mem, "two_shot_all_reduce_"):
-            local_ok = False
-            reason = (
-                "torch.ops.symm_mem.two_shot_all_reduce_ is not available in "
-                "this PyTorch build"
-            )
+        else:
+            try:
+                _ = symm_mem_ops.two_shot_all_reduce_
+                has_two_shot_all_reduce = True
+            except AttributeError:
+                has_two_shot_all_reduce = False
+            if not has_two_shot_all_reduce:
+                local_ok = False
+                reason = (
+                    "torch.ops.symm_mem.two_shot_all_reduce_ is not available in "
+                    "this PyTorch build"
+                )
         if not local_ok:
             logging.warning(
                 "TorchSymmMemCommunicator: %s, voting to disable for this group.",
@@ -307,16 +317,23 @@ class TorchSymmMemCommunicator:
             self.group, local_multicast_ok, "multicast"
         )
         if not self._has_multicast:
+            try:
+                group_name = self.group.group_name
+            except AttributeError:
+                group_name = "default"
             logging.info(
                 "TorchSymmMemCommunicator: multicast unavailable on group %s "
                 "(world_size=%d); enabling P2P symmetric-memory all_reduce only.",
-                getattr(self.group, "group_name", "default"),
+                group_name,
                 self.world_size,
             )
 
         self._one_shot_copy_out = None
         if self.world_size == 2:
-            one_shot = getattr(torch.ops.symm_mem, "one_shot_all_reduce_copy_out", None)
+            try:
+                one_shot = symm_mem_ops.one_shot_all_reduce_copy_out
+            except AttributeError:
+                one_shot = None
             if _agree_across_group(
                 self.group,
                 one_shot is not None and self.device_capability == 9,
@@ -431,7 +448,7 @@ class TorchSymmMemCommunicator:
         """
         if (
             self.disabled
-            or not getattr(self, "_has_multicast", True)
+            or not self._has_multicast
             or shard.dtype != self.dtype
             or not shard.is_contiguous()
         ):

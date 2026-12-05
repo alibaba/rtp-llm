@@ -12,7 +12,11 @@ def _pageable_htod_count(trace_events):
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "gpu_memcpy" and "HtoD (Pageable" in (e.get("name") or "")
+        if "cat" in e
+        and e["cat"] == "gpu_memcpy"
+        and "name" in e
+        and e["name"]
+        and "HtoD (Pageable" in e["name"]
     )
 
 

@@ -48,6 +48,7 @@ class QwenAttentionFp8RuntimeTest(unittest.TestCase):
             moe_config=SimpleNamespace(use_all_gather=True),
             moe_quant_method="FP8_PER_BLOCK",
             enable_cuda_graph=True,
+            has_redundant_experts=False,
         )
         registry = StrategyRegistry()
         registry.register(CudaFp8PerBlockNoDPStrategy())

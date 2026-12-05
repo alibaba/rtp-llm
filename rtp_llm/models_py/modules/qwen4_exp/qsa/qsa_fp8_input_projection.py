@@ -81,7 +81,11 @@ def try_prepare_qsa_triple(x: torch.Tensor, qkv_proj, gate, qk_proj):
         if qkv_proj._should_use_flashinfer(x)
         else qkv_proj._deepgemm_linear
     )
-    if getattr(backend, "scale_ue8m0", False) or not _unmodified(
+    try:
+        scale_ue8m0 = backend.scale_ue8m0
+    except AttributeError:
+        scale_ue8m0 = False
+    if scale_ue8m0 or not _unmodified(
         backend, ("forward", "quantize_input", "forward_quantized")
     ):
         return None

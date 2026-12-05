@@ -140,30 +140,36 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
             else:
                 consumer = projection._deepgemm_linear
 
-        if (
-            type(consumer) in (CudaFp8DeepGEMMLinear, CudaFp8FlashinferLinear)
-            and getattr(consumer, "scale_ue8m0", False) == (not sm90)
-            and consumer.K == x.shape[1]
-            and consumer.N == 2560
-            and consumer.weight.device == x.device
-            and _unmodified(self, ("forward",))
-            and _unmodified(self.native, ("forward",))
-            and _unmodified(consumer, ("forward", "quantize_input", "forward_quantized"))
-            and not torch.nn.modules.module._global_forward_pre_hooks
-            and not torch.nn.modules.module._global_forward_hooks
-        ):
-            groups = 8
-            if sm90 and x.shape[0] <= 256:
-                groups = 1 if x.shape[0] < 48 else 2 if x.shape[0] <= 64 else 4
-            quantized, scales = launch_norm_quant(
-                x,
-                gate,
-                self.weight,
-                self.eps,
-                groups=groups,
-                scale_ue8m0=not sm90,
-                v2=v2,
-                pdl=pre_ready_gate and sm90_pdl_enabled(x.device),
-            )
-            return consumer.forward_quantized(quantized, scales)
+        if type(consumer) in (CudaFp8DeepGEMMLinear, CudaFp8FlashinferLinear):
+            try:
+                scale_ue8m0 = consumer.scale_ue8m0
+            except AttributeError:
+                scale_ue8m0 = False
+            if (
+                scale_ue8m0 == (not sm90)
+                and consumer.K == x.shape[1]
+                and consumer.N == 2560
+                and consumer.weight.device == x.device
+                and _unmodified(self, ("forward",))
+                and _unmodified(self.native, ("forward",))
+                and _unmodified(
+                    consumer, ("forward", "quantize_input", "forward_quantized")
+                )
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+            ):
+                groups = 8
+                if sm90 and x.shape[0] <= 256:
+                    groups = 1 if x.shape[0] < 48 else 2 if x.shape[0] <= 64 else 4
+                quantized, scales = launch_norm_quant(
+                    x,
+                    gate,
+                    self.weight,
+                    self.eps,
+                    groups=groups,
+                    scale_ue8m0=not sm90,
+                    v2=v2,
+                    pdl=pre_ready_gate and sm90_pdl_enabled(x.device),
+                )
+                return consumer.forward_quantized(quantized, scales)
         return projection(self(x, gate))

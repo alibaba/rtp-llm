@@ -726,6 +726,44 @@ class OpenaiComparer(BaseComparer):
                     )
                 )
 
+    @staticmethod
+    def _read_aux_info_field(aux_info: Any, field: str) -> Any:
+        aux_type = type(aux_info)
+        class_attr = None
+        has_class_attr = False
+        is_descriptor = False
+        for cls in aux_type.__mro__:
+            if field in cls.__dict__:
+                class_attr = cls.__dict__[field]
+                has_class_attr = True
+                break
+        if has_class_attr:
+            desc_mro = type(class_attr).__mro__
+            is_descriptor = any("__get__" in c.__dict__ for c in desc_mro)
+            is_data_descriptor = is_descriptor and any(
+                "__set__" in c.__dict__ or "__delete__" in c.__dict__
+                for c in desc_mro
+            )
+            if is_data_descriptor:
+                try:
+                    return class_attr.__get__(aux_info, aux_type)
+                except AttributeError:
+                    return None
+        try:
+            instance_fields = vars(aux_info)
+        except TypeError:
+            instance_fields = None
+        if instance_fields is not None and field in instance_fields:
+            return instance_fields[field]
+        if has_class_attr:
+            if is_descriptor:
+                try:
+                    return class_attr.__get__(aux_info, aux_type)
+                except AttributeError:
+                    return None
+            return class_attr
+        return None
+
     def compare_result(
         self,
         expect_result: Union[ChatCompletionResponse, ChatCompletionStreamResponse],
@@ -733,8 +771,15 @@ class OpenaiComparer(BaseComparer):
     ) -> None:
         if self.qr_info.get("grammar_constraint_only"):
             self._validate_grammar_constraint(actual_result)
-            minimum_aux_info = self.qr_info.get("compare_config", {}).get(
-                "minimum_aux_info", {}
+            compare_config = (
+                self.qr_info["compare_config"]
+                if "compare_config" in self.qr_info
+                else {}
+            )
+            minimum_aux_info = (
+                compare_config["minimum_aux_info"]
+                if "minimum_aux_info" in compare_config
+                else {}
             )
             if minimum_aux_info:
                 if actual_result.aux_info is None:
@@ -744,12 +789,10 @@ class OpenaiComparer(BaseComparer):
                         f"{minimum_aux_info}",
                     )
                 for field, minimum in minimum_aux_info.items():
-                    actual = getattr(actual_result.aux_info, field, None)
+                    actual = self._read_aux_info_field(actual_result.aux_info, field)
                     if (
-                        isinstance(minimum, bool)
-                        or not isinstance(minimum, (int, float))
-                        or isinstance(actual, bool)
-                        or not isinstance(actual, (int, float))
+                        type(minimum) not in (int, float)
+                        or type(actual) not in (int, float)
                         or actual < minimum
                     ):
                         raise SmokeException(
@@ -816,7 +859,11 @@ class OpenaiComparer(BaseComparer):
                         )
                     )
 
-        minimum_aux_info = compare_config.get("minimum_aux_info", {})
+        minimum_aux_info = (
+            compare_config["minimum_aux_info"]
+            if "minimum_aux_info" in compare_config
+            else {}
+        )
         if minimum_aux_info:
             if actual_result.aux_info is None:
                 diffs.append(
@@ -828,12 +875,10 @@ class OpenaiComparer(BaseComparer):
                 )
             else:
                 for field, minimum in minimum_aux_info.items():
-                    actual = getattr(actual_result.aux_info, field, None)
+                    actual = self._read_aux_info_field(actual_result.aux_info, field)
                     if (
-                        isinstance(minimum, bool)
-                        or not isinstance(minimum, (int, float))
-                        or isinstance(actual, bool)
-                        or not isinstance(actual, (int, float))
+                        type(minimum) not in (int, float)
+                        or type(actual) not in (int, float)
                         or actual < minimum
                     ):
                         diffs.append(

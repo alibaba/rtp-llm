@@ -270,9 +270,9 @@ def fused_mix_reduce_fp8(
 ) -> MixReduceFp8Bundle:
     if not is_fp8_supported(logits, normed, branches):
         raise ValueError("unsupported Qwen4 gated residual FP8 mix layout")
-    mode_id = _FP8_MODE_IDS.get(mode)
-    if mode_id is None:
+    if mode not in _FP8_MODE_IDS:
         raise ValueError(f"unsupported Qwen4 gated residual FP8 mix mode: {mode}")
+    mode_id = _FP8_MODE_IDS[mode]
     rows = int(logits.shape[0])
     hidden = int(logits.shape[1]) // branches
     groups = hidden // 128

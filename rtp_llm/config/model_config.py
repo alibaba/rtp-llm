@@ -972,7 +972,11 @@ class ModelConfig(CppModelConfig):
         # Load quant_config. An explicit online W8A8 request is intentionally
         # handled before the legacy checkpoint-first path: it may reuse a W8A8
         # checkpoint, but it must never silently turn into another scheme.
-        if getattr(self, "_qwen4_nvfp4_mixed_source", False):
+        try:
+            nvfp4_mixed_source = self._qwen4_nvfp4_mixed_source
+        except AttributeError:
+            nvfp4_mixed_source = False
+        if nvfp4_mixed_source:
             from rtp_llm.config.qwen4_exp_config import build_qwen4_quant_config
 
             # Generic ModelOpt parsing cannot represent the mixed manifest.

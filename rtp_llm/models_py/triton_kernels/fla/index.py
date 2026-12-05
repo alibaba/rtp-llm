@@ -13,11 +13,18 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return cu_seqlens[1:] - cu_seqlens[:-1]
 
 
+def _get_host_lengths(cu_seqlens: torch.LongTensor):
+    try:
+        return cu_seqlens._host_lengths
+    except AttributeError:
+        return None
+
+
 @tensor_cache
 def prepare_chunk_indices(
     cu_seqlens: torch.LongTensor, chunk_size: int
 ) -> torch.LongTensor:
-    host_lengths = getattr(cu_seqlens, "_host_lengths", None)
+    host_lengths = _get_host_lengths(cu_seqlens)
     if host_lengths is not None and len(host_lengths) > 0:
         counts = [triton.cdiv(n, chunk_size) for n in host_lengths]
         indices = torch.cat([torch.arange(n, dtype=cu_seqlens.dtype) for n in counts])
@@ -42,7 +49,7 @@ def prepare_chunk_indices(
 def prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor, chunk_size: int
 ) -> torch.LongTensor:
-    host_lengths = getattr(cu_seqlens, "_host_lengths", None)
+    host_lengths = _get_host_lengths(cu_seqlens)
     if host_lengths is not None:
         offsets = [0]
         for n in host_lengths:

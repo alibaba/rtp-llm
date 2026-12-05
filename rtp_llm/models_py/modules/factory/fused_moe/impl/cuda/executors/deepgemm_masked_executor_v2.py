@@ -56,12 +56,20 @@ class DeepGemmMaskedExecutorV2(DeepGemmHybridExecutor):
         # Qwen4 auto-selects this executor for decode graph capture. Large
         # prefills still need the compact grouped layout: the masked layout
         # reserves a full token-capacity slab for every local expert.
+        try:
+            qwen4_full_fp8 = config.model_config._qwen4_full_fp8
+        except AttributeError:
+            qwen4_full_fp8 = False
+        try:
+            qwen4_full_fp8_nvfp4 = config.model_config._qwen4_full_fp8_nvfp4
+        except AttributeError:
+            qwen4_full_fp8_nvfp4 = False
         self._qwen4_sm90_mixed_graph = (
             config.moe_strategy == "auto"
             and config.enable_cuda_graph
             and torch.cuda.get_device_capability(self.w13_weight.device) == (9, 0)
-            and getattr(config.model_config, "_qwen4_full_fp8", False)
-            and not getattr(config.model_config, "_qwen4_full_fp8_nvfp4", False)
+            and bool(qwen4_full_fp8)
+            and not qwen4_full_fp8_nvfp4
         )
 
     def can_consume_global_expert_ids(
@@ -95,12 +103,16 @@ class DeepGemmMaskedExecutorV2(DeepGemmHybridExecutor):
         apply_router_weight_on_input: bool,
         extra_expert_args: Optional[dict[str, Any]],
     ) -> CombineForwardPayload:
+        try:
+            expert_ids_are_local = payload.expert_ids_are_local
+        except AttributeError:
+            expert_ids_are_local = False
         compact_limit = (
             _H20_COMPACT_EAGER_MAX_ROWS
             if (
                 self._h20_compact_fp8
                 and h20_compact_moe_phase.get() == "eager"
-                and getattr(payload, "expert_ids_are_local", False)
+                and expert_ids_are_local
             )
             else self.masked_max_token_num
         )
@@ -110,9 +122,11 @@ class DeepGemmMaskedExecutorV2(DeepGemmHybridExecutor):
             and payload.expert_x.shape[0] > compact_limit
             and not _is_cuda_graph_warmup_or_capture()
         ):
-            if isinstance(
-                getattr(payload, "router_context", None), GlobalExpertIdsContext
-            ):
+            try:
+                router_context = payload.router_context
+            except AttributeError:
+                router_context = None
+            if type(router_context) is GlobalExpertIdsContext:
                 raise RuntimeError(
                     "Global expert ID payload cannot fall through to a legacy consumer"
                 )

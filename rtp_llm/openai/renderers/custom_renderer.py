@@ -135,9 +135,9 @@ def _fixed_output_token_budget(
     maximum = config.max_new_tokens if config is not None else request.max_tokens
     minimum = resolved.min_new_tokens
     if (
-        isinstance(maximum, int)
+        type(maximum) is int
         and maximum > 0
-        and isinstance(minimum, int)
+        and type(minimum) is int
         and minimum >= maximum
     ):
         return maximum
@@ -1200,7 +1200,13 @@ class CustomChatRenderer:
             3. No stop word: "hello world"
                -> Returns ("hello world", False)
         """
-        if not delta_string or getattr(status, "fixed_output_token_budget", 0):
+        if not delta_string:
+            return delta_string, False
+        try:
+            fixed_budget = status.fixed_output_token_budget
+        except AttributeError:
+            fixed_budget = 0
+        if fixed_budget:
             return delta_string, False
 
         # Truncate at complete stop words

@@ -193,7 +193,7 @@ class Qwen4ProfilerRangesTest(unittest.TestCase):
             tp_reduce_module.all_reduce_target_graph(torch.zeros(1), "tp")
 
         self.assertEqual(events[:1], [("range", "qwen4.tp_all_reduce")])
-        self.assertEqual(captured.get("group"), "tp")
+        self.assertEqual(captured["group"] if "group" in captured else None, "tp")
 
 
 if __name__ == "__main__":

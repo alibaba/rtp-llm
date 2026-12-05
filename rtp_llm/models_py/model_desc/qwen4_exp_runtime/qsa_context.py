@@ -81,14 +81,32 @@ class Qwen4ExpQSARuntimeContext:
         return DeviceChecks() if checks is None else checks
 
     def host_values(self, tensor: torch.Tensor) -> list[int]:
-        if (
-            tensor.is_cuda
-            and getattr(self.main_inputs, "is_prefill", False)
-            and not getattr(self.main_inputs, "is_cuda_graph", False)
-        ):
-            for name in ("input_lengths", "prefix_lengths"):
-                if tensor is getattr(self.main_inputs, name, None):
-                    return host_input_mirror(self.main_inputs, name).tolist()
+        if tensor.is_cuda:
+            try:
+                is_prefill = bool(self.main_inputs.is_prefill)
+            except AttributeError:
+                is_prefill = False
+            try:
+                is_cuda_graph = bool(self.main_inputs.is_cuda_graph)
+            except AttributeError:
+                is_cuda_graph = False
+            if is_prefill and not is_cuda_graph:
+                try:
+                    input_lengths = self.main_inputs.input_lengths
+                except AttributeError:
+                    input_lengths = None
+                if tensor is input_lengths:
+                    return host_input_mirror(
+                        self.main_inputs, "input_lengths"
+                    ).tolist()
+                try:
+                    prefix_lengths = self.main_inputs.prefix_lengths
+                except AttributeError:
+                    prefix_lengths = None
+                if tensor is prefix_lengths:
+                    return host_input_mirror(
+                        self.main_inputs, "prefix_lengths"
+                    ).tolist()
         # This cache belongs to one forward invocation, never a graph buffer's
         # address across steps. Keep the tensor owner alongside the host values.
         cache = self.metadata_cache

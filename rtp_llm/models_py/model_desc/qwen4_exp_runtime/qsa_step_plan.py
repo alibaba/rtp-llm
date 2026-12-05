@@ -119,8 +119,47 @@ def clear_step_plan_cache() -> None:
     _PREFILL_FACTS_CACHE.clear()
 
 
+def _optional_input_attr(inputs: Any, name: str) -> Any:
+    try:
+        if name == "input_lengths":
+            return inputs.input_lengths
+        if name == "prefix_lengths":
+            return inputs.prefix_lengths
+        if name == "sequence_lengths":
+            return inputs.sequence_lengths
+        if name == "combo_position_ids":
+            return inputs.combo_position_ids
+        if name == "cu_seqlens_device":
+            return inputs.cu_seqlens_device
+        if name == "cu_kv_seqlens_device":
+            return inputs.cu_kv_seqlens_device
+    except AttributeError:
+        return None
+    raise ValueError(f"unsupported attention input attribute: {name!r}")
+
+
+def _region_mode_flags(inputs: Any) -> tuple[bool, bool, bool, bool]:
+    try:
+        is_prefill = bool(inputs.is_prefill)
+    except AttributeError:
+        is_prefill = False
+    try:
+        is_target_verify = bool(inputs.is_target_verify)
+    except AttributeError:
+        is_target_verify = False
+    try:
+        is_cuda_graph = bool(inputs.is_cuda_graph)
+    except AttributeError:
+        is_cuda_graph = False
+    try:
+        is_s_padded = bool(inputs.is_s_padded)
+    except AttributeError:
+        is_s_padded = False
+    return (is_prefill, is_target_verify, is_cuda_graph, is_s_padded)
+
+
 def _tensor_fingerprint(tensor: Any) -> tuple[int, int] | None:
-    if not isinstance(tensor, torch.Tensor):
+    if not torch.is_tensor(tensor):
         return None
     if torch.is_inference(tensor):
         # Inference tensors do not track a version counter: reading
@@ -153,9 +192,12 @@ def graph_decode_visible_lengths(
     inputs: Any, batch: int, device: torch.device
 ) -> torch.Tensor:
     """Read the replay-updated GPU length, never a captured host-to-device copy."""
-    lengths = getattr(inputs, "sequence_lengths_plus_1_device", None)
+    try:
+        lengths = inputs.sequence_lengths_plus_1_device
+    except AttributeError:
+        lengths = None
     if (
-        not isinstance(lengths, torch.Tensor)
+        not torch.is_tensor(lengths)
         or lengths.device != device
         or lengths.dtype != torch.int32
         or tuple(lengths.shape) != (batch,)
@@ -185,14 +227,14 @@ def host_input_mirror(main_inputs: Any, name: str) -> torch.Tensor | None:
     fresh Python Tensor per access) reuses a single readback while keeping the
     backing storage alive until eviction.
     """
-    tensor = getattr(main_inputs, name, None)
-    if not isinstance(tensor, torch.Tensor):
+    tensor = _optional_input_attr(main_inputs, name)
+    if not torch.is_tensor(tensor):
         return None
     if tensor.device.type == "cpu":
         return tensor
     fingerprint = _tensor_fingerprint(tensor)
     key = _tensor_storage_key(tensor)
-    entry = _MIRROR_CACHE.get(key)
+    entry = _MIRROR_CACHE[key] if key in _MIRROR_CACHE else None
     if entry is not None:
         _owner, mirror, cached = entry
         if cached == fingerprint:
@@ -219,9 +261,12 @@ def host_cu_seqlens_mirror(main_inputs: Any, batch_size: int) -> torch.Tensor | 
     anything else keeps the legacy device comparison, which also preserves
     the legacy behavior for a device tensor of the wrong length.
     """
-    mirror = getattr(main_inputs, "cu_seqlens", None)
+    try:
+        mirror = main_inputs.cu_seqlens
+    except AttributeError:
+        mirror = None
     if (
-        not isinstance(mirror, torch.Tensor)
+        not torch.is_tensor(mirror)
         or mirror.device.type != "cpu"
         or mirror.dtype != torch.int32
         or mirror.dim() != 1
@@ -271,8 +316,8 @@ def prefill_mirror_facts(main_inputs: Any) -> PrefillMirrorFacts | None:
     """
     lengths_mirror = host_input_mirror(main_inputs, "input_lengths")
     prefixes_mirror = host_input_mirror(main_inputs, "prefix_lengths")
-    if not isinstance(lengths_mirror, torch.Tensor) or not isinstance(
-        prefixes_mirror, torch.Tensor
+    if not torch.is_tensor(lengths_mirror) or not torch.is_tensor(
+        prefixes_mirror
     ):
         return None
     fingerprint = (
@@ -283,7 +328,7 @@ def prefill_mirror_facts(main_inputs: Any) -> PrefillMirrorFacts | None:
         _tensor_storage_key(lengths_mirror),
         _tensor_storage_key(prefixes_mirror),
     )
-    entry = _PREFILL_FACTS_CACHE.get(key)
+    entry = _PREFILL_FACTS_CACHE[key] if key in _PREFILL_FACTS_CACHE else None
     if entry is not None:
         _cached_lengths, _cached_prefixes, facts, cached_fp = entry
         if cached_fp == fingerprint:
@@ -319,7 +364,7 @@ def has_nonzero_prefill_prefix(main_inputs: Any) -> bool:
     facts = prefill_mirror_facts(main_inputs)
     if facts is None:
         prefixes = host_input_mirror(main_inputs, "prefix_lengths")
-        if not isinstance(prefixes, torch.Tensor):
+        if not torch.is_tensor(prefixes):
             return False
         return bool(prefixes.numel()) and bool(torch.any(prefixes != 0).item())
     return facts.has_nonzero_prefix
@@ -331,17 +376,41 @@ def rope_signature(rope_config: Any) -> tuple:
     Layers construct their own ``rope_config`` pybind objects with identical
     values, so the cache compares this signature instead of object identity.
     """
+    try:
+        scale = rope_config.scale
+    except AttributeError:
+        scale = 1.0
+    try:
+        mrope_dim1 = rope_config.mrope_dim1
+    except AttributeError:
+        mrope_dim1 = 0
+    try:
+        mrope_dim2 = rope_config.mrope_dim2
+    except AttributeError:
+        mrope_dim2 = 0
+    try:
+        mrope_dim3 = rope_config.mrope_dim3
+    except AttributeError:
+        mrope_dim3 = 0
+    try:
+        mrope_interleaved = rope_config.mrope_interleaved
+    except AttributeError:
+        mrope_interleaved = False
+    try:
+        indexer_is_neox_style = rope_config.indexer_is_neox_style
+    except AttributeError:
+        indexer_is_neox_style = True
     return (
         _normalized_rope_style_name(rope_config.style),
         int(rope_config.index_factor),
         int(rope_config.dim),
         float(rope_config.base),
-        float(getattr(rope_config, "scale", 1.0) or 1.0),
-        int(getattr(rope_config, "mrope_dim1", 0) or 0),
-        int(getattr(rope_config, "mrope_dim2", 0) or 0),
-        int(getattr(rope_config, "mrope_dim3", 0) or 0),
-        bool(getattr(rope_config, "mrope_interleaved", False)),
-        bool(getattr(rope_config, "indexer_is_neox_style", True)),
+        float(scale or 1.0),
+        int(mrope_dim1 or 0),
+        int(mrope_dim2 or 0),
+        int(mrope_dim3 or 0),
+        bool(mrope_interleaved),
+        bool(indexer_is_neox_style),
     )
 
 
@@ -453,7 +522,7 @@ def _collect_region_fingerprints(regions: tuple) -> tuple[dict[str, tuple[int, i
     """
     return tuple(
         {
-            name: _tensor_fingerprint(getattr(inputs, name, None))
+            name: _tensor_fingerprint(_optional_input_attr(inputs, name))
             for name in _METADATA_CONSISTENCY_SOURCES
         }
         for inputs in regions
@@ -476,14 +545,15 @@ def _regions_agree_metadata_only(context: Any, plan: Qwen4ExpPrefillStepPlan) ->
         or plan.indexer_state_inputs is not context.indexer_state_inputs
     ):
         return False
-    main_inputs = context.main_inputs
+    main_flags = _region_mode_flags(context.main_inputs)
     for inputs in (context.indexer_kv_inputs, context.indexer_state_inputs):
-        for name in ("is_prefill", "is_target_verify", "is_cuda_graph", "is_s_padded"):
-            if bool(getattr(inputs, name, False)) != bool(
-                getattr(main_inputs, name, False)
-            ):
-                return False
-        if getattr(inputs, "context_parallel_info", None) is not None:
+        if _region_mode_flags(inputs) != main_flags:
+            return False
+        try:
+            cp_info = inputs.context_parallel_info
+        except AttributeError:
+            cp_info = None
+        if cp_info is not None:
             return False
     if _collect_region_fingerprints(_cache_regions(context)) != plan.region_fingerprints:
         return False
@@ -522,7 +592,7 @@ def _step_plan_applies(
     if rope_dtype is not None and plan.rope_dtype != rope_dtype:
         return False
     for name, fingerprint in plan.source_fingerprints.items():
-        if _tensor_fingerprint(getattr(context.main_inputs, name, None)) != fingerprint:
+        if _tensor_fingerprint(_optional_input_attr(context.main_inputs, name)) != fingerprint:
             return False
     # Per-step CPU mirrors: the build read the mirrors once and froze their
     # values into the plan.  The source fingerprints above already cover the
@@ -560,7 +630,7 @@ def _step_plan_applies(
 
 def _collect_fingerprints(main_inputs: Any) -> dict[str, tuple[int, int] | None]:
     return {
-        name: _tensor_fingerprint(getattr(main_inputs, name, None))
+        name: _tensor_fingerprint(_optional_input_attr(main_inputs, name))
         for name in _FINGERPRINT_SOURCES
     }
 
@@ -569,9 +639,9 @@ def _collect_source_tensors(main_inputs: Any) -> tuple:
     return tuple(
         tensor
         for tensor in (
-            getattr(main_inputs, name, None) for name in _FINGERPRINT_SOURCES
+            _optional_input_attr(main_inputs, name) for name in _FINGERPRINT_SOURCES
         )
-        if isinstance(tensor, torch.Tensor)
+        if torch.is_tensor(tensor)
     )
 
 
@@ -910,7 +980,7 @@ def prefix_reuse_fused_geometry_supported(
         batch_size > 0
         and head_dim == 128
         and 0 < head_num <= 65535
-        and all(isinstance(n, int) and n > 0 for n in lengths)
+        and all(type(n) is int and n > 0 for n in lengths)
         and max(lengths, default=0) <= 65535
         and kv_tokens_per_block in (64, 128)
         and state_tokens_per_block == kv_tokens_per_block
@@ -950,9 +1020,11 @@ def _build_step_writer_geometry(
     window neither form can serve keeps the legacy per-call writer (the
     bundle is not paid for nothing).
     """
-    if qsa_strict_validation_enabled() or bool(
-        getattr(context.main_inputs, "is_s_padded", False)
-    ):
+    try:
+        is_s_padded = bool(context.main_inputs.is_s_padded)
+    except AttributeError:
+        is_s_padded = False
+    if qsa_strict_validation_enabled() or is_s_padded:
         return None
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
         build_indexer_writer_geometry,
@@ -972,16 +1044,18 @@ def _build_step_writer_geometry(
         batch_size=len(host_lengths),
         device=cu_seqlens.device,
     )
-    host_kv_table = getattr(
-        context.indexer_kv_inputs, "kv_cache_kernel_block_id", None
-    )
-    if not isinstance(host_kv_table, torch.Tensor) or host_kv_table.device.type != "cpu":
+    try:
+        host_kv_table = context.indexer_kv_inputs.kv_cache_kernel_block_id
+    except AttributeError:
         host_kv_table = None
-    host_state_table = getattr(
-        context.indexer_state_inputs, "kv_cache_block_id", None
-    )
+    if not torch.is_tensor(host_kv_table) or host_kv_table.device.type != "cpu":
+        host_kv_table = None
+    try:
+        host_state_table = context.indexer_state_inputs.kv_cache_block_id
+    except AttributeError:
+        host_state_table = None
     if (
-        not isinstance(host_state_table, torch.Tensor)
+        not torch.is_tensor(host_state_table)
         or host_state_table.device.type != "cpu"
     ):
         host_state_table = None
@@ -1593,11 +1667,15 @@ def build_cold_step_plan(
         if not bool(torch.equal(cu_seqlens, expected_cu)):
             raise RuntimeError("qwen4_exp QSA cu_seqlens do not match input_lengths")
 
+    try:
+        is_s_padded = bool(main_inputs.is_s_padded)
+    except AttributeError:
+        is_s_padded = False
     defer_cu = (
         ratio == 4
         and state_tokens_per_block == kv_tokens_per_block
         and device.type == "cuda"
-        and not getattr(main_inputs, "is_s_padded", False)
+        and not is_s_padded
     )
     if not defer_cu:
         check_cu_partition()
@@ -1752,7 +1830,7 @@ def get_prefill_step_plan(
     )
     key = (id(context.main_inputs), token_count, mode)
     if not qsa_strict_validation_enabled():
-        entry = _STEP_PLAN_CACHE.get(key)
+        entry = _STEP_PLAN_CACHE[key] if key in _STEP_PLAN_CACHE else None
         if entry is not None:
             _, plan = entry
             if _step_plan_applies(
@@ -1794,7 +1872,7 @@ def get_cold_step_plan(
     """Return this step's frozen zero-prefix prefill plan (cache or build)."""
     key = (id(context.main_inputs), token_count, MODE_COLD_PREFILL)
     if not qsa_strict_validation_enabled():
-        entry = _STEP_PLAN_CACHE.get(key)
+        entry = _STEP_PLAN_CACHE[key] if key in _STEP_PLAN_CACHE else None
         if entry is not None:
             _, plan = entry
             if _step_plan_applies(
@@ -1865,6 +1943,6 @@ def prefill_step_plan_hit(
     if batch_size is not None and plan.batch_size != batch_size:
         return None
     for name, fingerprint in plan.source_fingerprints.items():
-        if _tensor_fingerprint(getattr(main_inputs, name, None)) != fingerprint:
+        if _tensor_fingerprint(_optional_input_attr(main_inputs, name)) != fingerprint:
             return None
     return plan

@@ -320,12 +320,12 @@ class Qwen4VitSeparationTest(unittest.TestCase):
             self.assertEqual(
                 list(output.split_size), [expected[i][0].shape[0] for i in indices]
             )
-            for field, offset in (
-                ("multimodal_embedding", 0),
-                ("multimodal_pos_id", 1),
-                ("multimodal_feature_hash", 2),
+            for field, actual_pb, offset in (
+                ("multimodal_embedding", output.multimodal_embedding, 0),
+                ("multimodal_pos_id", output.multimodal_pos_id, 1),
+                ("multimodal_feature_hash", output.multimodal_feature_hash, 2),
             ):
-                actual = trans_tensor(getattr(output, field))
+                actual = trans_tensor(actual_pb)
                 target = torch.cat([expected[i][offset] for i in indices])
                 torch.testing.assert_close(actual, target, rtol=0, atol=0)
                 self.assertTrue(
@@ -423,14 +423,9 @@ class Qwen4VitSeparationTest(unittest.TestCase):
                         worker=index,
                         stage=stage,
                         tensors=[
-                            *(
-                                digest(trans_tensor(getattr(output, field)))
-                                for field in (
-                                    "multimodal_embedding",
-                                    "multimodal_pos_id",
-                                    "multimodal_feature_hash",
-                                )
-                            ),
+                            digest(trans_tensor(output.multimodal_embedding)),
+                            digest(trans_tensor(output.multimodal_pos_id)),
+                            digest(trans_tensor(output.multimodal_feature_hash)),
                             *(
                                 digest(trans_tensor(extra))
                                 for extra in output.multimodal_extra_input

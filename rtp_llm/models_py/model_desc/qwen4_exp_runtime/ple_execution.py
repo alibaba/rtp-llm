@@ -50,12 +50,16 @@ class PLEExecution:
 
     @staticmethod
     def _has_trusted_host_table(state_inputs: PyAttentionInputs) -> bool:
-        host_table = getattr(state_inputs, "kv_cache_block_id", None)
-        device_table = getattr(state_inputs, "kv_cache_block_id_device", None)
+        if type(state_inputs) is not PyAttentionInputs:
+            return False
+        try:
+            host_table = state_inputs.kv_cache_block_id
+            device_table = state_inputs.kv_cache_block_id_device
+        except AttributeError:
+            return False
         return (
-            type(state_inputs) is PyAttentionInputs
-            and isinstance(host_table, torch.Tensor)
-            and isinstance(device_table, torch.Tensor)
+            torch.is_tensor(host_table)
+            and torch.is_tensor(device_table)
             and host_table.device.type == "cpu"
             and host_table.dtype == torch.int32
             and host_table.ndim == 2
@@ -64,8 +68,15 @@ class PLEExecution:
         )
 
     def _validate_ple_mode(self, attention_inputs: PyAttentionInputs) -> None:
-        cp_config = getattr(self.parallelism_config, "prefill_cp_config", None)
-        if getattr(attention_inputs, "context_parallel_info", None) is not None or (
+        try:
+            cp_config = self.parallelism_config.prefill_cp_config
+        except AttributeError:
+            cp_config = None
+        try:
+            context_parallel_info = attention_inputs.context_parallel_info
+        except AttributeError:
+            context_parallel_info = None
+        if context_parallel_info is not None or (
             cp_config is not None and cp_config.is_enabled()
         ):
             raise RuntimeError("qwen4_exp PLE does not support context parallelism")
@@ -88,7 +99,7 @@ class PLEExecution:
         *,
         min_width: int = 2,
     ) -> torch.Tensor:
-        if engram_windows is None or not isinstance(engram_windows, torch.Tensor):
+        if not torch.is_tensor(engram_windows):
             raise RuntimeError(
                 "qwen4_exp PLE requires PyModelInputs.engram_token_windows ([N, 4])"
             )
@@ -125,21 +136,29 @@ class PLEExecution:
         if state_inputs.is_cuda_graph:
             return {}
         self._validate_ple_mode(state_inputs)
-        raw_windows = (
-            getattr(inputs, "engram_token_windows", None)
-            if engram_windows is None
-            else engram_windows
-        )
+        if engram_windows is None:
+            try:
+                raw_windows = inputs.engram_token_windows
+            except AttributeError:
+                raw_windows = None
+        else:
+            raw_windows = engram_windows
         if raw_windows is None or raw_windows.numel() == 0:
             return {}
         device = enabled[0][1].ple_embedding.vocab_sizes.device
         min_width = max(ple.ple_embedding.ngram_size for _, ple in enabled)
         expected_rows = int(inputs.input_ids.numel())
         if expected_rows == 0:
-            pp_intermediates = getattr(inputs, "pp_intermediates", None)
-            if isinstance(pp_intermediates, Mapping):
-                pp_hidden = pp_intermediates.get("hidden_states")
-                if isinstance(pp_hidden, torch.Tensor) and pp_hidden.ndim >= 1:
+            try:
+                pp_intermediates = inputs.pp_intermediates
+            except AttributeError:
+                pp_intermediates = None
+            if (
+                issubclass(type(pp_intermediates), Mapping)
+                and "hidden_states" in pp_intermediates
+            ):
+                pp_hidden = pp_intermediates["hidden_states"]
+                if torch.is_tensor(pp_hidden) and pp_hidden.ndim >= 1:
                     expected_rows = int(pp_hidden.shape[0])
         windows = self._resolve_engram_windows(
             raw_windows,
@@ -299,7 +318,10 @@ class PLEExecution:
                     "qwen4_exp PLE target verify graph batch/token geometry is invalid"
                 )
             query_len = num_tokens // batch_size
-            prefix_source = getattr(state_inputs, "prefix_lengths_device", None)
+            try:
+                prefix_source = state_inputs.prefix_lengths_device
+            except AttributeError:
+                prefix_source = None
             if prefix_source is None or int(prefix_source.numel()) != batch_size:
                 prefix_source = state_inputs.prefix_lengths
             prefixes_device = prefix_source.to(
@@ -427,11 +449,20 @@ class PLEExecution:
             raise RuntimeError("qwen4_exp PLE prefill prefix lengths are inconsistent")
 
         state_len = ple.short_conv_state_len
-        host_table = getattr(state_inputs, "kv_cache_block_id", None)
-        device_table = getattr(state_inputs, "kv_cache_block_id_device", None)
+        try:
+            host_table = state_inputs.kv_cache_block_id
+        except AttributeError:
+            host_table = None
+        try:
+            device_table = state_inputs.kv_cache_block_id_device
+        except AttributeError:
+            device_table = None
         trusted_host_table = self._has_trusted_host_table(state_inputs)
         pair_kwargs = {"trusted_host_table": True} if trusted_host_table else {}
-        padded = bool(getattr(state_inputs, "is_s_padded", False))
+        try:
+            padded = bool(state_inputs.is_s_padded)
+        except AttributeError:
+            padded = False
 
         # Gather initial conv_buffer [1, state_len, hc_hidden] for any request
         # with prefix > 0 (supports page-aligned prefix reuse AND non-page-aligned
@@ -505,7 +536,7 @@ class PLEExecution:
                 req_hyper,
                 req_windows,
                 page_size,
-                conv_buffer=init_states.get(idx),
+                conv_buffer=init_states[idx] if idx in init_states else None,
                 embeddings=req_emb,
                 add_residual=True,
             )
@@ -633,9 +664,10 @@ class PLEExecution:
             block_table = block_table.to(device=hyper_states.device, non_blocking=True)
 
         if graph_capture:
-            seq_plus_one = getattr(
-                state_inputs, "sequence_lengths_plus_1_device", None
-            )
+            try:
+                seq_plus_one = state_inputs.sequence_lengths_plus_1_device
+            except AttributeError:
+                seq_plus_one = None
             if (
                 seq_plus_one is None
                 or seq_plus_one.device != state_pool.device

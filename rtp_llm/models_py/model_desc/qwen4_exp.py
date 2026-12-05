@@ -149,11 +149,53 @@ _QSA_AUX_STREAMS: Dict[int, torch.cuda.Stream] = {}
 
 def _qsa_aux_stream_for_device(device: torch.device) -> torch.cuda.Stream:
     index = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _QSA_AUX_STREAMS.get(index)
-    if stream is None:
-        stream = torch.cuda.Stream(device=device)
-        _QSA_AUX_STREAMS[index] = stream
+    if index in _QSA_AUX_STREAMS:
+        return _QSA_AUX_STREAMS[index]
+    stream = torch.cuda.Stream(device=device)
+    _QSA_AUX_STREAMS[index] = stream
     return stream
+
+
+def _config_is_mtp(config) -> bool:
+    try:
+        return bool(config.is_mtp)
+    except AttributeError:
+        return False
+
+
+def _config_full_fp8(config) -> bool:
+    try:
+        return bool(config._qwen4_full_fp8)
+    except AttributeError:
+        return False
+
+
+def _config_full_fp8_nvfp4(config) -> bool:
+    try:
+        return bool(config._qwen4_full_fp8_nvfp4)
+    except AttributeError:
+        return False
+
+
+def _config_nvfp4_source(config) -> bool:
+    try:
+        return bool(config._qwen4_nvfp4_source)
+    except AttributeError:
+        return False
+
+
+def _has_forward_hooks(module) -> bool:
+    try:
+        return bool(module._forward_hooks)
+    except AttributeError:
+        return False
+
+
+def _has_forward_pre_hooks(module) -> bool:
+    try:
+        return bool(module._forward_pre_hooks)
+    except AttributeError:
+        return False
 
 
 class Qwen4ExpAttention(Qwen3NextAttention):
@@ -164,6 +206,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
     QSA compression group. The runtime side context owns the compressed-KV/state
     writes and hands request-local token selections to sparse GQA FMHA.
     """
+
+    is_mtp_draft: bool = False
 
     def __init__(
         self,
@@ -243,6 +287,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
     ) -> torch.Tensor:
         """Project once, persist raw keys, then build request-local selections."""
         assert self.qsa_indexer is not None
+        try:
+            hidden_size = self.hidden_size
+        except AttributeError:
+            hidden_size = 2560
         raw_draft = (
             bool(getattr(self, "is_mtp_draft", False))
             and bool(qsa_runtime.main_inputs.is_prefill)
@@ -251,7 +299,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
             and (self.qsa_indexer.n_heads, self.qsa_indexer.head_dim) == (4, 128)
             and hidden_states.ndim == 2
-            and hidden_states.shape[1] == getattr(self, "hidden_size", 2560)
+            and hidden_states.shape[1] == hidden_size
             and 4 <= hidden_states.shape[0] <= 512
             and hidden_states.shape[0] % 4 == 0
             and not hidden_states.requires_grad
@@ -279,43 +327,60 @@ class Qwen4ExpAttention(Qwen3NextAttention):
         # A prefix-reuse target prefill may hand the runtime the raw query so
         # the fused preparation kernel owns the gemma norm; the runtime then
         # applies this exact norm inline whenever the fused writer declines.
+        try:
+            main_is_cuda_graph = qsa_runtime.main_inputs.is_cuda_graph
+        except AttributeError:
+            main_is_cuda_graph = False
+        try:
+            is_mtp_draft = self.is_mtp_draft
+        except AttributeError:
+            is_mtp_draft = False
         plain_target_prefill = (
             bool(qsa_runtime.main_inputs.is_prefill)
             and not bool(qsa_runtime.main_inputs.is_target_verify)
-            and not bool(getattr(qsa_runtime.main_inputs, "is_cuda_graph", False))
-            and not bool(getattr(self, "is_mtp_draft", False))
+            and not bool(main_is_cuda_graph)
+            and not bool(is_mtp_draft)
         )
         prefill_has_prefix = (
             _prefix_present(qsa_runtime.main_inputs) if plain_target_prefill else False
         )
-        prefix_reuse_raw = (
+        prefix_reuse_raw = False
+        if (
             plain_target_prefill
             and prefill_has_prefix
-            and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
             and hidden_states.dtype == torch.bfloat16
-            and int(getattr(self.qsa_indexer, "compress_ratio", 0) or 0) == 4
-            and int(getattr(self.qsa_indexer, "head_dim", 0) or 0) == 128
-            and int(
-                getattr(
-                    getattr(qsa_runtime, "indexer_kv_cache", None),
-                    "seq_size_per_block",
-                    0,
+        ):
+            try:
+                project_raw = self.qsa_indexer.project_raw
+            except AttributeError:
+                project_raw = None
+            try:
+                compress_ratio = self.qsa_indexer.compress_ratio
+            except AttributeError:
+                compress_ratio = 0
+            try:
+                indexer_head_dim = self.qsa_indexer.head_dim
+            except AttributeError:
+                indexer_head_dim = 0
+            try:
+                kv_cache_block_size = qsa_runtime.indexer_kv_cache.seq_size_per_block
+            except AttributeError:
+                kv_cache_block_size = 0
+            try:
+                state_cache_block_size = (
+                    qsa_runtime.indexer_state_cache.seq_size_per_block
                 )
-                or 0
+            except AttributeError:
+                state_cache_block_size = 0
+            prefix_reuse_raw = (
+                callable(project_raw)
+                and int(compress_ratio or 0) == 4
+                and int(indexer_head_dim or 0) == 128
+                and int(kv_cache_block_size or 0) in (64, 128)
+                and int(state_cache_block_size or 0) in (64, 128)
             )
-            in (64, 128)
-            and int(
-                getattr(
-                    getattr(qsa_runtime, "indexer_state_cache", None),
-                    "seq_size_per_block",
-                    0,
-                )
-                or 0
-            )
-            in (64, 128)
-        )
         packed_prefill_raw = (
             plain_target_prefill
             and not prefill_has_prefix
@@ -447,9 +512,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             indexer_write.get("block_keys") if isinstance(indexer_write, dict) else None
         )
         if packed_prefill_raw and _qsa_packed_prefill_mod is not None:
-            cu_seqlens_device = getattr(
-                qsa_runtime.main_inputs, "cu_seqlens_device", None
-            )
+            try:
+                cu_seqlens_device = qsa_runtime.main_inputs.cu_seqlens_device
+            except AttributeError:
+                cu_seqlens_device = None
             selected = (
                 None
                 if cu_seqlens_device is None
@@ -612,7 +678,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         )
                     ):
                         triple = None
-                        qkv_proj = getattr(self, "qkv_proj", None)
+                        try:
+                            qkv_proj = self.qkv_proj
+                        except AttributeError:
+                            qkv_proj = None
                         if (
                             _qsa_triple_proj_mod is not None
                             and callable(fused_gate_forward)
@@ -655,6 +724,12 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         and cached_device_capability(hidden_states.device) == (9, 0)
                         and (capturing or not qsa_strict_validation_enabled())
                     )
+                    try:
+                        kv_cache_base = (
+                            kv_cache.kv_cache_base if kv_cache is not None else None
+                        )
+                    except AttributeError:
+                        kv_cache_base = None
                     defer_decode_ok = (
                         type(fmha_impl) is SparseGqaFmhaImpl
                         and not bool(fmha_impl.is_prefill)
@@ -663,9 +738,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         and fmha_impl.head_num == 12
                         and fmha_impl.kv_head_num == 1
                         and fmha_impl.head_dim == 256
-                        and kv_cache is not None
-                        and getattr(kv_cache, "kv_cache_base", None) is not None
-                        and kv_cache.kv_cache_base.dtype == torch.bfloat16
+                        and kv_cache_base is not None
+                        and kv_cache_base.dtype == torch.bfloat16
                     )
                     defer_block_expand = (
                         type(self) is Qwen4ExpAttention
@@ -705,11 +779,11 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                                     block_sel_slot[0].blocks.record_stream(main_stream)
                                     block_sel_slot[0].scores.record_stream(main_stream)
                                     if (
-                                        isinstance(selected, torch.Tensor)
+                                        torch.is_tensor(selected)
                                         and selected is not block_sel_slot[0].blocks
                                     ):
                                         selected.record_stream(main_stream)
-                                elif isinstance(selected, torch.Tensor):
+                                elif torch.is_tensor(selected):
                                     selected.record_stream(main_stream)
                         else:
                             selected = self._qsa_selected_indices(
@@ -745,10 +819,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                             and not torch.nn.modules.module._global_forward_hooks
                             and not torch.nn.modules.module._global_forward_pre_hooks
                             and type(fmha_impl) is SparseGqaFmhaImpl
-                            and getattr(self.o_proj, "bias", None) is None
-                            and not getattr(self.o_proj, "_forward_hooks", None)
-                            and not getattr(self.o_proj, "_forward_pre_hooks", None)
                             and type(self.o_proj) is CudaFp8GEMMLinear
+                            and self.o_proj.bias is None
+                            and not self.o_proj._forward_hooks
+                            and not self.o_proj._forward_pre_hooks
                             and self.o_proj.K == gate.shape[-1]
                             and gate.ndim == 2
                             and gate.shape[0] == hidden_states.shape[0]
@@ -760,8 +834,12 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                                 if self.o_proj._should_use_flashinfer(gate)
                                 else self.o_proj._deepgemm_linear
                             )
+                            try:
+                                cand_ue8m0 = cand_backend.scale_ue8m0
+                            except AttributeError:
+                                cand_ue8m0 = False
                             if (
-                                not getattr(cand_backend, "scale_ue8m0", False)
+                                not cand_ue8m0
                                 and not cand_backend._forward_hooks
                                 and not cand_backend._forward_pre_hooks
                                 and all(
@@ -776,9 +854,12 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                                 v2 = gate.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
                                 o_proj_backend = cand_backend
                                 qsa_fp8_req = QsaFp8OutputRequest(v2=v2)
-                        norm_gate_forward = getattr(
-                            fmha_impl, "forward_with_qk_norm_and_output_gate", None
-                        )
+                        try:
+                            norm_gate_forward = (
+                                fmha_impl.forward_with_qk_norm_and_output_gate
+                            )
+                        except AttributeError:
+                            norm_gate_forward = None
                         fp8_req_token = (
                             _qsa_fp8_output_request.set(qsa_fp8_req)
                             if qsa_fp8_req is not None
@@ -811,17 +892,26 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                             ).contiguous()
                             output = self.o_proj(attention)
                         if self.tp_size > 1:
-                            output = getattr(self, "tp_all_reduce", all_reduce)(
-                                output, group=Group.TP
-                            )
+                            try:
+                                reduce_fn = self.tp_all_reduce
+                            except AttributeError:
+                                reduce_fn = all_reduce
+                            output = reduce_fn(output, group=Group.TP)
                     else:
                         output = CausalAttention.forward(
                             self, hidden_states, fmha_impl, kv_cache, gate
                         )
             except BaseException:
-                if hasattr(fmha_impl, "_qsa_block_selection"):
+                try:
+                    _ = fmha_impl._qsa_block_selection
+                except AttributeError:
+                    pass
+                else:
                     fmha_impl._qsa_block_selection = None
-                ready_stream = getattr(fmha_impl, "_qsa_selection_ready_stream", None)
+                try:
+                    ready_stream = fmha_impl._qsa_selection_ready_stream
+                except AttributeError:
+                    ready_stream = None
                 if ready_stream is not None:
                     fmha_impl._qsa_selection_ready_stream = None
                     torch.cuda.current_stream(hidden_states.device).wait_stream(
@@ -837,9 +927,16 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                     rollback_side_cache()
                 raise
             finally:
-                if hasattr(fmha_impl, "_qsa_block_selection"):
+                try:
+                    _ = fmha_impl._qsa_block_selection
+                except AttributeError:
+                    pass
+                else:
                     fmha_impl._qsa_block_selection = None
-                ready_stream = getattr(fmha_impl, "_qsa_selection_ready_stream", None)
+                try:
+                    ready_stream = fmha_impl._qsa_selection_ready_stream
+                except AttributeError:
+                    ready_stream = None
                 if ready_stream is not None:
                     fmha_impl._qsa_selection_ready_stream = None
                     torch.cuda.current_stream(hidden_states.device).wait_stream(
@@ -866,6 +963,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     # Timeline range name for the attention block; per-layer value is chosen in
     # __init__. The class default keeps __new__-constructed layers (tests) working.
     _attn_profile_range = "qwen4.attn"
+    _tp2_ar_hc = None
 
     def __init__(
         self,
@@ -916,13 +1014,18 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             install_target_graph_all_reduce,
         )
 
+        self._tp2_ar_hc = None
+        try:
+            fp8_gdn_decode = (
+                self.layer_type == HybridAttentionType.LINEAR
+                and self.self_attn.use_sm90_gdn_fp8_decode
+            )
+        except AttributeError:
+            fp8_gdn_decode = False
         install_target_graph_all_reduce(
             self.self_attn,
             self.mlp,
-            fp8_gdn_decode=(
-                self.layer_type == HybridAttentionType.LINEAR
-                and getattr(self.self_attn, "use_sm90_gdn_fp8_decode", False)
-            ),
+            fp8_gdn_decode=fp8_gdn_decode,
         )
         # Full-attention layers only; linear-attention layers have no qk norm.
         # The checkpoint's q/k gamma is stored raw for this reason, so the fused
@@ -934,17 +1037,17 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         # qwen4.qsa / qwen4.attn per hybrid layer.
         if self.layer_type == HybridAttentionType.LINEAR:
             self._attn_profile_range = "qwen4.gdn"
-        elif getattr(self.self_attn, "qsa_indexer", None) is not None:
-            self._attn_profile_range = "qwen4.qsa"
         else:
-            self._attn_profile_range = "qwen4.attn"
+            try:
+                has_qsa_indexer = self.self_attn.qsa_indexer is not None
+            except AttributeError:
+                has_qsa_indexer = False
+            self._attn_profile_range = "qwen4.qsa" if has_qsa_indexer else "qwen4.attn"
 
     def _attention_quant_config(self, config, weights):
         if getattr(config, "_qwen4_nvfp4_source", False):
             return None
-        if getattr(config, "_qwen4_full_fp8", False) or getattr(
-            config, "_qwen4_full_fp8_nvfp4", False
-        ):
+        if _config_full_fp8(config) or _config_full_fp8_nvfp4(config):
             from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
 
             return Fp8BlockWiseQuantConfig(is_quanted=False)
@@ -1080,15 +1183,21 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             and hyper_states.dtype == torch.bfloat16
             and not hyper_states.requires_grad
             and cached_device_capability(hyper_states.device) == (9, 0)
-            and isinstance(self.attn_hyper_connection, GatedResidual)
-            and not getattr(self.self_attn, "_forward_pre_hooks", None)
-            and not getattr(self.self_attn, "_forward_hooks", None)
+            and issubclass(type(self.attn_hyper_connection), GatedResidual)
+            and not _has_forward_pre_hooks(self.self_attn)
+            and not _has_forward_hooks(self.self_attn)
         ):
             return None
-        qkvz = getattr(self.self_attn, "in_proj_qkvz", None)
+        try:
+            qkvz = self.self_attn.in_proj_qkvz
+        except AttributeError:
+            qkvz = None
         if qkvz is not None:
             proj = qkvz
-            ba = getattr(self.self_attn, "in_proj_ba", None)
+            try:
+                ba = self.self_attn.in_proj_ba
+            except AttributeError:
+                ba = None
             if not (
                 type(proj) is CudaFp8GEMMLinear
                 and (proj.N, proj.K) == (8192, 2560)
@@ -1100,10 +1209,22 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             ):
                 return None
         else:
-            proj = getattr(self.self_attn, "qkv_proj", None)
-            gate = getattr(self.self_attn, "gate", None)
-            indexer = getattr(self.self_attn, "qsa_indexer", None)
-            qk_proj = getattr(indexer, "qk_projection", None)
+            try:
+                proj = self.self_attn.qkv_proj
+            except AttributeError:
+                proj = None
+            try:
+                gate = self.self_attn.gate
+            except AttributeError:
+                gate = None
+            try:
+                indexer = self.self_attn.qsa_indexer
+            except AttributeError:
+                indexer = None
+            try:
+                qk_proj = indexer.qk_projection if indexer is not None else None
+            except AttributeError:
+                qk_proj = None
             if not (
                 type(proj) is CudaFp8GEMMLinear
                 and proj.K == 2560
@@ -1117,9 +1238,15 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
                 and qk_proj.compute_weight is None
             ):
                 return None
-        if getattr(proj._flashinfer_linear, "scale_ue8m0", False) or getattr(
-            proj._deepgemm_linear, "scale_ue8m0", False
-        ):
+        try:
+            fi_ue8m0 = proj._flashinfer_linear.scale_ue8m0
+        except AttributeError:
+            fi_ue8m0 = False
+        try:
+            dg_ue8m0 = proj._deepgemm_linear.scale_ue8m0
+        except AttributeError:
+            dg_ue8m0 = False
+        if fi_ue8m0 or dg_ue8m0:
             return None
         v2 = hyper_states.shape[0] * 2560 >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
         return "attn_v2" if v2 else "attn_legacy"
@@ -1137,20 +1264,36 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             and hyper_states.dtype == torch.bfloat16
             and not hyper_states.requires_grad
             and cached_device_capability(hyper_states.device) == (9, 0)
-            and isinstance(self.mlp_hyper_connection, GatedResidual)
-            and not getattr(self.mlp, "_forward_pre_hooks", None)
-            and not getattr(self.mlp, "_forward_hooks", None)
+            and issubclass(type(self.mlp_hyper_connection), GatedResidual)
+            and not _has_forward_pre_hooks(self.mlp)
+            and not _has_forward_hooks(self.mlp)
         ):
             return None
-        if getattr(self.mlp, "_sm90_mega_moe", None) is not None:
+        try:
+            sm90_mega_moe = self.mlp._sm90_mega_moe
+        except AttributeError:
+            sm90_mega_moe = None
+        if sm90_mega_moe is not None:
             return None
-        fused_moe = getattr(self.mlp, "fused_moe", None)
-        router = getattr(fused_moe, "router", None)
+        try:
+            fused_moe = self.mlp.fused_moe
+        except AttributeError:
+            fused_moe = None
+        try:
+            router = fused_moe.router if fused_moe is not None else None
+        except AttributeError:
+            router = None
         if router is not None and type(router).__name__ == "DeepEpLowLatencyRouter":
             return None
-        quant_config = getattr(fused_moe, "quant_config", None)
+        try:
+            quant_config = fused_moe.quant_config if fused_moe is not None else None
+        except AttributeError:
+            quant_config = None
         if quant_config is None:
-            quant_config = getattr(router, "quant_config", None)
+            try:
+                quant_config = router.quant_config if router is not None else None
+            except AttributeError:
+                quant_config = None
         if (
             quant_config is None
             or quant_config.quant_dtype != torch.float8_e4m3fn
@@ -1211,13 +1354,13 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         del hidden_states
         if qsa_runtime is not None:
             attn_kwargs["qsa_runtime"] = qsa_runtime
-        tp2_ws = getattr(self, "_tp2_ar_hc", None)
+        tp2_ws = self._tp2_ar_hc
         attn_defer_token = None
         if (
             tp2_ws is not None
             and no_global_hooks
-            and isinstance(self.mlp_hyper_connection, GatedResidual)
-            and not getattr(self.self_attn, "_forward_hooks", None)
+            and issubclass(type(self.mlp_hyper_connection), GatedResidual)
+            and not _has_forward_hooks(self.self_attn)
             and not self.mlp_hyper_connection._forward_pre_hooks
             and not self.mlp_hyper_connection._forward_hooks
             and tp2_ws.supports_hyper(hyper_states)
@@ -1246,7 +1389,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         )
         try:
             with record_function_range("qwen4.hc.mlp"):
-                if isinstance(self.mlp_hyper_connection, GatedResidual):
+                if issubclass(type(self.mlp_hyper_connection), GatedResidual):
                     hidden_states, hyper_states, inject_weights = (
                         self.mlp_hyper_connection.forward_with_injection(
                             hyper_states, hidden_states, inject_weights
@@ -1267,16 +1410,21 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             allow_deferred_mlp_tp2
             and tp2_ws is not None
             and no_global_hooks
-            and not getattr(self.mlp, "_forward_hooks", None)
+            and not _has_forward_hooks(self.mlp)
             and tp2_ws.supports_hyper(hyper_states)
         ):
+            try:
+                shared_expert = self.mlp.shared_expert
+            except AttributeError:
+                shared_expert = None
+            try:
+                use_unified_tp_allreduce = bool(self.mlp.use_unified_tp_allreduce)
+            except AttributeError:
+                use_unified_tp_allreduce = False
             mlp_defer_token = _moe_tp2_defer_slot.set(
                 _DeferSlot(
                     tp2_ws,
-                    allow_single=(
-                        getattr(self.mlp, "shared_expert", None) is None
-                        or bool(getattr(self.mlp, "use_unified_tp_allreduce", False))
-                    ),
+                    allow_single=(shared_expert is None or use_unified_tp_allreduce),
                 )
             )
         mlp_prequant_token = (
@@ -1316,6 +1464,9 @@ class Qwen4ExpModel(Qwen35Model):
             INDEXER_ROPE_POS_TAG,
         }
     )
+    _target_head_graph = None
+    _head_ipc_gather = None
+    _capture_mtp_target_hidden: bool = False
 
     def __init__(
         self,
@@ -1336,8 +1487,7 @@ class Qwen4ExpModel(Qwen35Model):
             prepare_tp2_p2p_allgather(parallelism_config)
         compute_weights = (
             prepare_compute_weights(weights)
-            if getattr(config, "_qwen4_full_fp8", False)
-            or getattr(config, "_qwen4_full_fp8_nvfp4", False)
+            if _config_full_fp8(config) or _config_full_fp8_nvfp4(config)
             else weights
         )
         super().__init__(
@@ -1349,12 +1499,19 @@ class Qwen4ExpModel(Qwen35Model):
             fmha_config,
             py_hw_kernel_config,
         )
-        head_weight = weights.global_weights.get(W.lm_head)
-        head_scale = weights.global_weights.get(W.lm_head_s)
+        global_weights = weights.global_weights
+        head_weight = global_weights[W.lm_head] if W.lm_head in global_weights else None
+        head_scale = (
+            global_weights[W.lm_head_s] if W.lm_head_s in global_weights else None
+        )
         if head_scale is None:
-            head_scale = weights.global_weights.get(
-                W.lm_head + FP8_STORAGE_SCALE_SUFFIX
+            head_scale_key = W.lm_head + FP8_STORAGE_SCALE_SUFFIX
+            head_scale = (
+                global_weights[head_scale_key]
+                if head_scale_key in global_weights
+                else None
             )
+        fp8_lm_head = None
         if (
             head_weight is not None
             and head_weight.dtype == torch.float8_e4m3fn
@@ -1363,9 +1520,10 @@ class Qwen4ExpModel(Qwen35Model):
         ):
             from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
 
-            self._fp8_lm_head = Fp8Linear(
+            fp8_lm_head = Fp8Linear(
                 head_weight, head_scale, role=parallelism_config.role_type
             )
+            self._fp8_lm_head = fp8_lm_head
         fp8_embedding = (
             compute_weights is not weights
             and self.owns_model_input
@@ -1396,10 +1554,10 @@ class Qwen4ExpModel(Qwen35Model):
         from .qwen4_exp_runtime.target_head_graph import TargetHeadGraph
 
         self._target_head_graph = TargetHeadGraph(
-            enabled=hasattr(self, "_fp8_lm_head")
+            enabled=fp8_lm_head is not None
             and self.owns_model_output
             and bool(self.ple_layers)
-            and not getattr(self.config, "is_mtp", False)
+            and not _config_is_mtp(self.config)
         )
         from rtp_llm.models_py.modules.qwen4_exp.head_ipc_gather import (
             prepare_head_ipc_gather,
@@ -1408,7 +1566,7 @@ class Qwen4ExpModel(Qwen35Model):
         self._head_ipc_gather = prepare_head_ipc_gather(
             config,
             parallelism_config,
-            getattr(self, "_fp8_lm_head", None) if self.owns_model_output else None,
+            fp8_lm_head if self.owns_model_output else None,
         )
         from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
             prepare_tp2_ar_hc_workspace,
@@ -1416,7 +1574,7 @@ class Qwen4ExpModel(Qwen35Model):
 
         self._tp2_ar_hc = prepare_tp2_ar_hc_workspace(config, parallelism_config)
         for layer in self.layers:
-            if isinstance(layer, Qwen4ExpDecoderLayer):
+            if issubclass(type(layer), Qwen4ExpDecoderLayer):
                 layer._tp2_ar_hc = self._tp2_ar_hc
         hopper_communicator = None
         if parallelism_config.tp_size > 1:
@@ -1470,13 +1628,15 @@ class Qwen4ExpModel(Qwen35Model):
         dispatch = self._target_reduce
         if dispatch is not None or hopper_communicator is not None:
             for layer in self.layers:
+                try:
+                    fp8_gdn_decode = layer.self_attn.use_sm90_gdn_fp8_decode
+                except AttributeError:
+                    fp8_gdn_decode = False
                 install_target_graph_all_reduce(
                     layer.self_attn,
                     layer.mlp,
                     dispatch,
-                    fp8_gdn_decode=getattr(
-                        layer.self_attn, "use_sm90_gdn_fp8_decode", False
-                    ),
+                    fp8_gdn_decode=fp8_gdn_decode,
                     hopper_communicator=hopper_communicator,
                 )
         if hopper_communicator is not None:
@@ -1486,7 +1646,7 @@ class Qwen4ExpModel(Qwen35Model):
                     hopper_communicator=hopper_communicator,
                 )
 
-        offline_nvfp4 = bool(getattr(config, "_qwen4_nvfp4_source", False))
+        offline_nvfp4 = _config_nvfp4_source(config)
         if compute_weights is not weights or offline_nvfp4:
             inventory = annotate_compute_inventory(
                 self.weight, source_format="NVFP4" if offline_nvfp4 else None
@@ -1544,21 +1704,27 @@ class Qwen4ExpModel(Qwen35Model):
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.close()
-        head_graph = self.__dict__.get("_target_head_graph")
+        head_graph = self._target_head_graph
         if head_graph is not None:
             head_graph.clear_activation()
             head_graph.outputs.clear()
-        workspace = self.__dict__.get("_head_ipc_gather")
+        workspace = self._head_ipc_gather
         if workspace is not None:
             workspace.close()
         self._closed = True
 
     def try_gather_fp8_lm_head_for_tp(self, local):
-        workspace = self.__dict__.get("_head_ipc_gather")
+        try:
+            workspace = self._head_ipc_gather
+        except AttributeError:
+            workspace = None
         return workspace.try_gather(local) if workspace is not None else None
 
     def try_target_argmax_fp8_lm_head_for_tp(self, local, valid_vocab_size: int = 0):
-        workspace = self.__dict__.get("_head_ipc_gather")
+        try:
+            workspace = self._head_ipc_gather
+        except AttributeError:
+            workspace = None
         return (
             workspace.try_argmax(local, valid_vocab_size)
             if workspace is not None
@@ -1567,7 +1733,7 @@ class Qwen4ExpModel(Qwen35Model):
 
     def compute_fp8_lm_head_for_tp(self, hidden):
         with record_function_range("qwen4.lm_head"):
-            head_graph = self.__dict__.get("_target_head_graph")
+            head_graph = self._target_head_graph
             cached = None if head_graph is None else head_graph.take(hidden)
             return self._fp8_lm_head(hidden.to(torch.bfloat16)) if cached is None else cached
 
@@ -1735,7 +1901,10 @@ class Qwen4ExpModel(Qwen35Model):
             )
             # Retain the same pinned owners in the weight/export inventory;
             # release pageable copies after this initialization scope finishes.
-            storage = getattr(self.weight, "_fp8_storage_owner", self.weight)
+            try:
+                storage = self.weight._fp8_storage_owner
+            except AttributeError:
+                storage = self.weight
             for (index, _), shard in zip(shard_pairs, embedding.shards):
                 layer_weights[prefix + str(index)] = shard
                 storage.weights[global_layer_idx][prefix + str(index)] = shard
@@ -1759,7 +1928,10 @@ class Qwen4ExpModel(Qwen35Model):
             )
 
             unit = self.ple_layers[str(local_layer_idx)]
-            pack_decode = getattr(unit, "pack_decode_projections", None)
+            try:
+                pack_decode = unit.pack_decode_projections
+            except AttributeError:
+                pack_decode = None
             if callable(pack_decode) and pack_decode():
                 for name, view in (
                     (W.qwen4_ple_key_proj_w, unit.key_proj),
@@ -1767,7 +1939,7 @@ class Qwen4ExpModel(Qwen35Model):
                 ):
                     layer_weights[name] = view
                     storage.weights[global_layer_idx][name] = view
-                    if isinstance(layer_weights, PreparedWeightDict):
+                    if issubclass(type(layer_weights), PreparedWeightDict):
                         layer_weights.consumer_views[name] = WeightView(
                             name, view, None, view, False, view._base
                         )
@@ -1797,7 +1969,7 @@ class Qwen4ExpModel(Qwen35Model):
         """Activate the model state belonging to the graph that just replayed."""
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
-        head_graph = self.__dict__.get("_target_head_graph")
+        head_graph = self._target_head_graph
         if head_graph is not None:
             head_graph.activate(graph_key)
 
@@ -1805,16 +1977,23 @@ class Qwen4ExpModel(Qwen35Model):
         return False
 
     def supports_device_speculative_handoff(self) -> bool:
-        parallelism = getattr(self, "parallelism_config", None)
-        role = str(getattr(parallelism, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
+        try:
+            parallelism = self.parallelism_config
+        except AttributeError:
+            parallelism = None
+        try:
+            role_type = parallelism.role_type
+        except AttributeError:
+            role_type = "PDFUSION"
+        role = str(role_type).rsplit(".", 1)[-1]
         return (
             role in ("DECODE", "PDFUSION")
             and bool(self.ple_layers)
-            and not bool(getattr(self.config, "is_mtp", False))
+            and not _config_is_mtp(self.config)
         )
 
     def supports_fast_greedy_mtp_sampling(self) -> bool:
-        return not bool(getattr(self.config, "is_mtp", False))
+        return not _config_is_mtp(self.config)
 
     def _start_eager_ple_prefetch(
         self,
@@ -1993,7 +2172,7 @@ class Qwen4ExpModel(Qwen35Model):
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         if self.__dict__.get("_closed", False):
             raise RuntimeError("Qwen4 model is closed")
-        head_graph = self.__dict__.get("_target_head_graph")
+        head_graph = self._target_head_graph
         if head_graph is not None:
             head_graph.clear_activation()
         target_reduce = self.__dict__.get("_target_reduce")
@@ -2004,10 +2183,18 @@ class Qwen4ExpModel(Qwen35Model):
                 bool(getattr(a, "is_target_verify", False)) for a in groups
             )
         compact_moe_scope = None
-        config = getattr(self, "config", None)
-        if getattr(config, "_qwen4_full_fp8", False):
+        try:
+            config = self.config
+        except AttributeError:
+            config = None
+        if _config_full_fp8(config):
             groups = get_attention_inputs_value(inputs)
-            groups = groups.values() if isinstance(groups, Mapping) else (groups,)
+            groups = (
+                groups.values()
+                if issubclass(type(groups), Mapping)
+                else (groups,)
+            )
+            config_is_mtp = _config_is_mtp(config)
             moe_phase = None
             if not any(group.is_cuda_graph for group in groups):
                 moe_phase = "eager"
@@ -2016,7 +2203,7 @@ class Qwen4ExpModel(Qwen35Model):
                 and (
                     group.is_target_verify
                     or not group.is_prefill
-                    or getattr(config, "is_mtp", False)
+                    or config_is_mtp
                 )
                 for group in groups
             ):
@@ -2024,7 +2211,7 @@ class Qwen4ExpModel(Qwen35Model):
                     "target_verify"
                     if all(
                         group.is_target_verify
-                        or (getattr(config, "is_mtp", False) and group.is_prefill)
+                        or (config_is_mtp and group.is_prefill)
                         for group in groups
                     )
                     else "decode"
@@ -2115,7 +2302,10 @@ class Qwen4ExpModel(Qwen35Model):
             prefetch_after_embedding = bool(
                 ple_state_inputs.is_prefill and not ple_state_inputs.is_cuda_graph
             )
-        ple_engram_windows = getattr(inputs, "engram_token_windows", None)
+        try:
+            ple_engram_windows = inputs.engram_token_windows
+        except AttributeError:
+            ple_engram_windows = None
         ple_prefetch = (
             {}
             if prefetch_after_embedding
@@ -2216,11 +2406,20 @@ class Qwen4ExpModel(Qwen35Model):
                 # so bind this layer to the exact object its sparse-GQA impl was
                 # constructed with. The QSA runtime context, the impl and the
                 # attention module all validate that identity before writing.
-                impl_main_inputs = getattr(layer_fmha_impl, "attn_inputs", None)
+                impl_main_inputs = None
+                if layer_fmha_impl is not None:
+                    try:
+                        impl_main_inputs = layer_fmha_impl.attn_inputs
+                    except AttributeError:
+                        impl_main_inputs = None
                 if impl_main_inputs is not None:
                     layer_attention_inputs = impl_main_inputs
                 qsa_runtime = None
-                if getattr(getattr(decoder_layer, "self_attn", None), "qsa_indexer", None):
+                try:
+                    has_qsa_indexer = bool(decoder_layer.self_attn.qsa_indexer)
+                except AttributeError:
+                    has_qsa_indexer = False
+                if has_qsa_indexer:
                     if layer_kv_cache is None or layer_attention_inputs is None:
                         raise RuntimeError("qwen4_exp QSA requires its main cache region")
                     qsa_runtime = self._qsa_runtime_context(
@@ -2236,7 +2435,9 @@ class Qwen4ExpModel(Qwen35Model):
                     attn_meta=attn_meta,
                     qsa_runtime=qsa_runtime,
                 )
-                if defer_residual and isinstance(decoder_layer, Qwen4ExpDecoderLayer):
+                if defer_residual and issubclass(
+                    type(decoder_layer), Qwen4ExpDecoderLayer
+                ):
                     hyper_states, pending_output, pending_gate = (
                         decoder_layer.forward_deferred(
                             hyper_states,
@@ -2272,7 +2473,7 @@ class Qwen4ExpModel(Qwen35Model):
 
         if (
             pending_injection is not None
-            and isinstance(self.hyper_connection_mixer, GatedResidual)
+            and issubclass(type(self.hyper_connection_mixer), GatedResidual)
             and not (
                 self.hyper_connection_mixer._forward_pre_hooks
                 or self.hyper_connection_mixer._forward_hooks
@@ -2287,7 +2488,7 @@ class Qwen4ExpModel(Qwen35Model):
                     )
                 )
             pending_injection = None
-            if getattr(self, "_capture_mtp_target_hidden", False):
+            if self._capture_mtp_target_hidden:
                 self._mtp_target_hidden_states = hyper_states
             else:
                 self._mtp_target_hidden_states = None
@@ -2295,7 +2496,7 @@ class Qwen4ExpModel(Qwen35Model):
             if pending_injection is not None:
                 hyper_states = inject_into_residual(hyper_states, *pending_injection)
 
-            if getattr(self, "_capture_mtp_target_hidden", False):
+            if self._capture_mtp_target_hidden:
                 # The pre-collapse stream is the MTP input. Return it as a
                 # first-class output: graph replay does not rerun Python, so a
                 # mutable model attribute alone would expose the capture-time rows.

@@ -401,28 +401,37 @@ class Qwen4ExpTest(unittest.TestCase):
             moe_inter_size=640,
             eplb_config=SimpleNamespace(enable_eplb=lambda: False),
         )
-        pc = ParallelismConfig()
-        pc.tp_size = 2
-        pc.world_size = 2
-        pc.dp_size = 1
-        pc.ep_size = 1
-        pc.pp_size = 1
-        pc.ffn_tp_size = 2
+        def make_pc(
+            *,
+            tp_size=2,
+            world_size=2,
+            dp_size=1,
+            ep_size=1,
+            pp_size=1,
+            ffn_tp_size=2,
+        ):
+            cfg = ParallelismConfig()
+            cfg.tp_size = tp_size
+            cfg.world_size = world_size
+            cfg.dp_size = dp_size
+            cfg.ep_size = ep_size
+            cfg.pp_size = pp_size
+            cfg.ffn_tp_size = ffn_tp_size
+            return cfg
+
         from rtp_llm.config.qwen4_exp_config import validate_qwen4_runtime
 
+        pc = make_pc()
         validate_qwen4_runtime(model.model_config, pc)
-        for name, value in (
-            ("tp_size", 4),
-            ("ep_size", 2),
-            ("dp_size", 2),
-            ("pp_size", 2),
-            ("ffn_tp_size", 1),
+        for bad_pc in (
+            make_pc(tp_size=4),
+            make_pc(ep_size=2),
+            make_pc(dp_size=2),
+            make_pc(pp_size=2),
+            make_pc(ffn_tp_size=1),
         ):
-            old = getattr(pc, name)
-            setattr(pc, name, value)
             with self.assertRaisesRegex(RuntimeError, "TP1/TP2"):
-                validate_qwen4_runtime(model.model_config, pc)
-            setattr(pc, name, old)
+                validate_qwen4_runtime(model.model_config, bad_pc)
         model.model_config.moe_inter_size = 16
         with self.assertRaisesRegex(RuntimeError, "16-element blocks"):
             validate_qwen4_runtime(model.model_config, pc)

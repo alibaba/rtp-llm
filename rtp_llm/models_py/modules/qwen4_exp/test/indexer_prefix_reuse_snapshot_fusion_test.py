@@ -27,7 +27,9 @@ import torch
 import triton
 import triton.language as tl
 
-import indexer_prefix_reuse_triton_test as prefix_reuse_test
+from rtp_llm.models_py.modules.qwen4_exp.test import (
+    indexer_prefix_reuse_triton_test as prefix_reuse_test,
+)
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
     INDEXER_HEAD_DIM,
     STATE_RING_ROWS,
@@ -233,7 +235,11 @@ class PrefixReuseSnapshotFusionTest(unittest.TestCase):
         prof.export_chrome_trace(path)
         with open(path) as handle:
             events = json.load(handle)["traceEvents"]
-        kernels = [event["name"] for event in events if event.get("cat") == "kernel"]
+        kernels = [
+            event["name"]
+            for event in events
+            if "cat" in event and event["cat"] == "kernel"
+        ]
         self.assertEqual(
             len(kernels),
             3,

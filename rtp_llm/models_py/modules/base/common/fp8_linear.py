@@ -18,7 +18,8 @@ _prequantized_fp8_input: ContextVar = ContextVar("_prequantized_fp8_input", defa
 
 def dequantize_parameter(weights, name):
     value = weights[name]
-    scale = weights.get(name + FP8_STORAGE_SCALE_SUFFIX)
+    scale_key = name + FP8_STORAGE_SCALE_SUFFIX
+    scale = weights[scale_key] if scale_key in weights else None
     if scale is None:
         return value
     return (value.float() * scale).to(torch.bfloat16)

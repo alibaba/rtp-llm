@@ -309,7 +309,10 @@ def _prepare_cp(packed, a, b, alog, bias, heads, value_heads, *, group_heads=Fal
 
 def try_sm90_prefill(self, packed, b, a, cache, page, inputs, metadata):
     """Single-request SM90 Prefill with native paged checkpoint ownership."""
-    extended = getattr(self, "sm90_cp_extended", False)
+    try:
+        extended = self.sm90_cp_extended
+    except AttributeError:
+        extended = False
     if not (
         cache is not None
         and (page in (64, 128, 256) if extended else page == 64)
@@ -366,6 +369,10 @@ def try_sm90_prefill(self, packed, b, a, cache, page, inputs, metadata):
         load_initial_state_from_block_map(
             inputs.prefix_lengths_device, table, pool, initial_state, page
         )
+    try:
+        grouped_prepare = self.sm90_grouped_prepare
+    except AttributeError:
+        grouped_prepare = False
     q, k, v, alpha, beta = _prepare_cp(
         packed,
         a,
@@ -374,7 +381,7 @@ def try_sm90_prefill(self, packed, b, a, cache, page, inputs, metadata):
         self.dt_bias,
         8,
         24,
-        group_heads=getattr(self, "sm90_grouped_prepare", False),
+        group_heads=grouped_prepare,
     )
     return _run(
         q,

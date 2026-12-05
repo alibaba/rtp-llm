@@ -72,7 +72,11 @@ class Qwen4Exp(Qwen35Moe):
             weight_map = json.loads(
                 (root / "model.safetensors.index.json").read_text()
             )["weight_map"]
-            if getattr(config, "_qwen4_nvfp4_mixed_source", False):
+            try:
+                nvfp4_mixed_source = config._qwen4_nvfp4_mixed_source
+            except AttributeError:
+                nvfp4_mixed_source = False
+            if nvfp4_mixed_source:
                 validate_moe_nvfp4_checkpoint(config_json, weight_map, root)
             else:
                 validate_nvfp4_manifest(config_json, weight_map)
@@ -120,12 +124,18 @@ class Qwen4Exp(Qwen35Moe):
             and str(source_quant.get("quant_algo", "")).upper() == "NVFP4"
         )
         config._qwen4_fp8_source = bool(source_quant) and not config._qwen4_nvfp4_source
+        quantized_layers = (
+            source_quant["quantized_layers"]
+            if config._qwen4_nvfp4_mixed_source and "quantized_layers" in source_quant
+            else {}
+        )
         config._qwen4_ple_fp8 = config._qwen4_fp8_source or (
             config._qwen4_nvfp4_mixed_source
             and any(
                 name.endswith(".ple_embedding.ngram_embedding")
-                and spec.get("quant_algo") == "FP8"
-                for name, spec in source_quant.get("quantized_layers", {}).items()
+                and "quant_algo" in spec
+                and spec["quant_algo"] == "FP8"
+                for name, spec in quantized_layers.items()
             )
         )
         cls._configure_precision_recipe(config)
@@ -133,9 +143,20 @@ class Qwen4Exp(Qwen35Moe):
 
     @staticmethod
     def _configure_precision_recipe(config: ModelConfig) -> None:
-        config._qwen4_full_fp8 = bool(getattr(config, "_qwen4_fp8_source", False))
-        mixed_nvfp4 = getattr(config, "_qwen4_nvfp4_mixed_source", False)
-        if getattr(config, "_qwen4_nvfp4_source", False) and not mixed_nvfp4:
+        try:
+            fp8_source = config._qwen4_fp8_source
+        except AttributeError:
+            fp8_source = False
+        config._qwen4_full_fp8 = bool(fp8_source)
+        try:
+            mixed_nvfp4 = config._qwen4_nvfp4_mixed_source
+        except AttributeError:
+            mixed_nvfp4 = False
+        try:
+            nvfp4_source = config._qwen4_nvfp4_source
+        except AttributeError:
+            nvfp4_source = False
+        if nvfp4_source and not mixed_nvfp4:
             from rtp_llm.config.quant_config import ModelOptFp4Config
 
             if config.quantization:
@@ -205,10 +226,16 @@ class Qwen4Exp(Qwen35Moe):
         if config.linear_attn_norm_activation not in ("silu", "sigmoid"):
             raise ValueError("qwen4_exp output gate activation must be silu or sigmoid")
         config._qwen4_ple_layer_ids = list(config_json.get("ple_layer_ids", []))
+        try:
+            enable_qwen4_ple = config.enable_qwen4_ple
+        except AttributeError:
+            enable_qwen4_ple = False
+        try:
+            is_mtp = config.is_mtp
+        except AttributeError:
+            is_mtp = False
         config.attn_config.enable_engram_token_windows = bool(
-            config._qwen4_ple_layer_ids
-            and getattr(config, "enable_qwen4_ple", False)
-            and not getattr(config, "is_mtp", False)
+            config._qwen4_ple_layer_ids and enable_qwen4_ple and not is_mtp
         )
         config._qwen4_ngram_size = int(config_json.get("ngram_size", 0))
         config._qwen4_ple_conv_kernel_size = int(
@@ -280,17 +307,15 @@ class Qwen4Exp(Qwen35Moe):
         config._extra_weight_param_count = (
             table_params + auxiliary_bf16_params + metadata_params
         )
-        table_bytes = float(
-            table_params
-            * (
-                1
-                if (
-                    getattr(config, "_qwen4_ple_fp8", False)
-                    or getattr(config, "_qwen4_full_fp8", False)
-                )
-                else 2
-            )
-        )
+        try:
+            ple_fp8 = config._qwen4_ple_fp8
+        except AttributeError:
+            ple_fp8 = False
+        try:
+            full_fp8 = config._qwen4_full_fp8
+        except AttributeError:
+            full_fp8 = False
+        table_bytes = float(table_params * (1 if (ple_fp8 or full_fp8) else 2))
         replicated_bytes = float(auxiliary_bf16_params * 2 + metadata_params * 8)
         config._extra_weight_bytes = table_bytes + replicated_bytes
         # Size/parameter APIs describe the full checkpoint independently of

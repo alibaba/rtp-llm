@@ -133,7 +133,7 @@ class Sm90RmsNormGateTest(unittest.TestCase):
         def compile_count():
             total = 0
             for entry in _small_qk_rmsnorm_kernel.device_caches.values():
-                total += len(entry[0]) if isinstance(entry, tuple) else len(entry)
+                total += len(entry[0]) if type(entry) is tuple else len(entry)
             return total
 
         torch.manual_seed(104)

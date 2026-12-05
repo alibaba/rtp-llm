@@ -38,6 +38,12 @@ def _tp2_peers_can_access(group, device: torch.device) -> bool:
 
 class Qwen4HeadIpcGather:
     max_rows = 32
+    buffers = None
+    signals = None
+    argmax_buffers = None
+    argmax_signals = None
+    _last_stream = None
+    _argmax_last_stream = None
 
     def __init__(self, group, device, *, max_rows: int = 32):
         from flashinfer.comm import cuda_ipc
@@ -83,7 +89,7 @@ class Qwen4HeadIpcGather:
     def try_gather(self, local):
         if not (
             not self.closed
-            and isinstance(local, torch.Tensor)
+            and torch.is_tensor(local)
             and local.is_cuda
             and local.device == self.device
             and local.dtype == torch.bfloat16
@@ -106,13 +112,13 @@ class Qwen4HeadIpcGather:
         return output
 
     def try_argmax(self, local, valid_vocab_size: int = 0):
-        argmax_buffers = getattr(self, "argmax_buffers", None)
-        argmax_signals = getattr(self, "argmax_signals", None)
+        argmax_buffers = self.argmax_buffers
+        argmax_signals = self.argmax_signals
         if not (
             not self.closed
             and argmax_buffers
             and argmax_signals
-            and isinstance(local, torch.Tensor)
+            and torch.is_tensor(local)
             and local.is_cuda
             and local.device == self.device
             and local.dtype == torch.bfloat16
@@ -127,7 +133,7 @@ class Qwen4HeadIpcGather:
         stream = torch.cuda.current_stream(self.device)
         with self._lock:
             if not capturing:
-                last = getattr(self, "_argmax_last_stream", None)
+                last = self._argmax_last_stream
                 if last is not None and last != stream:
                     stream.wait_stream(last)
             output = self.ops.head_ipc_argmax(
@@ -149,13 +155,13 @@ class Qwen4HeadIpcGather:
             if dist.is_initialized():
                 dist.barrier(group=self.group)
             # Close imported mappings as well as each locally owned allocation.
-            if getattr(self, "buffers", None):
+            if self.buffers:
                 self.ops.head_ipc_close(self.buffers, self.rank)
-            if getattr(self, "signals", None):
+            if self.signals:
                 self.ops.head_ipc_close(self.signals, self.rank)
-            if getattr(self, "argmax_buffers", None):
+            if self.argmax_buffers:
                 self.ops.head_ipc_close(self.argmax_buffers, self.rank)
-            if getattr(self, "argmax_signals", None):
+            if self.argmax_signals:
                 self.ops.head_ipc_close(self.argmax_signals, self.rank)
         self.buffers = self.signals = []
         self.argmax_buffers = self.argmax_signals = []
@@ -163,13 +169,23 @@ class Qwen4HeadIpcGather:
 
 
 def prepare_head_ipc_gather(config, parallelism, head):
-    role = str(getattr(parallelism, "role_type", "")).rsplit(".", 1)[-1]
+    try:
+        role_type = parallelism.role_type
+    except AttributeError:
+        role_type = ""
+    role = str(role_type).rsplit(".", 1)[-1]
+    try:
+        full_fp8 = bool(config._qwen4_full_fp8)
+    except AttributeError:
+        full_fp8 = False
+    if not full_fp8:
+        try:
+            full_fp8 = bool(config._qwen4_full_fp8_nvfp4)
+        except AttributeError:
+            full_fp8 = False
     if not (
         role in ("DECODE", "PDFUSION")
-        and (
-            getattr(config, "_qwen4_full_fp8", False)
-            or getattr(config, "_qwen4_full_fp8_nvfp4", False)
-        )
+        and full_fp8
         and parallelism.tp_size == 2
         and parallelism.dp_size == 1
         and parallelism.local_world_size == 2

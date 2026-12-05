@@ -151,7 +151,10 @@ def write_prefill_indexer_cache(
 
         if self._side_cache_undo is not None:
             raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
-        preflight_set = getattr(step, "zero_prefix_preflight_keys", None)
+        try:
+            preflight_set = step.zero_prefix_preflight_keys
+        except AttributeError:
+            preflight_set = None
         preflight_key = (
             (
                 _writer_geometry_fingerprint(cu_seqlens),
@@ -161,7 +164,7 @@ def write_prefill_indexer_cache(
                 int(kv_pool.shape[0]),
                 int(kv_tokens_per_block),
             )
-            if isinstance(preflight_set, set)
+            if type(preflight_set) is set
             else None
         )
         try:

@@ -170,7 +170,7 @@ class GdnSm90PreparationTest(unittest.TestCase):
             saved = {
                 name: value.clone()
                 for name, value in inputs.items()
-                if isinstance(value, torch.Tensor)
+                if torch.is_tensor(value)
             }
             with patch.object(chunk, "SM90_CHUNK", False):
                 expected = chunk.chunk_gated_delta_rule_fwd(**inputs)

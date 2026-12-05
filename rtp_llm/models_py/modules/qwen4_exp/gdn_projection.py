@@ -100,54 +100,73 @@ def _library():
         return None
     lib.cublasLtGetVersion.restype = ct.c_size_t
     pointer = ct.c_void_p
-    signatures = {
-        "cublasLtCreate": [ct.POINTER(pointer)],
-        "cublasLtMatmulDescCreate": [ct.POINTER(pointer), ct.c_int, ct.c_int],
-        "cublasLtMatmulDescSetAttribute": [pointer, ct.c_int, pointer, ct.c_size_t],
-        "cublasLtMatrixLayoutCreate": [
-            ct.POINTER(pointer),
-            ct.c_int,
-            ct.c_uint64,
-            ct.c_uint64,
-            ct.c_int64,
-        ],
-        "cublasLtMatrixLayoutSetAttribute": [pointer, ct.c_int, pointer, ct.c_size_t],
-        "cublasLtMatmulPreferenceCreate": [ct.POINTER(pointer)],
-        "cublasLtMatmulPreferenceSetAttribute": [
-            pointer,
-            ct.c_int,
-            pointer,
-            ct.c_size_t,
-        ],
-        "cublasLtMatmulAlgoGetHeuristic": [pointer] * 7
-        + [ct.c_int, ct.POINTER(_Heuristic), ct.POINTER(ct.c_int)],
-        "cublasLtMatmulAlgoCheck": [pointer] * 8,
-        "cublasLtMatmulAlgoConfigGetAttribute": [
-            pointer,
-            ct.c_int,
-            pointer,
-            ct.c_size_t,
-            ct.POINTER(ct.c_size_t),
-        ],
-        "cublasLtMatmulAlgoCapGetAttribute": [
-            pointer,
-            ct.c_int,
-            pointer,
-            ct.c_size_t,
-            ct.POINTER(ct.c_size_t),
-        ],
-        "cublasLtMatmul": [pointer] * 14 + [ct.c_size_t, pointer],
-    }
-    for name, arguments in signatures.items():
-        function = getattr(lib, name)
+    signatures = (
+        (lib.cublasLtCreate, [ct.POINTER(pointer)]),
+        (lib.cublasLtMatmulDescCreate, [ct.POINTER(pointer), ct.c_int, ct.c_int]),
+        (
+            lib.cublasLtMatmulDescSetAttribute,
+            [pointer, ct.c_int, pointer, ct.c_size_t],
+        ),
+        (
+            lib.cublasLtMatrixLayoutCreate,
+            [
+                ct.POINTER(pointer),
+                ct.c_int,
+                ct.c_uint64,
+                ct.c_uint64,
+                ct.c_int64,
+            ],
+        ),
+        (
+            lib.cublasLtMatrixLayoutSetAttribute,
+            [pointer, ct.c_int, pointer, ct.c_size_t],
+        ),
+        (lib.cublasLtMatmulPreferenceCreate, [ct.POINTER(pointer)]),
+        (
+            lib.cublasLtMatmulPreferenceSetAttribute,
+            [
+                pointer,
+                ct.c_int,
+                pointer,
+                ct.c_size_t,
+            ],
+        ),
+        (
+            lib.cublasLtMatmulAlgoGetHeuristic,
+            [pointer] * 7 + [ct.c_int, ct.POINTER(_Heuristic), ct.POINTER(ct.c_int)],
+        ),
+        (lib.cublasLtMatmulAlgoCheck, [pointer] * 8),
+        (
+            lib.cublasLtMatmulAlgoConfigGetAttribute,
+            [
+                pointer,
+                ct.c_int,
+                pointer,
+                ct.c_size_t,
+                ct.POINTER(ct.c_size_t),
+            ],
+        ),
+        (
+            lib.cublasLtMatmulAlgoCapGetAttribute,
+            [
+                pointer,
+                ct.c_int,
+                pointer,
+                ct.c_size_t,
+                ct.POINTER(ct.c_size_t),
+            ],
+        ),
+        (lib.cublasLtMatmul, [pointer] * 14 + [ct.c_size_t, pointer]),
+    )
+    for function, arguments in signatures:
         function.argtypes = arguments
         function.restype = ct.c_int
     return lib
 
 
-def _release(library, resources):
-    for name, pointer in reversed(resources):
-        getattr(library, name)(pointer)
+def _release(_library_ref, resources):
+    for destroy, pointer in reversed(resources):
+        destroy(pointer)
 
 
 # Profitable FP32-reduction tactics measured on H20 with cuBLASLt 13.1.0
@@ -183,9 +202,12 @@ class _MatmulPlan:
         self.rows, self.columns, self.inner = rows, weight.shape[0], weight.shape[1]
         # Opaque tactics are valid only for the library they were measured with.
         tuned = heuristic_index is None and lib.cublasLtGetVersion() == 130100
+        tactic_key = (self.columns, rows)
         tactic = (
-            _H20_TACTICS.get((self.columns, rows))
-            if tuned and weight.stride() == (1, self.columns)
+            _H20_TACTICS[tactic_key]
+            if tuned
+            and weight.stride() == (1, self.columns)
+            and tactic_key in _H20_TACTICS
             else None
         )
         if tactic is not None:
@@ -194,15 +216,15 @@ class _MatmulPlan:
         self.alpha, self.beta = ct.c_float(1), ct.c_float(0)
         self.valid = False
 
-        def create(function, destroy, *args):
+        def create(creator, destroy, *args):
             pointer = ct.c_void_p()
-            _check(getattr(lib, function)(ct.byref(pointer), *args))
+            _check(creator(ct.byref(pointer), *args))
             resources.append((destroy, pointer))
             return pointer
 
-        self.handle = create("cublasLtCreate", "cublasLtDestroy")
+        self.handle = create(lib.cublasLtCreate, lib.cublasLtDestroy)
         self.operation = create(
-            "cublasLtMatmulDescCreate", "cublasLtMatmulDescDestroy", 68, 0
+            lib.cublasLtMatmulDescCreate, lib.cublasLtMatmulDescDestroy, 68, 0
         )
         transpose = ct.c_int(1)
         _check(
@@ -213,8 +235,8 @@ class _MatmulPlan:
 
         def layout(m, n, leading, row_major):
             result = create(
-                "cublasLtMatrixLayoutCreate",
-                "cublasLtMatrixLayoutDestroy",
+                lib.cublasLtMatrixLayoutCreate,
+                lib.cublasLtMatrixLayoutDestroy,
                 14,
                 m,
                 n,
@@ -282,7 +304,7 @@ class _MatmulPlan:
             result.algorithm = algorithm
         else:
             preference = create(
-                "cublasLtMatmulPreferenceCreate", "cublasLtMatmulPreferenceDestroy"
+                lib.cublasLtMatmulPreferenceCreate, lib.cublasLtMatmulPreferenceDestroy
             )
             budget = ct.c_size_t(64 * 1024 * 1024)
             _check(
@@ -492,7 +514,9 @@ class Sm90GdnLinear(CudaF16Linear):
                         1,
                     )
                     key = (rows, packed, value.data_ptr() % 16 == 0)
-                    launch = self._plans.get(key) if tracked else None
+                    launch = (
+                        self._plans[key] if tracked and key in self._plans else None
+                    )
                     if launch is None:
                         kernel = _prefill_projection[grid](
                             value,

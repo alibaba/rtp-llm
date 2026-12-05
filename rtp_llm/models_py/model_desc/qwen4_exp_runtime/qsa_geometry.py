@@ -74,7 +74,7 @@ def _draft_incremental_prefill_geometry(
 
     k_norm_gamma = indexer.k_norm_gamma
     if (
-        not isinstance(k_norm_gamma, torch.Tensor)
+        not torch.is_tensor(k_norm_gamma)
         or tuple(k_norm_gamma.shape) != (head_dim,)
         or k_norm_gamma.device != device
     ):
@@ -301,12 +301,14 @@ def _target_verify_geometry(
         raise RuntimeError(
             "qwen4_exp QSA target-verify prefix lengths must be non-negative"
         )
-    prefix_source = (
-        self.main_inputs.prefix_lengths_device
-        if graph_target
-        and getattr(self.main_inputs, "prefix_lengths_device", None) is not None
-        else prefixes
-    )
+    prefix_source = prefixes
+    if graph_target:
+        try:
+            prefix_lengths_device = self.main_inputs.prefix_lengths_device
+        except AttributeError:
+            prefix_lengths_device = None
+        if prefix_lengths_device is not None:
+            prefix_source = prefix_lengths_device
     prefixes_device = cached_step_value(
         self,
         ("verify_prefixes", tensor_signature(prefix_source), device),

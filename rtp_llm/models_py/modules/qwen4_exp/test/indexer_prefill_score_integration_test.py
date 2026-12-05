@@ -58,17 +58,34 @@ def capture(module):
 
             def wrapped(*args, **kwargs):
                 compiled = launcher(*args, **kwargs)
-                meta = getattr(compiled, "metadata", None)
+                try:
+                    meta = compiled.metadata
+                except AttributeError:
+                    meta = None
+                try:
+                    n_regs = compiled.n_regs
+                except AttributeError:
+                    n_regs = None
+                try:
+                    shared_bytes = meta.shared
+                except AttributeError:
+                    shared_bytes = None
+                try:
+                    compiled_hash = compiled.hash
+                except AttributeError:
+                    compiled_hash = "unavailable"
                 calls.append(
                     {
                         "grid": list(grid),
-                        "BM": kwargs.get("BM"),
-                        "BN": kwargs.get("BN"),
-                        "warps": kwargs.get("num_warps"),
-                        "stages": kwargs.get("num_stages"),
-                        "n_regs": getattr(compiled, "n_regs", None),
-                        "shared_bytes": getattr(meta, "shared", None),
-                        "compiled_hash": str(getattr(compiled, "hash", "unavailable")),
+                        "BM": kwargs["BM"] if "BM" in kwargs else None,
+                        "BN": kwargs["BN"] if "BN" in kwargs else None,
+                        "warps": kwargs["num_warps"] if "num_warps" in kwargs else None,
+                        "stages": (
+                            kwargs["num_stages"] if "num_stages" in kwargs else None
+                        ),
+                        "n_regs": n_regs,
+                        "shared_bytes": shared_bytes,
+                        "compiled_hash": str(compiled_hash),
                     }
                 )
                 return compiled
@@ -175,7 +192,7 @@ class IntegrationTest(unittest.TestCase):
                     next(
                         n
                         for n in ast.parse(handle.read()).body
-                        if isinstance(n, ast.FunctionDef) and n.name == "_prefill_score"
+                        if type(n) is ast.FunctionDef and n.name == "_prefill_score"
                     )
                 )
 
@@ -196,9 +213,13 @@ class IntegrationTest(unittest.TestCase):
 
     def gpu_metadata(self):
         props = torch.cuda.get_device_properties(0)
+        try:
+            uuid = props.uuid
+        except AttributeError:
+            uuid = "unavailable"
         return {
             "name": props.name,
-            "uuid": str(getattr(props, "uuid", "unavailable")),
+            "uuid": str(uuid),
             "capability": list(torch.cuda.get_device_capability(0)),
             "total_memory_bytes": props.total_memory,
             "sm_count": props.multi_processor_count,

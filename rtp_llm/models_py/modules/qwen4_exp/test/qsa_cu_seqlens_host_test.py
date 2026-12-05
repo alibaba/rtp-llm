@@ -57,10 +57,13 @@ def _scan_kernel_count(trace_events) -> int:
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "kernel"
+        if "cat" in e
+        and e["cat"] == "kernel"
+        and "name" in e
+        and e["name"]
         and (
-            "DeviceScan" in (e.get("name") or "")
-            or "scan_innermost" in (e.get("name") or "")
+            "DeviceScan" in e["name"]
+            or "scan_innermost" in e["name"]
         )
     )
 
@@ -69,7 +72,11 @@ def _pageable_htod_count(trace_events) -> int:
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "gpu_memcpy" and "HtoD (Pageable" in (e.get("name") or "")
+        if "cat" in e
+        and e["cat"] == "gpu_memcpy"
+        and "name" in e
+        and e["name"]
+        and "HtoD (Pageable" in e["name"]
     )
 
 
@@ -77,7 +84,11 @@ def _pinned_htod_count(trace_events) -> int:
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "gpu_memcpy" and "HtoD (Pinned" in (e.get("name") or "")
+        if "cat" in e
+        and e["cat"] == "gpu_memcpy"
+        and "name" in e
+        and e["name"]
+        and "HtoD (Pinned" in e["name"]
     )
 
 
@@ -85,7 +96,11 @@ def _dtoh_count(trace_events) -> int:
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "gpu_memcpy" and "DtoH" in (e.get("name") or "")
+        if "cat" in e
+        and e["cat"] == "gpu_memcpy"
+        and "name" in e
+        and e["name"]
+        and "DtoH" in e["name"]
     )
 
 
@@ -93,7 +108,10 @@ def _aten_op_count(trace_events, op_name: str) -> int:
     return sum(
         1
         for e in trace_events
-        if e.get("cat") == "cpu_op" and e.get("name") == op_name
+        if "cat" in e
+        and e["cat"] == "cpu_op"
+        and "name" in e
+        and e["name"] == op_name
     )
 
 
@@ -101,9 +119,19 @@ def _device_zeros_of_size(trace_events, size: int) -> int:
     """``aten::zeros`` allocations of exactly ``size`` elements ([B + 1])."""
     count = 0
     for e in trace_events:
-        if e.get("cat") != "cpu_op" or e.get("name") != "aten::zeros":
+        if (
+            "cat" not in e
+            or e["cat"] != "cpu_op"
+            or "name" not in e
+            or e["name"] != "aten::zeros"
+        ):
             continue
-        concrete = (e.get("args") or {}).get("Concrete Inputs") or []
+        args = e["args"] if "args" in e and e["args"] else {}
+        concrete = (
+            args["Concrete Inputs"]
+            if "Concrete Inputs" in args and args["Concrete Inputs"]
+            else []
+        )
         if concrete and concrete[0] == f"[{size}]":
             count += 1
     return count

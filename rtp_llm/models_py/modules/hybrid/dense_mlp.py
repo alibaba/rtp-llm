@@ -42,6 +42,8 @@ class DenseMLP(nn.Module):
     - For GELU (Gelu): Uses intermediate_proj + GELU activation + output_proj
     """
 
+    _fuse_silu_quant: bool = False
+
     def __init__(
         self,
         activation_type: ActivationType,
@@ -152,7 +154,7 @@ class DenseMLP(nn.Module):
             output = self.down_proj.forward_silu_and_mul_quantized(up)
         if output is not None:
             pass
-        elif getattr(self, "_fuse_silu_quant", False) and up.dim() == 2:
+        elif self._fuse_silu_quant and up.dim() == 2:
             scale_ue8m0 = self.down_proj.scale_ue8m0
             fp8_out, scale_out = (
                 silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(

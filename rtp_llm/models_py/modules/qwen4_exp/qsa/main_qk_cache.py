@@ -92,12 +92,17 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
     rows = qkv.shape[0] if qkv.ndim == 2 else 0
     capability = cached_device_capability(qkv.device) if qkv.is_cuda else None
     if capability == (12, 0):
-        arch_ok = (
-            getattr(torch.version, "git_version", None) == _TORCH_GIT
-            and 4 <= rows <= 32
-        )
+        try:
+            git_version = torch.version.git_version
+        except AttributeError:
+            git_version = None
+        arch_ok = git_version == _TORCH_GIT and 4 <= rows <= 32
     elif capability == (9, 0):
-        min_rows = 4 if hasattr(params, "max_seq_len") else 1
+        try:
+            _ = params.max_seq_len
+            min_rows = 4
+        except AttributeError:
+            min_rows = 1
         arch_ok = torch.version.hip is None and min_rows <= rows <= 512
     else:
         arch_ok = False
@@ -195,10 +200,20 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         return None
 
     lengths, table = plan.kv_lens, plan.block_table
-    params_input_lengths = getattr(params, "input_lengths", None)
-    params_seq_lengths = getattr(params, "sequence_lengths", None)
+    try:
+        params_input_lengths = params.input_lengths
+    except AttributeError:
+        params_input_lengths = None
+    try:
+        params_seq_lengths = params.sequence_lengths
+    except AttributeError:
+        params_seq_lengths = None
+    try:
+        params_max_seq_len = params.max_seq_len
+    except AttributeError:
+        params_max_seq_len = None
     params_ok = (
-        getattr(params, "max_seq_len", None) == lengths.shape[1]
+        params_max_seq_len == lengths.shape[1]
         and params_input_lengths is not None
         and params_input_lengths.numel() == lengths.shape[0]
     ) or (
@@ -206,6 +221,10 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         and params_seq_lengths is not None
         and params_seq_lengths.numel() == lengths.shape[0]
     )
+    try:
+        plan_page_size = plan.page_size
+    except AttributeError:
+        plan_page_size = page_size
     if not (
         lengths.device == qkv.device
         and lengths.dtype == torch.int32
@@ -220,12 +239,16 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         and table.shape[0] == lengths.shape[0]
         and table.shape[1] > 0
         and table.stride(1) == 1
-        and int(getattr(plan, "page_size", page_size)) == page_size
+        and int(plan_page_size) == page_size
     ):
         return None
     output = torch.empty(
         (rows, norm.head_num * 256), device=qkv.device, dtype=qkv.dtype
     )
+    try:
+        kv_lens_pre_ready = plan.kv_lens_pre_ready
+    except AttributeError:
+        kv_lens_pre_ready = False
     return MainQkCacheWrite(
         qkv,
         output,
@@ -238,5 +261,5 @@ def prepare_main_qk_cache(qkv, positions, norm, config, cache, scales, plan, par
         table,
         page_size=page_size,
         cache_page_stride=cache_page_stride,
-        pre_ready_meta=bool(getattr(plan, "kv_lens_pre_ready", False)),
+        pre_ready_meta=bool(kv_lens_pre_ready),
     )

@@ -40,8 +40,7 @@ import unittest
 from types import SimpleNamespace
 
 import torch
-from libth_transformer_config import AttentionConfigs, RopeStyle
-
+from rtp_llm.ops import AttentionConfigs, RopeStyle
 from rtp_llm.ops.compute_ops import get_typemeta
 from rtp_llm.ops.fused_rope_kvcache_op import (
     FusedRopeKVCachePrefillOpQKVOut,

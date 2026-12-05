@@ -208,7 +208,11 @@ def try_project_pair(x, qkvz, ba, *, ba_stream=None, defer_ba_wait=False):
         if qkvz._should_use_flashinfer(x)
         else qkvz._deepgemm_linear
     )
-    if getattr(backend, "scale_ue8m0", False) or not _unmodified(
+    try:
+        scale_ue8m0 = backend.scale_ue8m0
+    except AttributeError:
+        scale_ue8m0 = False
+    if scale_ue8m0 or not _unmodified(
         backend, ("forward", "quantize_input", "forward_quantized")
     ):
         return None

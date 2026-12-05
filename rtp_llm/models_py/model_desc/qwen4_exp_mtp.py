@@ -340,9 +340,21 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
 
         from .qwen4_exp_runtime.draft_head_graph import DraftHeadGraph
 
-        self._draft_head_graph = DraftHeadGraph(enabled=hasattr(self, "_fp8_lm_head"))
-        if hasattr(self.weight, "compute_inventory"):
-            offline_nvfp4 = bool(getattr(model_config, "_qwen4_nvfp4_source", False))
+        try:
+            _ = self._fp8_lm_head
+            has_fp8_lm_head = True
+        except AttributeError:
+            has_fp8_lm_head = False
+        self._draft_head_graph = DraftHeadGraph(enabled=has_fp8_lm_head)
+        try:
+            _ = self.weight.compute_inventory
+        except AttributeError:
+            pass
+        else:
+            try:
+                offline_nvfp4 = bool(model_config._qwen4_nvfp4_source)
+            except AttributeError:
+                offline_nvfp4 = False
             annotate_compute_inventory(
                 self.weight, source_format="NVFP4" if offline_nvfp4 else None
             )
@@ -355,7 +367,11 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         outputs = super().forward(inputs, fmha_impl)
         if self._draft_head_graph.enabled:
             groups = get_attention_inputs_value(inputs)
-            groups = tuple(groups.values()) if isinstance(groups, Mapping) else (groups,)
+            groups = (
+                tuple(groups.values())
+                if issubclass(type(groups), Mapping)
+                else (groups,)
+            )
             if groups and all(value.is_cuda_graph and not value.is_prefill for value in groups):
                 self._draft_head_graph.stage(self._fp8_lm_head, outputs.hidden_states)
         return outputs
@@ -377,7 +393,10 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         return super().compute_fp8_lm_head_for_tp(hidden) if logits is None else logits
 
     def try_argmax_fp8_lm_head_for_tp(self, local, valid_vocab_size: int = 0):
-        workspace = self.__dict__.get("_head_ipc_gather")
+        try:
+            workspace = self._head_ipc_gather
+        except AttributeError:
+            workspace = None
         return (
             workspace.try_argmax(local, valid_vocab_size)
             if workspace is not None

@@ -149,37 +149,46 @@ class CaseRunner(object):
         is smoke-only metadata and bounds prevent a fixture typo from allocating
         an unbounded prompt in a test worker.
         """
-        if query_result.get("_smoke_repeat_expanded", False):
+        if (
+            "_smoke_repeat_expanded" in query_result
+            and query_result["_smoke_repeat_expanded"]
+        ):
             return
-        spec = query_result.get("smoke_repeat")
+        spec = query_result["smoke_repeat"] if "smoke_repeat" in query_result else None
         if spec is None:
             return
-        if not isinstance(spec, dict):
+        if type(spec) is not dict:
             raise ValueError("smoke_repeat must be an object")
 
-        message_index = spec.get("message_index", 0)
-        count = spec.get("count")
-        separator = spec.get("separator", "")
-        if isinstance(message_index, bool) or not isinstance(message_index, int):
+        message_index = spec["message_index"] if "message_index" in spec else 0
+        count = spec["count"] if "count" in spec else None
+        separator = spec["separator"] if "separator" in spec else ""
+        if type(message_index) is not int:
             raise ValueError("smoke_repeat.message_index must be an integer")
-        if isinstance(count, bool) or not isinstance(count, int):
+        if type(count) is not int:
             raise ValueError("smoke_repeat.count must be an integer")
         if count < 1 or count > cls._MAX_SMOKE_REPEAT_COUNT:
             raise ValueError(
                 "smoke_repeat.count must be in "
                 f"[1, {cls._MAX_SMOKE_REPEAT_COUNT}], got {count}"
             )
-        if not isinstance(separator, str):
+        if type(separator) is not str:
             raise ValueError("smoke_repeat.separator must be a string")
 
-        query = query_result.get("query")
-        messages = query.get("messages") if isinstance(query, dict) else None
-        if not isinstance(messages, list) or not (0 <= message_index < len(messages)):
+        query = query_result["query"] if "query" in query_result else None
+        messages = (
+            query["messages"] if type(query) is dict and "messages" in query else None
+        )
+        if type(messages) is not list or not (0 <= message_index < len(messages)):
             raise ValueError(
                 "smoke_repeat.message_index does not select a chat message"
             )
         message = messages[message_index]
-        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        if (
+            type(message) is not dict
+            or "content" not in message
+            or type(message["content"]) is not str
+        ):
             raise ValueError("smoke_repeat only supports string chat-message content")
 
         content = message["content"]
@@ -988,7 +997,11 @@ class CaseRunner(object):
             else task_info.model_path
         )
 
-        timeout_value = env_dict.get("SMOKE_SERVER_START_TIMEOUT_S", "3600")
+        timeout_value = (
+            env_dict["SMOKE_SERVER_START_TIMEOUT_S"]
+            if "SMOKE_SERVER_START_TIMEOUT_S" in env_dict
+            else "3600"
+        )
         try:
             server_start_timeout_s = int(timeout_value)
         except (TypeError, ValueError):

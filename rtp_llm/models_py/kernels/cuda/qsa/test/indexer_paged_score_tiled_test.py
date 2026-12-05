@@ -29,11 +29,16 @@ if _OVERRIDE:
     sys.modules[_spec.name] = _candidate
     _spec.loader.exec_module(_candidate)
     score = _candidate.qsa_paged_indexer_score
-    tiled_supported = getattr(_candidate, "_score_tiled_supported", None)
+    _active = _candidate
 else:
     _candidate = None
     score = _installed_score
-    tiled_supported = getattr(_installed, "_score_tiled_supported", None)
+    _active = _installed
+
+try:
+    tiled_supported = _active._score_tiled_supported
+except AttributeError:
+    tiled_supported = None
 
 
 def _make_inputs(batch, next_n, heads, dim, block_size, pool_blocks, ctx_len,

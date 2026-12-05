@@ -423,9 +423,14 @@ class QsaMropeFusedSM90Test(unittest.TestCase):
         fused = self._geometry(self._context([8], [5]), 5, config)
         with patch(MODULE + ".try_build_text_rope", return_value=None):
             eager = self._geometry(self._context([8], [5]), 5, config)
-        for name in ("current_cos", "current_sin", "rope_cos", "rope_sin"):
+        for name, fused_val, eager_val in (
+            ("current_cos", fused.current_cos, eager.current_cos),
+            ("current_sin", fused.current_sin, eager.current_sin),
+            ("rope_cos", fused.rope_cos, eager.rope_cos),
+            ("rope_sin", fused.rope_sin, eager.rope_sin),
+        ):
             self.assertTrue(
-                torch.equal(getattr(fused, name), getattr(eager, name)),
+                torch.equal(fused_val, eager_val),
                 f"{name} differs between the fused and eager rebuilds",
             )
 

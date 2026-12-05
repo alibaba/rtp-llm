@@ -55,7 +55,14 @@ class DeferredTp2Sublayer:
     def materialize(self) -> torch.Tensor:
         from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 
-        comm = getattr(self.workspace, "_hopper_communicator", None)
+        try:
+            comm = (
+                None
+                if self.workspace is None
+                else self.workspace._hopper_communicator
+            )
+        except AttributeError:
+            comm = None
         if self.ep_gather is not None:
             from rtp_llm.models_py.triton_kernels.moe.ep_kernels import (
                 ep_gather_global_routes,
@@ -255,13 +262,25 @@ def prepare_tp2_ar_hc_workspace(
             "Qwen4 fused TP AllReduce + HC disabled by custom AR switch "
             "(FT_DISABLE_CUSTOM_AR=%r, cli_override=%s)",
             os.getenv("FT_DISABLE_CUSTOM_AR"),
-            getattr(collective_torch, "_disable_custom_all_reduce_override", None),
+            collective_torch._disable_custom_all_reduce_override,
         )
         return None
-    hc_mult = int(getattr(config, "hc_mult", 0))
-    hidden_size = int(getattr(config, "hidden_size", 0))
-    tp_size = int(getattr(parallelism, "tp_size", 1))
-    local_world_size = int(getattr(parallelism, "local_world_size", tp_size))
+    try:
+        hc_mult = int(config.hc_mult)
+    except AttributeError:
+        hc_mult = 0
+    try:
+        hidden_size = int(config.hidden_size)
+    except AttributeError:
+        hidden_size = 0
+    try:
+        tp_size = int(parallelism.tp_size)
+    except AttributeError:
+        tp_size = 1
+    try:
+        local_world_size = int(parallelism.local_world_size)
+    except AttributeError:
+        local_world_size = tp_size
     cuda_available = False
     prereq_ok = (
         1 <= hc_mult <= 16
@@ -354,13 +373,21 @@ def prepare_tp2_ar_hc_workspace(
         )
         return None
     _WORKSPACES[key] = ws
+    try:
+        backend_name = ws.backend_name
+    except AttributeError:
+        backend_name = "cute"
+    try:
+        multicast_ptr = ws.multicast_ptr
+    except AttributeError:
+        multicast_ptr = 0
     logger.info(
         "Qwen4 fused TP%s AllReduce + HC ready: backend=%s device=%s max_rows=%s lamport_rows=%s nvls=%s",
         tp_size,
-        getattr(ws, "backend_name", "cute"),
+        backend_name,
         device,
         ws.max_rows,
         ws.max_lamport_rows,
-        bool(getattr(ws, "multicast_ptr", 0)),
+        bool(multicast_ptr),
     )
     return ws

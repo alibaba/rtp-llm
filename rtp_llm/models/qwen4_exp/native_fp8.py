@@ -68,7 +68,7 @@ class Qwen4NativeFp8WeightInfo(Qwen4MoeFp4WeightInfo):
 
     def _validate_quant_config(self, quant_config):
         if (
-            not isinstance(quant_config, Fp8BlockWiseQuantConfig)
+            type(quant_config) is not Fp8BlockWiseQuantConfig
             or not quant_config.is_quanted()
             or quant_config.bits != 8
             or quant_config.group_size() != 128

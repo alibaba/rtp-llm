@@ -18,10 +18,17 @@ py_test(
     exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
 
+py_library(
+    name = "indexer_prefix_reuse_triton_test_lib",
+    srcs = ["indexer_prefix_reuse_triton_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
 models_py_test(
     name = "indexer_prefix_reuse_snapshot_fusion_test",
     src = "indexer_prefix_reuse_snapshot_fusion_test.py",
     gpu = "H20_CU13",
+    deps = [":indexer_prefix_reuse_triton_test_lib"],
 )
 
 models_py_test(

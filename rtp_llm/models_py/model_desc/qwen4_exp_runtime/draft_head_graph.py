@@ -31,7 +31,11 @@ class DraftHeadGraph:
         self.active = None
 
     def activate(self, graph_batch: int) -> None:
-        self.active = self.outputs.get(graph_batch) if self.enabled else None
+        self.active = (
+            self.outputs[graph_batch]
+            if self.enabled and graph_batch in self.outputs
+            else None
+        )
 
     def take(self, hidden: torch.Tensor):
         logits, self.active = self.active, None

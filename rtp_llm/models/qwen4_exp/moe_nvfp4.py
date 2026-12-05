@@ -132,26 +132,36 @@ _PROJECTIONS = ("gate", "up", "down")
 _NVFP4_SUFFIXES = ("weight", "weight_scale", "weight_scale_2", "input_scale")
 
 
+def _is_mapping(value) -> bool:
+    return type(value) is dict or issubclass(type(value), Mapping)
+
+
 def is_qwen4_nvfp4_checkpoint(config_json: dict) -> bool:
     """Recognize the family; the validator rejects unsupported mixed recipes."""
-    if not isinstance(config_json, Mapping):
+    if not _is_mapping(config_json):
         return False
-    text = config_json.get("text_config") or {}
-    quant = config_json.get("quantization_config") or {}
+    text = (config_json["text_config"] if "text_config" in config_json else None) or {}
+    quant = (
+        config_json["quantization_config"]
+        if "quantization_config" in config_json
+        else None
+    ) or {}
     return (
-        isinstance(text, Mapping)
-        and isinstance(quant, Mapping)
+        _is_mapping(text)
+        and _is_mapping(quant)
         and (
-            config_json.get("model_type") == "qwen4_exp"
-            or text.get("model_type") == "qwen4_exp_text"
+            ("model_type" in config_json and config_json["model_type"] == "qwen4_exp")
+            or ("model_type" in text and text["model_type"] == "qwen4_exp_text")
         )
-        and quant.get("quant_method") == "modelopt"
-        and quant.get("quant_algo") == "MIXED_PRECISION"
+        and "quant_method" in quant
+        and quant["quant_method"] == "modelopt"
+        and "quant_algo" in quant
+        and quant["quant_algo"] == "MIXED_PRECISION"
     )
 
 
 def _positive_int(text, name):
-    value = text.get(name)
+    value = text[name] if name in text else None
     if type(value) is not int or value <= 0:
         raise ValueError(f"Qwen4 NVFP4 requires positive integer {name}")
     return value
@@ -174,17 +184,17 @@ def _group_spec(algo):
 def _quantized_modules(config_json):
     if not is_qwen4_nvfp4_checkpoint(config_json):
         raise ValueError("Qwen4 NVFP4 requires ModelOpt MIXED_PRECISION metadata")
-    text = config_json.get("text_config")
-    if not isinstance(text, Mapping):
+    text = config_json["text_config"] if "text_config" in config_json else None
+    if not _is_mapping(text):
         raise ValueError("Qwen4 NVFP4 requires text_config geometry")
     layers = _positive_int(text, "num_hidden_layers")
     experts = _positive_int(text, "num_experts")
     quant = config_json["quantization_config"]
-    modules = quant.get("quantized_layers")
-    groups = quant.get("config_groups")
-    if not isinstance(modules, Mapping) or not modules:
+    modules = quant["quantized_layers"] if "quantized_layers" in quant else None
+    groups = quant["config_groups"] if "config_groups" in quant else None
+    if not _is_mapping(modules) or not modules:
         raise ValueError("Qwen4 NVFP4 requires explicit quantized_layers")
-    if not isinstance(groups, Mapping) or not groups:
+    if not _is_mapping(groups) or not groups:
         raise ValueError("Qwen4 NVFP4 requires explicit config_groups")
 
     target = {
@@ -192,7 +202,7 @@ def _quantized_modules(config_json):
     }
     ple = set()
     for name, spec in modules.items():
-        if not isinstance(name, str) or not isinstance(spec, Mapping):
+        if type(name) is not str or not _is_mapping(spec):
             raise ValueError("Qwen4 NVFP4 malformed quantized_layers entry")
         if name in target:
             expected = {"quant_algo": "NVFP4", "group_size": 16}
@@ -214,13 +224,13 @@ def _quantized_modules(config_json):
 
     grouped = set()
     for group in groups.values():
-        if not isinstance(group, Mapping):
+        if not _is_mapping(group):
             raise ValueError("Qwen4 NVFP4 malformed config_groups entry")
-        targets = group.get("targets")
-        if not isinstance(targets, list) or not targets:
+        targets = group["targets"] if "targets" in group else None
+        if type(targets) is not list or not targets:
             raise ValueError("Qwen4 NVFP4 config_groups requires explicit targets")
         for name in targets:
-            if not isinstance(name, str) or name not in modules or name in grouped:
+            if type(name) is not str or name not in modules or name in grouped:
                 raise ValueError(
                     "Qwen4 NVFP4 config_groups targets disagree with quantized_layers"
                 )
@@ -240,9 +250,9 @@ def _quantized_modules(config_json):
 
 def _manifest_tensors(config_json, weight_map):
     target, has_draft, ple, experts = _quantized_modules(config_json)
-    if not isinstance(weight_map, Mapping) or not weight_map:
+    if not _is_mapping(weight_map) or not weight_map:
         raise ValueError("Qwen4 NVFP4 requires a non-empty weight_map")
-    if not all(isinstance(name, str) for name in weight_map):
+    if not all(type(name) is str for name in weight_map):
         raise ValueError("Qwen4 NVFP4 weight_map names must be strings")
     keys = set(weight_map)
     nvfp4 = {
@@ -343,7 +353,7 @@ def validate_moe_nvfp4_checkpoint(config_json: dict, weight_map: Mapping, root) 
     root = Path(root).resolve()
     by_shard = {}
     for name, shard in weight_map.items():
-        if not isinstance(shard, str):
+        if type(shard) is not str:
             raise ValueError("Qwen4 NVFP4 requires relative safetensors shard paths")
         path = Path(shard)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".safetensors":

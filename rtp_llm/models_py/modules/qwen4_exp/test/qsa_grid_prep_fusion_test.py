@@ -59,9 +59,12 @@ PAGE = 8
 def _variant_total(fn):
     """Compiled variant count across devices (triton>=3.6 ``device_caches``)."""
     total = 0
-    caches = getattr(fn, "device_caches", None) or {}
+    try:
+        caches = fn.device_caches or {}
+    except AttributeError:
+        caches = {}
     for cache in caches.values():
-        entry = cache[0] if isinstance(cache, tuple) else cache
+        entry = cache[0] if type(cache) is tuple else cache
         total += len(entry)
     return total
 HEADS = 2
@@ -320,27 +323,27 @@ class GridPrepFusionTest(unittest.TestCase):
         self.addCleanup(strict_off.stop)
 
     def _assert_plan_matches_reference(self, plan, reference, *, rope_config):
-        for name in (
-            "prefixes_i64",
-            "prefixes_i32",
-            "input_lengths_i32",
-            "cu_seqlens",
-            "visible_lengths",
-            "visible_lengths_i32",
-            "compressed_lengths",
-            "required_kv_columns",
-            "required_state_columns",
-            "required_state_columns_device",
-            "logical_positions",
-            "selection_row_map",
-            "selection_valid_rows",
-            "selection_valid",
-            "score_weights",
-            "padded_score_weights",
-            "padded_kv_lens",
+        for name, actual in (
+            ("prefixes_i64", plan.prefixes_i64),
+            ("prefixes_i32", plan.prefixes_i32),
+            ("input_lengths_i32", plan.input_lengths_i32),
+            ("cu_seqlens", plan.cu_seqlens),
+            ("visible_lengths", plan.visible_lengths),
+            ("visible_lengths_i32", plan.visible_lengths_i32),
+            ("compressed_lengths", plan.compressed_lengths),
+            ("required_kv_columns", plan.required_kv_columns),
+            ("required_state_columns", plan.required_state_columns),
+            ("required_state_columns_device", plan.required_state_columns_device),
+            ("logical_positions", plan.logical_positions),
+            ("selection_row_map", plan.selection_row_map),
+            ("selection_valid_rows", plan.selection_valid_rows),
+            ("selection_valid", plan.selection_valid),
+            ("score_weights", plan.score_weights),
+            ("padded_score_weights", plan.padded_score_weights),
+            ("padded_kv_lens", plan.padded_kv_lens),
         ):
             self.assertTrue(
-                torch.equal(getattr(plan, name), reference[name]),
+                torch.equal(actual, reference[name]),
                 f"plan field {name} differs from the legacy reference",
             )
         for request_idx, (produced, expected) in enumerate(
@@ -454,31 +457,71 @@ class GridPrepFusionTest(unittest.TestCase):
                     grid_prep_triton, "build_incremental_grid", return_value=None
                 ):
                     eager = _build_plan(prefixes, lengths, device)
-                for name in (
-                    "prefixes_i64",
-                    "prefixes_i32",
-                    "input_lengths_i32",
-                    "cu_seqlens",
-                    "visible_lengths",
-                    "visible_lengths_i32",
-                    "compressed_lengths",
-                    "required_kv_columns",
-                    "required_state_columns",
-                    "required_state_columns_device",
-                    "logical_positions",
-                    "selection_row_map",
-                    "selection_valid_rows",
-                    "selection_valid",
-                    "score_weights",
-                    "padded_score_weights",
-                    "padded_kv_lens",
-                    "rope_cos",
-                    "rope_sin",
-                    "current_cos",
-                    "current_sin",
+                for name, fused_val, eager_val in (
+                    ("prefixes_i64", fused.prefixes_i64, eager.prefixes_i64),
+                    ("prefixes_i32", fused.prefixes_i32, eager.prefixes_i32),
+                    (
+                        "input_lengths_i32",
+                        fused.input_lengths_i32,
+                        eager.input_lengths_i32,
+                    ),
+                    ("cu_seqlens", fused.cu_seqlens, eager.cu_seqlens),
+                    ("visible_lengths", fused.visible_lengths, eager.visible_lengths),
+                    (
+                        "visible_lengths_i32",
+                        fused.visible_lengths_i32,
+                        eager.visible_lengths_i32,
+                    ),
+                    (
+                        "compressed_lengths",
+                        fused.compressed_lengths,
+                        eager.compressed_lengths,
+                    ),
+                    (
+                        "required_kv_columns",
+                        fused.required_kv_columns,
+                        eager.required_kv_columns,
+                    ),
+                    (
+                        "required_state_columns",
+                        fused.required_state_columns,
+                        eager.required_state_columns,
+                    ),
+                    (
+                        "required_state_columns_device",
+                        fused.required_state_columns_device,
+                        eager.required_state_columns_device,
+                    ),
+                    (
+                        "logical_positions",
+                        fused.logical_positions,
+                        eager.logical_positions,
+                    ),
+                    (
+                        "selection_row_map",
+                        fused.selection_row_map,
+                        eager.selection_row_map,
+                    ),
+                    (
+                        "selection_valid_rows",
+                        fused.selection_valid_rows,
+                        eager.selection_valid_rows,
+                    ),
+                    ("selection_valid", fused.selection_valid, eager.selection_valid),
+                    ("score_weights", fused.score_weights, eager.score_weights),
+                    (
+                        "padded_score_weights",
+                        fused.padded_score_weights,
+                        eager.padded_score_weights,
+                    ),
+                    ("padded_kv_lens", fused.padded_kv_lens, eager.padded_kv_lens),
+                    ("rope_cos", fused.rope_cos, eager.rope_cos),
+                    ("rope_sin", fused.rope_sin, eager.rope_sin),
+                    ("current_cos", fused.current_cos, eager.current_cos),
+                    ("current_sin", fused.current_sin, eager.current_sin),
                 ):
                     self.assertTrue(
-                        torch.equal(getattr(fused, name), getattr(eager, name)),
+                        torch.equal(fused_val, eager_val),
                         f"fused/eager disagree on {name}",
                     )
                 for produced, expected in zip(
@@ -571,29 +614,32 @@ class GridPrepLaunchBudgetTest(unittest.TestCase):
                     state_tokens_per_block=PAGE,
                 )
                 reference = _legacy_reference(lengths, prefixes, device)
-                for name in (
-                    "prefixes_i64",
-                    "prefixes_i32",
-                    "input_lengths_i32",
-                    "cu_seqlens",
-                    "cu_kv_seqlens",
-                    "visible_lengths",
-                    "visible_lengths_i32",
-                    "compressed_lengths",
-                    "required_kv_columns",
-                    "required_state_columns",
-                    "required_state_columns_device",
-                    "logical_positions",
-                    "block_starts",
-                    "mrope_sources",
-                    "selection_row_map",
-                    "selection_valid_rows",
-                    "selection_valid",
-                    "score_weights",
-                    "padded_score_weights",
+                for name, actual in (
+                    ("prefixes_i64", prep.prefixes_i64),
+                    ("prefixes_i32", prep.prefixes_i32),
+                    ("input_lengths_i32", prep.input_lengths_i32),
+                    ("cu_seqlens", prep.cu_seqlens),
+                    ("cu_kv_seqlens", prep.cu_kv_seqlens),
+                    ("visible_lengths", prep.visible_lengths),
+                    ("visible_lengths_i32", prep.visible_lengths_i32),
+                    ("compressed_lengths", prep.compressed_lengths),
+                    ("required_kv_columns", prep.required_kv_columns),
+                    ("required_state_columns", prep.required_state_columns),
+                    (
+                        "required_state_columns_device",
+                        prep.required_state_columns_device,
+                    ),
+                    ("logical_positions", prep.logical_positions),
+                    ("block_starts", prep.block_starts),
+                    ("mrope_sources", prep.mrope_sources),
+                    ("selection_row_map", prep.selection_row_map),
+                    ("selection_valid_rows", prep.selection_valid_rows),
+                    ("selection_valid", prep.selection_valid),
+                    ("score_weights", prep.score_weights),
+                    ("padded_score_weights", prep.padded_score_weights),
                 ):
                     self.assertTrue(
-                        torch.equal(getattr(prep, name), reference[name]),
+                        torch.equal(actual, reference[name]),
                         f"prep field {name} differs from the legacy reference",
                     )
 
@@ -632,7 +678,11 @@ class GridPrepLaunchBudgetTest(unittest.TestCase):
 
         kernel_rows = []
         for row in prof.key_averages():
-            if getattr(row, "device_type", None) != DeviceType.CUDA:
+            try:
+                device_type = row.device_type
+            except AttributeError:
+                device_type = None
+            if device_type != DeviceType.CUDA:
                 continue
             lowered = row.key.lower()
             if "memcpy" in lowered or "memset" in lowered:
@@ -658,7 +708,7 @@ class GridPrepLaunchBudgetTest(unittest.TestCase):
             "aten::index_select",
         ):
             self.assertEqual(
-                counts.get(op, 0),
+                counts[op] if op in counts else 0,
                 0,
                 f"{op} from the legacy chain must be absent from the fused prep",
             )

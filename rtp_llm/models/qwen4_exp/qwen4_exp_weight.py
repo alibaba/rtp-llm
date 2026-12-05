@@ -226,12 +226,16 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
         self._moe_only_fp4 = bool(
             getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
         )
-        self._full_fp8 = self._moe_only_fp4 or bool(
-            getattr(self.model_config, "_qwen4_full_fp8", False)
-        )
-        if self._full_fp8 or getattr(
-            self.model_config, "_qwen4_nvfp4_source", False
-        ):
+        try:
+            full_fp8_flag = self.model_config._qwen4_full_fp8
+        except AttributeError:
+            full_fp8_flag = False
+        self._full_fp8 = self._moe_only_fp4 or bool(full_fp8_flag)
+        try:
+            nvfp4_source = self.model_config._qwen4_nvfp4_source
+        except AttributeError:
+            nvfp4_source = False
+        if self._full_fp8 or nvfp4_source:
             self._align_size = 0
 
     def _process_meta(self, meta_dict: Any, weight_keys: Collection[str]):
@@ -318,7 +322,11 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
         self._append_indexer_weights(info.layer_weights)
         self._append_ple_weights(info.layer_weights)
         if getattr(self.model_config, "_qwen4_nvfp4_source", False):
-            if getattr(self.model_config, "_qwen4_nvfp4_mixed_source", False):
+            try:
+                nvfp4_mixed_source = self.model_config._qwen4_nvfp4_mixed_source
+            except AttributeError:
+                nvfp4_mixed_source = False
+            if nvfp4_mixed_source:
                 from rtp_llm.models.qwen4_exp.offline_nvfp4 import Qwen4Nvfp4WeightInfo
             else:
                 from rtp_llm.models.qwen4_exp.moe_nvfp4 import Qwen4Nvfp4WeightInfo
@@ -372,6 +380,20 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
                 "qwen4_exp: PLE layers present but split_ngram_parts is not "
                 "configured; cannot map the n-gram table shards"
             )
+        try:
+            ple_fp8 = self.model_config._qwen4_ple_fp8
+        except AttributeError:
+            ple_fp8 = False
+        try:
+            fp8_source = self.model_config._qwen4_fp8_source
+        except AttributeError:
+            fp8_source = False
+        try:
+            full_fp8 = self.model_config._qwen4_full_fp8
+        except AttributeError:
+            full_fp8 = False
+        has_ple_scale = bool(ple_fp8 or fp8_source)
+        preserve_ple_fp8 = bool(ple_fp8 or full_fp8)
         for layer_id in ple_ids:
             idx = layer_id - 1  # upstream ids are 1-based
             weights = layer_weights[idx]
@@ -399,16 +421,10 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
                             self.prefix
                             + "layers.{i}.ple.ple_embedding.ngram_embedding.weight_scale"
                         )
-                        if (
-                            getattr(self.model_config, "_qwen4_ple_fp8", False)
-                            or getattr(self.model_config, "_qwen4_fp8_source", False)
-                        )
+                        if has_ple_scale
                         else None
                     ),
-                    preserve_fp8=bool(
-                        getattr(self.model_config, "_qwen4_ple_fp8", False)
-                        or getattr(self.model_config, "_qwen4_full_fp8", False)
-                    ),
+                    preserve_fp8=preserve_ple_fp8,
                 )
             )
 

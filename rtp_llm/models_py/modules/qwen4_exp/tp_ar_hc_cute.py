@@ -295,13 +295,23 @@ def lamport_poll_u4(addr: Int64):
     return x0, x1, x2, x3
 
 
+try:
+    _ = cute.arch.fmax
+    _HAS_CUTE_ARCH_FMAX = True
+except AttributeError:
+    _HAS_CUTE_ARCH_FMAX = False
+
+
 @cute.jit
 def finalize_grid_fp8_scale(
     amax_pair: Uint32, sh_amax, self_ctrl: cute.Pointer, scale_out: cute.Tensor,
     warp: Int32, lane: Int32, tidx: Int32, grid_ctas: Int32, num_warps: cutlass.Constexpr,
 ):
     a_lo, a_hi = unpack_bf16x2_to_f32(amax_pair)
-    val = cute.arch.fmax(a_lo, a_hi) if hasattr(cute.arch, "fmax") else (a_lo if a_lo > a_hi else a_hi)
+    if cutlass.const_expr(_HAS_CUTE_ARCH_FMAX):
+        val = cute.arch.fmax(a_lo, a_hi)
+    else:
+        val = a_lo if a_lo > a_hi else a_hi
     val = cute.arch.warp_reduction_max(val)
     if lane == Int32(0):
         sh_amax[warp] = val
@@ -1897,7 +1907,7 @@ class TpArHcCuteWorkspace:
     def _is_bf16(self, t, *, align: int = 16) -> bool:
         return (
             not self.closed
-            and isinstance(t, torch.Tensor)
+            and torch.is_tensor(t)
             and t.is_cuda
             and t.device == self.device
             and t.dtype == torch.bfloat16
@@ -1947,7 +1957,7 @@ class TpArHcCuteWorkspace:
         if not self.can_stage_ep_gather_rows(rows, shared.device):
             return False
         down, ids, wts = ep_gather.down_out, ep_gather.topk_ids, ep_gather.topk_weights
-        if not (isinstance(ids, torch.Tensor) and ids.ndim == 2):
+        if not (torch.is_tensor(ids) and ids.ndim == 2):
             return False
         top_k = int(ids.shape[1])
         return (
@@ -1956,7 +1966,7 @@ class TpArHcCuteWorkspace:
             and down.shape == (rows * top_k, self.hidden_size)
             and ids.is_cuda and ids.device == self.device and ids.dtype in (torch.int32, torch.int64)
             and ids.shape == (rows, top_k) and ids.is_contiguous()
-            and isinstance(wts, torch.Tensor) and wts.is_cuda and wts.device == self.device
+            and torch.is_tensor(wts) and wts.is_cuda and wts.device == self.device
             and wts.dtype == torch.float32 and wts.shape == (rows, top_k) and wts.is_contiguous()
         )
 
@@ -1979,7 +1989,7 @@ class TpArHcCuteWorkspace:
         if gamma is not None and not (
             self._is_bf16(gamma)
             and gamma.shape == (self.hc_hidden_size,)
-            and isinstance(eps, (float, int))
+            and type(eps) in (float, int)
             and math.isfinite(eps)
             and eps >= 0
         ):

@@ -148,20 +148,27 @@ class Qwen3NextMetadata(object):
 
     def canonical_cu_seqlens(self, attn_inputs: PyAttentionInputs) -> torch.Tensor:
         cu = attn_inputs.cu_seqlens_device
-        if not isinstance(cu, torch.Tensor):
+        if not torch.is_tensor(cu):
             return cu
         key = (int(cu.data_ptr()), tuple(cu.shape), cu.dtype)
-        cached = self._canonical_cu_seqlens.get(key)
-        if cached is not None:
-            return cached
-        if (
-            not self.is_cuda_graph
-            and not getattr(attn_inputs, "is_cuda_graph", False)
-            and isinstance(getattr(attn_inputs, "input_lengths", None), torch.Tensor)
-            and attn_inputs.input_lengths.device.type == "cpu"
-            and attn_inputs.input_lengths.numel() + 1 == cu.numel()
-        ):
-            cu._host_lengths = _cpu_sequence_lengths(attn_inputs.input_lengths)
+        if key in self._canonical_cu_seqlens:
+            return self._canonical_cu_seqlens[key]
+        if not self.is_cuda_graph:
+            try:
+                inputs_is_cuda_graph = attn_inputs.is_cuda_graph
+            except AttributeError:
+                inputs_is_cuda_graph = False
+            try:
+                input_lengths = attn_inputs.input_lengths
+            except AttributeError:
+                input_lengths = None
+            if (
+                not inputs_is_cuda_graph
+                and torch.is_tensor(input_lengths)
+                and input_lengths.device.type == "cpu"
+                and input_lengths.numel() + 1 == cu.numel()
+            ):
+                cu._host_lengths = _cpu_sequence_lengths(input_lengths)
         if len(self._canonical_cu_seqlens) >= 8:
             self._canonical_cu_seqlens.clear()
         self._canonical_cu_seqlens[key] = cu
@@ -635,7 +642,10 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             else None
         )
         context_batch_size = attn_inputs.input_lengths.shape[0]
-        canonical_cu = getattr(attn_meta, "canonical_cu_seqlens", None)
+        try:
+            canonical_cu = attn_meta.canonical_cu_seqlens
+        except AttributeError:
+            canonical_cu = None
         cu_seqlens_without_padding = (
             canonical_cu(attn_inputs)
             if callable(canonical_cu)
@@ -858,6 +868,10 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
 
 
 class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
+    _packed_decode = None
+    _packed_verify: bool = False
+    _decode_conv_gate = None
+
     @staticmethod
     def _is_target_verify(
         attn_inputs: PyAttentionInputs, attn_meta: Qwen3NextMetadata
@@ -930,10 +944,15 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
         batch, seq = self._get_bs_from_attenion_input(
             mixed_qkv, attn_inputs, is_target_verify
         )
-        packed_decode = getattr(self, "_packed_decode", None)
-        packed_steps = (
-            seq if not is_target_verify or getattr(self, "_packed_verify", False) else 0
-        )
+        try:
+            packed_decode = self._packed_decode
+        except AttributeError:
+            packed_decode = None
+        try:
+            packed_verify = self._packed_verify
+        except AttributeError:
+            packed_verify = False
+        packed_steps = seq if not is_target_verify or packed_verify else 0
         if (
             packed_decode is not None
             and packed_steps in (1, 2, 3, 4)
@@ -1100,7 +1119,11 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             kv_cache.kv_cache_base.shape[0], -1
         )
         is_target_verify = self._is_target_verify(attn_inputs, attn_meta)
-        if is_target_verify and getattr(kv_cache, "linear_replay", None) is not None:
+        try:
+            linear_replay = kv_cache.linear_replay
+        except AttributeError:
+            linear_replay = None
+        if is_target_verify and linear_replay is not None:
             if attn_inputs.linear_replay is None:
                 raise RuntimeError("target LINEAR replay requires round metadata")
             if ba_ready_stream is not None:
@@ -1113,11 +1136,18 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 state_v_first=True,
             )
             return self._linear_replay(mixed_qkv, a, b, attn_inputs.linear_replay)
-        conv_gate = getattr(self, "_decode_conv_gate", None)
+        try:
+            conv_gate = self._decode_conv_gate
+        except AttributeError:
+            conv_gate = None
+        try:
+            packed_decode = self._packed_decode
+        except AttributeError:
+            packed_decode = None
         if (
             conv_gate is not None
             and not is_target_verify
-            and getattr(self, "_packed_decode", None) is None
+            and packed_decode is None
         ):
             if ba_ready_stream is not None:
                 torch.cuda.current_stream(mixed_qkv.device).wait_stream(ba_ready_stream)
@@ -1236,14 +1266,18 @@ _GDN_BA_STREAMS: Dict[int, torch.cuda.Stream] = {}
 
 def _gdn_ba_stream_for_device(device: torch.device) -> torch.cuda.Stream:
     index = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _GDN_BA_STREAMS.get(index)
-    if stream is None:
-        stream = torch.cuda.Stream(device=device)
-        _GDN_BA_STREAMS[index] = stream
+    if index in _GDN_BA_STREAMS:
+        return _GDN_BA_STREAMS[index]
+    stream = torch.cuda.Stream(device=device)
+    _GDN_BA_STREAMS[index] = stream
     return stream
 
 
 class Qwen3NextGatedDeltaNet(nn.Module):
+    _fp8_input_project_pair = None
+    _fp8_ba_deferred: bool = False
+    tp_all_reduce_decode = None
+
     def __init__(
         self,
         linear_attn_config: LinearAttentionConfig,
@@ -1359,6 +1393,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             == (9, 0)
         )
         self._fp8_input_project_pair = None
+        self._fp8_ba_deferred = False
         if self.use_sm90_gdn_fp8_decode:
             try:
                 from rtp_llm.models_py.modules.qwen4_exp.gdn_fp8_input_projection import (
@@ -1731,10 +1766,18 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ), "prefill_conv1d_meta is required for prefill"
         is_prefill = attention_inputs.is_prefill and not attn_meta.is_target_verify
         overlap_ba = not is_prefill and hidden_states.shape[0] <= 512
+        try:
+            fp8_input_project_pair = self._fp8_input_project_pair
+        except AttributeError:
+            fp8_input_project_pair = None
+        try:
+            packed_decode = self.decode_gdn._packed_decode
+        except AttributeError:
+            packed_decode = None
         fp8_packed_decode = (
             overlap_ba
-            and getattr(self, "_fp8_input_project_pair", None) is not None
-            and getattr(self.decode_gdn, "_packed_decode", None) is not None
+            and fp8_input_project_pair is not None
+            and packed_decode is not None
         )
         defer_ba_wait = fp8_packed_decode and torch.cuda.is_current_stream_capturing()
         projected_states_qkvz, projected_states_ba = self._input_project(
@@ -1742,7 +1785,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             overlap_ba=overlap_ba,
             **({"defer_ba_wait": True} if defer_ba_wait else {}),
         )
-        ba_deferred = getattr(self, "_fp8_ba_deferred", False)
+        try:
+            ba_deferred = self._fp8_ba_deferred
+        except AttributeError:
+            ba_deferred = False
         self._fp8_ba_deferred = False
         ba_ready_stream = self._fp8_input_ba_stream if ba_deferred else None
         try:
@@ -1786,7 +1832,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if self.parallelism_config.get_attn_tp_size() > 1:
             reduce_output = getattr(self, "tp_all_reduce", all_reduce)
             if not is_prefill:
-                reduce_output = getattr(self, "tp_all_reduce_decode", reduce_output)
+                try:
+                    decode_reduce = self.tp_all_reduce_decode
+                except AttributeError:
+                    decode_reduce = None
+                if decode_reduce is not None:
+                    reduce_output = decode_reduce
             attn_output = reduce_output(attn_output, group=Group.TP)
         return attn_output
 

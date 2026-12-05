@@ -81,14 +81,14 @@ def summarize_compute_inventory(inventory: ComputeWeightInventory):
     }
     layouts = {}
     for entry in entries:
-        role = roles.get(entry.name)
+        role = roles[entry.name] if entry.name in roles else None
         if entry.name.startswith(W.qwen4_ple_ngram_shards + "."):
             role = "ple_shard"
         if role is None:
             continue
         tensor = entry.storage
         key = (role, str(tensor.device), str(tensor.dtype), tuple(tensor.shape))
-        layouts[key] = layouts.get(key, 0) + 1
+        layouts[key] = (layouts[key] if key in layouts else 0) + 1
     return {
         "source_format": inventory.source_format,
         "layers": len(inventory.layers),
@@ -126,11 +126,12 @@ class PreparedWeightDict(dict):
 
 
 def _storage_scale(items, name):
-    if name == W.lm_head:
-        scale = items.get(W.lm_head_s)
+    if name == W.lm_head and W.lm_head_s in items:
+        scale = items[W.lm_head_s]
         if scale is not None:
             return scale
-    return items.get(name + FP8_STORAGE_SCALE_SUFFIX)
+    scale_key = name + FP8_STORAGE_SCALE_SUFFIX
+    return items[scale_key] if scale_key in items else None
 
 
 def prepare_compute_weights(weights):
@@ -171,45 +172,71 @@ def mark_projection_for_restart(weights, module):
 
 
 def record_projection_consumer(weights, name, module):
-    if not isinstance(weights, PreparedWeightDict) or module is None:
+    if type(weights) is not PreparedWeightDict or module is None:
         return
     mark_projection_for_restart(weights, module)
     compute = module.compute_weight if module.compute_weight is not None else module.weight
+    owner = weights._storage_owner
+    storage = owner[name] if name in owner else weights[name]
+    alias_owner = None
+    if module.weight.dtype == weights[name].dtype:
+        try:
+            alias_owner = module.weight._base
+        except AttributeError:
+            alias_owner = None
+    try:
+        compute_scale = module.scale
+    except AttributeError:
+        compute_scale = None
     weights.consumer_views[name] = WeightView(
         name,
-        weights._storage_owner.get(name, weights[name]),
+        storage,
         _storage_scale(weights, name),
         compute,
         True,
         # A format-converted allocation is compute storage, not an alias of
         # checkpoint storage (e.g. E4M3FN -> FNUZ with scale compensation).
-        (
-            getattr(module.weight, "_base", None)
-            if module.weight.dtype == weights[name].dtype
-            else None
-        ),
-        getattr(module, "scale", None),
+        alias_owner,
+        compute_scale,
     )
 
 
 def annotate_compute_inventory(weights, source_format=None):
-    source_owner = getattr(weights, "_fp8_storage_owner", weights)
+    try:
+        source_owner = weights._fp8_storage_owner
+    except AttributeError:
+        source_owner = weights
 
     def inventory(items, source):
-        consumers = getattr(items, "consumer_views", {})
-        return tuple(
-            consumers[name]
-            if name in consumers
-            else WeightView(
-                name,
-                source.get(name, value),
-                _storage_scale(source, name),
-                value,
-                bool(getattr(value, "_rtp_requires_restart_for_update", False)),
-                getattr(value, "_base", None),
+        try:
+            consumers = items.consumer_views
+        except AttributeError:
+            consumers = {}
+        views = []
+        for name, value in items.items():
+            if name in consumers:
+                views.append(consumers[name])
+                continue
+            storage = source[name] if name in source else value
+            try:
+                requires_restart = bool(value._rtp_requires_restart_for_update)
+            except AttributeError:
+                requires_restart = False
+            try:
+                alias_owner = value._base
+            except AttributeError:
+                alias_owner = None
+            views.append(
+                WeightView(
+                    name,
+                    storage,
+                    _storage_scale(source, name),
+                    value,
+                    requires_restart,
+                    alias_owner,
+                )
             )
-            for name, value in items.items()
-        )
+        return tuple(views)
 
     weights.compute_inventory = ComputeWeightInventory(
         source_format or ("FP8" if source_owner is not weights else "BF16"),
@@ -237,7 +264,11 @@ class Qwen4LinearFactory:
 
         # The offline recipe quantizes routed experts only. Attention, routers
         # and shared-expert projections retain their checkpoint BF16 precision.
-        if getattr(quant_config, "model_recipe", None) == QWEN4_NVFP4_RECIPE:
+        try:
+            model_recipe = None if quant_config is None else quant_config.model_recipe
+        except AttributeError:
+            model_recipe = None
+        if model_recipe == QWEN4_NVFP4_RECIPE:
             quant_config = None
         storage_scale = _storage_scale(weights, weight_key)
         if storage_scale is not None:

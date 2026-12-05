@@ -22,13 +22,17 @@ def metadata():
     from rtp_llm.models_py.kernels.cuda.qsa import sparse_fmha, sparse_prefill_sm90
 
     prop = torch.cuda.get_device_properties(torch.cuda.current_device())
+    try:
+        uuid = prop.uuid
+    except AttributeError:
+        uuid = "unknown"
     return {
         "torch": torch.__version__,
         "torch_git": torch.version.git_version,
         "triton": triton.__version__,
         "cuda": torch.version.cuda,
         "gpu": prop.name,
-        "uuid": str(getattr(prop, "uuid", "unknown")),
+        "uuid": str(uuid),
         "capability": list(torch.cuda.get_device_capability()),
         "source_sha256": {
             Path(module.__file__)

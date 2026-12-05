@@ -262,7 +262,7 @@ class IndexerWriterGeometry:
 
 
 def _writer_geometry_fingerprint(tensor: torch.Tensor) -> tuple | None:
-    if not isinstance(tensor, torch.Tensor):
+    if not torch.is_tensor(tensor):
         return None
     version = -1 if torch.is_inference(tensor) else int(tensor._version)
     return (
@@ -324,10 +324,10 @@ def writer_geometry_applies(
         ("kv_block_table", kv_block_table),
         ("state_block_table", state_block_table),
     )
+    fingerprints = geometry.source_fingerprints
     for name, tensor in sources:
-        if geometry.source_fingerprints.get(name) != _writer_geometry_fingerprint(
-            tensor
-        ):
+        expected = fingerprints[name] if name in fingerprints else None
+        if expected != _writer_geometry_fingerprint(tensor):
             return False
     return True
 
@@ -774,7 +774,7 @@ def build_indexer_writer_geometry(
         cpu_kv_table = (
             host_kv_table
             if (
-                isinstance(host_kv_table, torch.Tensor)
+                torch.is_tensor(host_kv_table)
                 and host_kv_table.device.type == "cpu"
                 and host_kv_table.dim() == 2
                 and host_kv_table.shape[0] == batch_size
@@ -784,7 +784,7 @@ def build_indexer_writer_geometry(
         cpu_state_table = (
             host_state_table
             if (
-                isinstance(host_state_table, torch.Tensor)
+                torch.is_tensor(host_state_table)
                 and host_state_table.device.type == "cpu"
                 and host_state_table.dim() == 2
                 and host_state_table.shape[0] == batch_size
@@ -1669,7 +1669,7 @@ def write_indexer_cache(
             "invalid_block_policy must be 'raise' or 'skip', got "
             f"{invalid_block_policy!r}"
         )
-    if geometry is not None and not isinstance(geometry, IndexerWriterGeometry):
+    if geometry is not None and type(geometry) is not IndexerWriterGeometry:
         raise ValueError("geometry must be an IndexerWriterGeometry or None")
     if raw_keys.dim() != 2:
         raise ValueError(f"raw_keys must be [N, head_dim], got {raw_keys.shape}")

@@ -29,15 +29,15 @@ _tree = ast.parse(_source.read_text())
 _function = next(
     n
     for n in _tree.body
-    if isinstance(n, ast.FunctionDef) and n.name == "scaled_fp8_per_tensor_quant"
+    if type(n) is ast.FunctionDef and n.name == "scaled_fp8_per_tensor_quant"
 )
 _helpers = [
     n
     for n in _tree.body
-    if (isinstance(n, ast.FunctionDef) and n.name == "_dynamic_scale_accumulator")
+    if (type(n) is ast.FunctionDef and n.name == "_dynamic_scale_accumulator")
     or (
-        isinstance(n, ast.AnnAssign)
-        and isinstance(n.target, ast.Name)
+        type(n) is ast.AnnAssign
+        and type(n.target) is ast.Name
         and n.target.id == "_dynamic_scale_accumulators"
     )
 ]

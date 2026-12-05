@@ -71,8 +71,9 @@ def inject_into_residual(
     ``hyper_input`` is ``[..., hc_mult * hidden]``, ``sublayer_out`` is
     ``[..., hidden]`` and ``inject_weights`` is ``[..., hc_mult]``.
     """
-    if not isinstance(sublayer_out, torch.Tensor) and isinstance(
-        sublayer_out, DeferredTp2Sublayer
+    if (
+        not torch.is_tensor(sublayer_out)
+        and type(sublayer_out) is DeferredTp2Sublayer
     ):
         fused = sublayer_out.workspace.try_inject_only(
             hyper_input, sublayer_out, inject_weights
@@ -300,8 +301,9 @@ class GatedResidual(nn.Module):
             and tuple(self.down_projection.weight.shape) == (320, 10240)
         )
         rows = hyper_input.numel() // self.hc_hidden_size
-        if not isinstance(sublayer_out, torch.Tensor) and isinstance(
-            sublayer_out, DeferredTp2Sublayer
+        if (
+            not torch.is_tensor(sublayer_out)
+            and type(sublayer_out) is DeferredTp2Sublayer
         ):
             bf16_only = (
                 self.down_projection is None

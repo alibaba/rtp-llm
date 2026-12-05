@@ -68,7 +68,10 @@ def _torch_profiler_enabled() -> bool:
     # StepWindowProfiler starts Kineto from C++ on the same engine thread that
     # enters Python. This query observes that thread-local profiler state and
     # avoids paying record_function's inactive enter/exit cost in production.
-    enabled = getattr(torch.autograd, "_profiler_enabled", None)
+    try:
+        enabled = torch.autograd._profiler_enabled
+    except AttributeError:
+        return True
     return enabled is None or bool(enabled())
 
 

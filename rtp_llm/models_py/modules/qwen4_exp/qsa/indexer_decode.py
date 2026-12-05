@@ -52,7 +52,10 @@ def is_supported(
         # The single-token kernel uses portable Triton operations. Qualify only
         # the MI308 layout validated with the real QSA graph owner; leave other
         # ROCm architectures/pages and multi-token entry points on fallback.
-        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+        try:
+            arch = torch.cuda.get_device_properties(device).gcnArchName
+        except AttributeError:
+            arch = ""
         if not (
             arch.split(":", 1)[0] == "gfx942"
             and kv_tokens_per_block == state_tokens_per_block == 128

@@ -27,7 +27,10 @@ from .fmha_validation import _validate_main_cache_layout, consume_main_geometry
 
 
 def _wait_selection_stream(self, device: torch.device) -> None:
-    ready_stream = getattr(self, "_qsa_selection_ready_stream", None)
+    try:
+        ready_stream = self._qsa_selection_ready_stream
+    except AttributeError:
+        ready_stream = None
     if ready_stream is not None:
         self._qsa_selection_ready_stream = None
         torch.cuda.current_stream(device).wait_stream(ready_stream)

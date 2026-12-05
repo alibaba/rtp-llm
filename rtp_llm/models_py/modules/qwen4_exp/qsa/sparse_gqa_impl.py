@@ -52,6 +52,14 @@ from .fmha_plans import IncrementalPrefillInputs, PagedInputs
 from .prefill_filtered_topk import BLOCK_SELECTION_WIDTH
 
 
+def _indexer_topk(owner):
+    try:
+        attn_configs = owner.attn_configs
+        return attn_configs.indexer_topk
+    except AttributeError:
+        return None
+
+
 class SparseGqaFmhaImpl(FMHAImplBase):
     """Block-sparse GQA attention for qwen4 prefill and paged decode."""
 
@@ -324,10 +332,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise RuntimeError("qwen4_exp draft Graph query/selection capacity changed")
         self._qsa_main_cache_mutation_started = True
         qkv = self.rope_kvcache_impl.forward(qkv, kv_cache, self.rope_params)
-        ready_stream = getattr(self, "_qsa_selection_ready_stream", None)
-        if ready_stream is not None:
-            self._qsa_selection_ready_stream = None
-            torch.cuda.current_stream(qkv.device).wait_stream(ready_stream)
+        fmha_inputs._wait_selection_stream(self, qkv.device)
         direct = try_draft_paged_attention(
             qkv,
             selected_indices,
@@ -436,9 +441,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
     def forward_with_qk_norm_and_output_gate(
         self, qkv, kv_cache, layer_idx, gate, norm
     ):
+        try:
+            is_prefill = self.is_prefill
+        except AttributeError:
+            is_prefill = True
         if (
             norm is not None
-            and (self.is_target_verify or not getattr(self, "is_prefill", True))
+            and (self.is_target_verify or not is_prefill)
             and not self._is_mtp_draft
             and not self.attn_configs.use_logn_attn
         ):
@@ -570,9 +579,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 prepare_main_qk_cache,
             )
 
+            try:
+                position_ids = self.rope_params.position_ids
+            except AttributeError:
+                position_ids = None
             fused_writer = prepare_main_qk_cache(
                 qkv,
-                getattr(self.rope_params, "position_ids", None),
+                position_ids,
                 qk_norm,
                 self.attn_configs.rope_config,
                 kv_cache.kv_cache_base,
@@ -640,10 +653,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             if fused_writer is not None
             else writer.forward(qkv, kv_cache, self.rope_params)
         )
-        ready_stream = getattr(self, "_qsa_selection_ready_stream", None)
-        if ready_stream is not None:
-            self._qsa_selection_ready_stream = None
-            torch.cuda.current_stream(qkv.device).wait_stream(ready_stream)
+        fmha_inputs._wait_selection_stream(self, qkv.device)
         # The production decode writer returns [tokens, q_heads, head_dim] while
         # the paged kernels consume the flat [tokens, width] view.
         if qkv.dim() == 3 and int(qkv.numel()) == int(qkv.shape[0]) * self.q_width:
@@ -762,7 +772,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         owner_cu = getattr(self.attn_inputs, "cu_seqlens_device", None)
         if (
             trusted_selected
-            and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
+            and _indexer_topk(self) == 512
             and selected_indices.shape[-1] != BLOCK_SELECTION_WIDTH
             and isinstance(cu, torch.Tensor)
             and isinstance(owner_cu, torch.Tensor)
@@ -795,7 +805,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             # identify the four-token compression layout.
             if (
                 trusted_selected
-                and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
+                and _indexer_topk(self) == 512
                 and seq_selected.shape[-1] != BLOCK_SELECTION_WIDTH
             ):
                 seq_out = try_causal_qsa_prefill(seq_q, seq_k, seq_v, seq_selected)
@@ -855,7 +865,10 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             try_sm90_packed_paged_decode,
         )
 
-        block_selection = getattr(self, "_qsa_block_selection", None)
+        try:
+            block_selection = self._qsa_block_selection
+        except AttributeError:
+            block_selection = None
         self._qsa_block_selection = None
         if (
             self.attn_inputs.is_cuda_graph
@@ -959,7 +972,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         # never let a partial-request call consume the whole-batch FP8 merge request.
         _fp8_tok = _qsa_fp8_output_request.set(None)
         try:
-            return self._forward_ragged_paged_inner(
+            return SparseGqaFmhaImpl._forward_ragged_paged_inner(
+                self,
                 q,
                 kv_cache,
                 plan,
@@ -1008,7 +1022,10 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         block_table = plan.block_table
         page_size = int(plan.page_size)
         requests = plan.requests
-        lengths = getattr(plan, "lengths_host", None)
+        try:
+            lengths = plan.lengths_host
+        except AttributeError:
+            lengths = None
         if lengths is None:
             lengths = tuple(int(r.end) - int(r.start) for r in requests)
         max_rows = max(lengths)
@@ -1094,7 +1111,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         if (
             trusted_selected
-            and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
+            and _indexer_topk(self) == 512
             and len(requests) > 1
         ):
             from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
@@ -1149,8 +1166,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             request_output = None
             if (
                 trusted_selected
-                and getattr(getattr(self, "attn_configs", None), "indexer_topk", None)
-                == 512
+                and _indexer_topk(self) == 512
             ):
                 from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
                     try_paged_causal_qsa_prefill,

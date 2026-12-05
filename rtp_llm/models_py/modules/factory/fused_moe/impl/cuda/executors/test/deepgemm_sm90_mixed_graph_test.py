@@ -52,7 +52,10 @@ class DeepGemmSM90MixedGraphTest(unittest.TestCase):
         candidate = self.candidate
         limit = candidate.masked_max_token_num
         for rows in (1, 16, 64, limit, limit + 1, 8192, 32768):
-            payload = SimpleNamespace(expert_x=torch.empty((rows, 1), device="meta"))
+            payload = SimpleNamespace(
+                expert_x=torch.empty((rows, 1), device="meta"),
+                expert_load=None,
+            )
             for preparing in (False, True):
                 with patch.object(
                     masked, "_is_cuda_graph_warmup_or_capture", return_value=preparing
@@ -132,13 +135,10 @@ class DeepGemmSM90MixedGraphTest(unittest.TestCase):
             for routing in ("skewed", "all_local", "sparse", "remote"):
                 fresh = make_prefill_payload(rows, routing)
                 expected = invoke(self.reference, clone_payload(fresh), True)
-                for attr in (
-                    "expert_x",
-                    "expert_x_scale",
-                    "expert_topk_ids",
-                    "expert_topk_weights",
-                ):
-                    getattr(payload, attr).copy_(getattr(fresh, attr))
+                payload.expert_x.copy_(fresh.expert_x)
+                payload.expert_x_scale.copy_(fresh.expert_x_scale)
+                payload.expert_topk_ids.copy_(fresh.expert_topk_ids)
+                payload.expert_topk_weights.copy_(fresh.expert_topk_weights)
                 payload.expert_tokens_meta.expert_num_tokens.copy_(
                     fresh.expert_tokens_meta.expert_num_tokens
                 )

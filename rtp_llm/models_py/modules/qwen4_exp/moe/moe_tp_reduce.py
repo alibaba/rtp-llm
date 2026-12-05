@@ -16,7 +16,7 @@ _COMMUNICATORS = {}
 
 def destroy_moe_communicators() -> None:
     for entry in list(_COMMUNICATORS.values()):
-        comm = entry[1] if isinstance(entry, tuple) else entry
+        comm = entry[1] if type(entry) is tuple else entry
         if comm is not None:
             comm.destroy()
     _COMMUNICATORS.clear()
@@ -35,7 +35,7 @@ def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
             "MoE private custom AR disabled by custom AR switch "
             "(FT_DISABLE_CUSTOM_AR=%r, cli_override=%s)",
             os.getenv("FT_DISABLE_CUSTOM_AR"),
-            getattr(collective_torch, "_disable_custom_all_reduce_override", None),
+            collective_torch._disable_custom_all_reduce_override,
         )
         return None
     if not dist.is_initialized() or not collective_torch._initialized:
@@ -48,7 +48,7 @@ def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
     if world_size not in (2, 4, 8):
         return None
     key = (id(group), device.index, max_decode_rows)
-    cached = _COMMUNICATORS.get(key)
+    cached = _COMMUNICATORS[key] if key in _COMMUNICATORS else None
     if cached is not None:
         cached_group, cached_comm = cached
         if cached_group is group:

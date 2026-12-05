@@ -44,7 +44,7 @@ def acquire_tp2_shared_ipc_buffers(
 
     dev = torch.device(device)
     key = (id(group), int(dev.index))
-    entry = _SHARED_IPC_BUFFERS.get(key)
+    entry = _SHARED_IPC_BUFFERS[key] if key in _SHARED_IPC_BUFFERS else None
     if entry is not None:
         entry["refs"] += 1
         return entry["buffers"], entry["buffer_bytes"], entry["max_single_rows"]
@@ -74,7 +74,7 @@ def release_tp2_shared_ipc_buffers(group, device: torch.device) -> None:
 
     dev = torch.device(device)
     key = (id(group), int(dev.index))
-    entry = _SHARED_IPC_BUFFERS.get(key)
+    entry = _SHARED_IPC_BUFFERS[key] if key in _SHARED_IPC_BUFFERS else None
     if entry is None:
         return
     entry["refs"] -= 1
@@ -137,7 +137,7 @@ class Tp2P2pAllGather:
             dist.barrier(group=group)
 
     def should_use(self, shard: torch.Tensor) -> bool:
-        if self.disabled or not isinstance(shard, torch.Tensor):
+        if self.disabled or not torch.is_tensor(shard):
             return False
         if (
             not shard.is_cuda
@@ -189,7 +189,10 @@ def init_tp2_p2p_allgather(
         or not dist.is_initialized()
     ):
         return None
-    non_member = getattr(dist.GroupMember, "NON_GROUP_MEMBER", None)
+    try:
+        non_member = dist.GroupMember.NON_GROUP_MEMBER
+    except AttributeError:
+        non_member = None
     if group is None or group is non_member or dist.get_rank(group) < 0:
         return None
     if dist.get_world_size(group) != 2:
@@ -204,8 +207,12 @@ def init_tp2_p2p_allgather(
         local_ok = (
             torch.cuda.device_count() >= 2
             and torch.cuda.get_device_capability(device) == (9, 0)
-            and hasattr(rtp_llm_ops, "tp2_p2p_all_gather")
         )
+        if local_ok:
+            try:
+                _ = rtp_llm_ops.tp2_p2p_all_gather
+            except AttributeError:
+                local_ok = False
     except Exception as exc:
         logging.info("TP2 P2P IPC AllGather prerequisite check failed: %s", exc)
         local_ok = False

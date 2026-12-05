@@ -160,7 +160,7 @@ def try_packed_prefill(
     Cu and lengths are the partition already checked by the transactional
     cache writer. No device-to-host metadata read is introduced here.
     """
-    if not isinstance(block_keys, torch.Tensor) or not _is_supported(
+    if not torch.is_tensor(block_keys) or not _is_supported(
         q, block_keys, cos, sin, cu, lengths, gamma
     ):
         return None

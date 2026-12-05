@@ -27,8 +27,8 @@ def _cached_device_capability_impl(device_index: int | None) -> tuple | None:
 
 def cached_device_capability(device) -> tuple | None:
     """(major, minor) for a CUDA device, cached once per process."""
-    resolved = torch.device(device) if isinstance(device, str) else device
-    if not isinstance(resolved, torch.device):
+    resolved = device
+    if type(resolved) is not torch.device:
         resolved = torch.device(resolved if resolved is not None else "cuda")
     if resolved.type != "cuda":
         return _cached_device_capability_impl(None)

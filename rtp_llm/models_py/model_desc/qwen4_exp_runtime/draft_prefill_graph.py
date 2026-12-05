@@ -80,29 +80,41 @@ class DraftPrefillGraphReplay(Mapping):
 
     def supports_device_cuda_graph_inputs(self) -> bool:
         """Allow zero-D2H graph-captured preparation unless strict host validation is requested."""
-        if qsa_strict_validation_enabled():
+        if qsa_strict_validation_enabled() or not self.impls:
             return False
-        return bool(self.impls) and all(
-            hasattr(impl, "supports_device_cuda_graph_inputs")
-            and impl.supports_device_cuda_graph_inputs()
-            for impl in self.impls.values()
-        )
+        for impl in self.impls.values():
+            try:
+                supports = impl.supports_device_cuda_graph_inputs
+            except AttributeError:
+                return False
+            if not supports():
+                return False
+        return True
 
     def prepare_cuda_graph(self, groups):
         groups = prepare_state_cache_inputs(groups, self.state_cache)
         anchor = groups[next(iter(self.impls))]
         lengths = anchor.input_lengths
         prefixes = anchor.prefix_lengths
-        cu = getattr(anchor, "cu_seqlens", None)
         # Under device_attention_preparation the graph runner captures this hook
         # with device-resident views. Refresh only the device RoPE page offsets
         # without host mirrors or capture-illegal CPU/.item() checks.
+        cu_is_cuda = False
         if (
             lengths.is_cuda
             and prefixes.is_cuda
-            and getattr(cu, "is_cuda", False)
             and not qsa_strict_validation_enabled()
         ):
+            try:
+                cu = anchor.cu_seqlens
+            except AttributeError:
+                cu = None
+            if cu is not None:
+                try:
+                    cu_is_cuda = bool(cu.is_cuda)
+                except AttributeError:
+                    cu_is_cuda = False
+        if cu_is_cuda:
             for tag, impl in self.impls.items():
                 impl.prepare_cuda_graph(groups[tag])
             return

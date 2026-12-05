@@ -51,6 +51,10 @@ def metadata():
             }
         elif paths:
             cublas_lt = {"status": "MULTIPLE_LOADED", "paths": sorted(paths)}
+    try:
+        uuid = p.uuid
+    except AttributeError:
+        uuid = "unavailable"
     return {
         "torch_git_version": torch.version.git_version,
         "cublas_lt": cublas_lt,
@@ -59,7 +63,7 @@ def metadata():
         "cuda": torch.version.cuda,
         "device": p.name,
         "capability": list(torch.cuda.get_device_capability()),
-        "uuid": str(getattr(p, "uuid", "unavailable")),
+        "uuid": str(uuid),
         "fixture": "synthetic; not checkpoint activations",
     }
 
@@ -120,7 +124,7 @@ def reference_conv(gated, normed, initial, weight, residual=None):
 
 @contextlib.contextmanager
 def capture_kernel(module, name):
-    original, calls = getattr(module, name), []
+    original, calls = vars(module)[name], []
 
     class Capture:
         def __getitem__(self, grid):
@@ -128,14 +132,29 @@ def capture_kernel(module, name):
 
             def launch(*args, **kwargs):
                 result = launcher(*args, **kwargs)
-                meta = getattr(result, "metadata", None)
+                try:
+                    meta = result.metadata
+                except AttributeError:
+                    meta = None
+                try:
+                    compiled_hash = result.hash
+                except AttributeError:
+                    compiled_hash = "unavailable"
+                try:
+                    n_regs = result.n_regs
+                except AttributeError:
+                    n_regs = None
+                try:
+                    shared_bytes = meta.shared
+                except AttributeError:
+                    shared_bytes = None
                 calls.append(
                     {
                         "name": name,
                         "grid": list(grid),
-                        "compiled_hash": str(getattr(result, "hash", "unavailable")),
-                        "n_regs": getattr(result, "n_regs", None),
-                        "shared_bytes": getattr(meta, "shared", None),
+                        "compiled_hash": str(compiled_hash),
+                        "n_regs": n_regs,
+                        "shared_bytes": shared_bytes,
                     }
                 )
                 return result

@@ -41,7 +41,11 @@ class TargetHeadGraph:
         self.outputs[request_count] = (logits, int(hidden.shape[1]))
 
     def activate(self, request_count: int) -> None:
-        self.active = self.outputs.get(request_count) if self.enabled else None
+        self.active = (
+            self.outputs[request_count]
+            if self.enabled and request_count in self.outputs
+            else None
+        )
 
     def take(self, hidden: torch.Tensor):
         selected, self.active = self.active, None

@@ -161,9 +161,11 @@ class GdnProjectionTest(unittest.TestCase):
                     W.linear_attn_out_w,
                 ):
                     value = owner.weights[0][name]
-                    self.assertFalse(
-                        getattr(value, "_rtp_requires_restart_for_update", False)
-                    )
+                    try:
+                        requires_restart = value._rtp_requires_restart_for_update
+                    except AttributeError:
+                        requires_restart = False
+                    self.assertFalse(requires_restart)
                     owner.update_layer_weight(0, name, value.clone())
                 continue
             self.assertIsInstance(layer.in_proj_fused, Sm90GdnLinear)

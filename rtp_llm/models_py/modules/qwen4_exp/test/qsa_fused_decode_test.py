@@ -277,16 +277,26 @@ class QSAFusedDecodeTest(unittest.TestCase):
                     )
                     self.assertTrue(torch.equal(kv, after_kv))
                     self.assertTrue(torch.equal(state, after_state))
-                    for name in (
-                        "state_slots",
-                        "kv_slots",
-                        "original_state",
-                        "original_kv",
+                    for name, actual_tensor, expected_tensor in (
+                        (
+                            "state_slots",
+                            actual_undo.state_slots,
+                            expected_undo.state_slots,
+                        ),
+                        ("kv_slots", actual_undo.kv_slots, expected_undo.kv_slots),
+                        (
+                            "original_state",
+                            actual_undo.original_state,
+                            expected_undo.original_state,
+                        ),
+                        (
+                            "original_kv",
+                            actual_undo.original_kv,
+                            expected_undo.original_kv,
+                        ),
                     ):
                         self.assertTrue(
-                            torch.equal(
-                                getattr(actual_undo, name), getattr(expected_undo, name)
-                            ),
+                            torch.equal(actual_tensor, expected_tensor),
                             name,
                         )
                     restore_indexer_cache(actual_undo)

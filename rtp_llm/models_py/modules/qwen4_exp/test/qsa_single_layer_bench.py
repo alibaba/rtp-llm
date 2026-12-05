@@ -348,14 +348,18 @@ class _TraceIntervals:
         self._starts = {}
 
     def add(self, event) -> None:
-        if event.get("ph") != "X":
+        if "ph" not in event or event["ph"] != "X":
             return
-        key = (event.get("pid"), event.get("tid"))
-        start = event.get("ts")
-        dur = event.get("dur", 0) or 0
+        key = (
+            event["pid"] if "pid" in event else None,
+            event["tid"] if "tid" in event else None,
+        )
+        start = event["ts"] if "ts" in event else None
+        dur = (event["dur"] if "dur" in event else 0) or 0
         if start is None:
             return
-        self._by_thread[key].append((float(start), float(dur), event.get("name", "")))
+        name = event["name"] if "name" in event else ""
+        self._by_thread[key].append((float(start), float(dur), name))
 
     def finish(self) -> None:
         for key, intervals in self._by_thread.items():
@@ -369,7 +373,7 @@ class _TraceIntervals:
         most recent starts; the enclosing op of a cudaMemcpyAsync is always
         among the nearest ones. The bound keeps adversarial traces linear.
         """
-        intervals = self._by_thread.get(key)
+        intervals = self._by_thread[key] if key in self._by_thread else None
         if not intervals:
             return None
         idx = bisect.bisect_right(self._starts[key], timestamp) - 1
@@ -388,7 +392,8 @@ class _TraceIntervals:
 def _parse_trace(path):
     """Summarize DtoH memcpys, runtime sync APIs and cpu_op attribution."""
     with open(path) as handle:
-        events = json.load(handle).get("traceEvents", [])
+        payload = json.load(handle)
+    events = payload["traceEvents"] if "traceEvents" in payload else []
     runtime_counts = Counter()
     memcpy_apis = {}
     cpu_ops = _TraceIntervals()
@@ -396,12 +401,13 @@ def _parse_trace(path):
     memcpy_events = []
     busy_us = 0
     for event in events:
-        category = event.get("cat")
-        name = event.get("name", "")
+        category = event["cat"] if "cat" in event else None
+        name = event["name"] if "name" in event else ""
         if category == "cuda_runtime":
             if any(api in name for api in _RUNTIME_APIS):
                 runtime_counts[name] += 1
-            correlation = event.get("args", {}).get("correlation")
+            args = event["args"] if "args" in event else {}
+            correlation = args["correlation"] if "correlation" in args else None
             if "Memcpy" in name and correlation is not None:
                 memcpy_apis[correlation] = event
         elif category == "cpu_op":
@@ -410,8 +416,8 @@ def _parse_trace(path):
             annotations.add(event)
         elif category == "gpu_memcpy" and "DtoH" in name:
             memcpy_events.append(event)
-        elif category in ("kernel",) and event.get("ph") == "X":
-            busy_us += event.get("dur", 0) or 0
+        elif category in ("kernel",) and "ph" in event and event["ph"] == "X":
+            busy_us += (event["dur"] if "dur" in event else 0) or 0
     cpu_ops.finish()
     annotations.finish()
 
@@ -420,17 +426,21 @@ def _parse_trace(path):
     byte_buckets = Counter()
     total_bytes = 0
     for event in memcpy_events:
-        correlation = event.get("args", {}).get("correlation")
-        api_event = memcpy_apis.get(correlation)
+        args = event["args"] if "args" in event else {}
+        correlation = args["correlation"] if "correlation" in args else None
+        api_event = memcpy_apis[correlation] if correlation in memcpy_apis else None
         if api_event is None:
             source = "<unlinked: no cudaMemcpyAsync runtime event>"
         else:
-            key = (api_event.get("pid"), api_event.get("tid"))
-            timestamp = float(api_event.get("ts", 0))
+            key = (
+                api_event["pid"] if "pid" in api_event else None,
+                api_event["tid"] if "tid" in api_event else None,
+            )
+            timestamp = float(api_event["ts"] if "ts" in api_event else 0)
             op = cpu_ops.innermost(key, timestamp) or "<no enclosing cpu_op>"
             annotation = annotations.innermost(key, timestamp)
             source = f"{op} @{annotation}" if annotation else op
-        byte_count = int(event.get("args", {}).get("bytes") or 0)
+        byte_count = int((args["bytes"] if "bytes" in args else None) or 0)
         by_source[source] += 1
         bytes_by_source[source] += byte_count
         total_bytes += byte_count

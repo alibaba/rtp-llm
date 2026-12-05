@@ -17,10 +17,15 @@ def use_nvfp4_tensor_parallel(config) -> bool:
         and quant.activation_amax == 32.0
         and not quant.mixed_attention
     )
-    mixed_nvfp4 = (
-        getattr(config.model_config, "_qwen4_nvfp4_mixed_source", False)
-        and getattr(quant, "model_recipe", None) == QWEN4_NVFP4_RECIPE
-    )
+    try:
+        mixed_nvfp4_source = config.model_config._qwen4_nvfp4_mixed_source
+    except AttributeError:
+        mixed_nvfp4_source = False
+    try:
+        model_recipe = quant.model_recipe
+    except AttributeError:
+        model_recipe = None
+    mixed_nvfp4 = bool(mixed_nvfp4_source) and model_recipe == QWEN4_NVFP4_RECIPE
     return (
         (online or mixed_nvfp4)
         and config.tp_size == 2

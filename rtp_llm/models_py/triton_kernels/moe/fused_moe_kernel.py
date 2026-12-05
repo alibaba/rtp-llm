@@ -530,7 +530,7 @@ def invoke_fused_moe_kernel(
         block_n, block_k = 0, 0
 
     pdl = sm90_pdl_enabled(A.device)
-    mode = config.get("FIXED_MODE", 0)
+    mode = config["FIXED_MODE"] if "FIXED_MODE" in config else 0
     if mode:
         assert swap_ab and B.shape in ((256, 1280, 2560), (256, 2560, 640))
         assert all(t.is_contiguous() for t in (A, B, C, A_scale, B_scale))

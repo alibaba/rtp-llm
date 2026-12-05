@@ -201,8 +201,9 @@ class Qwen4LocalMoeTest(unittest.TestCase):
                 replay_diff = difference(captured, repeated)
                 graph_reference_l2.append(check_reference(captured, ref))
                 before = captured.clone()
-                for field in ("expert_x", "expert_topk_ids", "expert_topk_weights"):
-                    getattr(p, field).copy_(getattr(changed, field))
+                p.expert_x.copy_(changed.expert_x)
+                p.expert_topk_ids.copy_(changed.expert_topk_ids)
+                p.expert_topk_weights.copy_(changed.expert_topk_weights)
                 changed_ref = self.reference(p)
                 changed_eager = self.forward(p)
                 check_reference(changed_eager, changed_ref)

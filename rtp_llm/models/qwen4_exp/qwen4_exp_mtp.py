@@ -168,7 +168,6 @@ class Qwen4ExpMTP(Qwen4Exp):
             "hidden_size",
             "data_type",
             "enable_fp32_lm_head",
-            "_qwen4_full_fp8",
         )
         mismatches = [
             name
@@ -185,6 +184,25 @@ class Qwen4ExpMTP(Qwen4Exp):
             raise ValueError(
                 "qwen4_exp MTP cannot alias semantically incompatible target "
                 f"weights: {details}"
+            )
+
+        def _has_full_fp8(cfg) -> bool:
+            try:
+                if cfg._qwen4_full_fp8:
+                    return True
+            except AttributeError:
+                pass
+            try:
+                return bool(cfg._qwen4_full_fp8_nvfp4)
+            except AttributeError:
+                return False
+
+        target_full_fp8 = _has_full_fp8(target_config)
+        draft_full_fp8 = _has_full_fp8(draft_model_config)
+        if target_full_fp8 != draft_full_fp8:
+            raise ValueError(
+                "qwen4_exp MTP cannot alias semantically incompatible target "
+                f"weights: _qwen4_full_fp8={target_full_fp8!r}/{draft_full_fp8!r}"
             )
         target_storage = getattr(target_config, "_qwen4_dense_storage", "fp8")
         draft_storage = getattr(draft_model_config, "_qwen4_dense_storage", "fp8")
@@ -213,13 +231,7 @@ class Qwen4ExpMTP(Qwen4Exp):
         # local when that stage also owns the target input.
         share_embedding = target_model.parallelism_config.pp_rank == 0
         names = (W.embedding, W.lm_head) if share_embedding else (W.lm_head,)
-        if (
-            (
-                getattr(target_config, "_qwen4_full_fp8", False)
-                or getattr(target_config, "_qwen4_full_fp8_nvfp4", False)
-            )
-            and target_vocab != "source_bf16"
-        ):
+        if target_full_fp8 and target_vocab != "source_bf16":
             from rtp_llm.model_loader.fp8_weight import FP8_STORAGE_SCALE_SUFFIX
 
             if share_embedding:

@@ -476,11 +476,14 @@ class SparsePagedLongQueryGridTest(unittest.TestCase):
         inputs, expected, has_count = self.inputs(query_len, tp2_geometry=tp2_geometry)
         q, cache, table, lengths, selected = inputs
         selected_width = int(selected.shape[2]) - int(has_count)
-        grouped = hasattr(module, "_grouped_split_supported") and (
-            module._grouped_split_supported(
+        try:
+            grouped_supported = module._grouped_split_supported
+        except AttributeError:
+            grouped = False
+        else:
+            grouped = grouped_supported(
                 q, cache, selected, page_size=64, selected_width=selected_width
             )
-        )
         if grouped:
             _, _, _, splits = module._grouped_split_config(
                 int(q.shape[0]) * query_len, int(cache.shape[2]), selected_width

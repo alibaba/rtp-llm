@@ -16,6 +16,13 @@ def _sm_supported(device: torch.device) -> bool:
     return cap is not None and (cap[0] == 9 or cap == (12, 0))
 
 
+def _requires_restart_for_update(tensor: torch.Tensor) -> bool:
+    try:
+        return bool(tensor._rtp_requires_restart_for_update)
+    except AttributeError:
+        return False
+
+
 class Qwen4ExpNGramEmbedding(nn.Module):
     """Hashed n-gram lookup feeding the PLE layer.
 
@@ -482,7 +489,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             # loading the distributed runtime; production TP reaches this path.
             from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 
-            reduce = getattr(self, "tp_all_reduce", None)
+            try:
+                reduce = self.tp_all_reduce
+            except AttributeError:
+                reduce = None
             if reduce is not None:
                 if out.ndim > 2 and out.is_contiguous():
                     orig_shape = out.shape
@@ -624,7 +634,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 and w.dtype == torch.bfloat16
                 and w.is_contiguous()
                 and not w.requires_grad
-                and not getattr(w, "_rtp_requires_restart_for_update", False)
+                and not _requires_restart_for_update(w)
                 for w in (key, value)
             )
         ):

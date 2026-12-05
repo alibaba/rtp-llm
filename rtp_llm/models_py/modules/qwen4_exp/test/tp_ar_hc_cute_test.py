@@ -291,7 +291,7 @@ def _verify_worker(rank: int, world: int, port: int, hidden: int, hc_mult: int, 
                 ):
                     wired_ws = prepare_tp2_ar_hc_workspace(cfg, pc, device=device)
                 try:
-                    assert isinstance(wired_ws, TpArHcCuteWorkspace), type(wired_ws)
+                    assert type(wired_ws) is TpArHcCuteWorkspace, type(wired_ws)
                     assert wired_ws.backend_name == "cute"
                     assert wired_ws.world_size == world
 
@@ -327,7 +327,7 @@ def _verify_worker(rank: int, world: int, port: int, hidden: int, hc_mult: int, 
                         def_single = try_defer_attn_tp2(ws_single, collective_torch.Group.TP)
                     finally:
                         _attn_tp2_defer_slot.reset(tok)
-                    assert isinstance(def_single, DeferredTp2Sublayer)
+                    assert type(def_single) is DeferredTp2Sublayer
                     w_res, w_norm, w_sc = wired_ws.try_inject_grouped_norm(
                         wx, def_single, wg, gamma, eps, collect_scale=True
                     )
@@ -352,7 +352,7 @@ def _verify_worker(rank: int, world: int, port: int, hidden: int, hc_mult: int, 
                         def_packed = try_defer_moe_packed_tp2(ws_packed)
                     finally:
                         _moe_tp2_defer_slot.reset(mtok)
-                    assert isinstance(def_packed, DeferredTp2Sublayer) and def_packed.packed_dual
+                    assert type(def_packed) is DeferredTp2Sublayer and def_packed.packed_dual
                     p_res, p_norm, p_sc = wired_ws.try_inject_grouped_norm(
                         wx, def_packed, wg, gamma, eps, collect_scale=False
                     )
@@ -406,7 +406,7 @@ def _verify_worker(rank: int, world: int, port: int, hidden: int, hc_mult: int, 
                         def_ep = try_defer_moe_ep_gather_tp2(eg, ws_single)
                     finally:
                         _moe_tp2_defer_slot.reset(etok)
-                    assert isinstance(def_ep, DeferredTp2Sublayer) and def_ep.ep_gather is eg
+                    assert type(def_ep) is DeferredTp2Sublayer and def_ep.ep_gather is eg
                     ep_res, ep_norm, ep_sc = wired_ws.try_inject_grouped_norm(
                         wx, def_ep, wg, gamma, eps, collect_scale=True
                     )

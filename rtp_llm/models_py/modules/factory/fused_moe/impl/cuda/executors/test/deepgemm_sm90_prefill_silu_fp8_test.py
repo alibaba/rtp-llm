@@ -150,13 +150,10 @@ class DeepGemmSM90PrefillSiluFp8Test(unittest.TestCase):
             for routing in ("all_local", "skewed", "sparse", "remote"):
                 fresh = make_prefill_payload(rows, routing)
                 for static in inputs:
-                    for name in (
-                        "expert_x",
-                        "expert_x_scale",
-                        "expert_topk_ids",
-                        "expert_topk_weights",
-                    ):
-                        getattr(static, name).copy_(getattr(fresh, name))
+                    static.expert_x.copy_(fresh.expert_x)
+                    static.expert_x_scale.copy_(fresh.expert_x_scale)
+                    static.expert_topk_ids.copy_(fresh.expert_topk_ids)
+                    static.expert_topk_weights.copy_(fresh.expert_topk_weights)
                 payload.expert_tokens_meta.expert_num_tokens.copy_(
                     fresh.expert_tokens_meta.expert_num_tokens
                 )

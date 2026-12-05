@@ -36,8 +36,8 @@ _HIGH_VRAM_MAX_WORKSPACE_BYTES = {
 def _is_high_vram_device(device: torch.device) -> bool:
     try:
         props = torch.cuda.get_device_properties(device)
-        total_mem = getattr(props, "total_memory", 0)
-        return isinstance(total_mem, int) and total_mem >= _H200_MIN_TOTAL_MEMORY_BYTES
+        total_mem = props.total_memory
+        return type(total_mem) is int and total_mem >= _H200_MIN_TOTAL_MEMORY_BYTES
     except Exception:
         return False
 
@@ -58,6 +58,7 @@ class FlashInferAllReduce:
     _h20_max_num_tokens: int = 128
     _allow_eager_chunking: bool = False
     _inplace_trtllm_tp2: bool = False
+    _shared_workspace_key = None
 
     def __init__(
         self,
@@ -182,7 +183,11 @@ class FlashInferAllReduce:
                     else torch.cuda.current_device()
                 )
                 candidate_key = (id(self.group), device_idx, hidden_dim, tensor.dtype)
-                existing = _SHARED_TRTLLM_WORKSPACES.get(candidate_key)
+                existing = (
+                    _SHARED_TRTLLM_WORKSPACES[candidate_key]
+                    if candidate_key in _SHARED_TRTLLM_WORKSPACES
+                    else None
+                )
                 if (
                     existing is not None
                     and existing["group"] is self.group
@@ -234,11 +239,14 @@ class FlashInferAllReduce:
         self._workspace = workspace
         self._hidden_dim = hidden_dim
         self._dtype = tensor.dtype
-        self._max_num_tokens = (
-            workspace.max_bytes // (self._hidden_dim * tensor.element_size())
-            if hasattr(workspace, "max_bytes")
-            else max_num_tokens
-        )
+        try:
+            workspace_max_bytes = workspace.max_bytes
+        except AttributeError:
+            self._max_num_tokens = max_num_tokens
+        else:
+            self._max_num_tokens = workspace_max_bytes // (
+                self._hidden_dim * tensor.element_size()
+            )
         self._allow_eager_chunking = allow_eager_chunking
         if reused_entry is not None:
             reused_entry["refcount"] += 1
@@ -281,10 +289,31 @@ class FlashInferAllReduce:
 
     def _can_eager_chunk(self) -> bool:
         return (
-            getattr(self, "_allow_eager_chunking", False)
+            self._allow_eager_chunking
             and self._max_num_tokens > 0
             and not torch.cuda.is_current_stream_capturing()
         )
+
+    def _is_ipc_workspace(self) -> bool:
+        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
+
+        return type(self._workspace) is FlashInferIpcAllReduce
+
+    @staticmethod
+    def _is_nd_tensor(tensor) -> bool:
+        try:
+            dim_fn = tensor.dim
+            _ = tensor.shape
+        except AttributeError:
+            return False
+        return dim_fn() > 2
+
+    @staticmethod
+    def _tensor_shape(tensor):
+        try:
+            return tensor.shape
+        except AttributeError:
+            return None
 
     def should_use(self, tensor: torch.Tensor) -> bool:
         if self.disabled:
@@ -318,10 +347,8 @@ class FlashInferAllReduce:
             return False
 
         if hasattr(self._workspace, "is_buffer_size_sufficient"):
-            from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
-
             if (
-                isinstance(self._workspace, FlashInferIpcAllReduce)
+                self._is_ipc_workspace()
                 and torch.cuda.is_current_stream_capturing()
                 and not self.allow_ipc_capture
             ):
@@ -340,11 +367,9 @@ class FlashInferAllReduce:
         return True
 
     def should_use_registered_graph_input(self, tensor):
-        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
-
         return (
             self.allow_ipc_capture
-            and isinstance(self._workspace, FlashInferIpcAllReduce)
+            and self._is_ipc_workspace()
             and self._workspace.registered_graph_inputs
             and torch.cuda.is_current_stream_capturing()
             and self.should_use(tensor)
@@ -367,20 +392,20 @@ class FlashInferAllReduce:
     def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
         assert self._workspace is not None
         assert self._flashinfer_comm is not None
-        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
 
-        is_nd = hasattr(tensor, "dim") and hasattr(tensor, "shape") and tensor.dim() > 2
+        is_nd = self._is_nd_tensor(tensor)
         orig_shape = tensor.shape if is_nd else None
         view = tensor.reshape(-1, self._hidden_dim) if is_nd else tensor
 
-        if isinstance(self._workspace, FlashInferIpcAllReduce):
+        if self._is_ipc_workspace():
             reduced = self._workspace.all_reduce(view)
             return reduced.reshape(orig_shape) if is_nd else reduced
 
+        view_shape = self._tensor_shape(view)
         if (
             self._max_num_tokens > 0
-            and hasattr(view, "shape")
-            and view.shape[0] > self._max_num_tokens
+            and view_shape is not None
+            and view_shape[0] > self._max_num_tokens
         ):
             out = torch.empty_like(view)
             chunk = self._max_num_tokens
@@ -393,28 +418,25 @@ class FlashInferAllReduce:
         return reduced.reshape(orig_shape) if is_nd else reduced
 
     def finish_graph_capture(self):
-        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
-
-        if isinstance(self._workspace, FlashInferIpcAllReduce):
+        if self._is_ipc_workspace():
             self._workspace.finish_graph_capture()
 
     def all_reduce_into(self, tensor, output):
-        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
-
-        is_nd = hasattr(tensor, "dim") and hasattr(tensor, "shape") and tensor.dim() > 2
+        is_nd = self._is_nd_tensor(tensor)
         view_in = tensor.reshape(-1, self._hidden_dim) if is_nd else tensor
         view_out = output.reshape(-1, self._hidden_dim) if is_nd else output
 
-        if isinstance(self._workspace, FlashInferIpcAllReduce):
+        if self._is_ipc_workspace():
             # The API first copies input to its IPC staging buffer. The kernel
             # consumes staging, so input/output aliasing is safe here too.
             self._workspace.all_reduce(view_in, view_out)
             return output
 
+        view_in_shape = self._tensor_shape(view_in)
         if (
             self._max_num_tokens > 0
-            and hasattr(view_in, "shape")
-            and view_in.shape[0] > self._max_num_tokens
+            and view_in_shape is not None
+            and view_in_shape[0] > self._max_num_tokens
         ):
             chunk = self._max_num_tokens
             for start in range(0, view_in.shape[0], chunk):
@@ -479,17 +501,11 @@ class FlashInferAllReduce:
             return f"disabled({self.disabled_reason or 'unknown'})"
         if self._workspace is None:
             return f"enabled_uninitialized(tp={self.world_size})"
-        from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
-
-        backend = (
-            "vllm_ipc"
-            if isinstance(self._workspace, FlashInferIpcAllReduce)
-            else "trtllm"
-        )
-        shared_key = getattr(self, "_shared_workspace_key", None)
+        backend = "vllm_ipc" if self._is_ipc_workspace() else "trtllm"
+        shared_key = self._shared_workspace_key
         shared_entry = (
-            _SHARED_TRTLLM_WORKSPACES.get(shared_key)
-            if shared_key is not None
+            _SHARED_TRTLLM_WORKSPACES[shared_key]
+            if shared_key is not None and shared_key in _SHARED_TRTLLM_WORKSPACES
             else None
         )
         shared_tag = (
@@ -497,7 +513,7 @@ class FlashInferAllReduce:
             if shared_entry is not None and shared_entry["refcount"] > 1
             else ""
         )
-        chunk_tag = ",eager_chunk=1" if getattr(self, "_allow_eager_chunking", False) else ""
+        chunk_tag = ",eager_chunk=1" if self._allow_eager_chunking else ""
         return (
             f"ready(backend={backend},tp={self.world_size},"
             f"hidden={self._hidden_dim},max_tokens={self._max_num_tokens}"
@@ -506,9 +522,13 @@ class FlashInferAllReduce:
 
     def destroy(self) -> None:
         if self._workspace is not None:
-            shared_key = getattr(self, "_shared_workspace_key", None)
+            shared_key = self._shared_workspace_key
             if shared_key is not None:
-                entry = _SHARED_TRTLLM_WORKSPACES.get(shared_key)
+                entry = (
+                    _SHARED_TRTLLM_WORKSPACES[shared_key]
+                    if shared_key in _SHARED_TRTLLM_WORKSPACES
+                    else None
+                )
                 self._shared_workspace_key = None
                 if entry is not None and entry["workspace"] is self._workspace:
                     entry["refcount"] -= 1

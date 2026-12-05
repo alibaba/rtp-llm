@@ -57,6 +57,10 @@ class QwenSm90Fp8MegaMoe:
         pc = layer.parallelism_config
         executor = layer.fused_moe.fused_experts
         router = layer.fused_moe.router
+        try:
+            moe_w1_layout = layer.config.moe_w1_layout
+        except AttributeError:
+            moe_w1_layout = "up_gate"
         if not (
             pc.tp_size == pc.ep_size == 8
             and pc.dp_size == 1
@@ -79,7 +83,7 @@ class QwenSm90Fp8MegaMoe:
             and executor._w2_scale.dtype == torch.float32
             and tuple(executor._w1_scale.shape) == (64, 10, 20)
             and tuple(executor._w2_scale.shape) == (64, 20, 5)
-            and getattr(layer.config, "moe_w1_layout", "up_gate") == "up_gate"
+            and moe_w1_layout == "up_gate"
             and torch.version.hip is None
             and torch.cuda.get_device_capability(executor._w1.device) == (9, 0)
             and max_decode_batch > 0

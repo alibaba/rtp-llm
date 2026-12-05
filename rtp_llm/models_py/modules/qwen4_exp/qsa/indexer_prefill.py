@@ -853,7 +853,7 @@ def write_prefix_reuse_prefill(
         and state_tokens_per_block == kv_tokens_per_block
         and 0 < maximum <= 65535
         and 0 < head_num <= 65535
-        and all(isinstance(n, int) and n > 0 for n in lengths)
+        and all(type(n) is int and n > 0 for n in lengths)
         and all(value % kv_tokens_per_block == 0 for value in prefix_values)
         and q.is_cuda
         and torch.version.hip is None

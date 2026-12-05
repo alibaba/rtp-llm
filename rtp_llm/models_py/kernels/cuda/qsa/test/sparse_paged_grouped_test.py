@@ -31,7 +31,10 @@ else:
     _active = _installed
 
 sparse_paged_gqa_attn = _active.sparse_paged_gqa_attn
-grouped_supported = getattr(_active, "_grouped_split_supported", None)
+try:
+    grouped_supported = _active._grouped_split_supported
+except AttributeError:
+    grouped_supported = None
 
 
 def _reference(q, cache, block_table, kv_lens, selected, page_size, scale=None):

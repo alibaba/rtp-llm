@@ -72,7 +72,10 @@ def _is_qualified_shared_expert_gate(gate_proj, device: torch.device) -> bool:
 
 
 def _shared_expert_gate_bf16_weight(gate_proj):
-    weight = getattr(gate_proj, "compute_weight", None)
+    try:
+        weight = gate_proj.compute_weight
+    except AttributeError:
+        weight = None
     if weight is not None:
         return weight
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
@@ -129,7 +132,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
         self._sm90_mega_decode_limit = max_generate_batch_size
         self._sm90_mega_moe = None
         pc = self.parallelism_config
-        shared_weight = weights.get(W.ffn_w2)
+        shared_weight = weights[W.ffn_w2] if W.ffn_w2 in weights else None
         if (
             enable_cuda_graph
             and self.use_ep_shared_allreduce
@@ -163,20 +166,34 @@ class Qwen4MoeLayer(GenericMoeLayer):
 
                 if layer_idx == 0:
                     self.config._qwen_mega_graph_admission = QwenMegaGraphAdmission()
-                admission = getattr(self.config, "_qwen_mega_graph_admission", None)
+                try:
+                    admission = self.config._qwen_mega_graph_admission
+                except AttributeError:
+                    admission = None
                 if admission is None:
                     raise RuntimeError(
                         "MegaMoE prefill graphs require ordered layer initialization"
                     )
                 self._mega_prefill_graph = QwenMegaPrefillGraph(layer_idx, admission)
         self._fuse_ep_shared_gate = True
-        if hasattr(self, "_prepare_tp_fp8_shared_overlap"):
-            self._prepare_tp_fp8_shared_overlap()
-        if os.environ.get("QWEN_MOE_EP_SHARED_OVERLAP", "0") == "1" and hasattr(
-            self, "_prepare_ep_shared_overlap"
-        ):
-            self._prepare_ep_shared_overlap()
-        if not getattr(self.config, "_qwen4_full_fp8_nvfp4", False):
+        try:
+            prepare_tp_fp8 = self._prepare_tp_fp8_shared_overlap
+        except AttributeError:
+            prepare_tp_fp8 = None
+        if prepare_tp_fp8 is not None:
+            prepare_tp_fp8()
+        if os.environ.get("QWEN_MOE_EP_SHARED_OVERLAP", "0") == "1":
+            try:
+                prepare_ep = self._prepare_ep_shared_overlap
+            except AttributeError:
+                prepare_ep = None
+            if prepare_ep is not None:
+                prepare_ep()
+        try:
+            full_fp8_nvfp4 = self.config._qwen4_full_fp8_nvfp4
+        except AttributeError:
+            full_fp8_nvfp4 = False
+        if not full_fp8_nvfp4:
             return
         from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
         from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import FusedMoe
@@ -231,7 +248,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
         *,
         skip_tp_allreduce: bool = False,
     ):
-        mega = getattr(self, "_sm90_mega_moe", None)
+        mega = self._sm90_mega_moe
         if (
             expert_load is not None
             or skip_tp_allreduce
@@ -275,12 +292,18 @@ class Qwen4MoeLayer(GenericMoeLayer):
         from .moe_tp_reduce import prepare_moe_communicator
 
         pc, shared = self.parallelism_config, self.shared_expert
+        if (
+            shared is None
+            or self._sm90_mega_moe is not None
+            or not (pc.tp_size == pc.ep_size == 2 and pc.dp_size == 1)
+        ):
+            return False
+        try:
+            local_world_size = pc.local_world_size
+        except AttributeError:
+            local_world_size = pc.tp_size
         if not (
-            shared is not None
-            and self._sm90_mega_moe is None
-            and pc.tp_size == pc.ep_size == 2
-            and pc.dp_size == 1
-            and pc.tp_size <= getattr(pc, "local_world_size", pc.tp_size)
+            pc.tp_size <= local_world_size
             and self.use_ep_shared_allreduce
             and not self.use_unified_tp_allreduce
             and not self.config.eplb_config.enable_eplb()
@@ -391,8 +414,14 @@ class Qwen4MoeLayer(GenericMoeLayer):
         use_aux_stream = capturing or rows <= 512
         prequant_entry = None
         prequant_scope = None
-        gate_proj = getattr(self, "gate", None)
-        up_proj = getattr(self.shared_expert, "up_proj", None)
+        try:
+            gate_proj = self.gate
+        except AttributeError:
+            gate_proj = None
+        try:
+            up_proj = self.shared_expert.up_proj
+        except AttributeError:
+            up_proj = None
         if (
             type(gate_proj) is Fp8Linear
             and type(up_proj) is Fp8Linear
@@ -496,7 +525,10 @@ class Qwen4MoeLayer(GenericMoeLayer):
                 self._ep_shared_output_ready.wait(main)
         if not capturing and use_aux_stream:
             shared.record_stream(main)
-        reduce = getattr(self, "tp_all_reduce", all_reduce)
+        try:
+            reduce = self.tp_all_reduce
+        except AttributeError:
+            reduce = all_reduce
         if ep_defer_slot:
             deferred = try_defer_moe_ep_gather_tp2(ep_defer_slot[0], shared)
             if deferred is not None:
@@ -556,8 +588,12 @@ class Qwen4MoeLayer(GenericMoeLayer):
             return gated
         gate_proj = self.shared_expert_gate
         gate_weight = _shared_expert_gate_bf16_weight(gate_proj)
+        try:
+            gate_bias = gate_proj.bias
+        except AttributeError:
+            gate_bias = None
         if (
-            getattr(gate_proj, "bias", None) is None
+            gate_bias is None
             and gate_weight is not None
             and not (
                 "forward" in gate_proj.__dict__
@@ -596,7 +632,11 @@ class Qwen4MoeLayer(GenericMoeLayer):
         deferred = try_defer_moe_packed_tp2(packed)
         if deferred is not None:
             return deferred
-        reduced = getattr(self, "tp_all_reduce", all_reduce)(packed, group=Group.TP)
+        try:
+            reduce = self.tp_all_reduce
+        except AttributeError:
+            reduce = all_reduce
+        reduced = reduce(packed, group=Group.TP)
         return reduced[:rows] + reduced[rows:]
 
     def forward(

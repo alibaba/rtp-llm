@@ -16,9 +16,12 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa import indexer_prefill
 def _variant_total(fn):
     """Compiled variant count across devices (triton>=3.6 ``device_caches``)."""
     total = 0
-    caches = getattr(fn, "device_caches", None) or {}
+    try:
+        caches = fn.device_caches or {}
+    except AttributeError:
+        caches = {}
     for cache in caches.values():
-        entry = cache[0] if isinstance(cache, tuple) else cache
+        entry = cache[0] if type(cache) is tuple else cache
         total += len(entry)
     return total
 
@@ -26,10 +29,17 @@ def _variant_total(fn):
 def _jit_functions(module):
     """Every triton JITFunction reachable in ``module``'s namespace."""
     found = {}
-    for name in dir(module):
-        obj = getattr(module, name)
-        if callable(obj) and hasattr(obj, "device_caches") and hasattr(obj, "fn"):
-            found[f"{module.__name__.rsplit('.', 1)[-1]}.{name}"] = obj
+    module_vars = vars(module)
+    for name in sorted(module_vars):
+        obj = module_vars[name]
+        if not callable(obj):
+            continue
+        try:
+            _ = obj.device_caches
+            _ = obj.fn
+        except AttributeError:
+            continue
+        found[f"{module.__name__.rsplit('.', 1)[-1]}.{name}"] = obj
     return found
 
 

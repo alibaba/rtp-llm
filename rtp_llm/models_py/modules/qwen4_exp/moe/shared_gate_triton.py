@@ -71,8 +71,8 @@ def _linear_shared_sigmoid_mul(
 
 def is_supported(gate, shared, out=None):
     return (
-        isinstance(gate, torch.Tensor)
-        and isinstance(shared, torch.Tensor)
+        torch.is_tensor(gate)
+        and torch.is_tensor(shared)
         and shared.is_cuda
         and torch.version.hip is None
         and gate.device == shared.device
@@ -86,7 +86,7 @@ def is_supported(gate, shared, out=None):
         and (
             out is None
             or (
-                isinstance(out, torch.Tensor)
+                torch.is_tensor(out)
                 and out.device == shared.device
                 and out.dtype == torch.bfloat16
                 and out.shape == shared.shape
@@ -118,9 +118,9 @@ def try_shared_sigmoid_mul(gate, shared, *, out=None):
 
 def try_linear_shared_sigmoid_mul(hidden_states, gate_weight, shared, *, out=None):
     if not (
-        isinstance(hidden_states, torch.Tensor)
-        and isinstance(gate_weight, torch.Tensor)
-        and isinstance(shared, torch.Tensor)
+        torch.is_tensor(hidden_states)
+        and torch.is_tensor(gate_weight)
+        and torch.is_tensor(shared)
         and shared.is_cuda
         and torch.version.hip is None
         and hidden_states.device == gate_weight.device == shared.device
@@ -140,7 +140,7 @@ def try_linear_shared_sigmoid_mul(hidden_states, gate_weight, shared, *, out=Non
         and (
             out is None
             or (
-                isinstance(out, torch.Tensor)
+                torch.is_tensor(out)
                 and out.device == shared.device
                 and out.dtype == torch.bfloat16
                 and out.shape == shared.shape

@@ -212,7 +212,7 @@ def try_select_qsa_tokens(
             scores = staged
         complete = compressed_lengths
         if not (
-            isinstance(complete, torch.Tensor)
+            torch.is_tensor(complete)
             and complete.dtype == torch.int32
             and complete.device == scores.device
             and complete.numel() == rows

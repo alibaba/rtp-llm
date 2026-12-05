@@ -47,11 +47,11 @@ def install_target_graph_all_reduce(
     if type(router) is PureTpRouterNvfp4Cutlass:
         if dispatch is standalone_reduce:
             router.tp_all_reduce = router_standalone
-        elif isinstance(dispatch, Qwen4TargetReduce):
+        elif type(dispatch) is Qwen4TargetReduce:
             router.tp_all_reduce = partial(dispatch, allow_defer=False)
         else:
             router.tp_all_reduce = dispatch
-    elif hopper_communicator is not None and isinstance(router, PureTpRouterBase):
+    elif hopper_communicator is not None and issubclass(type(router), PureTpRouterBase):
         router.tp_all_reduce = router_standalone
 
 
@@ -199,12 +199,27 @@ def log_comm_backend_summary(*, tp2_ar_hc=None, head_ipc=None, flashinfer_ar=Non
         flashinfer_ar.status_summary() if flashinfer_ar is not None else "disabled"
     )
     symm_comm = collective_torch._get_symm_mem().get_symm_mem_communicator()
-    if symm_comm is None or getattr(symm_comm, "disabled", True):
+    if symm_comm is None:
+        symm_disabled = True
+    else:
+        try:
+            symm_disabled = symm_comm.disabled
+        except AttributeError:
+            symm_disabled = True
+    if symm_disabled:
         symm_status = "disabled"
     else:
+        try:
+            has_multicast = symm_comm._has_multicast
+        except AttributeError:
+            has_multicast = False
+        try:
+            one_shot_copy_out = symm_comm._one_shot_copy_out
+        except AttributeError:
+            one_shot_copy_out = None
         symm_status = (
-            f"ready(multicast={getattr(symm_comm, '_has_multicast', False)},"
-            f"one_shot={getattr(symm_comm, '_one_shot_copy_out', None) is not None})"
+            f"ready(multicast={has_multicast},"
+            f"one_shot={one_shot_copy_out is not None})"
         )
     tp2_p2p_allgather = collective_torch._tp2_p2p_allgather
     ag_status = (
@@ -212,15 +227,32 @@ def log_comm_backend_summary(*, tp2_ar_hc=None, head_ipc=None, flashinfer_ar=Non
         if tp2_p2p_allgather is not None
         else "disabled"
     )
-    tp2_status = (
-        f"ready(backend={getattr(tp2_ar_hc, 'backend_name', 'cute')},"
-        f"world={getattr(tp2_ar_hc, 'world_size', 2)},"
-        f"max_rows={tp2_ar_hc.max_rows},"
-        f"lamport_rows={getattr(tp2_ar_hc, 'max_lamport_rows', 0)},"
-        f"nvls={bool(getattr(tp2_ar_hc, 'multicast_ptr', 0))})"
-        if tp2_ar_hc is not None
-        else "disabled"
-    )
+    if tp2_ar_hc is not None:
+        try:
+            tp2_backend = tp2_ar_hc.backend_name
+        except AttributeError:
+            tp2_backend = "cute"
+        try:
+            tp2_world = tp2_ar_hc.world_size
+        except AttributeError:
+            tp2_world = 2
+        try:
+            tp2_lamport_rows = tp2_ar_hc.max_lamport_rows
+        except AttributeError:
+            tp2_lamport_rows = 0
+        try:
+            tp2_multicast_ptr = tp2_ar_hc.multicast_ptr
+        except AttributeError:
+            tp2_multicast_ptr = 0
+        tp2_status = (
+            f"ready(backend={tp2_backend},"
+            f"world={tp2_world},"
+            f"max_rows={tp2_ar_hc.max_rows},"
+            f"lamport_rows={tp2_lamport_rows},"
+            f"nvls={bool(tp2_multicast_ptr)})"
+        )
+    else:
+        tp2_status = "disabled"
     head_status = (
         f"ready(max_rows={head_ipc.max_rows})" if head_ipc is not None else "disabled"
     )

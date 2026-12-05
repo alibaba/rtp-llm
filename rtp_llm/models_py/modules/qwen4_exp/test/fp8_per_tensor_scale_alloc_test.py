@@ -134,7 +134,9 @@ class Fp8PerTensorScaleAllocTest(unittest.TestCase):
         prof.export_chrome_trace(path)
         with open(path) as handle:
             evs = json.load(handle)["traceEvents"]
-        cpu_names = [e["name"] for e in evs if e.get("cat") == "cpu_op"]
+        cpu_names = [
+            e["name"] for e in evs if "cat" in e and e["cat"] == "cpu_op"
+        ]
         alloc_ops = [n for n in cpu_names if n in ("aten::zeros", "aten::empty_like")]
         self.assertEqual(
             alloc_ops,

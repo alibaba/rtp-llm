@@ -157,7 +157,7 @@ def cached_inv_freq(rope_config: Any, device: Any) -> torch.Tensor:
         # entry; tensor devices always carry an explicit index.
         device = torch.device("cuda", torch.cuda.current_device())
     key = (base, rope_dim, device)
-    table = _INV_FREQ_TABLES.get(key)
+    table = _INV_FREQ_TABLES[key] if key in _INV_FREQ_TABLES else None
     if table is None:
         table = base ** (
             -2.0
@@ -193,7 +193,7 @@ def cached_mrope_inv_freq(rope_config: Any, device: Any) -> torch.Tensor:
         # entry; tensor devices always carry an explicit index.
         device = torch.device("cuda", torch.cuda.current_device())
     key = (base, sections, device)
-    table = _MROPE_INV_FREQ_TABLES.get(key)
+    table = _MROPE_INV_FREQ_TABLES[key] if key in _MROPE_INV_FREQ_TABLES else None
     if table is None:
         table = base ** (
             -2.0

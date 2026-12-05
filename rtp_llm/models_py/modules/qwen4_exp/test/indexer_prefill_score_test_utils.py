@@ -232,11 +232,21 @@ def _profile_arm(fn, q, k, calls=3):
     # double-count the same device time through their child kernels.
     rows = []
     for event in prof.key_averages():
-        if getattr(event, "device_type", None) != DeviceType.CUDA:
+        try:
+            device_type = event.device_type
+        except AttributeError:
+            device_type = None
+        if device_type != DeviceType.CUDA:
             continue
-        total = getattr(event, "device_time_total", None)
+        try:
+            total = event.device_time_total
+        except AttributeError:
+            total = None
         if total is None:
-            total = getattr(event, "self_device_time_total", 0) or 0
+            try:
+                total = event.self_device_time_total or 0
+            except AttributeError:
+                total = 0
         if total and total > 0:
             rows.append(
                 {"kernel": event.key[:200], "count": event.count, "total_us": total}

@@ -116,9 +116,8 @@ if __name__ == "__main__":
         except ImportError:
             x = json.load(f)
         for path_field in ("model_path", "tokenizer_path", "ptuning_path"):
-            value = x.get(path_field)
-            if isinstance(value, str):
-                x[path_field] = _expand_required_env(value, field=path_field)
+            if path_field in x and type(x[path_field]) is str:
+                x[path_field] = _expand_required_env(x[path_field], field=path_field)
         if "query_result" in x:
             x["query_result"] = [resolve_prompt_refs(qr) for qr in x["query_result"]]
         task_info = TaskInfo(

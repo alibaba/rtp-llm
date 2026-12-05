@@ -72,7 +72,8 @@ class DummyHealthServerTest(unittest.TestCase):
     def test_metrics_prometheus_text(self):
         status, headers, body = self._request("GET", "/metrics")
         self.assertEqual(status, 200)
-        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        content_type = headers["Content-Type"] if "Content-Type" in headers else ""
+        self.assertIn("text/plain", content_type)
         text = body.decode("utf-8")
         self.assertIn("rtp_llm_dummy_up 1", text)
         self.assertIn("rtp_llm_dummy_requests_total ", text)
@@ -116,7 +117,8 @@ class DummyHealthServerTest(unittest.TestCase):
             "POST", "/v1/chat/completions", body=request
         )
         self.assertEqual(status, 200)
-        self.assertIn("text/event-stream", headers.get("Content-Type", ""))
+        content_type = headers["Content-Type"] if "Content-Type" in headers else ""
+        self.assertIn("text/event-stream", content_type)
         text = body.decode("utf-8")
         self.assertTrue(text.strip().endswith("data: [DONE]"))
         self.assertIn('"delta"', text)

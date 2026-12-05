@@ -32,7 +32,7 @@ def _equal_up_gate_scalars(tensors):
 
 def _validate_quant_config(quant_config):
     if (
-        not isinstance(quant_config, ModelOptFp4Config)
+        type(quant_config) is not ModelOptFp4Config
         or quant_config.model_recipe != QWEN4_NVFP4_RECIPE
         or not quant_config.is_quanted()
         or quant_config.bits != 4
@@ -121,7 +121,7 @@ class Qwen4Nvfp4WeightInfo(ModelWeightInfo):
         for weights in self.layer_weights:
             layer = []
             for weight in weights:
-                if isinstance(weight, MoeWeight):
+                if type(weight) is MoeWeight:
                     weight = MoeWeight(
                         sub_weights=[
                             (

@@ -980,9 +980,10 @@ class IndexerWriterRingWrapTest(unittest.TestCase):
                                 host_lengths=lengths,
                                 host_prefixes=prefixes,
                             )
+                            actual_fields = vars(actual)
                             for name, expected in vars(reference).items():
-                                if isinstance(expected, torch.Tensor):
-                                    value = getattr(actual, name)
+                                if torch.is_tensor(expected):
+                                    value = actual_fields[name]
                                     self.assertEqual(value.dtype, expected.dtype, name)
                                     self.assertEqual(
                                         value.device, expected.device, name
@@ -995,9 +996,10 @@ class IndexerWriterRingWrapTest(unittest.TestCase):
         scenario = self._scenario(case, "cuda:0", seed=3)
         with torch.device("cuda"):
             actual = self._build_geometry(case, scenario)
+        actual_fields = vars(actual)
         for name, expected in vars(scenario["geometry"]).items():
-            if isinstance(expected, torch.Tensor):
-                self.assertTrue(torch.equal(getattr(actual, name), expected), name)
+            if torch.is_tensor(expected):
+                self.assertTrue(torch.equal(actual_fields[name], expected), name)
 
     def test_ring_wrap_batch_matches_legacy_byte_exact_randomized(self):
         rng = random.Random(20261110)
@@ -1699,7 +1701,12 @@ class StepPlanWriterGeometryIntegrationTest(unittest.TestCase):
                         continue
                     builder.assert_called_once()
                     # Direct cold builds keep the full resolve asserts.
-                    self.assertFalse(builder.call_args.kwargs.get("trusted_tables"))
+                    call_kwargs = builder.call_args.kwargs
+                    self.assertFalse(
+                        call_kwargs["trusted_tables"]
+                        if "trusted_tables" in call_kwargs
+                        else None
+                    )
                     geometry = plan.writer_geometry
                     self.assertEqual(geometry.lengths, tuple(lengths))
                     if unique:
@@ -1754,7 +1761,10 @@ class StepPlanWriterGeometryIntegrationTest(unittest.TestCase):
             )
         builder.assert_called_once()
         # Direct cold builds keep the full resolve asserts.
-        self.assertFalse(builder.call_args.kwargs.get("trusted_tables"))
+        call_kwargs = builder.call_args.kwargs
+        self.assertFalse(
+            call_kwargs["trusted_tables"] if "trusted_tables" in call_kwargs else None
+        )
         geometry = plan.writer_geometry
         self.assertIsNotNone(geometry)
         self.assertEqual(geometry.lengths, tuple(lengths))

@@ -325,12 +325,12 @@ _dynamic_scale_accumulators: "dict" = {}
 
 def _dynamic_scale_accumulator(device: torch.device) -> torch.Tensor:
     key = (device, torch.cuda.current_stream(device).cuda_stream)
-    buf = _dynamic_scale_accumulators.get(key)
-    if buf is None:
+    if key in _dynamic_scale_accumulators:
+        buf = _dynamic_scale_accumulators[key]
+        buf.zero_()
+    else:
         buf = torch.zeros(1, device=device, dtype=torch.float32)
         _dynamic_scale_accumulators[key] = buf
-    else:
-        buf.zero_()
     return buf
 
 
