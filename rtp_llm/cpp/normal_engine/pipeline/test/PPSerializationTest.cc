@@ -818,12 +818,28 @@ TEST_F(PPSerializationTest, ChunkPlanRoundTripPreservesFinalRequestBoundaryAndTo
         plan.sampling_plan.request_ids = plan.request_ids.narrow(0, 0, final_requests);
         plan.sampling_plan.sequence_lengths = torch::full({final_requests}, 7, torch::kInt32);
         plan.middle_chunk_boundary_tokens = torch::full({3 - final_requests, 1}, 7, torch::kInt32);
+        plan.middle_chunk_multimodal_boundaries = {
+            {final_requests,
+             torch::arange(4, torch::kFloat32).reshape({1, 4}),
+             torch::arange(8, torch::kFloat32)},
+            {final_requests + 1, torch::full({1, 4}, 3.5f, torch::kFloat32), torch::Tensor()},
+        };
         const auto decoded           = pp_serialization::deserializePlan(pp_serialization::serializePlan(plan));
         EXPECT_EQ(decoded.model_input.is_middle_chunk_only, final_requests == 0);
         EXPECT_TRUE(torch::equal(decoded.request_ids, plan.request_ids));
         EXPECT_TRUE(torch::equal(decoded.sampling_plan.request_ids, plan.sampling_plan.request_ids));
         EXPECT_TRUE(torch::equal(decoded.sampling_plan.sequence_lengths, plan.sampling_plan.sequence_lengths));
         EXPECT_TRUE(torch::equal(decoded.middle_chunk_boundary_tokens, plan.middle_chunk_boundary_tokens));
+        ASSERT_EQ(decoded.middle_chunk_multimodal_boundaries.size(), 2u);
+        EXPECT_EQ(decoded.middle_chunk_multimodal_boundaries[0].request_index, final_requests);
+        EXPECT_TRUE(torch::equal(decoded.middle_chunk_multimodal_boundaries[0].feature,
+                                 plan.middle_chunk_multimodal_boundaries[0].feature));
+        EXPECT_TRUE(torch::equal(decoded.middle_chunk_multimodal_boundaries[0].extra_input,
+                                 plan.middle_chunk_multimodal_boundaries[0].extra_input));
+        EXPECT_EQ(decoded.middle_chunk_multimodal_boundaries[1].request_index, final_requests + 1);
+        EXPECT_TRUE(torch::equal(decoded.middle_chunk_multimodal_boundaries[1].feature,
+                                 plan.middle_chunk_multimodal_boundaries[1].feature));
+        EXPECT_FALSE(decoded.middle_chunk_multimodal_boundaries[1].extra_input.defined());
     }
 }
 

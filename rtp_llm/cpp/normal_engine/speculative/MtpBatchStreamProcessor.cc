@@ -3,7 +3,6 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpTargetLogprobs.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
-#include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 // Shared sampling-temperature policy: the same predicate the CUDA sampler uses
@@ -33,7 +32,6 @@
 namespace rtp_llm {
 using namespace mtp_input;
 namespace {
-
 struct CompactMtpTargetLogprobs {
     torch::Tensor token_logprobs;
     torch::Tensor top_logprob_token_ids;
@@ -2002,6 +2000,7 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     if (has_middle_chunk) {
         tail_tokens = tail_tokens.narrow(1, tail_tokens.size(1) - 1, 1).clone();
     }
+    std::vector<mtp::PrefillMultimodalBoundary> multimodal_boundaries;
     const size_t  position_id_len_factor = model_input_gatherer_config_.position_id_len_factor;
     torch::Tensor next_position_ids;
     if (model_input.combo_position_ids.defined()) {
@@ -2009,10 +2008,16 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     }
     size_t row = 0;
     for (const auto& stream : all_streams) {
-        const bool middle_chunk = stream->isMiddleChunk();
+        const bool middle_chunk    = stream->isMiddleChunk();
+        const auto stream_boundary = mtp::extractPrefillMultimodalBoundary(*stream);
         for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row, ++row) {
             if (middle_chunk) {
                 tail_tokens.narrow(0, row, 1).fill_(stream->nextChunkBoundaryToken());
+            }
+            if (stream_boundary.has_value()) {
+                auto boundary          = *stream_boundary;
+                boundary.request_index = static_cast<int64_t>(row);
+                multimodal_boundaries.push_back(std::move(boundary));
             }
             if (next_position_ids.defined()) {
                 auto* positions = next_position_ids.data_ptr<int>() + row * position_id_len_factor;
@@ -2025,7 +2030,8 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
                                                tail_tokens,
                                                next_position_ids,
                                                position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               multimodal_boundaries);
 }
 
 void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInputs& model_input) const {

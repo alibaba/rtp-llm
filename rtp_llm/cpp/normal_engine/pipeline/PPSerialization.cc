@@ -528,6 +528,13 @@ void executionResultFields(IO& io, Result& result) {
     io.errors(result.request_errors);
 }
 
+template<typename IO, typename Boundary>
+void multimodalBoundaryFields(IO& io, Boundary& boundary) {
+    io.template scalar<int64_t>(boundary.request_index);
+    io.tensor(boundary.feature);
+    io.tensor(boundary.extra_input);
+}
+
 }  // namespace
 
 torch::Tensor serializePlan(const PPExecutionPlan& plan) {
@@ -539,6 +546,8 @@ torch::Tensor serializePlan(const PPExecutionPlan& plan) {
         w.flag(plan.is_decode);
         w.tensor(plan.draft_next_position_ids);
         w.tensor(plan.middle_chunk_boundary_tokens);
+        w.sequence(plan.middle_chunk_multimodal_boundaries,
+                   [](auto& io, const auto& boundary) { multimodalBoundaryFields(io, boundary); });
         w.val<uint64_t>(plan.finished_request_ids.size());
         for (const auto request_id : plan.finished_request_ids) {
             w.val<RequestId>(request_id);
@@ -556,6 +565,8 @@ PPExecutionPlan deserializePlan(const torch::Tensor& buffer) {
     plan.is_decode = r.flag();
     r.tensor(plan.draft_next_position_ids);
     r.tensor(plan.middle_chunk_boundary_tokens);
+    r.sequence(plan.middle_chunk_multimodal_boundaries,
+               [](auto& io, auto& boundary) { multimodalBoundaryFields(io, boundary); });
     plan.finished_request_ids.resize(r.count());
     for (auto& request_id : plan.finished_request_ids) {
         request_id = r.val<RequestId>();

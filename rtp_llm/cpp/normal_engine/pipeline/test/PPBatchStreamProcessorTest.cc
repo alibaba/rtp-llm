@@ -3128,4 +3128,103 @@ TEST_F(PPBatchStreamProcessorTest, PrefillOnlyCompletionFinishesOnlyTheFinalChun
     EXPECT_FALSE(middle->isPPInflight());
 }
 
+TEST_F(PPBatchStreamProcessorTest, MtpMiddleChunkPreservesImageBoundaryFeatureAndTextMask) {
+    model_config_.mm_model_config.is_multimodal = true;
+    auto processor                              = makeProcessor(SP_TYPE_MTP);
+
+    auto final_stream = makeStream(101, {1, 2}, config(2));
+    final_stream->setChunkSize(4);
+
+    auto middle_input             = std::make_shared<GenerateInput>();
+    middle_input->request_id      = 202;
+    middle_input->generate_config = std::make_shared<GenerateConfig>(config(1));
+    middle_input->input_ids       = intTensor({10, 11, 1000, 1000, 1000, 1000, 12});
+    middle_input->text_tokens_mask = intTensor({1, 1, 0, 0, 0, 0, 1});
+    middle_input->mm_locs          = intTensor({2});
+    const auto full_feature        = torch::arange(4 * 4, torch::kFloat32).reshape({4, 4});
+    const auto full_extra          = torch::arange(2 * 4 * 4, torch::kFloat32).reshape({2, 4, 4});
+    middle_input->multimodal_features = std::vector<torch::Tensor>{full_feature};
+    middle_input->mm_extra_input      = std::vector<torch::Tensor>{full_extra.flatten()};
+    auto middle_stream =
+        std::make_shared<NormalGenerateStream>(middle_input, model_config_, RuntimeConfig{}, resources_, nullptr);
+    ASSERT_FALSE(middle_stream->hasError()) << middle_stream->statusInfo().ToString();
+    middle_stream->generate_status_->status = StreamState::RUNNING;
+    middle_stream->setChunkSize(4);
+    ASSERT_TRUE(middle_stream->isMiddleChunk());
+
+    const auto plan = makePlan(processor, StreamGroups({final_stream, middle_stream}));
+    ASSERT_EQ(plan.middle_chunk_multimodal_boundaries.size(), 1u);
+    EXPECT_EQ(plan.middle_chunk_multimodal_boundaries[0].request_index, 2);
+    EXPECT_TRUE(torch::equal(plan.middle_chunk_multimodal_boundaries[0].feature, full_feature.narrow(0, 2, 1)));
+    EXPECT_TRUE(torch::equal(plan.middle_chunk_multimodal_boundaries[0].extra_input,
+                             full_extra.slice(1, 2, 3).contiguous().flatten()));
+
+    GptModelInputs draft_input = plan.model_input;
+    TensorHolder   holder;
+    const auto     target_hidden = torch::zeros({draft_input.combo_tokens.numel(), 4}, torch::kFloat32);
+    const auto     sampled_ids   = intTensor({41, 42}).reshape({2, 1});
+    processor.prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                    target_hidden,
+                                                    sampled_ids,
+                                                    plan.draft_next_position_ids,
+                                                    holder,
+                                                    plan.middle_chunk_boundary_tokens,
+                                                    plan.middle_chunk_multimodal_boundaries);
+
+    EXPECT_EQ(tensorToVector<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{2, 41, 2, 42, 11, 1000, 1000, 1000}));
+    EXPECT_EQ(tensorToVector<int32_t>(draft_input.text_tokens_mask), (std::vector<int32_t>{1, 1, 1, 1, 1, 0, 0, 0}));
+    ASSERT_TRUE(draft_input.multimodal_features.has_value());
+    ASSERT_EQ(draft_input.multimodal_features->size(), 2u);
+    EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(0).cpu(), full_feature.slice(0, 0, 2)));
+    EXPECT_TRUE(torch::equal(draft_input.multimodal_features->at(1).cpu(), full_feature.slice(0, 2, 3)));
+    EXPECT_EQ(tensorToVector<int32_t>(draft_input.mm_features_locs), (std::vector<int32_t>{5, 7}));
+    ASSERT_TRUE(draft_input.mm_extra_input.has_value());
+    ASSERT_EQ(draft_input.mm_extra_input->size(), 2u);
+    EXPECT_TRUE(
+        torch::equal(draft_input.mm_extra_input->at(0).cpu(), full_extra.slice(1, 0, 2).contiguous().flatten()));
+    EXPECT_TRUE(
+        torch::equal(draft_input.mm_extra_input->at(1).cpu(), full_extra.slice(1, 2, 3).contiguous().flatten()));
+
+    // Also cover a middle-chunk-only batch where the image starts right at the next chunk boundary.
+    auto boundary_only_input             = std::make_shared<GenerateInput>();
+    boundary_only_input->request_id      = 303;
+    boundary_only_input->generate_config = std::make_shared<GenerateConfig>(config(1));
+    boundary_only_input->input_ids       = intTensor({20, 21, 22, 23, 1000, 1000, 24});
+    boundary_only_input->text_tokens_mask = intTensor({1, 1, 1, 1, 0, 0, 1});
+    boundary_only_input->mm_locs          = intTensor({4});
+    const auto boundary_feature           = torch::arange(2 * 4, torch::kFloat32).reshape({2, 4});
+    boundary_only_input->multimodal_features = std::vector<torch::Tensor>{boundary_feature};
+    auto boundary_only_stream =
+        std::make_shared<NormalGenerateStream>(boundary_only_input, model_config_, RuntimeConfig{}, resources_, nullptr);
+    ASSERT_FALSE(boundary_only_stream->hasError()) << boundary_only_stream->statusInfo().ToString();
+    boundary_only_stream->generate_status_->status = StreamState::RUNNING;
+    boundary_only_stream->setChunkSize(4);
+    ASSERT_TRUE(boundary_only_stream->isMiddleChunk());
+
+    const auto middle_only_plan = makePlan(processor, StreamGroups({boundary_only_stream}));
+    EXPECT_TRUE(middle_only_plan.model_input.is_middle_chunk_only);
+    EXPECT_FALSE(middle_only_plan.model_input.multimodal_features.has_value()
+                 && !middle_only_plan.model_input.multimodal_features->empty());
+    ASSERT_EQ(middle_only_plan.middle_chunk_multimodal_boundaries.size(), 1u);
+    EXPECT_EQ(middle_only_plan.middle_chunk_multimodal_boundaries[0].request_index, 0);
+    EXPECT_TRUE(
+        torch::equal(middle_only_plan.middle_chunk_multimodal_boundaries[0].feature, boundary_feature.narrow(0, 0, 1)));
+
+    GptModelInputs middle_only_draft = middle_only_plan.model_input;
+    const auto     middle_only_hidden = torch::zeros({middle_only_draft.combo_tokens.numel(), 4}, torch::kFloat32);
+    processor.prepareDraftPrefillAfterTargetPrefill(middle_only_draft,
+                                                    middle_only_hidden,
+                                                    torch::Tensor(),
+                                                    middle_only_plan.draft_next_position_ids,
+                                                    holder,
+                                                    middle_only_plan.middle_chunk_boundary_tokens,
+                                                    middle_only_plan.middle_chunk_multimodal_boundaries);
+    EXPECT_EQ(tensorToVector<int32_t>(middle_only_draft.combo_tokens), (std::vector<int32_t>{21, 22, 23, 1000}));
+    EXPECT_EQ(tensorToVector<int32_t>(middle_only_draft.text_tokens_mask), (std::vector<int32_t>{1, 1, 1, 0}));
+    ASSERT_TRUE(middle_only_draft.multimodal_features.has_value());
+    ASSERT_EQ(middle_only_draft.multimodal_features->size(), 1u);
+    EXPECT_TRUE(torch::equal(middle_only_draft.multimodal_features->at(0).cpu(), boundary_feature.narrow(0, 0, 1)));
+    EXPECT_EQ(tensorToVector<int32_t>(middle_only_draft.mm_features_locs), (std::vector<int32_t>{3}));
+}
+
 }  // namespace rtp_llm

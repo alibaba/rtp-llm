@@ -940,8 +940,13 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                                                                             buffer_holder_);
                 } else {
                     batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(
-                        draft_input, target_hidden_states, sampler_output.token_ids, draft_next_position_ids, buffer_holder_,
-                        plan.middle_chunk_boundary_tokens);
+                        draft_input,
+                        target_hidden_states,
+                        sampler_output.token_ids,
+                        draft_next_position_ids,
+                        buffer_holder_,
+                        plan.middle_chunk_boundary_tokens,
+                        plan.middle_chunk_multimodal_boundaries);
                 }
             } else if (is_verify && draft_input_layout_ == mtp::DraftInputLayout::FIXED_WIDTH) {
                 /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its CUDA broadcasts. */

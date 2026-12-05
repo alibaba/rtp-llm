@@ -259,8 +259,14 @@ PPBatchStreamProcessor::gatherExecutionPlan(const StreamGroups&                 
         }
         if (request_idx >= static_cast<size_t>(sample_request_count)) {
             if (middle_chunk_boundary_tokens) {
+                const auto stream_boundary = mtp::extractPrefillMultimodalBoundary(*stream);
                 for (int sequence_idx = 0; sequence_idx < stream->currentBatchSize(); ++sequence_idx) {
+                    const int64_t row_idx = sample_row_count + static_cast<int64_t>(middle_chunk_idx);
                     middle_chunk_boundary_tokens[middle_chunk_idx++] = stream->nextChunkBoundaryToken();
+                    if (stream_boundary.has_value()) {
+                        plan.middle_chunk_multimodal_boundaries.push_back(
+                            {row_idx, stream_boundary->feature, stream_boundary->extra_input});
+                    }
                 }
             }
             continue;
@@ -1029,12 +1035,14 @@ void PPBatchStreamProcessor::fillOptionalOutputs(const PPExecutionPlan& plan,
     }
 }
 
-void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_prefill_input,
-                                                                   const torch::Tensor& target_hidden_states,
-                                                                   const torch::Tensor& sampled_token_ids,
-                                                                   const torch::Tensor& next_position_ids,
-                                                                   TensorHolder&        host_holder,
-                                                                   const torch::Tensor& middle_chunk_boundary_tokens) const {
+void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(
+    GptModelInputs&                          draft_prefill_input,
+    const torch::Tensor&                     target_hidden_states,
+    const torch::Tensor&                     sampled_token_ids,
+    const torch::Tensor&                     next_position_ids,
+    TensorHolder&                            host_holder,
+    const torch::Tensor&                     middle_chunk_boundary_tokens,
+    const std::vector<PPMultimodalBoundary>& middle_chunk_multimodal_boundaries) const {
     auto tail_tokens = sampled_token_ids.defined() ?
                            sampled_token_ids.narrow(1, sampled_token_ids.size(1) - 1, 1) : sampled_token_ids;
     if (middle_chunk_boundary_tokens.defined()) {
@@ -1047,12 +1055,18 @@ void PPBatchStreamProcessor::prepareDraftPrefillAfterTargetPrefill(GptModelInput
         }
         tail_tokens = tail_tokens.defined() ? torch::cat({tail_tokens, boundary_tokens}, 0) : boundary_tokens;
     }
+    std::vector<mtp::PrefillMultimodalBoundary> multimodal_boundaries;
+    multimodal_boundaries.reserve(middle_chunk_multimodal_boundaries.size());
+    for (const auto& boundary : middle_chunk_multimodal_boundaries) {
+        multimodal_boundaries.push_back({boundary.request_index, boundary.feature, boundary.extra_input});
+    }
     mtp::prepareDraftPrefillAfterTargetPrefill(draft_prefill_input,
                                                target_hidden_states,
                                                tail_tokens,
                                                next_position_ids,
                                                model_input_gatherer_config_.position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               multimodal_boundaries);
 }
 
 void PPBatchStreamProcessor::prepareDraftPrefillAfterVerify(

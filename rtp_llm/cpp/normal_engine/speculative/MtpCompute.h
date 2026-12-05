@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <vector>
 
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
@@ -10,6 +12,7 @@
 namespace rtp_llm {
 
 struct CacheConfig;
+class GenerateStream;
 
 namespace mtp {
 
@@ -49,15 +52,27 @@ enum class DraftInputLayout {
 /** Fixed-width inputs avoid host synchronization on accept_len in device-state mode. */
 DraftInputLayout selectDraftInputLayout(bool device_state_enabled);
 
+/** One-row multimodal payload appended when a middle chunk shifts onto a vision token. */
+struct PrefillMultimodalBoundary {
+    int64_t       request_index = 0;
+    torch::Tensor feature;
+    torch::Tensor extra_input;
+};
+
+/** Returns the single-row multimodal boundary payload when a middle chunk's next token is a vision token. */
+std::optional<PrefillMultimodalBoundary> extractPrefillMultimodalBoundary(const GenerateStream& stream);
+
 /** Target work may still read prefill inputs while sampling is pending; build shift-and-append tokens on CUDA
  * in separate storage and replace positions without modifying their source aliases.
- * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned. */
+ * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned.
+ * multimodal_boundaries, when non-empty, must be strictly ordered by request_index. */
 void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& target_hidden_states,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder);
+                                           TensorHolder&                                 host_holder,
+                                           const std::vector<PrefillMultimodalBoundary>& multimodal_boundaries = {});
 
 /** Prepare draft KV prefill for tokens accepted by target verification.
  * accept_tokens: [batch_size, propose_step + 1]; accept_len includes any retained correction/bonus token.
