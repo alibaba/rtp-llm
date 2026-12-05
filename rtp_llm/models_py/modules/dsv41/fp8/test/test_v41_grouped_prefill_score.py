@@ -39,6 +39,70 @@ def key_views(widths, slab_counts, device="cpu"):
 
 
 class GroupedCEDDispatchCPU(unittest.TestCase):
+
+    def test_group_without_retained_rows_skips_candidate_publication(self):
+        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_batched_prefill_select
+
+        actual = _v41_batched_prefill_select._try_publish_with_tokens(
+            {"ced_candidate_rows": ()},
+            None,
+            None,
+            slice(0, 1),
+            None,
+            None,
+            8,
+            2048,
+            reuse_preflight=True,
+        )
+        self.assertEqual(actual, (True, None))
+
+    def test_checked_public_entry_launches_candidate_selection(self):
+        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_candidates as pool
+
+        logits, visible = object(), object()
+        expected = (object(), None)
+        with ExitStack() as stack:
+            check = stack.enter_context(
+                patch.object(pool, "can_select_candidates", return_value=True)
+            )
+            launch = stack.enter_context(
+                patch.object(
+                    pool,
+                    "_select_candidates_prechecked",
+                    autospec=True,
+                    return_value=expected,
+                )
+            )
+            self.assertIs(pool.select_candidates(logits, visible, 8, 2048), expected)
+        check.assert_called_once()
+        launch.assert_called_once()
+
+    def test_small_batch_caches_capability_but_resolves_builder_each_time(self):
+        from rtp_llm.models_py.modules.dsv41.fp8 import _indexer_score as scorer
+
+        def operation():
+            """schedule_meta: an optional backend parameter"""
+
+        builder = object()
+        backend = SimpleNamespace(
+            fp8_fp4_mqa_logits=operation, get_mqa_logits_metadata=builder
+        )
+        cache = scorer._cached_mqa_accepts_schedule_meta
+        cache.cache_clear()
+        self.addCleanup(cache.cache_clear)
+        with patch.object(scorer, "_deep_gemm", backend):
+            self.assertIs(scorer.balanced_mqa_schedule_builder(), builder)
+            self.assertEqual(cache.cache_info().currsize, 0)
+            self.assertIs(
+                scorer.balanced_mqa_schedule_builder(cache_capability=True), builder
+            )
+            backend.get_mqa_logits_metadata = object()
+            self.assertIs(
+                scorer.balanced_mqa_schedule_builder(cache_capability=True),
+                backend.get_mqa_logits_metadata,
+            )
+            self.assertEqual(cache.cache_info().hits, 1)
+
     def test_balanced_schedule_admission(self):
         from rtp_llm.models_py.modules.dsv41.fp8 import _indexer_score as scorer
         from rtp_llm.models_py.modules.dsv41.fp8 import (
@@ -47,23 +111,34 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_topk as topk
 
         cases = (
-            (2, 2, "1", (10, 3), False, True, True),
-            (8, 2, "1", (10, 3), False, True, True),
-            (14, 2, "1", (10, 3), False, True, True),
-            (20, 1, "1", (10, 3), False, True, True),
-            (20, 1, "0", (10, 3), False, True, False),
-            (20, 1, "1", (10, 0), False, True, False),
-            (20, 1, "1", (10, 3), True, True, False),
-            (21, 1, "1", (10, 3), False, True, False),
-            (20, 1, "1", (10, 3), False, False, False),
+            (2, 2, True, (10, 3), False, True, True),
+            (8, 2, True, (10, 3), False, True, True),
+            (14, 2, True, (10, 3), False, True, True),
+            (20, 1, True, (10, 3), False, True, True),
+            (20, 1, False, (10, 3), False, True, False),
+            (20, 1, True, (10, 0), False, True, False),
+            (20, 1, True, (10, 3), True, True, False),
+            (21, 1, True, (10, 3), False, True, False),
+            (20, 1, True, (10, 3), False, False, False),
         )
         cp = SimpleNamespace(
             prefix_lengths=torch.tensor([1024]),
             input_lengths_global=torch.tensor([256]),
         )
-        for layer, ratio, flag, arch, capture, abi, expected in cases:
+        for case, batch, compact in itertools.product(
+            cases, range(1, 6), (False, True)
+        ):
+            layer, ratio, flag, arch, capture, abi, expected = case
+            cp.swa_replay_start = 1 if compact else None
+            expected = expected and not (layer == 20 and compact)
             with self.subTest(
-                layer=layer, flag=flag, arch=arch, capture=capture, abi=abi
+                layer=layer,
+                flag=flag,
+                arch=arch,
+                capture=capture,
+                abi=abi,
+                batch=batch,
+                compact=compact,
             ):
                 calls = []
 
@@ -71,16 +146,9 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     calls.append(kwargs)
                     return iter(())
 
-                native_calls = []
-
-                def submit(out, builder):
-                    native_calls.append(builder)
-                    return False
-
-                plan = SimpleNamespace(
-                    groups=groups, split_rows=lambda _: (), try_native_topk=submit
-                )
+                plan = SimpleNamespace(groups=groups, split_rows=lambda _: ())
                 owner = SimpleNamespace(
+                    prefill_balanced_score=flag,
                     _shared_attention={},
                     _cp_ctx=cp,
                     layer_id=layer,
@@ -88,17 +156,6 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     index_topk=512,
                 )
                 with ExitStack() as stack:
-                    stack.enter_context(
-                        patch.dict(
-                            os.environ,
-                            {
-                                "DSV41_PREFILL_INDEXER_BALANCED_SCORE": flag,
-                                "DSV41_PREFILL_INDEXER_NATIVE_GROUPED_TOPK": (
-                                    "0" if layer == 14 else "1"
-                                ),
-                            },
-                        )
-                    )
                     stack.enter_context(
                         patch.object(topk, "supports_bf16", return_value=True)
                     )
@@ -115,7 +172,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                             batched, "prefill_stream_is_capturing", return_value=capture
                         )
                     )
-                    stack.enter_context(
+                    builder = stack.enter_context(
                         patch.object(
                             scorer,
                             "balanced_mqa_schedule_builder",
@@ -128,8 +185,8 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                             SimpleNamespace(is_cuda=True, device="cuda"),
                             None,
                             None,
-                            [None],
-                            [slice(0, 1)],
+                            [None] * batch,
+                            [slice(i, i + 1) for i in range(batch)],
                             None,
                             None,
                             candidate_source=-1,
@@ -142,8 +199,11 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0].get("balance_kv_tiles", False), expected)
                 self.assertEqual(
-                    bool(native_calls), expected and ratio == 2 and layer != 14
+                    calls[0].get("cache_schedule_capability", False),
+                    expected and batch <= 4,
                 )
+                if builder.called:
+                    builder.assert_called_once_with(cache_capability=batch <= 4)
 
     def test_compact_consumers_reuse_full_key_counts_and_invalidate_replaced_cp(self):
         from rtp_llm.models_py.modules.dsv41.fp8 import (
@@ -179,6 +239,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     "candidates": torch.zeros(start, 64, dtype=torch.int32),
                 }
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=24,
                     compress_ratio=2,
@@ -256,7 +317,9 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
         )
         from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_topk as topk
 
-        for batch, bf16_ready in itertools.product((2, 32, 64), (False, True)):
+        for batch, bf16_ready in itertools.product(
+            (1, 2, 3, 4, 5, 32, 64), (False, True)
+        ):
             with self.subTest(batch=batch, bf16_ready=bf16_ready):
                 counts = [
                     2 * ((min(n, 128) + 7) // 8)
@@ -271,6 +334,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     "candidates": torch.full((rows, 64), -1, dtype=torch.int32),
                 }
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=20,
                     compress_ratio=2,
@@ -292,7 +356,19 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     self.assertIs(return_bf16, bf16_ready)
                     yield slice(0, rows), logits, visible, bounds
 
-                def publish(shared_arg, score, ends, span, bound, target, block, count):
+                def publish(
+                    shared_arg,
+                    score,
+                    ends,
+                    span,
+                    bound,
+                    target,
+                    block,
+                    count,
+                    *,
+                    reuse_preflight,
+                ):
+                    self.assertEqual(reuse_preflight, batch <= 4)
                     self.assertIs(shared_arg, shared)
                     self.assertIs(score, logits)
                     target.copy_(torch.arange(512, dtype=torch.int32))
@@ -366,6 +442,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                 visible = torch.full((rows,), width, dtype=torch.int32)
                 shared = {}
                 owner = SimpleNamespace(
+                    prefill_balanced_score=True,
                     _shared_attention=shared,
                     layer_id=2,
                     compress_ratio=2,
@@ -406,28 +483,30 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
                     out.copy_(torch.arange(512, dtype=torch.int32))
                     return out
 
-                with patch.object(
-                    topk, "supports_bf16", return_value=bf16_ready
-                ), patch.object(
-                    grouped,
-                    "try_grouped_scores",
-                    return_value=SimpleNamespace(
-                        groups=groups,
-                        split_rows=lambda tensor: (
-                            (tensor,)
-                            if len(lengths) == 1
-                            else tuple(tensor[span] for span in spans)
+                with (
+                    patch.object(topk, "supports_bf16", return_value=bf16_ready),
+                    patch.object(
+                        grouped,
+                        "try_grouped_scores",
+                        return_value=SimpleNamespace(
+                            groups=groups,
+                            split_rows=lambda tensor: (
+                                (tensor,)
+                                if len(lengths) == 1
+                                else tuple(tensor[span] for span in spans)
+                            ),
                         ),
                     ),
-                ), patch.object(
-                    grouped, "_mask_tail_kernel"
-                ), patch.object(
-                    topk, "try_select_tokens", side_effect=select
+                    patch.object(grouped, "_mask_tail_kernel"),
+                    patch.object(
+                        torch.cuda, "get_device_capability", return_value=(10, 0)
+                    ),
+                    patch.object(topk, "try_select_tokens", side_effect=select),
                 ):
                     self.assertTrue(
                         batched.try_select_batched(
                             owner,
-                            SimpleNamespace(is_cuda=True),
+                            SimpleNamespace(is_cuda=True, device="cuda"),
                             None,
                             None,
                             [None] * 2,
@@ -462,6 +541,7 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
         rows, chunk_rows = 12, 4
         shared = {}
         owner = SimpleNamespace(
+            prefill_balanced_score=True,
             _shared_attention=shared,
             layer_id=2,
             compress_ratio=2,
@@ -514,17 +594,17 @@ class GroupedCEDDispatchCPU(unittest.TestCase):
 
         # Mock call history would itself retain score arguments, so install the
         # selector function directly when checking the consumer's tensor lifetime.
-        with patch.object(
-            grouped, "try_grouped_scores", return_value=plan
-        ), patch.object(plan, "_bounds", return_value=bounds), patch.object(
-            scorer, "fp8_fp4_mqa_indexer_score", side_effect=score
-        ), patch.object(
-            topk, "try_select_tokens", select
+        with (
+            patch.object(grouped, "try_grouped_scores", return_value=plan),
+            patch.object(plan, "_bounds", return_value=bounds),
+            patch.object(scorer, "fp8_fp4_mqa_indexer_score", side_effect=score),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+            patch.object(topk, "try_select_tokens", select),
         ):
             self.assertTrue(
                 batched.try_select_batched(
                     owner,
-                    SimpleNamespace(is_cuda=True),
+                    SimpleNamespace(is_cuda=True, device="cuda"),
                     None,
                     None,
                     [None] * 2,
@@ -2057,70 +2137,6 @@ class GroupedScoreCudaTest(unittest.TestCase):
             )
             self.assertTrue(torch.equal(logits.contiguous().view(torch.uint8), before))
 
-    def test_native_grouped_k512_matches_ordered_selectors(self):
-        from rtp_llm.models_py.modules.dsv41.fp8 import (
-            _v41_prefill_deepselect as deepselect,
-        )
-        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_topk as topk
-        from rtp_llm.models_py.modules.dsv41.fp8.indexer import _get_topk_workspace
-        from rtp_llm.ops.compute_ops import rtp_llm_ops
-
-        try:
-            native = rtp_llm_ops.dsv41_submit_grouped_k512
-        except AttributeError:
-            native = None
-        if native is None or torch.cuda.get_device_capability() != (10, 3):
-            self.skipTest("requires the SM103 grouped K512 binding")
-        device = torch.device("cuda")
-        spec = ((3, 1024), (4, 1033))
-        q = torch.arange(7, device=device, dtype=torch.int8).reshape(7, 1, 1)
-        scales = torch.ones((7, 1), device=device, dtype=torch.int32)
-        weights = torch.ones((7, 1), device=device, dtype=torch.bfloat16)
-        out = torch.empty((7, 512), device=device, dtype=torch.int32)
-        expected = torch.empty_like(out)
-        groups = []
-        logits = {}
-        offset = 0
-        with patch.dict(os.environ, {"DSV41_PREFILL_DEEPSELECT": "1"}):
-            for rows, width in spec:
-                stop = offset + rows
-                values = (
-                    torch.arange(width, device=device).remainder(9).to(torch.bfloat16)
-                )
-                logits[width] = values.repeat(rows, 1)
-                logits[width][-1, 1] = torch.inf
-                bounds = torch.tensor(
-                    [0, 513] + [width] * (rows - 2), device=device, dtype=torch.int32
-                )
-                starts = torch.zeros_like(bounds)
-                self.assertIsNotNone(
-                    topk.try_select_tokens(
-                        logits[width],
-                        bounds,
-                        bounds=(None, bounds),
-                        out=expected[offset:stop],
-                    )
-                )
-                groups.append((q, scales, starts, bounds, bounds, starts, stop, width))
-                offset = stop
-
-            observed = []
-
-            def score(query, key, weight, starts, ends, *, max_seqlen_k, schedule_meta):
-                observed.append((query[0].shape[0], max_seqlen_k))
-                return logits[max_seqlen_k]
-
-            workspace = _get_topk_workspace(device)
-            enabled = deepselect.is_available(device, torch.bfloat16)
-            out.fill_(-2)
-            with self.assertRaisesRegex(RuntimeError, "does not cover the output"):
-                native(score, q, scales, weights, out, workspace, groups[:1], enabled)
-            self.assertEqual(observed, [])
-            self.assertTrue(torch.all(out == -2))
-            native(score, q, scales, weights, out, workspace, groups, enabled)
-        self.assertEqual(observed, list(spec))
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
     def test_mask_overwrites_poison_and_slab_join_has_no_device_work(self):
         logits = torch.full((8, 1024), float("nan"), device="cuda")
         ends = torch.tensor(
@@ -2191,7 +2207,8 @@ class GroupedTailSelectionTest(unittest.TestCase):
         candidate_blocks=32,
         bitmap=True,
         retained=None,
-        pool_reject=False,
+        preflight_reject=False,
+        batch=2,
     ):
         from rtp_llm.models_py.modules.dsv41.fp8 import (
             _v41_batched_prefill_select as batched,
@@ -2219,6 +2236,7 @@ class GroupedTailSelectionTest(unittest.TestCase):
             if retained is not None:
                 shared["ced_candidate_rows"] = retained
         attn = SimpleNamespace(
+            prefill_balanced_score=True,
             _shared_attention=shared,
             _cp_ctx=SimpleNamespace(
                 prefix_lengths=torch.zeros(2, device="cuda", dtype=torch.int64),
@@ -2250,12 +2268,12 @@ class GroupedTailSelectionTest(unittest.TestCase):
             return original_apply(*args, mask_tail=mask_tail)
 
         native = topk.try_select_tokens
-        original_pool = pool.select_candidates
+        can_select = pool.can_select_candidates
 
-        def select_pool(*args, **kwargs):
-            if pool_reject and kwargs.get("token_indices") is not None:
-                return None
-            return original_pool(*args, **kwargs)
+        def check_pool(*args, **kwargs):
+            if preflight_reject and kwargs.get("token_indices") is not None:
+                return False
+            return can_select(*args, **kwargs)
 
         with ExitStack() as stack:
             if not fuse:
@@ -2264,8 +2282,8 @@ class GroupedTailSelectionTest(unittest.TestCase):
                         batched, "_try_publish_with_tokens", return_value=(False, None)
                     )
                 )
-            stack.enter_context(
-                patch.object(pool, "select_candidates", side_effect=select_pool)
+            preflight = stack.enter_context(
+                patch.object(pool, "can_select_candidates", side_effect=check_pool)
             )
             finish = stack.enter_context(
                 patch.object(topk, "finish_tokens", wraps=topk.finish_tokens)
@@ -2312,8 +2330,11 @@ class GroupedTailSelectionTest(unittest.TestCase):
                     torch.empty(rows, 1, device="cuda"),
                     None,
                     None,
-                    [None, None],
-                    [slice(0, rows // 2), slice(rows // 2, rows)],
+                    [None] * batch,
+                    [
+                        slice(i * rows // batch, (i + 1) * rows // batch)
+                        for i in range(batch)
+                    ],
                     torch.empty(rows, device="cuda", dtype=torch.int64),
                     output,
                     candidate_source=-1,
@@ -2322,6 +2343,10 @@ class GroupedTailSelectionTest(unittest.TestCase):
                     candidate_blocks=candidate_blocks,
                     req_ids=torch.zeros(rows, device="cuda", dtype=torch.int64),
                 )
+            )
+            self.fused_preflights = sum(
+                c.kwargs.get("token_indices") is not None
+                for c in preflight.call_args_list
             )
             self.last_calls = dict(
                 selector=select.call_count,
@@ -2498,6 +2523,7 @@ class GroupedTailSelectionTest(unittest.TestCase):
                         candidate_blocks=2048,
                         bitmap=bitmap,
                     )
+                    self.assertEqual(self.fused_preflights, 1)
                     self.assertEqual(
                         self.last_calls,
                         dict(
@@ -2534,10 +2560,20 @@ class GroupedTailSelectionTest(unittest.TestCase):
                         torch.equal(logits.contiguous().view(torch.uint8), before)
                     )
 
+    def test_fused_publication_rechecks_only_above_small_batch_limit(self):
+        logits, clean, ends, _ = self._logits(513)
+        for batch in (4, 5):
+            with self.subTest(batch=batch):
+                actual, _ = self._select(
+                    logits, ends, publish=True, candidates=True, fuse=True, batch=batch
+                )
+                self.assertEqual(self.fused_preflights, 1 if batch == 4 else 2)
+                self._assert_contract(actual, clean, ends)
+
     def test_fused_publication_skip_and_rejected_paths_keep_filter(self):
         from rtp_llm.models_py.modules.dsv41.fp8 import attention_v41 as attention
 
-        for case in ("ced_skip", "pool_reject", "out", "bounds", "forced"):
+        for case in ("ced_skip", "preflight_reject", "out", "bounds", "forced"):
             with self.subTest(case=case):
                 logits, clean, ends, _ = self._logits(32769, strided=True)
                 before = logits.contiguous().view(torch.uint8).clone()
@@ -2547,7 +2583,7 @@ class GroupedTailSelectionTest(unittest.TestCase):
                     candidates=True,
                     candidate_blocks=2048,
                     retained=[] if case == "ced_skip" else None,
-                    pool_reject=case == "pool_reject",
+                    preflight_reject=case == "preflight_reject",
                 )
                 if case in ("out", "bounds", "forced"):
                     kwargs["fallback"] = case
@@ -2555,16 +2591,7 @@ class GroupedTailSelectionTest(unittest.TestCase):
                 self.assertEqual(
                     self.last_calls["legacy_publication"], int(case != "ced_skip")
                 )
-                if case == "pool_reject":
-                    self.assertEqual(
-                        (
-                            self.last_calls["raw_attempts"],
-                            self.last_calls["native"],
-                            self.last_calls["finish"],
-                        ),
-                        (1, 1, 1),
-                    )
-                elif case == "ced_skip":
+                if case in ("ced_skip", "preflight_reject"):
                     self.assertEqual(
                         (
                             self.last_calls["raw_attempts"],
@@ -2573,14 +2600,15 @@ class GroupedTailSelectionTest(unittest.TestCase):
                         ),
                         (0, 1),
                     )
-                    self.assertTrue((shared["candidates"] == -99).all().item())
+                    if case == "ced_skip":
+                        self.assertTrue((shared["candidates"] == -99).all().item())
                 elif case in ("out", "bounds"):
                     self.assertEqual(
                         (self.last_calls["raw_attempts"], self.last_calls["native"]),
                         (0, 0),
                     )
                 self._assert_contract(actual, clean, ends)
-                if case in ("ced_skip", "pool_reject"):
+                if case in ("ced_skip", "preflight_reject"):
                     self.assertTrue(
                         torch.equal(logits.contiguous().view(torch.uint8), before)
                     )

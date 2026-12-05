@@ -347,7 +347,6 @@ def select_candidates(
     mask_tail: bool = False,
     token_indices: torch.Tensor | None = None,
     token_ends: torch.Tensor | None = None,
-    select_blocks=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
     """Return candidate IDs and bitmap, or None before launching on fallback.
 
@@ -372,6 +371,34 @@ def select_candidates(
         token_ends=token_ends,
     ):
         return None
+    return _select_candidates_prechecked(
+        logits,
+        visible,
+        block_size,
+        topk_blocks,
+        out=out,
+        flags=flags,
+        build_bitmap=build_bitmap,
+        mask_tail=mask_tail,
+        token_indices=token_indices,
+        token_ends=token_ends,
+    )
+
+
+def _select_candidates_prechecked(
+    logits,
+    visible,
+    block_size,
+    topk_blocks,
+    *,
+    out,
+    flags,
+    build_bitmap,
+    mask_tail,
+    token_indices,
+    token_ends,
+):
+    """Launch after can_select_candidates checked these exact tensor views."""
     rows, width = logits.shape
     nblocks = triton.cdiv(width, block_size)
     count = min(topk_blocks, nblocks)
@@ -435,8 +462,7 @@ def select_candidates(
         # Native TopK requires a contiguous exact-K output. Reuse the final
         # candidate buffer when it has that layout; publication filters in place.
         native_out = out if out.shape == (rows, 2048) and out.is_contiguous() else None
-        select = candidate_topk.select if select_blocks is None else select_blocks
-        indices = select(scores, block_lengths, out=native_out)
+        indices = candidate_topk.select(scores, block_lengths, out=native_out)
         values = scores
     else:
         values, indices = scores.topk(count, dim=-1, largest=True, sorted=build_bitmap)

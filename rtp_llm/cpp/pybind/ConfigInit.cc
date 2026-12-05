@@ -1338,13 +1338,20 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
         .def_readwrite("sp_dspark_sample_from_anchor", &SpeculativeExecutionConfig::sp_dspark_sample_from_anchor)
         .def_readwrite("sp_dspark_confidence_mode", &SpeculativeExecutionConfig::sp_dspark_confidence_mode)
-        .def_readwrite("sp_dspark_confidence_temperature", &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
+        .def_readwrite("sp_dspark_confidence_temperature",
+                       &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
+                // Older workers read this tuple slot with cast<int64_t>(), including the default -1.
+                py::object budget = py::float_(self.sp_dspark_verify_budget);
+                if (std::isfinite(self.sp_dspark_verify_budget)
+                    && std::floor(self.sp_dspark_verify_budget) == self.sp_dspark_verify_budget) {
+                    budget = py::int_(budget);
+                }
                 return py::make_tuple(self.model_type,
                                       SpeculativeExecutionConfig::to_string(self.type),
                                       self.tree_decode_config,
@@ -1355,7 +1362,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.sp_dspark_sample_from_anchor,
                                       self.sp_dspark_confidence_mode,
                                       self.sp_dspark_confidence_temperature,
-                                      self.sp_dspark_verify_budget,
+                                      budget,
                                       self.sp_dspark_verify_mode,
                                       self.sp_dspark_verify_budget_mode);
             },
@@ -1380,7 +1387,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() == 13) {
                         c.sp_dspark_confidence_mode = t[8].cast<std::string>();
                         c.sp_dspark_confidence_temperature = t[9].cast<double>();
-                        c.sp_dspark_verify_budget = t[10].cast<int64_t>();
+                        c.sp_dspark_verify_budget          = t[10].cast<double>();
                         c.sp_dspark_verify_mode = t[11].cast<std::string>();
                         c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
                     }

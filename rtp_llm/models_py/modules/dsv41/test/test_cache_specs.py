@@ -88,13 +88,37 @@ class CacheSpecsTest(unittest.TestCase):
         descs = SPECS.build_v41_kv_cache_spec_descs(
             5, [0, 2, 2, 1, 1], [1, 3], 512, bounded_replay=True
         )
-        self.assertEqual(descs[3][0].tag, "swa_kv")
+        self.assertEqual(descs[2][0].tag, "swa_kv")
+        self.assertEqual(descs[2][0].compression_ratio, 128)
+        self.assertIs(descs[3][0], descs[4][0])
+        self.assertEqual([d.tag for d in descs[3][1:]], ["hca_kv", "indexer_kv"])
         self.assertEqual(descs[4][0].tag, "decoder_swa_kv")
+        self.assertEqual(descs[4][0].compression_ratio, 129)
         self.assertFalse(descs[4][0].reuse.enable_prefix_reuse)
         self.assertEqual(descs[4][0].entry_elems, 528)
         self.assertEqual(descs[4][0].block_stride_bytes_alignment, 16896)
         self.assertEqual(descs[4][0].cp.slice, "EQUAL_BYTES")
         self.assertTrue(descs[4][0].cp.scale_seq_size)
+
+    def test_small_window_keeps_both_ring_strides_tma_aligned(self):
+        descs = SPECS.build_v41_kv_cache_spec_descs(
+            2, [0, 1], [1], 512, sliding_window=63, bounded_replay=True
+        )
+        for desc, entries in ((descs[0][0], 63), (descs[1][0], 64)):
+            self.assertEqual(desc.compression_ratio, entries)
+            self.assertFalse(desc.state_ring_include_gen_num_per_cycle)
+            self.assertEqual(desc.block_stride_alignment_min_entries, 0)
+            self.assertEqual(desc.block_stride_bytes_alignment, 16896)
+
+    def test_nonpositive_window_cannot_describe_a_ring(self):
+        for window in (0, -1):
+            with (
+                self.subTest(window=window),
+                self.assertRaisesRegex(ValueError, "sliding_window"),
+            ):
+                SPECS.build_v41_kv_cache_spec_descs(
+                    2, [0, 1], [1], 512, sliding_window=window
+                )
 
     def test_cache_format_and_replay_modes_have_independent_namespaces(self):
         bounded = ModuleType("rtp_llm.models_py.modules.dsv41.bounded_replay")
@@ -108,9 +132,11 @@ class CacheSpecsTest(unittest.TestCase):
                     layer_compress_ratios=[0, 2],
                     v41_kv_source_layer_ids=[1],
                     size_per_head=512,
+                    sliding_window=256,
                 ),
                 kv_cache_spec_descs=[],
                 is_mtp=False,
+                gen_num_per_cycle=5,
                 num_layers=2,
                 hybrid_attention_config=SimpleNamespace(),
             )
@@ -120,7 +146,12 @@ class CacheSpecsTest(unittest.TestCase):
                 SPECS.configure_v41_kv_cache(config)
             seeds.append(config.cache_key_hash_seed)
             self.assertNotIn(config.cache_key_hash_seed, (0, 0x4453563431525031))
-            self.assertEqual(config.cache_min_replay_tokens, 128 if enabled else 1)
+            self.assertEqual(config.cache_min_replay_tokens, 262 if enabled else 1)
+            self.assertEqual(config.kv_cache_spec_descs[0][0].compression_ratio, 261)
+            self.assertEqual(
+                config.kv_cache_spec_descs[1][0].compression_ratio,
+                262 if enabled else 261,
+            )
         self.assertNotEqual(*seeds)
 
     def test_compact_and_legacy_indexer_caches_cannot_share_reuse_keys(self):
@@ -135,9 +166,11 @@ class CacheSpecsTest(unittest.TestCase):
                     layer_compress_ratios=[2],
                     v41_kv_source_layer_ids=[0],
                     size_per_head=512,
+                    sliding_window=128,
                 ),
                 kv_cache_spec_descs=[],
                 is_mtp=False,
+                gen_num_per_cycle=5,
                 num_layers=1,
                 hybrid_attention_config=SimpleNamespace(),
             )
@@ -146,7 +179,37 @@ class CacheSpecsTest(unittest.TestCase):
             ):
                 SPECS.configure_v41_kv_cache(config)
             seeds.append(config.cache_key_hash_seed)
-        self.assertEqual(seeds, [0x4453563431494231, 0x4453563431494232])
+        self.assertNotEqual(*seeds)
+        self.assertTrue(all(0 < seed < 2**63 for seed in seeds))
+
+    def test_cache_geometry_has_a_role_independent_namespace(self):
+        bounded = ModuleType("rtp_llm.models_py.modules.dsv41.bounded_replay")
+        bounded.enabled = lambda: True
+
+        def seed(window, gamma, *, draft=False):
+            config = SimpleNamespace(
+                attn_config=SimpleNamespace(
+                    tokens_per_block=128,
+                    kernel_tokens_per_block=128,
+                    layer_compress_ratios=[2],
+                    v41_kv_source_layer_ids=[0],
+                    size_per_head=512,
+                    sliding_window=window,
+                ),
+                kv_cache_spec_descs=[],
+                is_mtp=draft,
+                gen_num_per_cycle=gamma,
+                num_layers=1,
+                hybrid_attention_config=SimpleNamespace(),
+            )
+            SPECS.configure_v41_kv_cache(config)
+            return config.cache_key_hash_seed
+
+        with patch.dict(sys.modules, {bounded.__name__: bounded}):
+            common = seed(128, 3)
+            self.assertEqual(common, seed(128, 3, draft=True))
+            self.assertNotEqual(common, seed(128, 0))
+            self.assertNotEqual(common, seed(192, 3))
 
     def test_all_draft_layers_share_nonreusable_swa_spec(self):
         descs = SPECS.build_v41_kv_cache_spec_descs(

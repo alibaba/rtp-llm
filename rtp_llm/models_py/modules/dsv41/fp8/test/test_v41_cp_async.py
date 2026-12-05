@@ -11,8 +11,13 @@ from unittest.mock import patch
 import torch
 
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_cp_async as async_cp
+from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_indexer_keys import (
+    PrefillIndexerKeys,
+)
 from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_kv_workspace import (
-    PreparedGlobalRows,
+    GlobalRows,
+    SwaRows,
+    SwaRowViews,
 )
 
 
@@ -88,7 +93,7 @@ class CPAsyncHostTest(unittest.TestCase):
             self.log.append(("compute",))
             return result
 
-        pending = async_cp.launch("cuda:0", compute, inputs=(source,))
+        pending = async_cp.launch_tensor("cuda:0", compute, inputs=(source,))
         self.assertEqual(
             self.log[:3],
             [
@@ -114,17 +119,45 @@ class CPAsyncHostTest(unittest.TestCase):
         owner = self.tensor("owner")
         view = self.tensor("view", base=owner)
         offsets = self.tensor("offsets")
-        keys = SimpleNamespace(quant=self.tensor("quant"), scale=self.tensor("scale"))
+        keys = PrefillIndexerKeys(self.tensor("quant"), self.tensor("scale"))
         workspace = SimpleNamespace(
             output=owner,
             device_offsets=offsets,
             refresh_layout=self.tensor("refresh", base=offsets),
         )
-        result = PreparedGlobalRows(((view, keys), (view, keys)), workspace)
-        pending = async_cp.launch("cuda:0", lambda: result)
+        result = GlobalRows(
+            ((view, keys), (view, keys)), workspace, (keys.quant, keys.scale)
+        )
+        pending = async_cp.launch(
+            "cuda:0", lambda: result, outputs=lambda rows: rows.stream_tensors
+        )
         pending.wait()
         recorded = [entry[1] for entry in self.log if entry[0] == "record"]
         self.assertCountEqual(recorded, ["owner", "offsets", "quant", "scale"])
+
+    def test_flat_swa_storage_has_no_request_view_dependencies(self):
+        rows = SwaRows(torch.ones((3, 8)), (1, 2))
+        rows.flat = self.tensor("swa")
+        async_cp.launch_tensor("cuda:0", lambda: None, inputs=rows.stream_tensors)
+        self.assertIsNone(rows._views)
+        self.assertIn(("record", "swa", "comm"), self.log)
+
+    def test_separate_swa_views_record_all_source_allocations(self):
+        refs = SwaRowViews((self.tensor("first"), self.tensor("second")))
+        async_cp.launch_tensor("cuda:0", lambda: None, inputs=refs.stream_tensors)
+        self.assertCountEqual(
+            [entry[1] for entry in self.log if entry[0] == "record"],
+            ["first", "second"],
+        )
+
+    def test_unpublished_output_joins_submitted_work_before_raising(self):
+        with self.assertRaisesRegex(ValueError, "must declare their allocations"):
+            async_cp.launch(
+                "cuda:0",
+                lambda: GlobalRows(()),
+                outputs=lambda rows: rows.stream_tensors,
+            )
+        self.assertEqual(self.log[-1], ("wait_stream", "main", "comm"))
 
     def test_owned_allocation_manifest_skips_request_view_walk(self):
         owner = self.tensor("owner")
@@ -140,8 +173,10 @@ class CPAsyncHostTest(unittest.TestCase):
         workspace = SimpleNamespace(
             output=owner, device_offsets=offsets, refresh_layout=offsets
         )
-        result = PreparedGlobalRows(((view, view),) * 1024, workspace, (quant, scale))
-        pending = async_cp.launch("cuda:0", lambda: result)
+        result = GlobalRows(((view, view),) * 1024, workspace, (quant, scale))
+        pending = async_cp.launch(
+            "cuda:0", lambda: result, outputs=lambda rows: rows.stream_tensors
+        )
         self.assertIs(pending.wait(), result)
         self.assertCountEqual(
             [entry[1] for entry in self.log if entry[0] == "record"],
@@ -156,7 +191,7 @@ class CPAsyncHostTest(unittest.TestCase):
             raise ValueError("enqueue failed")
 
         with self.assertRaisesRegex(ValueError, "enqueue failed"):
-            async_cp.launch("cuda:0", failing, inputs={"source": source})
+            async_cp.launch_tensor("cuda:0", failing, inputs=(source,))
         self.assertIs(self.current, self.main)
         self.assertEqual(self.log[-1], ("wait_stream", "main", "comm"))
         self.assertFalse(any(entry[0] == "event" for entry in self.log))
@@ -166,21 +201,21 @@ class CPAsyncHostTest(unittest.TestCase):
             async_cp.torch.cuda, "Event", side_effect=RuntimeError("event failed")
         ):
             with self.assertRaisesRegex(RuntimeError, "event failed"):
-                async_cp.launch("cuda:0", lambda: self.tensor("result"))
+                async_cp.launch_tensor("cuda:0", lambda: self.tensor("result"))
         self.assertIs(self.current, self.main)
         self.assertEqual(self.log[-1], ("wait_stream", "main", "comm"))
 
     def test_cpu_fallback_has_no_cuda_calls(self):
         result = object()
-        pending = async_cp.launch("cpu", lambda: result)
+        pending = async_cp.launch("cpu", lambda: result, outputs=lambda _: ())
         self.assertIs(pending.wait(), result)
         self.assertEqual(self.log, [])
 
     def test_forward_ownership_is_not_cached_or_shared(self):
         first_value = self.tensor("first")
         first_ref = weakref.ref(first_value)
-        first = async_cp.launch("cuda:0", lambda: first_value)
-        second = async_cp.launch("cuda:0", lambda: self.tensor("second"))
+        first = async_cp.launch_tensor("cuda:0", lambda: first_value)
+        second = async_cp.launch_tensor("cuda:0", lambda: self.tensor("second"))
         first.wait()
         second.wait()
         self.assertIsNot(first.event, second.event)
@@ -189,11 +224,11 @@ class CPAsyncHostTest(unittest.TestCase):
         gc.collect()
         self.assertIsNone(first_ref())
 
-    def test_cyclic_tree_and_host_tensors_are_safe(self):
+    def test_repeated_inputs_and_host_tensors_are_safe(self):
         source = self.tensor("source")
         inputs = [source, self.tensor("host", cuda=False)]
-        inputs.append(inputs)
-        async_cp.launch("cuda:0", lambda: None, inputs=inputs)
+        inputs.append(source)
+        async_cp.launch_tensor("cuda:0", lambda: None, inputs=inputs)
         self.assertEqual(
             [entry for entry in self.log if entry[0] == "record"],
             [("record", "source", "comm")],
@@ -203,7 +238,11 @@ class CPAsyncHostTest(unittest.TestCase):
         storage = object()
         aliases = [self.tensor(str(i), storage=storage) for i in range(64)]
         independent = self.tensor("independent")
-        pending = async_cp.launch("cuda:0", lambda: (aliases, independent))
+        pending = async_cp.launch(
+            "cuda:0",
+            lambda: (aliases, independent),
+            outputs=lambda value: (*value[0], value[1]),
+        )
         pending.wait()
         recorded = [entry[1] for entry in self.log if entry[0] == "record"]
         self.assertEqual(len(recorded), 2)
@@ -244,7 +283,7 @@ class CPAsyncCudaTest(unittest.TestCase):
 
         with patch.object(async_cp, "_communication_stream", return_value=comm):
             with self.assertRaisesRegex(RuntimeError, "after enqueue"):
-                async_cp.launch(device, failing, inputs=(pool,))
+                async_cp.launch_tensor(device, failing, inputs=(pool,))
         # An exception may cause the next request to reuse the same physical
         # KV page. Its main-stream write must follow the abandoned producer.
         pool.fill_(9)
@@ -268,7 +307,7 @@ class CPAsyncCudaTest(unittest.TestCase):
                 return source + 1
 
             begin = time.monotonic()
-            pending = async_cp.launch(device, compute, inputs=(source,))
+            pending = async_cp.launch_tensor(device, compute, inputs=(source,))
             elapsed = time.monotonic() - begin
             self.assertFalse(pending.event.query(), "producer already completed")
             del source
@@ -289,7 +328,7 @@ class CPAsyncCudaTest(unittest.TestCase):
             device=device
         )
         with patch.object(async_cp, "_communication_stream", return_value=comm):
-            pending = async_cp.launch(
+            pending = async_cp.launch_tensor(
                 device, lambda: torch.full((1 << 20,), 11, device=device)
             )
             with torch.cuda.stream(consumer):

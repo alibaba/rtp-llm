@@ -1,3 +1,4 @@
+import sys
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from rtp_llm.ops.compute_ops import PyModelInputs
 
 def _dspark_harness(gamma: int = 5) -> DeepSeekV4DSparkModel:
     model = DeepSeekV4DSparkModel.__new__(DeepSeekV4DSparkModel)
+    model._commit_wkv_projection = None
     model._gen_num_per_cycle = gamma
     model._dspark_query_width = gamma
     model._dspark_commit_cp_enabled = False
@@ -84,6 +86,8 @@ class DSparkCudaGraphContractTest(unittest.TestCase):
             with self.subTest(fields=fields):
                 attn = {
                     "is_prefill": True,
+                    "is_target_verify": False,
+                    "is_cuda_graph": False,
                     "context_parallel_info": SimpleNamespace(
                         prefill_qkv_padding_mask=torch.ones(20)
                     ),
@@ -619,11 +623,37 @@ class DSparkCudaGraphContractTest(unittest.TestCase):
         metadata = model.prepare_fmha_impl(inputs=None, is_cuda_graph=True)
 
         self.assertIsNotNone(metadata)
+        self.assertFalse(metadata._sched_meta_capturing)
         self.assertEqual(metadata.sched_meta_cache, {})
         self.assertTrue(metadata.support_cuda_graph())
         self.assertTrue(metadata.cuda_graph_uses_device_metadata)
         self.assertTrue(metadata.cuda_graph_preparation_in_graph)
         metadata.prepare_cuda_graph(None)
+
+    def test_capture_transitions_rebuild_the_schedule(self) -> None:
+        metadata = _dspark_harness().prepare_fmha_impl(None, is_cuda_graph=True)
+        key = (2, None)
+        metadata.sched_meta_cache[key] = object()
+        captured, eager = object(), object()
+        create = Mock(side_effect=[(captured, None), (eager, None)])
+        with (
+            patch.dict(
+                sys.modules, {"flash_mla": SimpleNamespace(get_mla_metadata=create)}
+            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                torch.cuda,
+                "is_current_stream_capturing",
+                side_effect=[True, True, False, False],
+            ),
+        ):
+            for expected in (captured, captured, eager, eager):
+                scheduler = dspark_model_module.get_or_build_sched_meta(
+                    metadata, batch_size=2, q_len=5, num_heads=16, topk=128
+                )
+                self.assertIs(scheduler, expected)
+        self.assertEqual(create.call_count, 2)
+        self.assertFalse(metadata._sched_meta_capturing)
 
     def test_commit_write_uses_request_ids_positions_and_committed_ends(self) -> None:
         """The DSpARK commit call must not reconstruct positions from a QSL."""

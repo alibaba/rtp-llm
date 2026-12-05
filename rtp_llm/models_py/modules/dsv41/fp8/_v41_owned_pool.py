@@ -39,7 +39,6 @@ _MAX_SCRATCH_MB = int(os.environ.get("DSV41_OWNED_POOL_MAX_SCRATCH_MB", "256"))
 if _MAX_SCRATCH_MB not in (256, 512, 1024):
     raise ValueError("DSV41_OWNED_POOL_MAX_SCRATCH_MB must be 256, 512 or 1024")
 _TILE = tl.constexpr(codec.FP4_ROWS_PER_CTA)
-_RESTORE_ROWS = tl.constexpr(8)
 
 
 @dataclass(frozen=True)
@@ -424,49 +423,6 @@ def _owned_pool_restore(
         tl.store(out + row * 512 + channels, 0)
 
 
-@triton.jit(do_not_specialize=["ROWS", "LOCAL"])
-def _owned_pool_restore_block(
-    packet, inverse, out, oq, os, ROWS, LOCAL, DIRECT: tl.constexpr
-):
-    row = tl.program_id(0).to(tl.int64) * _RESTORE_ROWS + tl.arange(0, _RESTORE_ROWS)
-    real = row < ROWS
-    encoded = tl.load(inverse + row, real, other=-1)
-    valid = encoded >= 0
-    address = tl.maximum(encoded, 0)
-    base = packet + (address & 3) * LOCAL * 356
-    source = address >> 2
-    columns = tl.arange(0, 64)
-    q = tl.load(
-        base[:, None] + source[:, None] * 64 + columns[None, :],
-        valid[:, None],
-        other=0,
-    )
-    s = tl.load(
-        (base + LOCAL * 64).to(tl.pointer_type(tl.int32)) + source, valid, other=0
-    )
-    tl.store(
-        oq + row[:, None] * 64 + columns[None, :],
-        q.to(tl.int8, bitcast=True),
-        real[:, None],
-    )
-    tl.store(os + row, s, real)
-    if DIRECT:
-        destination = tl.load(inverse + ROWS + row, valid, other=-1)
-        write = valid & (destination >= 0)
-    else:
-        destination = row
-        write = real
-    main = codec._fp4_global_dequant_words(
-        base + LOCAL * 68 + source * 288, valid & write, _RESTORE_ROWS
-    )
-    channels = tl.arange(0, 512)
-    tl.store(
-        out + destination[:, None] * 512 + channels[None, :],
-        main.to(tl.bfloat16),
-        write[:, None],
-    )
-
-
 def _metadata_args(
     ends,
     mt,
@@ -618,23 +574,6 @@ def warmup(layout, device, gather_fn):
         kernel = _owned_pool_metadata.warmup(*args, grid=(1,), num_warps=4)
         kernel[(2, 1, 1)](*args)
         compiled.append(kernel)
-    if (
-        cp == 4
-        and os.environ.get("DSV41_PREFILL_OWNED_BLOCK_RESTORE") == "1"
-        and torch.cuda.get_device_capability(device) == (10, 3)
-    ):
-        # Specialize stores for aligned outputs while retaining the scalar
-        # kernel's minimum packet and inverse alignment.
-        inverse[:256].fill_(-1)
-        out = torch.empty((256, 512), dtype=torch.bfloat16, device=device)
-        q = torch.empty((256, 64), dtype=torch.int8, device=device)
-        s = torch.empty(256, dtype=torch.int32, device=device)
-        grid = (triton.cdiv(256, _RESTORE_ROWS.value), 1, 1)
-        for direct in (False, True):
-            args = (packet, inverse, out, q, s, 256, 256, direct)
-            kernel = _owned_pool_restore_block.warmup(*args, grid=grid, num_warps=2)
-            kernel[grid](*args)
-            compiled.append(kernel)
     return tuple(compiled)
 
 
@@ -710,12 +649,12 @@ def _gather_planned(
 ):
     from . import _v41_joint_pool as joint
     from ._v41_prefill_indexer import PrefillIndexerKeys
+    from ._v41_prefill_kv_workspace import GlobalRows, prepare_global_workspace
 
     ratio, _, _, _, rank, _, _, _, _, cp = layout
     counts = tuple(end // ratio for end in ends)
-    if workspace is None and swa is not None:
-        from ._v41_prefill_kv_workspace import prepare_global_workspace
 
+    if workspace is None and swa is not None:
         workspace = prepare_global_workspace(swa, counts, output_stream=output_stream)
     if workspace is not None:
         joint._validate_workspace(workspace, counts, seq_ends.device)
@@ -739,7 +678,7 @@ def _gather_planned(
     pack_tile = codec.FP4_ROWS_PER_CTA if pack_words else 1
     result = [None] * len(ends)
     long_outputs = {}
-    index_allocations = []
+    allocations = []
     for group in plan.groups:
         first, stop, rows, local = group.first, group.stop, group.rows, group.local_rows
         segmented = group.base >= 0
@@ -753,7 +692,9 @@ def _gather_planned(
             oq = torch.empty((padded, 64), dtype=torch.int8, device=device)
             os = torch.empty(padded, dtype=torch.int32, device=device)
             long_outputs[first] = (global_keys, oq, os)
-            index_allocations.extend((oq, os))
+            if workspace is None:
+                allocations.append(global_keys)
+            allocations.extend((oq, os))
             result[first] = (
                 (
                     global_keys[: counts[first]]
@@ -827,20 +768,13 @@ def _gather_planned(
             )
             oq = torch.empty((rows, 64), dtype=torch.int8, device=device)
             os = torch.empty(rows, dtype=torch.int32, device=device)
-            index_allocations.extend((oq, os))
+            if workspace is None:
+                allocations.append(out)
+            allocations.extend((oq, os))
         if rows:
             with record_function_range("dsv41.prefill.pool.owned.restore"):
                 direct = workspace is not None
-                restore = 2 + direct
-                programs = rows
-                if (
-                    len(kernels) > 8
-                    and receive.data_ptr() % 4 == 0
-                    and all(x.data_ptr() % 16 == 0 for x in (out, oq, os))
-                ):
-                    restore = 8 + direct
-                    programs = triton.cdiv(rows, _RESTORE_ROWS.value)
-                kernels[restore][(programs, 1, 1)](
+                kernels[2 + direct][(rows, 1, 1)](
                     receive,
                     inverse,
                     out,
@@ -870,9 +804,9 @@ def _gather_planned(
                 )
             ]
     return (
-        result
+        GlobalRows(result, allocations=allocations)
         if workspace is None
-        else workspace.publish(result, tuple(index_allocations))
+        else workspace.publish(result, allocations)
     )
 
 

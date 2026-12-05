@@ -95,13 +95,13 @@ def try_gather_prefill_pools(
     main_pool,
     index_pool,
     ends,
-    seq_ends,
+    seq_ends: torch.Tensor | None,
     *,
     workspace=None,
     swa=None,
     output_stream=None,
 ):
-    """Return the existing [(BF16 global keys, FP4 index keys)] representation.
+    """Gather per-request BF16 global and FP4 index rows with their backing allocations.
 
     Each logical slot has one CP owner. Other ranks contribute zero bytes, so
     integer SUM preserves the exact payload and packed scale bits. No scales
@@ -155,7 +155,7 @@ def try_gather_prefill_pools(
         main_pool.dtype != torch.uint8
         or index_pool.dtype != torch.uint8
         or index_pool.device != main_pool.device
-        or not isinstance(seq_ends, torch.Tensor)
+        or seq_ends is None
         or seq_ends.device != main_pool.device
         or seq_ends.dtype != torch.int64
         or seq_ends.shape != (len(ends),)
@@ -172,7 +172,10 @@ def try_gather_prefill_pools(
         PrefillIndexerKeys,
     )
 
+    from ._v41_prefill_kv_workspace import GlobalRows
+
     result = []
+    allocations = []
     for first, stop, rows in groups:
         # Lengths already reside on the GPU. Do not copy the host grouping
         # metadata back to the device or synchronize to recover output sizes.
@@ -187,6 +190,7 @@ def try_gather_prefill_pools(
         raw = gather_k_cache_bytes_fp4(main_pool, slots)
         attn._gather_shards(raw)
         global_keys = dequantize_k_cache_bytes_fp4(raw)
+        allocations.extend((global_keys, quant, scale))
         group_counts = padded_counts[first:stop]
         # Split only the leading dimension: these contiguous views share the
         # slabs and require no GPU work or per-request device allocation.
@@ -211,4 +215,4 @@ def try_gather_prefill_pools(
             positions,
             req_ids,
         )
-    return result
+    return GlobalRows(result, allocations=allocations)

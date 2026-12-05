@@ -100,7 +100,7 @@ class BackendRPCServerVisitor:
         prefill_cp_config=None,
         source_role: str = "frontend",
         mm_model_config=None,
-        model_config=None,
+        model_config: Optional[PyModelConfig] = None,
     ) -> None:
         """Initialize BackendRPCServerVisitor.
 
@@ -118,9 +118,7 @@ class BackendRPCServerVisitor:
             prefill_cp_config: Optional PrefillCPConfig for page-RR route cache keys
             source_role: Caller role used for request-info correlation fields.
         """
-        self.cache_key_seed = (
-            get_v41_cache_key_seed(model_config) if model_config is not None else 0
-        )
+        self.cache_key_seed = get_v41_cache_key_seed(model_config)
         self.remote_vit = vit_separation == VitSeparation.VIT_SEPARATION_REMOTE
         self.max_seq_len = max_seq_len
         self.seq_size_per_block = seq_size_per_block
@@ -1390,8 +1388,8 @@ def create_backend_rpc_server_visitor(
 
     Used by both `FrontendWorker` (historically inline) and `DashScApp` (independent
     process) so they open equivalent channels to the backend without dragging in the
-    tokenizer/pipeline machinery. `model_config` only needs `max_seq_len` and
-    `attn_config.tokens_per_block`; produce it via `ModelFactory.create_model_config`.
+    tokenizer/pipeline machinery. Use the model configuration from `ModelFactory.create_model_config`
+    so cache routing uses the same namespace and block size as the workers.
     """
     from rtp_llm.config.engine_config import EngineConfig
     from rtp_llm.distribute.distributed_server import (

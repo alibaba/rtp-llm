@@ -309,7 +309,7 @@ class ModelFactory:
         """
         # Set gen_num_per_cycle on model_config so it flows to AttentionConfigs
         # for RoPE cache sizing in speculative decoding
-        model_config.gen_num_per_cycle = engine_config.sp_config.gen_num_per_cycle
+        model_config.gen_num_per_cycle = engine_config.active_draft_tokens_per_cycle
 
         model = ModelFactory._create_model(
             model_config=model_config,
@@ -366,6 +366,8 @@ class ModelFactory:
         render_config: Optional[Any] = None,
         eplb_config: Optional[Any] = None,
         vit_config: Optional[VitConfig] = None,
+        *,
+        gen_num_per_cycle: int = 0,
     ) -> ModelConfig:
         """Create ModelConfig from configuration objects.
 
@@ -401,6 +403,7 @@ class ModelFactory:
             quantization_config=quantization_config,
             vit_config=vit_config,
         )
+        model_config.gen_num_per_cycle = gen_num_per_cycle
         model_cls._apply_kv_cache_config(model_config, kv_cache_config)
         model_cls._post_build_model_config(model_config)
 
@@ -543,6 +546,7 @@ class ModelFactory:
             profiling_debug_logging_config=engine_config.profiling_debug_logging_config,
             embedding_config=None,  # Propose model doesn't need embedding_config
         )
+        propose_model_config.gen_num_per_cycle = sp_config.gen_num_per_cycle
         propose_model_cls._apply_kv_cache_config(
             propose_model_config, engine_config.kv_cache_config
         )
@@ -636,13 +640,13 @@ class ModelFactory:
             raise ValueError(
                 "DSpark confidence temperature must be positive and finite"
             )
-        try:
-            budget = sp_config.sp_dspark_verify_budget
-        except AttributeError:
-            budget = -1
-        verify_budget = int(budget)
-        if verify_budget < -1 or verify_budget > gamma:
-            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        verify_budget = float(sp_config.sp_dspark_verify_budget)
+        if not math.isfinite(verify_budget) or (
+            verify_budget != -1 and not 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpark verify budget must be finite and either -1 or between 0 and gamma"
+            )
         if confidence_mode != "bounded" and verify_budget != -1:
             raise ValueError("DSpark verify budget requires bounded confidence mode")
         if verify_budget_mode == "adaptive" and (
@@ -651,6 +655,10 @@ class ModelFactory:
             raise ValueError(
                 "Adaptive DSpark verification requires bounded confidence mode, "
                 "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_budget_mode == "adaptive" and not verify_budget.is_integer():
+            raise ValueError(
+                "Adaptive DSpark verification requires an integer cold-start budget"
             )
         if verify_mode == "packed" and (
             confidence_mode != "bounded" or verify_budget < 0

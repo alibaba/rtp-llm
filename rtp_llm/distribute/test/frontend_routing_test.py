@@ -294,6 +294,8 @@ class FrontendRoutingTest(unittest.TestCase):
     def test_serving_clients_keep_local_stage_zero_addresses(self):
         from rtp_llm.frontend.frontend_app import FrontendApp
         from rtp_llm.frontend.frontend_worker import FrontendWorker
+        from rtp_llm.pipeline.pipeline import Pipeline
+        from rtp_llm.server.cache_key_routing import get_v41_cache_key_seed
         from rtp_llm.server.backend_rpc_server_visitor import (
             create_backend_rpc_server_visitor,
         )
@@ -303,6 +305,7 @@ class FrontendRoutingTest(unittest.TestCase):
             ckpt_path="unused",
             tokenizer_path="unused",
             model_type="unused",
+            cache_key_hash_seed=314159,
             max_seq_len=1024,
             attn_config=SimpleNamespace(tokens_per_block=16),
         )
@@ -322,6 +325,11 @@ class FrontendRoutingTest(unittest.TestCase):
         ):
             FrontendWorker(config, model_config, special_tokens=None)
             self.assertEqual(pipeline.call_args.kwargs["addresses"], expected)
+            with patch("rtp_llm.pipeline.pipeline.BackendRPCServerVisitor") as routed:
+                Pipeline(**pipeline.call_args.kwargs)
+            self.assertEqual(
+                get_v41_cache_key_seed(routed.call_args.kwargs["model_config"]), 314159
+            )
             for pp_size in (1, 2):
                 with self.subTest(pp=pp_size):
                     app_config = self.config(

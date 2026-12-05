@@ -1,6 +1,7 @@
 """Device length mirrors stay authoritative across decode graph replays."""
 
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +11,16 @@ from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (
     _build_position_ids_2d,
     _build_start_pos_from_attention_inputs,
 )
+
+
+@dataclass
+class DecodeInputs:
+    is_prefill: bool = False
+    is_target_verify: bool = False
+    sequence_lengths: torch.Tensor | None = None
+    prefix_lengths: torch.Tensor | None = None
+    sequence_lengths_plus_1_device: torch.Tensor | None = None
+    prefix_lengths_device: torch.Tensor | None = None
 
 
 class DecodeDeviceMetadataTest(unittest.TestCase):
@@ -29,7 +40,7 @@ class DecodeDeviceMetadataTest(unittest.TestCase):
             (3, {"is_prefill": True}),
             (6, {"is_target_verify": True}),
         ):
-            inputs = SimpleNamespace(
+            inputs = DecodeInputs(
                 sequence_lengths=torch.tensor([-1, 5, 260]),
                 prefix_lengths=torch.tensor([-1, 5, 260]),
                 **flags,
@@ -70,7 +81,11 @@ class DecodeDeviceMetadataTest(unittest.TestCase):
                 observed_positions = meta.position_ids.clone()
             for prepared, live in ((4, 4), (4, 1), (2, 2), (4, 0), (4, 3)):
                 starts = torch.arange(prepared, device=device, dtype=torch.int32) + 128
-                update_decode_metadata_in_place_fp8(meta, starts, valid_request_count=live)
+                update_decode_metadata_in_place_fp8(
+                    meta,
+                    DecodeInputs(sequence_lengths=starts),
+                    valid_request_count=live,
+                )
                 graph.replay()
                 self.assertEqual(meta.valid_requests.data_ptr(), validity_ptr)
                 torch.testing.assert_close(observed_valid, torch.arange(4, device=device) < live)
@@ -98,7 +113,7 @@ class DecodeDeviceMetadataTest(unittest.TestCase):
                         if offset
                         else "prefix_lengths_device"
                     )
-                    inputs = SimpleNamespace(**flags, **{name: mirror})
+                    inputs = DecodeInputs(**flags, **{name: mirror})
                     # No host length fields exist. Mirror updates and reads
                     # remain ordered on this stream without a host wait.
                     positions = torch.empty_like(mirror)

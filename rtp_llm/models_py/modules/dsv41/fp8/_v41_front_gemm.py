@@ -14,7 +14,6 @@ import torch
 
 from rtp_llm.models_py.modules.dsv41._v41_fused_qkv import is_supported
 from rtp_llm.models_py.modules.dsv41._v41_query_quant import query_norm_quant
-from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
 
 def is_reindex(attn):
@@ -71,7 +70,7 @@ def prepare(attn):
     except AttributeError:
         return
     if (
-        not isinstance(linear, V41MXFP8Linear)
+        linear is None
         or (linear.N, linear.K) != (1792, 5120)
         or head is None
         or head.shape != (32, 5120)
@@ -104,11 +103,16 @@ def project(attn, x, *, quantized_input=None, pdl=False):
         return None
     linear = attn.wq_a_wkv
     rows = x.numel() // x.shape[-1]
-    if (rows not in (128, 256, 384, 512) or not x.is_contiguous()
+    if (
+        rows not in (128, 256, 384, 512)
+        or not x.is_contiguous()
         or not is_supported(linear, x, attn.q_norm, attn.q_lora_rank)
-        or not isinstance(attn.wq_b, V41MXFP8Linear) or attn.q_lora_rank != 1280
+        or attn.group32_qb is None
+        or attn.q_lora_rank != 1280
         or os.environ.get("DSV41_FUSED_QUERY_QUANT", "1") != "1"
-        or os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower() not in ("auto", "legacy")):
+        or os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
+        not in ("auto", "legacy")
+    ):
         return None
     if any(a.data_ptr() != b.data_ptr() or _layout(a) != _layout(b)
            for a, b in zip(_weights(attn), state.tensors)):

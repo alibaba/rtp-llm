@@ -456,7 +456,7 @@ def _warm_chunk_metadata(meta, ratio, window, device):
                         ratio,
                         window,
                         replay,
-                        compact_replay=compact_replay,
+                        replay_tokens=window if compact_replay else 0,
                         physical_offsets=offsets,
                     ),
                     "chunk metadata",
@@ -1201,7 +1201,10 @@ def _warm_indexer_layout(
             return_bf16=return_bf16,
         )
         if heads == 32 and torch.cuda.get_device_capability(device)[0] == 10:
-            from ._indexer_score import fp8_fp4_mqa_indexer_score
+            from ._indexer_score import (
+                balanced_mqa_schedule_builder,
+                fp8_fp4_mqa_indexer_score,
+            )
             from ._v41_grouped_prefill_score import (
                 _grouped_score_bounds_kernel,
                 _mask_tail_kernel,
@@ -1245,6 +1248,25 @@ def _warm_indexer_layout(
                 grouped_logits, bounds[1], width, grouped_logits.stride(0), 256
             )
             del grouped_logits
+            if (
+                return_bf16
+                and torch.cuda.get_device_capability(device) == (10, 3)
+                and attn.prefill_balanced_score
+                and balanced_mqa_schedule_builder()
+            ):
+                fp8_fp4_mqa_indexer_score(
+                    q_fp4,
+                    q_sf,
+                    keys.quant,
+                    keys.scale,
+                    sparse_weights,
+                    torch.zeros_like(visible),
+                    visible,
+                    clean_logits=False,
+                    max_seqlen_k=width,
+                    return_bf16=True,
+                    balance_kv_tiles=True,
+                )
         if attn.index_topk == 512:
             for dtype in (torch.int32, torch.int64):
                 typed_visible = _indexer_warmup_vector(
@@ -1480,6 +1502,37 @@ def _warm_index_plan(attn, device):
                 ),
                 "batched FlashMLA index plan",
             )
+            if dtype == torch.int64 and attn.layer_id == 20 and attn.swa_bounded_replay:
+                _require_launch(
+                    try_build_index_plan(
+                        selected,
+                        positions,
+                        0,
+                        1,
+                        0,
+                        attn.window_size,
+                        replay_start=1,
+                    ),
+                    "scalar L20 replay index plan",
+                )
+                from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_index_plan import (
+                    BatchedSwaReplay,
+                )
+
+                _require_launch(
+                    try_build_index_plan(
+                        selected,
+                        positions,
+                        *metadata.unbind(0),
+                        attn.window_size,
+                        batch_replay=BatchedSwaReplay(
+                            torch.zeros_like(positions),
+                            torch.ones(2, dtype=torch.int32, device=device),
+                            1,
+                        ),
+                    ),
+                    "batched L20 replay index plan",
+                )
 
 
 def _warm_flash_mla(attn, device):
@@ -1556,6 +1609,59 @@ def _warm_q_norm_rope(attn, device):
         attn.rope_head_dim,
         eps=attn.eps,
     )
+
+
+def _schedule_joint_pools(
+    run, layouts, cp_size, cp_rank, kv_cache_sharded, max_batch_size, device
+):
+    if max_batch_size < 1 or (cp_size != 1 and not kv_cache_sharded):
+        return
+    from rtp_llm.models_py.modules.dsv41.attn_type import (
+        CSA_KV,
+        CSA_STATE,
+        HCA_KV,
+        INDEXER_KV,
+    )
+
+    paired = {}
+    for layout, attn_key in layouts:
+        paired.setdefault(attn_key, {})[layout.region] = layout
+    for regions in paired.values():
+        index_layout = regions.get(INDEXER_KV)
+        main_layout = regions.get(CSA_KV, regions.get(HCA_KV))
+        if main_layout is None or index_layout is None:
+            continue
+        producer_layouts = (main_layout, index_layout)
+        if main_layout.ratio == 2:
+            state_layout = regions.get(CSA_STATE)
+            producer_layouts += (state_layout,) if state_layout is not None else ()
+        if (
+            kv_cache_sharded
+            and cp_size > 1
+            and max_batch_size >= 1
+            and len(producer_layouts) == (3 if main_layout.ratio == 2 else 2)
+        ):
+            run(
+                ("fused_producer", producer_layouts, cp_size, cp_rank),
+                partial(
+                    _warm_fused_producer_metadata,
+                    producer_layouts,
+                    cp_size,
+                    cp_rank,
+                    device,
+                ),
+            )
+        run(
+            ("joint_pool", main_layout, index_layout, cp_size, cp_rank),
+            partial(
+                _warm_joint_pool,
+                main_layout,
+                index_layout,
+                cp_size,
+                cp_rank,
+                device,
+            ),
+        )
 
 
 def warmup_v41_attention_jit(
@@ -1656,56 +1762,9 @@ def warmup_v41_attention_jit(
                         _warm_pool, attn, layout, size, rank, max_batch_size, device
                     ),
                 )
-            if (kv_cache_sharded or cp_size == 1) and max_batch_size >= 1:
-                from rtp_llm.models_py.modules.dsv41.attn_type import (
-                    CSA_KV,
-                    CSA_STATE,
-                    HCA_KV,
-                    INDEXER_KV,
-                )
-
-                paired = {}
-                for layout, attn_key in layouts:
-                    paired.setdefault(attn_key, {})[layout.region] = layout
-                for regions in paired.values():
-                    index_layout = regions.get(INDEXER_KV)
-                    main_layout = regions.get(CSA_KV, regions.get(HCA_KV))
-                    if main_layout is None or index_layout is None:
-                        continue
-                    producer_layouts = (main_layout, index_layout)
-                    if main_layout.ratio == 2:
-                        state_layout = regions.get(CSA_STATE)
-                        producer_layouts += (
-                            (state_layout,) if state_layout is not None else ()
-                        )
-                    if (
-                        kv_cache_sharded
-                        and cp_size > 1
-                        and max_batch_size >= 1
-                        and len(producer_layouts)
-                        == (3 if main_layout.ratio == 2 else 2)
-                    ):
-                        run(
-                            ("fused_producer", producer_layouts, cp_size, cp_rank),
-                            partial(
-                                _warm_fused_producer_metadata,
-                                producer_layouts,
-                                cp_size,
-                                cp_rank,
-                                device,
-                            ),
-                        )
-                    run(
-                        ("joint_pool", main_layout, index_layout, cp_size, cp_rank),
-                        partial(
-                            _warm_joint_pool,
-                            main_layout,
-                            index_layout,
-                            cp_size,
-                            cp_rank,
-                            device,
-                        ),
-                    )
+            _schedule_joint_pools(
+                run, layouts, cp_size, cp_rank, kv_cache_sharded, max_batch_size, device
+            )
             logging.info(
                 "[DSV41 Attention] warmed %d private pool layouts", len(layouts)
             )

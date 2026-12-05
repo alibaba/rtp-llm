@@ -9,6 +9,11 @@ import torch
 
 from rtp_llm.models_py.modules.dsv4.fp8._cp_slot_mapping import cp_kv_slot_mapping
 from rtp_llm.models_py.modules.dsv41.fp8 import attention_v41 as attention_v41_module
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
+from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_kv_workspace import (
+    GlobalRows,
+    SwaRowViews,
+)
 from rtp_llm.models_py.modules.dsv41.fp8.attention import (
     _configure_flash_mla_l2_persist,
 )
@@ -196,8 +201,8 @@ class AttentionV41Test(unittest.TestCase):
 
                 with patch.object(_v41_prefill_metadata, "try_chunk_metadata", checked):
                     actual = attn._prefill_chunk_meta(
-                        globals_by_req,
-                        swa,
+                        GlobalRows(globals_by_req),
+                        SwaRowViews(swa),
                         starts,
                         requests,
                         torch.device("cuda"),
@@ -394,8 +399,8 @@ class AttentionV41Test(unittest.TestCase):
                             side_effect=AssertionError("unexpected host tensor upload"),
                         ):
                             actual = attn._prefill_chunk_meta(
-                                globals_by_req,
-                                swa,
+                                GlobalRows(globals_by_req),
+                                SwaRowViews(swa),
                                 starts,
                                 req_ids,
                                 torch.device("cpu"),
@@ -407,6 +412,8 @@ class AttentionV41Test(unittest.TestCase):
 
     def test_prefill_chunk_meta_device_plan_skips_host_shape_scan(self):
         class DeviceOnlyGlobals:
+            workspace = None
+
             def __len__(self):
                 return 2
 
@@ -427,7 +434,7 @@ class AttentionV41Test(unittest.TestCase):
         ):
             actual = attn._prefill_chunk_meta(
                 DeviceOnlyGlobals(),
-                [torch.empty(3, 4), torch.empty(5, 4)],
+                SwaRowViews([torch.empty(3, 4), torch.empty(5, 4)]),
                 [0, 0],
                 torch.tensor([0, 1, 1]),
                 torch.device("cpu"),
@@ -445,7 +452,12 @@ class AttentionV41Test(unittest.TestCase):
             prefix_lengths=empty,
         )
         actual = attn._prefill_chunk_meta(
-            [], [], [], empty, torch.device("cpu"), common=common
+            GlobalRows([]),
+            SwaRowViews([]),
+            [],
+            empty,
+            torch.device("cpu"),
+            common=common,
         )
         self.assertTrue(all(value.shape == (0, 1) for value in actual))
 
@@ -470,8 +482,8 @@ class AttentionV41Test(unittest.TestCase):
                     side_effect=AssertionError("unexpected host tensor upload"),
                 ):
                     actual = attn._prefill_chunk_meta(
-                        globals_by_req,
-                        swa,
+                        GlobalRows(globals_by_req),
+                        SwaRowViews(swa),
                         prefixes,
                         req_ids,
                         torch.device("cpu"),
@@ -489,8 +501,8 @@ class AttentionV41Test(unittest.TestCase):
             torch, "tensor", side_effect=AssertionError("unexpected host tensor upload")
         ):
             actual = attn._prefill_chunk_meta(
-                [(torch.empty(9, 4), None)],
-                [torch.empty(10, 4)],
+                GlobalRows([(torch.empty(9, 4), None)]),
+                SwaRowViews([torch.empty(10, 4)]),
                 [8],
                 req_ids,
                 torch.device("cpu"),
@@ -511,7 +523,12 @@ class AttentionV41Test(unittest.TestCase):
             prefix_lengths=torch.zeros(2, dtype=torch.long),
         )
         actual = attn._prefill_chunk_meta(
-            globals_by_req, swa, [0, 0], req_ids, "cpu", common=common
+            GlobalRows(globals_by_req),
+            SwaRowViews(swa),
+            [0, 0],
+            req_ids,
+            "cpu",
+            common=common,
         )
         consumer = self._chunk_meta_fixture(2, 8)
         consumer.layer_id = 3
@@ -526,8 +543,8 @@ class AttentionV41Test(unittest.TestCase):
         attn._begin_forward()
         self.assertNotIn("prefill_chunk_meta", attn._shared_attention)
         next_meta = attn._prefill_chunk_meta(
-            [(torch.empty(1, 4), None)],
-            [torch.empty(2, 4)],
+            GlobalRows([(torch.empty(1, 4), None)]),
+            SwaRowViews([torch.empty(2, 4)]),
             [0],
             torch.zeros(2, dtype=torch.long),
             "cpu",
@@ -707,7 +724,9 @@ class AttentionV41Test(unittest.TestCase):
             layer_id=2,
             compress_ratio=2,
             index_topk=4,
-            _shared_attention={"global": {2: [(None, torch.zeros(3, 128))]}},
+            _shared_attention={
+                "global": {2: IndexerKeySource("dense", [(None, torch.zeros(3, 128))])}
+            },
         )
         positions = torch.tensor([0, 1, 2, 3, 4, 5])
         actual = AttentionV41FP8._select_indices(
@@ -760,7 +779,7 @@ class AttentionV41Test(unittest.TestCase):
                 torch.tensor([1]),
                 prefill=True,
             )
-        actual, _ = attn._shared_attention["global"][2][0]
+        actual, _ = attn._shared_attention["global"][2].keys[0]
         values = torch.stack((first.float(), second.float()), 1)
         expected = compress_pairs(values, values * 0.125, attn.global_norm, attn.eps)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -841,12 +860,14 @@ class AttentionV41Test(unittest.TestCase):
             )
             self.assertEqual(len(cache), len(indices))
             self.assertTrue(all(a is b for a, b in zip(indices, cache.values())))
-            actual = attn._shared_attention["global"][2]
+            actual = attn._shared_attention["global"][2].keys
             fresh = self._kv_source_fixture([])
             fresh._produce_global(
                 second, positions, requests, starts, lengths, prefill=True
             )
-            for pair, reference in zip(actual, fresh._shared_attention["global"][2]):
+            for pair, reference in zip(
+                actual, fresh._shared_attention["global"][2].keys
+            ):
                 for result, expected in zip(pair, reference):
                     torch.testing.assert_close(result, expected, rtol=0, atol=0)
             attn._begin_forward()
@@ -906,7 +927,7 @@ class AttentionV41Test(unittest.TestCase):
                         )
                     ),
                 )
-            return attn._shared_attention["global"][2], state_writes
+            return attn._shared_attention["global"][2].keys, state_writes
 
         reference_globals, reference_writes = run(4096)
         self.assertEqual(len(reference_writes), 1)
@@ -1199,7 +1220,11 @@ class PrefillCandidatesIntegrationTest(unittest.TestCase):
                             candidate_topk_blocks=1,
                             candidate_block_size=2,
                         ),
-                        _shared_attention={"global": {20: globals_by_req}},
+                        _shared_attention={
+                            "global": {
+                                20: IndexerKeySource("prefill_fp4", globals_by_req)
+                            }
+                        },
                     )
                     selections = []
 

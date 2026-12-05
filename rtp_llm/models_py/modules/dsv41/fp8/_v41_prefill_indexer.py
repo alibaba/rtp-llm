@@ -9,7 +9,6 @@ indexer-query quantization), so DeepGEMM's MX mode applies both scale sets.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Callable
 
 import torch
@@ -22,23 +21,16 @@ from rtp_llm.models_py.modules.dsv41.fp8._v41_fp4_triton import (
 from rtp_llm.models_py.modules.dsv41.fp8._v41_grouped_prefill_score import (
     _MAX_LOGITS_BYTES,
 )
-
-
-@dataclass(frozen=True)
-class PrefillIndexerKeys:
-    """Raw FP4 index-K bytes: ``quant`` is the packed payload, ``scale`` the packed-UE8M0 int32 scales."""
-
-    quant: torch.Tensor  # [N, 64] int8 packed e2m1 payload
-    scale: torch.Tensor  # [N] int32 packed UE8M0 scales
-
-    def __len__(self) -> int:
-        return self.quant.shape[0]
+from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_indexer_keys import (
+    PrefillIndexerKeys,
+)
 
 
 def is_supported(device: torch.device, num_heads: int, head_dim: int) -> bool:
     """Gate unsupported devices/dependencies, never catch execution failures."""
     if (
         torch.device(device).type != "cuda"
+        or torch.version.hip is not None
         or num_heads not in (32, 64)
         or head_dim != 128
     ):
@@ -47,9 +39,9 @@ def is_supported(device: torch.device, num_heads: int, head_dim: int) -> bool:
         from ._indexer_score import has_fp8_fp4_mqa_logits
     except ImportError:
         return False
-    return has_fp8_fp4_mqa_logits() and torch.cuda.get_device_capability(device)[0] in (
-        9,
-        10,
+    # The SM90 MQA entry point takes FP8 inputs, not these packed MXFP4 rows.
+    return (
+        has_fp8_fp4_mqa_logits() and torch.cuda.get_device_capability(device)[0] == 10
     )
 
 

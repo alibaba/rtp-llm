@@ -26,6 +26,7 @@ def capture_model(blocks, hidden, captures):
             block.engram.embed_tokens = SimpleNamespace(_device_scale_lease=None)
     model = SimpleNamespace(
         layers=blocks,
+        native_blocks=blocks,
         hc_mult=4,
         capture_aux_hidden_layer_ids=captures,
         args=SimpleNamespace(vocab_size=1024, n_hash_layers=0),
@@ -53,6 +54,7 @@ def run_model(model, hidden, ids, is_graph=False):
         ),
         prepare_hidden_fn=lambda **kwargs: hidden.clone(),
         expert_token_counts=None,
+        native_blocks=model.native_blocks,
     )
 
 

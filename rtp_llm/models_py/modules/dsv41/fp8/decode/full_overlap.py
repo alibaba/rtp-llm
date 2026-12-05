@@ -198,16 +198,17 @@ def try_full_decode(
                 attn._produce_global_decode(
                     x, positions, req, starts, projected=(values, scores)
                 )
-            keys = attn._shared_attention["global"][attn.layer_id]
-            work.metadata = _v41_decode_indexer.get_decode_metadata(
-                attn._shared_attention,
-                keys,
-                positions,
-                batch_size=batch,
-                query_len=span,
-                compress_ratio=attn.compress_ratio,
-                request_ids=attn._shared_attention.get("decode_packed_request_ids"),
-            )
+            source = attn._shared_attention["global"][attn.layer_id]
+            if source.layout == "decode_paged":
+                work.metadata = _v41_decode_indexer.get_decode_metadata(
+                    attn._shared_attention,
+                    source.keys,
+                    positions,
+                    batch_size=batch,
+                    query_len=span,
+                    compress_ratio=attn.compress_ratio,
+                    request_ids=attn._shared_attention.get("decode_packed_request_ids"),
+                )
             if work.metadata is not None:
                 plan = work.metadata
                 work.outputs.extend(

@@ -2,12 +2,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
+from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.model_config import ModelConfig, resolve_ssm_state_dtype
+from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.model_factory_register import _model_factory
 from rtp_llm.model_loader.ffn_weight import FfnWeight, MoeWeight
@@ -196,17 +197,13 @@ class Qwen35DenseMTPTest(unittest.TestCase):
     def test_propose_config_keeps_full_tag_and_target_pp_partition(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             Path(temp_dir, "config.json").write_text(json.dumps(self._config()))
-            engine_config = SimpleNamespace(
-                sp_config=SimpleNamespace(
-                    type=SpeculativeType.MTP,
-                    checkpoint_path=temp_dir,
-                    model_type="qwen35_dense_mtp",
-                    quantization=None,
-                ),
-                parallelism_config=SimpleNamespace(pp_size=1, pp_stage_layer_counts=[]),
-                kv_cache_config=KVCacheConfig(),
-                profiling_debug_logging_config=None,
-            )
+            engine_config = EngineConfig.create(PyEnvConfigs())
+            engine_config.sp_config.type = SpeculativeType.MTP
+            engine_config.sp_config.checkpoint_path = temp_dir
+            engine_config.sp_config.model_type = "qwen35_dense_mtp"
+            engine_config.sp_config.gen_num_per_cycle = 3
+            target_config = ModelConfig()
+            target_config.max_seq_len = 4096
 
             for pp_size in (1, 2):
                 with self.subTest(pp_size=pp_size):
@@ -218,12 +215,13 @@ class Qwen35DenseMTPTest(unittest.TestCase):
                     with patch("rtp_llm.model_factory.build_model_config"):
                         config = ModelFactory.create_propose_model_config(
                             engine_config,
-                            SimpleNamespace(max_seq_len=4096),
+                            target_config,
                             ModelArgs(),
                         )
 
                     self.assertIsNotNone(config)
                     self.assertEqual(config.num_layers, 1)
+                    self.assertEqual(config.gen_num_per_cycle, 3)
                     self.assertTrue(config.is_mtp)
                     self.assertTrue(
                         config.hybrid_attention_config.enable_hybrid_attention

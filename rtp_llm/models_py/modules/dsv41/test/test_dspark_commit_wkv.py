@@ -168,7 +168,8 @@ class DSparkCommitWKVTest(unittest.TestCase):
             _commit_wkv_projection=prepared,
             v4=SimpleNamespace(
                 layers=[
-                    SimpleNamespace(attn=SimpleNamespace(wkv=w)) for w in self.linears
+                    SimpleNamespace(attn=SimpleNamespace(wkv=w, wq_a_wkv=None))
+                    for w in self.linears
                 ]
             ),
             kv_cache=object(),
@@ -353,9 +354,11 @@ class DSparkCommitWKVTest(unittest.TestCase):
         model = SimpleNamespace(
             _v4_args=SimpleNamespace(norm_eps=1e-6),
             _dspark_confidence_enabled=False,
+            _commit_wkv_projection=None,
             v4=SimpleNamespace(
                 layers=[
-                    SimpleNamespace(attn=SimpleNamespace(wkv=w)) for w in self.linears
+                    SimpleNamespace(attn=SimpleNamespace(wkv=w, wq_a_wkv=None))
+                    for w in self.linears
                 ]
             ),
         )

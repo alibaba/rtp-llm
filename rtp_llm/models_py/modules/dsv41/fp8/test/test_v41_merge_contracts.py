@@ -14,6 +14,7 @@ from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer as indexer
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_front_gemm as front
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_qb_kv as qb_kv
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_qkv_rope_cache_triton as cache
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
 from rtp_llm.models_py.modules.dsv41.fp8.decode import (
     compute_qkv,
@@ -50,7 +51,7 @@ class MergeContractsCPU(unittest.TestCase):
             index_head_dim=128,
             rope_head_dim=64,
             index_weights=torch.ones(32, 8, dtype=torch.bfloat16),
-            _shared_attention={"global": {20: keys}},
+            _shared_attention={"global": {20: IndexerKeySource("decode_paged", keys)}},
             _lin=Mock(side_effect=AssertionError("query reprojected")),
         )
         with patch.object(indexer, "is_supported", return_value=True), patch.object(
@@ -72,7 +73,9 @@ class MergeContractsCPU(unittest.TestCase):
         attn._lin.assert_not_called()
 
         # Unsupported/nonpaged consumers still get the original BF16 query.
-        attn._shared_attention["global"][20] = torch.zeros(1, 128, 128)
+        attn._shared_attention["global"][20] = IndexerKeySource(
+            "dense", torch.zeros(1, 128, 128)
+        )
         attn.index_wq = object()
         bf16_q = torch.zeros(2, 4096, dtype=torch.bfloat16)
         attn._lin = Mock(return_value=bf16_q)

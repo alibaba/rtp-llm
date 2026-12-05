@@ -563,76 +563,14 @@ class _GroupedScores:
             ("mqa_schedule", self.q.device, stream.cuda_stream), {}
         )
 
-    def try_native_topk(self, out, builder):
-        from rtp_llm.ops.compute_ops import rtp_llm_ops
-
-        from . import _indexer_score as score
-        from . import _v41_prefill_deepselect as deepselect
-        from .indexer import _get_topk_workspace
-
-        try:
-            submit = rtp_llm_ops.dsv41_submit_grouped_k512
-        except AttributeError:
-            submit = None
-        if (
-            submit is None
-            or not 0 < len(self.layout) <= _MAX_BOUNDS_GROUPS
-            or self.weights.dtype != torch.bfloat16
-            or out.shape != (self.q.shape[0], 512)
-            or out.dtype != torch.int32
-            or out.device != self.q.device
-            or not out.is_contiguous()
-            or not all(t.is_contiguous() for t in (self.q, self.sf, self.weights))
-        ):
-            return False
-        operation = score._deep_gemm.fp8_fp4_mqa_logits
-        if score._mqa_accepts_logits_dtype(operation):
-            return False
-        offset = 0
-        for group in self.layout:
-            if (
-                group.rows.start != offset
-                or not 512 <= group.width <= 2**31 - 1
-                or not group.payload.is_contiguous()
-                or not group.scale.is_contiguous()
-            ):
-                return False
-            offset = group.rows.stop
-        if offset != out.shape[0]:
-            return False
-
-        cache = self._schedule_cache()
-        heads = self.q.shape[1]
-        groups = [
-            (
-                g.payload,
-                g.scale,
-                starts,
-                ends,
-                visible,
-                score.balanced_mqa_schedule(
-                    builder, starts, ends, g.payload.shape[0], heads, cache
-                ),
-                g.rows.stop,
-                g.width,
-            )
-            for g, (_, starts, ends, _, visible) in zip(
-                self.layout, self._bounds(), strict=True
-            )
-        ]
-        submit(
-            operation,
-            self.q,
-            self.sf,
-            self.weights,
-            out,
-            _get_topk_workspace(out.device),
-            groups,
-            deepselect.is_available(out.device, torch.bfloat16),
-        )
-        return True
-
-    def groups(self, *, mask_tail=True, return_bf16=False, balance_kv_tiles=False):
+    def groups(
+        self,
+        *,
+        mask_tail=True,
+        return_bf16=False,
+        balance_kv_tiles=False,
+        cache_schedule_capability=False,
+    ):
         """Yield (packed row slice, logits, visible, (None, visible)).
 
         The conservative FP32 budget (default 256 MiB) also bounds BF16 output.
@@ -645,6 +583,8 @@ class _GroupedScores:
         from ._indexer_score import fp8_fp4_mqa_indexer_score
 
         score_options = {"balance_kv_tiles": True} if balance_kv_tiles else {}
+        if cache_schedule_capability:
+            score_options["cache_schedule_capability"] = True
         # Ratio-2 source layers share bounds. L20 is the only ratio-1 source
         # using balanced scheduling and has no later consumer of its schedule.
         if (

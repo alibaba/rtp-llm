@@ -66,6 +66,8 @@ class ExpertLoadServiceTest(unittest.TestCase):
             "min_new_tokens": length,
             "top_k": 1,
             "random_seed": 17,
+            "num_return_sequences": 0,
+            "aux_info": True,
             "return_output_ids": True,
         }
         started = time.monotonic()
@@ -91,11 +93,9 @@ class ExpertLoadServiceTest(unittest.TestCase):
         }
         with self._journal.open("a") as stream:
             stream.write(json.dumps(entry) + "\n")
-        self.assertTrue(body.get("finished"), body)
+        self.assertTrue(body["finished"], body)
         aux = body["aux_info"]
-        if isinstance(aux, list):
-            self.assertEqual(len(aux), 1)
-            aux = aux[0]
+        self.assertIsInstance(aux, dict)
         self.assertEqual(aux["output_len"], length)
         sample = {
             "prefill_ms": aux["first_token_cost_time"] - aux["wait_time"],
@@ -109,16 +109,14 @@ class ExpertLoadServiceTest(unittest.TestCase):
             "input_len": aux["input_len"],
             "output_len": aux["output_len"],
         }
-        ids = body.get("output_ids")
+        ids = body["output_ids"]
         self.assertIsInstance(ids, list)
         self.assertEqual(len(ids), 1)
         self.assertIsInstance(ids[0], list)
         self.assertEqual(len(ids[0]), length)
         self.assertTrue(
             all(
-                isinstance(token, int)
-                and not isinstance(token, bool)
-                and 0 <= token < self.config["vocab_size"]
+                type(token) is int and 0 <= token < self.config["vocab_size"]
                 for token in ids[0]
             ),
             ids,

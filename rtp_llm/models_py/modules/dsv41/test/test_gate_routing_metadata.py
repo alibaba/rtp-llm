@@ -12,10 +12,12 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from rtp_llm.models_py.modules.dsv41.moe import gate as gate_module
 from rtp_llm.models_py.modules.dsv41.moe import moe_layer
 from rtp_llm.models_py.modules.dsv41.moe import routing_metadata as routing
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import PrefillLayerPlan
 
 
 class _FakeV4:
     def __init__(self):
+        self.prefill_layer_plan = None
         self.fp8_kv_cache = True
         self.hc_mult = 1
         self._cp_info = None
@@ -236,19 +238,10 @@ class GateRoutingMetadataTest(unittest.TestCase):
                 )
                 stack.enter_context(patch.dict(os.environ, {"DSV41_CED": "0"}))
                 if mode.startswith("prefill"):
-                    stack.enter_context(
-                        patch.object(
-                            prefill,
-                            "_prefill_fast_path_layer_calls",
-                            return_value=(layer,) * 3,
-                        )
-                    )
-                    stack.enter_context(
-                        patch.object(
-                            prefill,
-                            "_prefill_fast_path_enabled",
-                            return_value=mode == "prefill_fast",
-                        )
+                    model.prefill_layer_plan = (
+                        PrefillLayerPlan((layer,) * 3, (None,) * 3)
+                        if mode == "prefill_fast"
+                        else None
                     )
 
                     def run():
@@ -321,19 +314,10 @@ class GateRoutingMetadataTest(unittest.TestCase):
                 stack.enter_context(patch.dict(os.environ, {"DSV41_CED": "0"}))
                 if mode.startswith("prefill"):
                     calls = tuple(layer.__call__ for layer in model.layers)
-                    stack.enter_context(
-                        patch.object(
-                            prefill,
-                            "_prefill_fast_path_layer_calls",
-                            return_value=calls,
-                        )
-                    )
-                    stack.enter_context(
-                        patch.object(
-                            prefill,
-                            "_prefill_fast_path_enabled",
-                            return_value=mode == "prefill_fast",
-                        )
+                    model.prefill_layer_plan = (
+                        PrefillLayerPlan(calls, (None,) * 3)
+                        if mode == "prefill_fast"
+                        else None
                     )
                     prefill.forward_layers(
                         model,
