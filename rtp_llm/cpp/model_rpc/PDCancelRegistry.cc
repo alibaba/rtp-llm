@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/RpcCompletionQueue.h"
 #include <chrono>
+#include <exception>
 #include <limits>
 
 namespace rtp_llm {
@@ -26,6 +27,8 @@ void PDCancelRegistry::armExpirationLocked() {
         next = entry_expirations_.begin()->first;
     if (!fence_expirations_.empty())
         next = std::min(next, fence_expirations_.begin()->first);
+    if (!rejection_expirations_.empty())
+        next = std::min(next, rejection_expirations_.begin()->first);
     if (!overdue_cancels_.empty())
         next = std::min(next, next_overdue_retry_ms_);
     if (cancel_expiration_ && expiration_ms_ == next) {
@@ -70,19 +73,25 @@ void PDCancelRegistry::scheduleExpirationLocked(const Handle& handle, int64_t ex
     armExpirationLocked();
 }
 
-void PDCancelRegistry::trimLocked(int64_t now_ms) {
-    size_t expired_remote_retries = 0;
-    size_t fences_trimmed         = 0;
-    while (!fence_expirations_.empty() && fence_expirations_.begin()->first <= now_ms
-           && fences_trimmed < kMaxExpirationsPerPass) {
+void PDCancelRegistry::trimFenceMapLocked(int64_t                                   now_ms,
+                                          std::unordered_map<int64_t, CancelFence>& fences,
+                                          std::multimap<int64_t, int64_t>&          expirations) {
+    size_t fences_trimmed = 0;
+    while (!expirations.empty() && expirations.begin()->first <= now_ms && fences_trimmed < kMaxExpirationsPerPass) {
         ++fences_trimmed;
-        const auto [expires_at_ms, request_id] = *fence_expirations_.begin();
-        fence_expirations_.erase(fence_expirations_.begin());
-        auto it = absent_fences_.find(request_id);
-        if (it != absent_fences_.end() && it->second.expires_at_ms == expires_at_ms) {
-            absent_fences_.erase(it);
+        const auto [expires_at_ms, request_id] = *expirations.begin();
+        expirations.erase(expirations.begin());
+        auto it = fences.find(request_id);
+        if (it != fences.end() && it->second.expires_at_ms == expires_at_ms) {
+            fences.erase(it);
         }
     }
+}
+
+void PDCancelRegistry::trimLocked(int64_t now_ms) {
+    size_t expired_remote_retries = 0;
+    trimFenceMapLocked(now_ms, absent_fences_, fence_expirations_);
+    trimFenceMapLocked(now_ms, rejection_fences_, rejection_expirations_);
     size_t entries_trimmed = 0;
     while (!entry_expirations_.empty() && entry_expirations_.begin()->first <= now_ms
            && entries_trimmed < kMaxExpirationsPerPass) {
@@ -158,7 +167,8 @@ void PDCancelRegistry::retryOverdueCancelsLocked(int64_t now_ms) {
 }
 
 void PDCancelRegistry::reportPressureLocked() {
-    if (overdue_cancels_.empty() && request_rejections_ == 0 && control_rejections_ == 0) {
+    if (overdue_cancels_.empty() && request_rejections_ == 0 && control_rejections_ == 0
+        && rejection_fence_drops_ == 0) {
         return;
     }
     const auto now_ms =
@@ -174,19 +184,23 @@ void PDCancelRegistry::reportPressureLocked() {
             kRetentionMs + std::max<int64_t>(0, currentTimeMs() - overdue_cancels_.begin()->first);
     RTP_LLM_LOG_WARNING(
         "PD cancellation registry pressure: request_records=%zu request_capacity=%zu control_records=%zu "
-        "control_capacity=%zu request_rejections=%zu control_rejections=%zu overdue_cancels=%zu "
-        "oldest_overdue_cancel_age_ms=%ld",
+        "control_capacity=%zu rejection_fences=%zu rejection_capacity=%zu request_rejections=%zu "
+        "control_rejections=%zu rejection_fence_drops=%zu overdue_cancels=%zu oldest_overdue_cancel_age_ms=%ld",
         entries_.size() - control_record_count_,
         record_capacity_,
-        control_record_count_ + absent_fences_.size(),
+        controlRecordCountLocked(),
         control_capacity_,
+        rejection_fences_.size(),
+        rejection_capacity_,
         request_rejections_,
         control_rejections_,
+        rejection_fence_drops_,
         overdue_cancels_.size(),
         oldest_cancel_age_ms);
-    last_pressure_log_ms_ = now_ms;
-    request_rejections_   = 0;
-    control_rejections_   = 0;
+    last_pressure_log_ms_  = now_ms;
+    request_rejections_    = 0;
+    control_rejections_    = 0;
+    rejection_fence_drops_ = 0;
 }
 
 ErrorInfo PDCancelRegistry::admit(const GenerateInputPB& request,
@@ -196,23 +210,50 @@ ErrorInfo PDCancelRegistry::admit(const GenerateInputPB& request,
                                   Handle&                handle,
                                   bool                   control_only) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return admitLocked(request, key, downstream_address, deadline_ms, handle, control_only, false);
+}
+
+ErrorInfo PDCancelRegistry::admitPrefill(const GenerateInputPB& request,
+                                         const std::string&     key,
+                                         int64_t                deadline_ms,
+                                         Handle&                handle) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return admitLocked(request, key, "", deadline_ms, handle, false, true);
+}
+
+ErrorInfo PDCancelRegistry::admitLocked(const GenerateInputPB& request,
+                                        const std::string&     key,
+                                        const std::string&     downstream_address,
+                                        int64_t                deadline_ms,
+                                        Handle&                handle,
+                                        bool                   control_only,
+                                        bool                   report_capacity_rejection) {
     trimLocked(currentTimeMs());
     auto existing = entries_.find(request.request_id());
     auto fence    = absent_fences_.find(request.request_id());
     if (fence != absent_fences_.end())
         return fence->second.reason;
+    auto rejection_fence = rejection_fences_.find(request.request_id());
+    if (rejection_fence != rejection_fences_.end())
+        return rejection_fence->second.reason;
     if (existing != entries_.end() && existing->second->canceled.load())
         return existing->second->cancel_reason;
     if (existing != entries_.end()) {
         return {ErrorCode::INVALID_PARAMS, "duplicate PD request_id"};
     }
-    const bool capacity_exhausted = control_only ? control_record_count_ + absent_fences_.size() >= control_capacity_ :
+    const bool capacity_exhausted = control_only ? controlRecordCountLocked() >= control_capacity_ :
                                                    entries_.size() - control_record_count_ >= record_capacity_;
     if (capacity_exhausted) {
         ++(control_only ? control_rejections_ : request_rejections_);
         reportPressureLocked();
-        return {ErrorCode::CONCURRENCY_LIMIT_ERROR,
-                control_only ? "PD early cancellation capacity exhausted" : "PD request registry capacity exhausted"};
+        ErrorInfo error(ErrorCode::CONCURRENCY_LIMIT_ERROR,
+                        control_only ? "PD early cancellation capacity exhausted" :
+                                       "PD request registry capacity exhausted");
+        if (report_capacity_rejection) {
+            const TaskIdentity identity{request.request_id(), request.has_group_id() ? request.group_id().value() : -1};
+            reportPrefillRejectionLocked(identity, request.token_ids_size(), error);
+        }
+        return error;
     }
     handle = std::make_shared<Entry>(
         TaskIdentity{request.request_id(), request.has_group_id() ? request.group_id().value() : -1});
@@ -308,6 +349,106 @@ void PDCancelRegistry::finishLocal(const Handle& handle) {
     }
 }
 
+void PDCancelRegistry::reportPrefillFailure(const UnqueuedFailure& failure) noexcept {
+    reportPrefillFailures(&failure, 1);
+}
+
+void PDCancelRegistry::reportPrefillFailure(const GenerateInputPB& request,
+                                            const Handle&          handle,
+                                            const ErrorInfo&       error) noexcept {
+    if (!meta_ || !error.hasError()) {
+        return;
+    }
+    try {
+        const auto failure = UnqueuedFailure::fromRequest(request, handle, error);
+        reportPrefillFailures(&failure, 1);
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_WARNING("failed to report Prefill failure [%ld]: %s", request.request_id(), e.what());
+    } catch (...) {
+        RTP_LLM_LOG_WARNING("failed to report Prefill failure [%ld]: unknown exception", request.request_id());
+    }
+}
+
+void PDCancelRegistry::reportPrefillFailures(const std::vector<UnqueuedFailure>& failures) noexcept {
+    reportPrefillFailures(failures.data(), failures.size());
+}
+
+void PDCancelRegistry::reportPrefillFailures(const UnqueuedFailure* failures, size_t count) noexcept {
+    if (!meta_ || !failures || count == 0) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool                        trimmed = false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& failure = failures[i];
+            if (!failure.error.hasError()) {
+                continue;
+            }
+            if (failure.handle) {
+                reportUnqueuedFailureLocked(failure.handle, failure.input_length, failure.error);
+            } else {
+                if (!trimmed) {
+                    trimLocked(currentTimeMs());
+                    trimmed = true;
+                }
+                reportPrefillRejectionLocked(
+                    TaskIdentity{failure.request_id, failure.batch_id}, failure.input_length, failure.error);
+            }
+        }
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_WARNING("failed to report Prefill failures (count=%zu): %s", count, e.what());
+    } catch (...) {
+        RTP_LLM_LOG_WARNING("failed to report Prefill failures (count=%zu): unknown exception", count);
+    }
+}
+
+void PDCancelRegistry::reportUnqueuedFailureLocked(const Handle& handle, int64_t input_length, const ErrorInfo& error) {
+    if (!error.hasError()) {
+        return;
+    }
+    const auto request_id = handle->identity.request_id;
+    const auto current    = entries_.find(request_id);
+    if (request_id <= 0 || current == entries_.end() || current->second != handle || handle->stream
+        || handle->unqueued_failure_reported
+        || (handle->canceled && handle->cancel_reason.code() == ErrorCode::PRIORITY_PREEMPTED)) {
+        return;
+    }
+    // Share the cancel latch's lock so ordinary failure and typed preemption cannot both win.
+    handle->unqueued_failure_reported = meta_->finishUnqueuedTask(handle->identity, input_length, error);
+}
+
+void PDCancelRegistry::reportPrefillRejectionLocked(const TaskIdentity& identity,
+                                                    int64_t             input_length,
+                                                    const ErrorInfo&    error) {
+    const auto request_id = identity.request_id;
+    if (!meta_ || !error.hasError() || request_id <= 0 || entries_.count(request_id) || absent_fences_.count(request_id)
+        || rejection_fences_.count(request_id)) {
+        return;
+    }
+    if (meta_->finishUnqueuedTask(identity, input_length, error)) {
+        if (rejection_fences_.size() < rejection_capacity_) {
+            // Fence retries in an isolated map/queue so rejection spikes cannot starve or block early cancels.
+            rememberFenceLocked(request_id, error, rejection_fences_, rejection_expirations_);
+        } else {
+            ++rejection_fence_drops_;
+            reportPressureLocked();
+        }
+    }
+}
+
+void PDCancelRegistry::rememberFenceLocked(int64_t                                   request_id,
+                                           const ErrorInfo&                          reason,
+                                           std::unordered_map<int64_t, CancelFence>& fences,
+                                           std::multimap<int64_t, int64_t>&          expirations) {
+    const auto expires_at_ms = currentTimeMs() + kRetentionMs;
+    if (!fences.emplace(request_id, CancelFence{expires_at_ms, reason}).second) {
+        return;
+    }
+    expirations.emplace(expires_at_ms, request_id);
+    armExpirationLocked();
+}
+
 absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                                   request_id,
                                                         const ErrorInfo&                          reason,
                                                         const std::function<void(const Handle&)>& fence_local_prefill) {
@@ -318,17 +459,15 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
         if (absent_fences_.count(request_id)) {
             return CANCEL_STATUS_TOMBSTONED;
         }
-        if (control_record_count_ + absent_fences_.size() >= control_capacity_) {
+        if (rejection_fences_.count(request_id)) {
+            return CANCEL_STATUS_NOT_FOUND;
+        }
+        if (controlRecordCountLocked() >= control_capacity_) {
             ++control_rejections_;
             reportPressureLocked();
             return absl::ResourceExhaustedError("PD early cancellation capacity exhausted");
         }
-        const auto expires_at_ms = currentTimeMs() + kRetentionMs;
-        const bool inserted = absent_fences_.emplace(request_id, CancelFence{expires_at_ms, reason}).second;
-        if (inserted) {
-            fence_expirations_.emplace(expires_at_ms, request_id);
-            armExpirationLocked();
-        }
+        rememberFenceLocked(request_id, reason, absent_fences_, fence_expirations_);
         return CANCEL_STATUS_TOMBSTONED;
     }
     const auto& e = found->second;
@@ -340,7 +479,8 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
     }
     const auto prior_error = e->stream ? e->stream->firstError().error : ErrorInfo::OkStatus();
     if (reason.code() == ErrorCode::PRIORITY_PREEMPTED
-        && ((e->canceled.load() && e->cancel_reason.code() != ErrorCode::PRIORITY_PREEMPTED)
+        && (e->unqueued_failure_reported
+            || (e->canceled.load() && e->cancel_reason.code() != ErrorCode::PRIORITY_PREEMPTED)
             || (!e->canceled.load() && prior_error.hasError()
                 && prior_error.code() != ErrorCode::PRIORITY_PREEMPTED))) {
         // An earlier outcome already won. ACCEPTED would promise a typed

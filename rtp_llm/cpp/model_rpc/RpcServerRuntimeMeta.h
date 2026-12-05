@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <cstddef>
+#include <functional>
 #include <list>
 #include <shared_mutex>
 #include <string>
@@ -111,11 +113,11 @@ public:
         auto running   = running_streams_.find(request_id);
         if (running != running_streams_.end()) {
             task_info = running->second.task_info;
-        } else {
+        } else if (finished_stream_counts_.count(TaskIdentityKey{identity.request_id, identity.batch_id})) {
             for (auto it = finished_streams_.begin(); it != finished_streams_.end(); ++it) {
                 if (it->second.request_id == identity.request_id && it->second.batch_id == identity.batch_id) {
                     task_info = it->second;
-                    finished_streams_.erase(it);
+                    eraseFinishedStreamUnderLock(it);
                     break;
                 }
             }
@@ -169,11 +171,8 @@ public:
         task_info.error_code                   = error_code;
         task_info.error_message                = error_message;
         task_info.priority_preemption_progress = PriorityPreemptionProgress::CANCELED;
-        if (finished_streams_.size() >= finished_capacity_) {
-            finished_streams_.pop_front();
-        }
-        int64_t version = version_.fetch_add(1, std::memory_order_relaxed);
-        finished_streams_.push_back(std::make_pair(version, std::move(task_info)));
+        int64_t version                        = version_.fetch_add(1, std::memory_order_relaxed);
+        pushFinishedStreamUnderLock(version, std::move(task_info));
         return true;
     }
 
@@ -190,6 +189,23 @@ public:
         }
         const auto stream_snapshot = captureStreamRuntimeSnapshot(stream);
         commitDequeueSnapshot(request_id, stream, stream_snapshot);
+    }
+
+    bool finishUnqueuedTask(const TaskIdentity& identity, int64_t input_length, const ErrorInfo& error) {
+        if (!error.hasError()) {
+            return false;
+        }
+        std::unique_lock<std::shared_mutex> lock(read_write_lock_);
+        if (running_streams_.count(identity.request_id) || priority_preemption_overlays_.count(identity.request_id)) {
+            return false;
+        }
+        // A rejection may be published when the registry has no room for a retry fence.
+        if (finished_stream_counts_.count(TaskIdentityKey{identity.request_id, identity.batch_id})) {
+            return false;
+        }
+        appendFinishedTaskUnderLock(
+            makeTaskInfo(identity, 0, input_length, 0), static_cast<int64_t>(error.code()), error.ToString());
+        return true;
     }
 
     void finishTask(int64_t            request_id,
@@ -218,17 +234,59 @@ public:
             }
             running_streams_.erase(ptr);
         }
-        if (finished_streams_.size() >= finished_capacity_) {
-            finished_streams_.pop_front();
+        appendFinishedTaskUnderLock(std::move(task_info), error_code, error_message);
+    }
+
+protected:
+    struct TaskIdentityKey {
+        int64_t request_id;
+        int64_t batch_id;
+
+        bool operator==(const TaskIdentityKey& other) const {
+            return request_id == other.request_id && batch_id == other.batch_id;
         }
+    };
+
+    struct TaskIdentityKeyHash {
+        size_t operator()(const TaskIdentityKey& key) const noexcept {
+            const size_t h1 = std::hash<int64_t>{}(key.request_id);
+            const size_t h2 = std::hash<int64_t>{}(key.batch_id);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    using FinishedStreamList = std::list<std::pair<int64_t, EngineScheduleInfo::TaskInfo>>;
+
+    FinishedStreamList::iterator eraseFinishedStreamUnderLock(FinishedStreamList::iterator it) {
+        const TaskIdentityKey key{it->second.request_id, it->second.batch_id};
+        auto                  count_it = finished_stream_counts_.find(key);
+        if (count_it != finished_stream_counts_.end() && --count_it->second == 0) {
+            finished_stream_counts_.erase(count_it);
+        }
+        return finished_streams_.erase(it);
+    }
+
+    void pushFinishedStreamUnderLock(int64_t version, EngineScheduleInfo::TaskInfo task_info) {
+        if (finished_capacity_ <= 0) {
+            return;
+        }
+        while (static_cast<int64_t>(finished_streams_.size()) >= finished_capacity_) {
+            eraseFinishedStreamUnderLock(finished_streams_.begin());
+        }
+        ++finished_stream_counts_[TaskIdentityKey{task_info.request_id, task_info.batch_id}];
+        finished_streams_.push_back(std::make_pair(version, std::move(task_info)));
+    }
+
+    void appendFinishedTaskUnderLock(EngineScheduleInfo::TaskInfo task_info,
+                                     int64_t                      error_code,
+                                     const std::string&           error_message) {
         task_info.end_time_ms   = autil::TimeUtility::currentTimeInMilliSeconds();
         task_info.error_code    = error_code;
         task_info.error_message = error_message;
         int64_t version         = version_.fetch_add(1, std::memory_order_relaxed);
-        finished_streams_.push_back(std::make_pair(version, task_info));
+        pushFinishedStreamUnderLock(version, std::move(task_info));
     }
 
-protected:
     struct StreamRuntimeSnapshot {
         int64_t   end_time_ms     = -1;
         int64_t   begin_time_us   = 0;
@@ -293,16 +351,13 @@ protected:
             return;
         }
 
-        if (finished_streams_.size() >= finished_capacity_) {
-            finished_streams_.pop_front();
-        }
         if (stream_snapshot.status.hasError()) {
             task_info.error_code    = static_cast<int64_t>(stream_snapshot.status.code());
             task_info.error_message = stream_snapshot.status.ToString();
         }
 
         int64_t version = version_.fetch_add(1, std::memory_order_relaxed);
-        finished_streams_.push_back(std::make_pair(version, task_info));
+        pushFinishedStreamUnderLock(version, std::move(task_info));
         running_streams_.erase(ptr);
     }
 
@@ -337,17 +392,18 @@ protected:
                                     iter->second.request_id,
                                     end_time_ms,
                                     current);
-                iter = finished_streams_.erase(iter);
+                iter = eraseFinishedStreamUnderLock(iter);
             } else if (end_time_ms + timeout_ms_ <= current) {
-                iter = finished_streams_.erase(iter);
+                iter = eraseFinishedStreamUnderLock(iter);
             } else {
                 break;
             }
         }
     }
-    std::unordered_map<int64_t, RunningEntry>                   running_streams_;
-    std::unordered_map<int64_t, EngineScheduleInfo::TaskInfo>   priority_preemption_overlays_;
-    std::list<std::pair<int64_t, EngineScheduleInfo::TaskInfo>> finished_streams_;
+    std::unordered_map<int64_t, RunningEntry>                        running_streams_;
+    std::unordered_map<int64_t, EngineScheduleInfo::TaskInfo>        priority_preemption_overlays_;
+    FinishedStreamList                                               finished_streams_;
+    std::unordered_map<TaskIdentityKey, size_t, TaskIdentityKeyHash> finished_stream_counts_;
     std::atomic<int64_t>      version_{autil::TimeUtility::currentTimeInMicroSeconds()};
     mutable std::shared_mutex read_write_lock_;
     int64_t                   timeout_ms_        = 5000;
