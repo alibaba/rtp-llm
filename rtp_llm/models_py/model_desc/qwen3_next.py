@@ -125,6 +125,7 @@ class Qwen3NextMetadata(object):
         ) = None,
     ):
         self.prefill_conv1d_meta = prefill_conv1d_meta
+        self.prefill_workspace = None
         self.is_target_verify = is_target_verify
         self.full_prefill_conv1d_meta = full_prefill_conv1d_meta
         self.full_prefill_cu_seqlens = full_prefill_cu_seqlens
@@ -531,6 +532,9 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         seq_size_per_block: int,
         attn_inputs: PyAttentionInputs,
         attn_meta: Qwen3NextMetadata,
+        *,
+        state_workspace=None,
+        reuse_u: bool = False,
     ) -> torch.Tensor:
         g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
         ssm_states = (
@@ -652,6 +656,8 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 use_qk_l2norm_in_kernel=True,
             )
         else:
+            # h is consumed only by chunk output and the state store below.
+            # Both are enqueued on the caller's stream before this layer returns.
             attn_out, h, final_state = chunk_gated_delta_rule(
                 query,
                 key,
@@ -661,6 +667,8 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 initial_state=initial_states,
                 output_final_state=True,
                 cu_seqlens=cu_seqlens_without_padding,
+                state_workspace=state_workspace,
+                reuse_u=reuse_u,
                 use_qk_l2norm_in_kernel=True,
             )
         if ssm_states is not None and not use_flydsl_chunk_gdn:

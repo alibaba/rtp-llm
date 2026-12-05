@@ -198,9 +198,12 @@ class GenericMoeLayer(nn.Module):
             return torch.sigmoid(gate_output) * shared_expert_output
         return shared_expert_output
 
-    def _route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _route(
+        self, hidden_states: torch.Tensor, router_logits=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         num_tokens, _ = hidden_states.shape
-        router_logits = self._gate_logits(hidden_states)
+        if router_logits is None:
+            router_logits = self._gate_logits(hidden_states)
 
         topk_weights = torch.empty(
             (num_tokens, self.top_k),
@@ -246,9 +249,18 @@ class GenericMoeLayer(nn.Module):
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
-        self, hidden_states: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+        self,
+        hidden_states: torch.Tensor,
+        expert_load: Optional[ExpertLoadContext] = None,
+        *,
+        router_logits=None,
+        extra_expert_args=None,
     ) -> torch.Tensor:
-        topk_ids, topk_weights = self._route(hidden_states)
+        topk_ids, topk_weights = (
+            self._route(hidden_states)
+            if router_logits is None
+            else self._route(hidden_states, router_logits)
+        )
         # In pure-TP mode both the routed experts and the shared expert produce
         # TP-partial outputs.  Reduce their sum once instead of reducing each
         # path separately.  This is especially important for decode, where the
@@ -261,6 +273,7 @@ class GenericMoeLayer(nn.Module):
             activation="SiGLU",
             skip_tp_allreduce=self.use_unified_tp_allreduce,
             expert_load=expert_load,
+            extra_expert_args=extra_expert_args,
         )
         return experts_output
 
@@ -270,9 +283,13 @@ class GenericMoeLayer(nn.Module):
         experts_output: torch.Tensor,
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
+        *,
+        shared_gate_up: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.shared_expert is not None:
             shared_kwargs = {}
+            if shared_gate_up is not None:
+                shared_kwargs["gate_up"] = shared_gate_up
             if x_fp8 is not None and x_scale is not None:
                 shared_kwargs.update(x_fp8=x_fp8, x_scale=x_scale)
             shared_expert_output = self.shared_expert(

@@ -406,6 +406,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: None,
         )
 
@@ -453,6 +454,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         eager_runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=eager_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: None,
         )
         expected = forward(eager, eager_runtime)
@@ -672,6 +674,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=SimpleNamespace(kv_cache_base=padded_rows),
             main_inputs=attn_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: events.append("side"),
         )
         hidden = torch.zeros(batch * query_len, 16, dtype=torch.bfloat16, device=_DEV)
@@ -695,6 +698,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
                 kv_cache_base=torch.zeros(1, dtype=torch.bfloat16, device=_DEV)
             ),
             main_inputs=impl.attn_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: events.append("side"),
         )
         hidden = torch.zeros(1, 16, dtype=torch.bfloat16, device=_DEV)
@@ -831,6 +835,41 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         selected = torch.full((5, 6), -1, device=_DEV, dtype=torch.int32)
         selected[:, 0] = 0
         return impl, qkv, cache, selected
+
+    def test_side_preflight_reuses_receipt_token_count(self):
+        from rtp_llm.models_py.kernels.cuda.qsa import prefill_validation
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_preflight import (
+            main_geometry_preflight,
+        )
+
+        impl, hidden, cache, selected = self._incremental_plan_case()
+        inputs = impl.attn_inputs
+        runtime = SimpleNamespace(
+            main_cache=cache,
+            main_inputs=inputs,
+            validate_before_projection=lambda **kwargs: None,
+        )
+        entry = (impl, cache.kv_cache_base, inputs.prefix_lengths, inputs.input_lengths)
+        with main_geometry_preflight({0: entry}) as receipts:
+            runtime.prefill_receipt = receipts[0]
+            with patch.object(
+                torch.Tensor, "sum", side_effect=AssertionError("reduced lengths again")
+            ):
+                impl.validate_qsa_before_side_write(runtime, None, hidden)
+                with self.assertRaisesRegex(RuntimeError, "token count does not match"):
+                    impl.validate_qsa_before_side_write(runtime, None, hidden[:-1])
+            self.assertFalse(impl.qsa_main_cache_mutation_started())
+            impl.set_selected_indices(selected)
+            gate = hidden.new_zeros(hidden.shape[0], impl.q_width)
+            with patch.object(
+                prefill_validation,
+                "validate_prefill_inputs",
+                wraps=prefill_validation.validate_prefill_inputs,
+            ) as validate:
+                impl.forward_with_qk_norm_and_output_gate(
+                    hidden, cache, 0, gate, None, prefill_receipt=receipts[0]
+                )
+            self.assertFalse(validate.call_args.kwargs["check_pages"])
 
     def test_fallback_geometry_has_one_read_and_preserves_wide_lengths(self):
         from rtp_llm.models_py.modules.qwen4_exp.qsa import fmha_validation

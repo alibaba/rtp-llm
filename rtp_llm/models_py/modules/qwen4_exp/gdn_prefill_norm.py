@@ -44,8 +44,10 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
             and torch.version.hip is None
             and x.ndim == 2
             and width in (768, 1536, 3072)
-            and 2048 <= x.shape[0] <= 12288
-            and (width != 3072 or x.shape[0] <= 8192)
+            and (
+                (2048 <= x.shape[0] <= 12288 and (width != 3072 or x.shape[0] <= 8192))
+                or (width == 3072 and 32768 < x.shape[0] <= 49152)
+            )
             and self.group_size == 128
             and self.activation == "sigmoid"
             and self.bias is None

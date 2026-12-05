@@ -14,7 +14,11 @@ class GdnPrefillNormTest(unittest.TestCase):
 
     def test_exact_complete_norm_and_projection(self):
         for width in (768, 1536, 3072):
-            for rows in (2048, 4093, 8192) if width == 3072 else (2048, 4093, 12288):
+            for rows in (
+                (2048, 4093, 8192, 32769, 49152)
+                if width == 3072
+                else (2048, 4093, 12288)
+            ):
                 torch.manual_seed(30000 + width + rows)
                 weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
                 native = RmsNormGated(weight, group_size=128, activation="sigmoid")

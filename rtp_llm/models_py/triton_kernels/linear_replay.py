@@ -262,8 +262,16 @@ def _replay_conv_kernel(
     BW: tl.constexpr,
     BD: tl.constexpr,
     DIRECT_TAPS: tl.constexpr,
+    ROW_GROUPS: tl.constexpr = 1,
+    REBUILD_TILES: tl.constexpr = 0,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0) // ROW_GROUPS
+    channel_tile = (tl.program_id(1) - REBUILD_TILES) * ROW_GROUPS + tl.program_id(
+        0
+    ) % ROW_GROUPS
+    if REBUILD_TILES:
+        if channel_tile * BD >= C:
+            return
     active, slot, source, destination, accepted, init = _replay_row(
         Slot,
         Source,
@@ -276,7 +284,7 @@ def _replay_conv_kernel(
         NBLOCK,
         CAPACITY,
     )
-    d = tl.program_id(1) * BD + tl.arange(0, BD)
+    d = channel_tile * BD + tl.arange(0, BD)
     if not active:
         for t in tl.static_range(T):
             tl.store(Output + (row * T + t) * C + d, 0, d < C)
@@ -404,6 +412,110 @@ def _replay_conv_kernel(
         y = y / (1 + tl.exp(-y))
         tl.store(Output + token * C + d, y, d < C)
         tl.store(RawLog + (slot * CAPACITY + t) * C + d, raw, d < C)
+
+
+@triton.jit
+def _prepare_qwen_replay_kernel(
+    SSM,
+    KLog,
+    ULog,
+    GLog,
+    Q,
+    KInput,
+    VInput,
+    Weight,
+    Conv,
+    RawLog,
+    Output,
+    Slot,
+    Source,
+    Destination,
+    Accept,
+    HistoryCount,
+    InitKind,
+    SSM_STRIDE: tl.constexpr,
+    Q_STRIDE: tl.constexpr,
+    K_STRIDE: tl.constexpr,
+    V_STRIDE: tl.constexpr,
+    W_STRIDE_D: tl.constexpr,
+    W_STRIDE_T: tl.constexpr,
+    CONV_STRIDE: tl.constexpr,
+    CONV_STRIDE_T: tl.constexpr,
+    NSLOT: tl.constexpr,
+    NBLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    T: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    # Each (request, value head) owns its SSM tiles. The remaining CTAs
+    # partition that request's convolution channels across the same heads.
+    # The subsequent verify launch can then overwrite the single K/G bank.
+    state_tiles: tl.constexpr = triton.cdiv(V, BV)
+    if tl.program_id(1) < state_tiles:
+        _rebuild_state_kernel(
+            SSM,
+            KLog,
+            ULog,
+            GLog,
+            Slot,
+            Source,
+            Destination,
+            Accept,
+            HistoryCount,
+            InitKind,
+            SSM_STRIDE,
+            NSLOT,
+            NBLOCK,
+            CAPACITY,
+            H,
+            HV,
+            K,
+            V,
+            1,
+            BK,
+            BV,
+            True,
+        )
+    else:
+        _replay_conv_kernel(
+            Q,
+            KInput,
+            VInput,
+            Weight,
+            Conv,
+            RawLog,
+            Output,
+            Slot,
+            Source,
+            Destination,
+            Accept,
+            HistoryCount,
+            InitKind,
+            Q_STRIDE,
+            K_STRIDE,
+            V_STRIDE,
+            W_STRIDE_D,
+            W_STRIDE_T,
+            CONV_STRIDE,
+            CONV_STRIDE_T,
+            NSLOT,
+            NBLOCK,
+            CAPACITY,
+            T,
+            H * K,
+            2 * H * K + HV * V,
+            4,
+            4,
+            128,
+            True,
+            HV,
+            state_tiles,
+        )
 
 
 @triton.jit
@@ -799,12 +911,20 @@ def _linear_serial_replay(
     tile_v = 32 if vector_gate else 8
     grid = (batch * hv, triton.cdiv(v, tile_v))
     warps = 4 if vector_gate else 1
-    if not banked_kg:
+    fuse_prepare = (
+        not vector_gate
+        and state_v_first
+        and batch in (2, 4, 8, 16)
+        and (steps, width, h, hv, k, v) == (4, 4, 8, 24, 128, 128)
+        and q_projected.dtype == conv_weights.dtype == torch.bfloat16
+        and ssm_pool.dtype in (torch.float32, torch.bfloat16)
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(device) == (12, 0)
+    )
+    state_args = (ssm_pool, layer_cache.k, layer_cache.u, layer_cache.g)
+    if not (banked_kg or fuse_prepare):
         _rebuild_state_kernel[grid](
-            ssm_pool,
-            layer_cache.k,
-            layer_cache.u,
-            layer_cache.g,
+            *state_args,
             *row_args,
             ssm_pool.stride(0),
             slots,
@@ -821,7 +941,7 @@ def _linear_serial_replay(
             num_warps=warps,
         )
     convolved = torch.empty((tokens, channels), device=device, dtype=q_projected.dtype)
-    _replay_conv_kernel[(batch, triton.cdiv(channels, 128))](
+    conv_args = (
         q_projected,
         k_projected,
         v_projected,
@@ -829,7 +949,8 @@ def _linear_serial_replay(
         conv_pool,
         layer_cache.conv_inputs,
         convolved,
-        *row_args,
+    )
+    conv_strides = (
         q_projected.stride(0),
         k_projected.stride(0),
         v_projected.stride(0),
@@ -837,18 +958,45 @@ def _linear_serial_replay(
         conv_weights.stride(1),
         conv_pool.stride(0),
         conv_pool.stride(1),
-        slots,
-        blocks,
-        capacity,
-        steps,
-        h * k,
-        channels,
-        width,
-        triton.next_power_of_2(width),
-        128,
-        banked_kg and width == 4,
-        num_warps=4,
     )
+    conv_tiles = triton.cdiv(channels, 128)
+    if fuse_prepare:
+        joint_grid = (batch * hv, grid[1] + triton.cdiv(conv_tiles, hv))
+        _prepare_qwen_replay_kernel[joint_grid](
+            *state_args,
+            *conv_args,
+            *row_args,
+            ssm_pool.stride(0),
+            *conv_strides,
+            slots,
+            blocks,
+            capacity,
+            steps,
+            h,
+            hv,
+            k,
+            v,
+            tile_k,
+            tile_v,
+            num_warps=warps,
+        )
+    else:
+        _replay_conv_kernel[(batch, conv_tiles)](
+            *conv_args,
+            *row_args,
+            *conv_strides,
+            slots,
+            blocks,
+            capacity,
+            steps,
+            h * k,
+            channels,
+            width,
+            triton.next_power_of_2(width),
+            128,
+            banked_kg and width == 4,
+            num_warps=4,
+        )
     output = torch.empty((tokens, hv, v), device=device, dtype=q_projected.dtype)
     _serial_verify_kernel[grid](
         convolved,

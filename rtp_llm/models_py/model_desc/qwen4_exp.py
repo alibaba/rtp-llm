@@ -107,7 +107,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             layernorm_eps,
             quant_config,
             hw_kernel_config=hw_kernel_config,
-            linear_factory=Qwen4LinearFactory,
+            linear_factory=Qwen4LinearFactory(parallelism_config),
         )
         self.layer_idx = layer_idx
         self.is_mtp_draft = bool(getattr(model_config, "is_mtp", False))
@@ -276,6 +276,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 raw_keys,
                 indexer=self.qsa_indexer,
                 rope_config=self.qsa_rope_config,
+                collect_stats=False,
             )
         )
 
@@ -452,8 +453,17 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
                     if callable(norm_gate_forward):
+                        receipt = qsa_runtime.prefill_receipt
+                        receipt_args = (
+                            {"prefill_receipt": receipt} if receipt is not None else {}
+                        )
                         attention = norm_gate_forward(
-                            qkv, kv_cache, self.layer_idx, gate, self.qk_fuse_norm
+                            qkv,
+                            kv_cache,
+                            self.layer_idx,
+                            gate,
+                            self.qk_fuse_norm,
+                            **receipt_args,
                         )
                     else:
                         if self.qk_fuse_norm is not None:
@@ -498,7 +508,6 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     ``input_layernorm`` / ``post_attention_layernorm``.
     """
 
-    _linear_factory = Qwen4LinearFactory
     _moe_layer_cls = Qwen4MoeLayer
 
     def __init__(
@@ -512,7 +521,8 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         enable_cuda_graph: bool = False,
         hw_kernel_config: Optional[HWKernelConfig] = None,
     ) -> None:
-        self._execution_role = getattr(parallelism_config, "role_type", "PDFUSION")
+        self._linear_factory = Qwen4LinearFactory(parallelism_config)
+        self._execution_role = self._linear_factory.role
         super().__init__(
             config,
             parallelism_config,
@@ -727,7 +737,15 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             hidden_states, hyper_states, inject_weights = self.mlp_hyper_connection(
                 hyper_states
             )
-        hidden_states = self.mlp(hidden_states)
+        if (
+            isinstance(self.mlp, Qwen4MoeLayer)
+            and attn_meta.prefill_workspace is not None
+        ):
+            hidden_states = self.mlp(
+                hidden_states, prefill_workspace=attn_meta.prefill_workspace
+            )
+        else:
+            hidden_states = self.mlp(hidden_states)
         return hyper_states, hidden_states, inject_weights
 
 
@@ -1154,12 +1172,15 @@ class Qwen4ExpModel(Qwen35Model):
                 tags.append(tag)
         return tags
 
-    def _layer_fmha_impl(self, decoder_layer, fmha_impl, layer_idx: int):
+    def _layer_fmha_impl(
+        self, decoder_layer, fmha_impl, layer_idx: int, tag: Optional[str] = None
+    ):
         if decoder_layer.layer_type == HybridAttentionType.LINEAR:
             return None
         if not isinstance(fmha_impl, Mapping):
             return fmha_impl
-        tag = self._attention_tag(layer_idx)
+        if tag is None:
+            tag = self._attention_tag(layer_idx)
         try:
             return fmha_impl[tag]
         except KeyError as error:
@@ -1175,6 +1196,7 @@ class Qwen4ExpModel(Qwen35Model):
         main_inputs: PyAttentionInputs,
         attention_inputs: Any,
         metadata_cache=None,
+        prefill_receipt=None,
     ) -> Qwen4ExpQSARuntimeContext:
         if self.kv_cache is None or not isinstance(attention_inputs, Mapping):
             raise RuntimeError(
@@ -1197,6 +1219,7 @@ class Qwen4ExpModel(Qwen35Model):
             ),
             is_mtp_draft=is_draft,
             metadata_cache=metadata_cache,
+            prefill_receipt=prefill_receipt,
             position_state_cache=(
                 self.kv_cache.get_layer_cache(layer_idx, INDEXER_ROPE_POS_TAG)
                 if has_positions
@@ -1255,8 +1278,14 @@ class Qwen4ExpModel(Qwen35Model):
         try:
             from .qwen4_exp_runtime.prefill_preflight import prefill_geometry_scope
 
-            with prefill_geometry_scope(self, inputs, fmha_impl):
-                outputs = self._forward_with_ple_prefetch(inputs, fmha_impl)
+            with prefill_geometry_scope(self, inputs, fmha_impl) as scope:
+                outputs = self._forward_with_ple_prefetch(
+                    inputs,
+                    fmha_impl,
+                    share_qsa_metadata=scope.share_qsa_metadata,
+                    prefill_workspace=scope.workspace,
+                    prefill_receipts=scope.receipts,
+                )
             return outputs
         finally:
             if target_reduce is not None:
@@ -1268,7 +1297,13 @@ class Qwen4ExpModel(Qwen35Model):
                     finish()
 
     def _forward_with_ple_prefetch(
-        self, inputs: PyModelInputs, fmha_impl: Any = None
+        self,
+        inputs: PyModelInputs,
+        fmha_impl: Any = None,
+        *,
+        share_qsa_metadata: bool = True,
+        prefill_workspace=None,
+        prefill_receipts=None,
     ) -> PyModelOutputs:
         attention_inputs = get_attention_inputs_value(inputs)
         has_side_caches = bool(self.ple_layers) or any(
@@ -1361,6 +1396,8 @@ class Qwen4ExpModel(Qwen35Model):
         attn_meta = self._build_attn_meta(
             inputs, layer_input_states.device, is_cuda_graph
         )
+        if prefill_workspace is not None:
+            attn_meta.prefill_workspace = prefill_workspace
 
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
@@ -1376,16 +1413,19 @@ class Qwen4ExpModel(Qwen35Model):
 
         pending_injection = None
         defer_residual = (
-            not is_cuda_graph
-            and hyper_states.is_cuda
+            hyper_states.is_cuda
             and torch.version.hip is None
             and hyper_states.ndim == 2
             and hyper_states.shape[1] == 10240
-            and 4093 <= hyper_states.shape[0] <= 16384
+            and (
+                1 <= hyper_states.shape[0] <= 64
+                or (not is_cuda_graph and 4093 <= hyper_states.shape[0] <= 49152)
+            )
             and hyper_states.dtype == torch.bfloat16
             and torch.cuda.get_device_capability(hyper_states.device) == (12, 0)
         )
-        qsa_metadata_cache = {}
+        metadata_cache = {}
+        qsa_metadata_cache = metadata_cache if share_qsa_metadata else None
         for i, decoder_layer in enumerate(self.layers):
             if str(i) in self.ple_layers:
                 if pending_injection is not None:
@@ -1402,10 +1442,11 @@ class Qwen4ExpModel(Qwen35Model):
                     hyper_states,
                     ple_input_ids,
                     attention_inputs,
-                    metadata_cache=qsa_metadata_cache,
+                    metadata_cache=metadata_cache,
                     **({"prefetch": ple_prefetch[i]} if i in ple_prefetch else {}),
                 )
             if self.kv_cache is None:
+                tag = None
                 layer_kv_cache = None
                 layer_attention_inputs = attention_inputs
             else:
@@ -1414,7 +1455,7 @@ class Qwen4ExpModel(Qwen35Model):
                 layer_attention_inputs = select_attention_inputs_for_tag(
                     attention_inputs, tag
                 )
-            layer_fmha_impl = self._layer_fmha_impl(decoder_layer, fmha_impl, i)
+            layer_fmha_impl = self._layer_fmha_impl(decoder_layer, fmha_impl, i, tag)
             # The engine rebuilds equivalent attention-input objects per batch,
             # so bind this layer to the exact object its sparse-GQA impl was
             # constructed with. The QSA runtime context, the impl and the
@@ -1432,6 +1473,11 @@ class Qwen4ExpModel(Qwen35Model):
                     layer_attention_inputs,
                     attention_inputs,
                     metadata_cache=qsa_metadata_cache,
+                    prefill_receipt=(
+                        prefill_receipts[i]
+                        if prefill_receipts is not None and i in prefill_receipts
+                        else None
+                    ),
                 )
             layer_kwargs = dict(
                 kv_cache=layer_kv_cache,
@@ -1439,7 +1485,15 @@ class Qwen4ExpModel(Qwen35Model):
                 attn_meta=attn_meta,
                 qsa_runtime=qsa_runtime,
             )
-            if defer_residual and isinstance(decoder_layer, Qwen4ExpDecoderLayer):
+            if (
+                defer_residual
+                and type(decoder_layer) is Qwen4ExpDecoderLayer
+                and not decoder_layer._forward_pre_hooks
+                and not decoder_layer._forward_hooks
+                and "forward" not in decoder_layer.__dict__
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+            ):
                 hyper_states, pending_output, pending_gate = (
                     decoder_layer.forward_deferred(
                         hyper_states,

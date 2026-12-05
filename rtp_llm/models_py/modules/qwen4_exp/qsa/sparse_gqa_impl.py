@@ -46,6 +46,10 @@ from . import fmha_inputs, fmha_validation
 from .fmha_plans import IncrementalPrefillInputs, PagedInputs
 
 
+def _apply_output_gate(output, gate):
+    return output if gate is None else output * torch.sigmoid(gate)
+
+
 class SparseGqaFmhaImpl(FMHAImplBase):
     """Block-sparse GQA attention for qwen4 prefill and paged decode."""
 
@@ -77,6 +81,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
         self._qsa_main_geometry = None
+        self._qsa_prefix_reuse: bool | None = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -151,6 +156,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
         self._qsa_main_geometry = None
+        self._qsa_prefix_reuse = None
 
     def qsa_main_cache_mutation_started(self) -> bool:
         """Whether the fused main KV writer may have mutated its cache."""
@@ -183,6 +189,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         device: torch.device,
         graph_capture: bool = False,
         checks=None,
+        token_count: int | None = None,
+        prefill_receipt=None,
     ) -> int:
         return fmha_validation._validate_main_paged_geometry(
             self,
@@ -193,6 +201,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             device,
             graph_capture,
             checks,
+            token_count,
+            prefill_receipt=prefill_receipt,
         )
 
     def validate_qsa_before_side_write(
@@ -201,7 +211,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         indexer,
         hidden_states: torch.Tensor,
     ) -> None:
-        return fmha_validation.validate_qsa_before_side_write(
+        self._qsa_prefix_reuse = None
+        self._qsa_prefix_reuse = fmha_validation.validate_qsa_before_side_write(
             self, qsa_runtime, indexer, hidden_states
         )
 
@@ -237,9 +248,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         selected_indices: torch.Tensor,
+        *,
+        prefix_reuse_confirmed: bool = False,
+        prefill_receipt=None,
     ) -> dict:
         return fmha_inputs._prepare_incremental_prefill_inputs(
-            self, qkv, kv_cache, selected_indices
+            self,
+            qkv,
+            kv_cache,
+            selected_indices,
+            prefix_reuse_confirmed=prefix_reuse_confirmed,
+            prefill_receipt=prefill_receipt,
         )
 
     @staticmethod
@@ -388,7 +407,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         captured_offset.copy_(offset, non_blocking=True)
 
     def forward_with_qk_norm_and_output_gate(
-        self, qkv, kv_cache, layer_idx, gate, norm
+        self, qkv, kv_cache, layer_idx, gate, norm, *, prefill_receipt=None
     ):
         if (
             norm is not None
@@ -412,19 +431,25 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and not self.attn_configs.use_logn_attn
         ):
             return self.forward_with_output_gate(
-                norm(qkv) if norm is not None else qkv, kv_cache, layer_idx, gate
+                norm(qkv) if norm is not None else qkv,
+                kv_cache,
+                layer_idx,
+                gate,
+                prefill_receipt=prefill_receipt,
             )
-        return self.forward(qkv, kv_cache, layer_idx, qk_norm=norm) * torch.sigmoid(
-            gate
-        )
+        return self.forward(
+            qkv, kv_cache, layer_idx, qk_norm=norm, prefill_receipt=prefill_receipt
+        ) * torch.sigmoid(gate)
 
-    def forward_with_output_gate(self, qkv, kv_cache, layer_idx, gate):
+    def forward_with_output_gate(
+        self, qkv, kv_cache, layer_idx, gate, *, prefill_receipt=None
+    ):
         if (
             (
                 self.is_target_verify
                 or not self.is_prefill
                 or (
-                    self._is_draft_graph()
+                    (self._is_draft_graph() or self._is_eager_target_prefill())
                     and gate.shape == (qkv.shape[0], self.q_width)
                     and gate.device == qkv.device
                     and not gate.requires_grad
@@ -433,8 +458,24 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and gate.dtype == torch.bfloat16
             and gate.is_contiguous()
         ):
-            return self.forward(qkv, kv_cache, layer_idx, output_gate=gate)
-        return self.forward(qkv, kv_cache, layer_idx) * torch.sigmoid(gate)
+            return self.forward(
+                qkv,
+                kv_cache,
+                layer_idx,
+                output_gate=gate,
+                prefill_receipt=prefill_receipt,
+            )
+        return self.forward(
+            qkv, kv_cache, layer_idx, prefill_receipt=prefill_receipt
+        ) * torch.sigmoid(gate)
+
+    def _is_eager_target_prefill(self):
+        return (
+            self.is_prefill
+            and not self._is_mtp_draft
+            and not self.attn_inputs.is_cuda_graph
+            and not self.is_target_verify
+        )
 
     def forward(
         self,
@@ -444,6 +485,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         selected_indices: Optional[torch.Tensor] = None,
         output_gate: Optional[torch.Tensor] = None,
         qk_norm=None,
+        *,
+        prefill_receipt=None,
     ) -> torch.Tensor:
         """Rotate/write packed QKV, then run per-request sparse prefill attention.
 
@@ -452,15 +495,22 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         tensor directly. Both forms use packed ``[total_tokens, K]`` indices;
         the legacy uniform ``[B, S, K]`` form is accepted after validation.
         """
+        prefix_reuse = self._qsa_prefix_reuse
+        self._qsa_prefix_reuse = None
         if output_gate is not None and not (
             output_gate.shape == (qkv.shape[0], self.q_width)
             and output_gate.dtype == torch.bfloat16
             and output_gate.device == qkv.device
             and output_gate.is_contiguous()
-            and (self.is_target_verify or not self.is_prefill or self._is_draft_graph())
+            and (
+                self.is_target_verify
+                or not self.is_prefill
+                or self._is_draft_graph()
+                or self._is_eager_target_prefill()
+            )
         ):
             raise ValueError(
-                "fused QSA output gate requires a packed paged decode plan"
+                "QSA output gate requires a supported plan and packed BF16 [tokens, q_width]"
             )
         if selected_indices is not None and self._selected_indices is not None:
             raise RuntimeError("qwen4_exp sparse GQA received two selections")
@@ -484,12 +534,20 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
             return output
-        is_incremental_prefill = self._is_prefix_reuse_prefill()
+        is_incremental_prefill = (
+            prefix_reuse
+            if uses_stored_selection and prefix_reuse is not None
+            else self._is_prefix_reuse_prefill()
+        )
 
         paged_plan = None
         if is_incremental_prefill:
             paged_plan = self._prepare_incremental_prefill_inputs(
-                qkv, kv_cache, selected_indices
+                qkv,
+                kv_cache,
+                selected_indices,
+                prefix_reuse_confirmed=True,
+                prefill_receipt=prefill_receipt,
             )
         elif self.is_target_verify or not self.is_prefill:
             paged_plan = self._prepare_paged_inputs(qkv, kv_cache, selected_indices)
@@ -599,12 +657,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             common.apply_write_cache_store(
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
-            output = self._forward_ragged_paged(
-                qkv[:, : self.q_width],
-                kv_cache,
-                paged_plan,
-                trusted_selected=trusted_selected,
-            )
+            query = qkv[:, : self.q_width]
+            output = None
+            if trusted_selected and not self._is_mtp_draft:
+                output = self._try_uniform_chunk_prefill(
+                    query, kv_cache, paged_plan, output_gate
+                )
+            if output is None:
+                output = self._forward_ragged_paged(
+                    query, kv_cache, paged_plan, trusted_selected=trusted_selected
+                )
+                output = _apply_output_gate(output, output_gate)
             if uses_stored_selection:
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
@@ -684,7 +747,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 if uses_stored_selection:
                     self._selected_indices = None
                     self._trusted_prefill_cu_seqlens = None
-                return output
+                return _apply_output_gate(output, output_gate)
 
         outputs = []
         offset = 0
@@ -717,7 +780,44 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         if uses_stored_selection:
             self._selected_indices = None
             self._trusted_prefill_cu_seqlens = None
-        return output
+        return _apply_output_gate(output, output_gate)
+
+    def _try_uniform_chunk_prefill(self, q, kv_cache, plan, gate):
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            sparse_paged_gqa_attn,
+            supports_chunk_paged_gqa,
+        )
+
+        lengths = plan.lengths_host
+        queries = lengths[0]
+        if (
+            min(lengths) != max(lengths)
+            # Keep the existing per-request and ragged TMA choices for short contexts.
+            or any(p is None or p + queries <= 4096 for p in plan.prefixes_host)
+        ):
+            return None
+        batch = plan.batch
+        q = q.view(batch, queries, self.head_num, self.head_dim).transpose(1, 2)
+        selected = plan.selected_indices.view(batch, queries, -1)
+        if not supports_chunk_paged_gqa(q, self.kv_head_num, selected.shape[-1]):
+            return None
+        output = sparse_paged_gqa_attn(
+            q,
+            kv_cache.kv_cache_base,
+            plan.block_table,
+            plan.visible_lengths.view(batch, queries),
+            selected,
+            page_size=plan.page_size,
+            kv_head_num=self.kv_head_num,
+            output_gate=(
+                None
+                if gate is None
+                else gate.view(batch, queries, self.head_num, self.head_dim)
+            ),
+            validate_selected=False,
+            **self._paged_kv_scale_args(kv_cache),
+        )
+        return output.transpose(1, 2).view(plan.tokens, self.q_width)
 
     def _forward_paged(
         self,
@@ -746,7 +846,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         q = q.view(batch, query_len, self.head_num, self.head_dim).transpose(1, 2)
         output = sparse_paged_gqa_attn(
-            q.contiguous(),
+            q,
             kv_cache.kv_cache_base,
             block_table,
             kv_lens,
@@ -824,7 +924,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             query = q.index_select(0, row_map).view(
                 len(requests), max_rows, self.head_num, self.head_dim
             )
-            query = query.transpose(1, 2).contiguous()
+            query = query.transpose(1, 2)
             selected = plan.selected_indices.index_select(0, row_map)
             selected = selected.view(len(requests), max_rows, -1)
             selected = torch.where(valid.unsqueeze(-1), selected, -1)
@@ -898,7 +998,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 )
             if request_output is None:
                 request_output = sparse_paged_gqa_attn(
-                    request_q.contiguous(),
+                    request_q,
                     kv_cache.kv_cache_base,
                     block_table[request_idx : request_idx + 1].contiguous(),
                     request.kv_lens,

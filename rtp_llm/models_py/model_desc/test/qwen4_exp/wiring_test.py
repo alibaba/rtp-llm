@@ -34,8 +34,9 @@ from rtp_llm.models_py.modules.hybrid.gated_residual import (
     GatedResidual,
     inject_into_residual,
 )
-from rtp_llm.ops import HybridAttentionType, MoeConfig, ParallelismConfig
+from rtp_llm.ops import HybridAttentionType, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyAttentionInputs, PyModelInputs
+from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 from rtp_llm.utils.model_weight import W
 
 
@@ -78,7 +79,7 @@ class Qwen4ExpDecoderLayerTest(TestCase):
             W.moe_w2: torch.ones(_EXPERTS, _HIDDEN, 4),
         }
 
-    def _run(self, hyper_states):
+    def _make_layer(self, parallelism):
         attention = _Attention()
         with (
             patch.object(qwen3_next, "Qwen3NextGatedDeltaNet", return_value=attention),
@@ -95,10 +96,85 @@ class Qwen4ExpDecoderLayerTest(TestCase):
             ),
         ):
             layer = qwen4_exp.Qwen4ExpDecoderLayer(
-                self.config, ParallelismConfig(), self.weights, 0, MoeConfig()
+                self.config, parallelism, self.weights, 0, MoeConfig()
             )
-            output = layer(hyper_states, None)
-        return layer, attention, output
+        return layer, attention
+
+    def _run(self, hyper_states):
+        layer, attention = self._make_layer(ParallelismConfig())
+        return layer, attention, layer(hyper_states, None)
+
+    def test_shared_expert_fp8_projections_use_model_role(self):
+        self.config.moe_style = 2
+        self.config.n_shared_experts = 1
+        self.config.inter_size = 640
+        for key, shape in ((W.ffn_w13, (_HIDDEN, 1280)), (W.ffn_w2, (640, _HIDDEN))):
+            self.weights[key] = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+            self.weights[key + FP8_STORAGE_SCALE_SUFFIX] = torch.ones(1)
+        for role in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION):
+            with self.subTest(role=role):
+                parallelism = ParallelismConfig()
+                parallelism.role_type = role
+                layer, _ = self._make_layer(parallelism)
+                expert = layer.mlp.shared_expert
+                self.assertEqual(expert.up_proj.role, role.name)
+                self.assertEqual(expert.down_proj.role, role.name)
+
+    def test_long_bf16_residual_probes_fusion_once_on_fallback(self):
+        rows, width = 32769, 2560
+        with torch.device("meta"):
+            unit = qwen4_exp.GatedResidual(
+                torch.empty(4 * width),
+                torch.empty(1, 4 * width),
+                torch.empty(4 * width, 1),
+                None,
+                hc_mult=4,
+                norm_eps=_EPS,
+            )
+            hyper = torch.empty(rows, 4 * width, dtype=torch.bfloat16)
+            output = torch.empty(rows, width, dtype=torch.bfloat16)
+            gates = torch.empty(rows, 4, dtype=torch.bfloat16)
+        with (
+            patch(
+                "rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm.try_inject_grouped_norm",
+                return_value=None,
+            ) as probe,
+            patch.object(unit, "forward", return_value=output) as fallback,
+        ):
+            self.assertIs(unit.forward_with_injection(hyper, output, gates), output)
+        probe.assert_called_once()
+        fallback.assert_called_once()
+
+    def test_small_fp8_residual_skips_grouped_probe_after_quantized_rejection(self):
+        from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
+        from rtp_llm.models_py.triton_kernels.gated_residual import prefill_inject_norm
+
+        with torch.device("meta"):
+            unit = qwen4_exp.GatedResidual(
+                torch.empty(10240),
+                torch.empty(320, 10240),
+                torch.empty(10240, 320),
+                None,
+                hc_mult=4,
+                norm_eps=_EPS,
+            )
+            projection = Fp8Linear.__new__(Fp8Linear)
+            nn.Module.__init__(projection)
+            projection.weight = torch.empty(320, 10240)
+            projection.use_scaled_mm = True
+            unit.down_projection = projection
+            hyper = torch.empty(8, 10240, dtype=torch.bfloat16)
+            output = torch.empty(8, 2560, dtype=torch.bfloat16)
+            gates = torch.empty(8, 4, dtype=torch.bfloat16)
+
+        with (
+            patch.object(unit, "_can_use_persistent_mix", return_value=False),
+            patch.object(prefill_inject_norm, "try_inject_grouped_norm") as grouped,
+            patch.object(unit, "forward", return_value=output) as fallback,
+        ):
+            self.assertIs(unit.forward_with_injection(hyper, output, gates), output)
+        grouped.assert_not_called()
+        fallback.assert_called_once()
 
     def test_wiring_matches_a_hand_rolled_two_stage_reference(self):
         hyper_states = torch.randn(3, self.hc_hidden)
@@ -118,6 +194,27 @@ class Qwen4ExpDecoderLayerTest(TestCase):
     def test_rejects_a_narrow_stream(self):
         with self.assertRaisesRegex(ValueError, "gated residual features"):
             self._run(torch.randn(3, _HIDDEN))
+
+    def test_prefill_workspace_is_explicit_for_gdn_and_routed_experts(self):
+        hyper_states = torch.randn(3, self.hc_hidden)
+        layer, attention, _ = self._run(hyper_states)
+        meta = qwen3_next.Qwen3NextMetadata()
+        workspace = object()
+        for active in (workspace, None):
+            meta.prefill_workspace = active
+            with (
+                patch.object(attention, "forward", wraps=attention.forward) as attn,
+                patch.object(
+                    layer.mlp.fused_moe, "forward", wraps=layer.mlp.fused_moe.forward
+                ) as experts,
+            ):
+                layer(hyper_states, None, attn_meta=meta)
+            self.assertIs(attn.call_args.kwargs["attn_meta"].prefill_workspace, active)
+            extra = experts.call_args.kwargs["extra_expert_args"]
+            if active is None:
+                self.assertIsNone(extra)
+            else:
+                self.assertIs(extra["prefill_workspace"], active)
 
     def test_linear_layer_forwards_the_configured_norm_activation(self):
         # Qwen4-Exp checkpoints gate the GDN output norm with output_gate_type
@@ -358,10 +455,12 @@ class Qwen4ExpFmhaRoutingTest(TestCase):
             INDEXER_ROPE_POS_TAG: object(),
         }
 
+        receipt = object()
         context = model._qsa_runtime_context(
-            3, main_cache, main_inputs, attention_inputs
+            3, main_cache, main_inputs, attention_inputs, prefill_receipt=receipt
         )
 
+        self.assertIs(context.prefill_receipt, receipt)
         self.assertIs(context.main_cache, main_cache)
         self.assertIs(context.main_inputs, main_inputs)
         self.assertEqual(context.indexer_kv_cache.tag, INDEXER_KV_TAG)

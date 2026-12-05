@@ -6,6 +6,7 @@ from rtp_llm.models_py.kernels.cuda.fp8_kernel import scaled_fp8_per_tensor_quan
 from rtp_llm.models_py.triton_kernels.common.fp8_small_quant import (
     try_silu_mul_fp8_quant,
     try_small_fp8_quant,
+    try_tiled_fp8_quant,
 )
 
 MODULE = "rtp_llm.models_py.triton_kernels.common.fp8_small_quant"
@@ -150,6 +151,54 @@ class Fp8SmallQuantTest(unittest.TestCase):
                     )
                 )
             graph.reset()
+
+    def test_tiled_quant_matches_native_for_verify_widths(self):
+        for rows, width in (
+            (7, 10240),
+            (16, 10240),
+            (32, 2560),
+            (64, 2560),
+            (64, 10240),
+            (32, 640),
+        ):
+            x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+            x[0, 0] = float("nan")
+            pad = torch.empty(
+                ((rows + 15) // 16 * 16, width),
+                device=x.device,
+                dtype=torch.float8_e4m3fn,
+            )
+            for value in (x, x * 0, x * float("inf")):
+                a = try_tiled_fp8_quant(value, output=pad)
+                b = scaled_fp8_per_tensor_quant(value, output=torch.empty_like(pad))
+                self.assertTrue(
+                    torch.equal(a[0].view(torch.uint8), b[0].view(torch.uint8))
+                )
+                self.assertTrue(torch.equal(a[1], b[1]))
+
+    def test_sharded_shared_expert_activation_quantization(self):
+        import flashinfer
+
+        for width in (80, 160, 320, 640):
+            for rows in (2,) if width == 640 else (1, 2, 4, 8, 16, 32, 64):
+                gate_up = torch.randn(
+                    rows, 2 * width, device="cuda", dtype=torch.bfloat16
+                )
+                gate_up[0, 0] = float("nan")
+                activated = flashinfer.activation.silu_and_mul(gate_up)
+                padded = torch.empty(
+                    ((rows + 15) // 16 * 16, width),
+                    device="cuda",
+                    dtype=torch.float8_e4m3fn,
+                )
+                expected = scaled_fp8_per_tensor_quant(activated, output=padded)
+                actual = try_silu_mul_fp8_quant(
+                    gate_up, output=torch.empty_like(padded)
+                )
+                for a, b in zip(actual, expected):
+                    self.assertTrue(
+                        torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                    )
 
     def test_shared_silu_mul_quant_matches_two_kernel_contract(self):
         import flashinfer

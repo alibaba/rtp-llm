@@ -68,9 +68,14 @@ def mark_projection_for_restart(weights, module):
 
 
 class Qwen4LinearFactory:
-    @classmethod
+    create_linear = LinearFactory.create_linear
+    create_merged_linear = LinearFactory.create_merged_linear
+
+    def __init__(self, parallelism_config):
+        self.role = parallelism_config.role_type
+
     def create_linear_from_weights(
-        cls,
+        self,
         weights,
         weight_key,
         scale_key=None,
@@ -86,6 +91,7 @@ class Qwen4LinearFactory:
                 weights[weight_key].t().contiguous(),
                 storage_scale,
                 weights.get(bias_key) if bias_key else None,
+                role=self.role,
             )
             mark_projection_for_restart(weights, module)
             return module
@@ -99,6 +105,3 @@ class Qwen4LinearFactory:
             weight_scale_2_key,
             input_scale_key,
         )
-
-    create_linear = LinearFactory.create_linear
-    create_merged_linear = LinearFactory.create_merged_linear

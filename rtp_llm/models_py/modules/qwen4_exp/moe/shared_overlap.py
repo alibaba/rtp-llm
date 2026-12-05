@@ -10,6 +10,9 @@ from functools import lru_cache
 import torch
 
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
+from rtp_llm.models_py.modules.base.common.fp8_linear import project_fp8_pair
+from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import FusedMoe
+from rtp_llm.models_py.modules.factory.fused_moe.defs.type import ExecutorType
 from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP
 
 
@@ -25,10 +28,35 @@ class Qwen4MoeLayer(GenericMoeLayer):
     _shared_stream = None
     _reused_shared_stream = None
 
+    def _create_fused_moe(
+        self, weights, moe_config, max_generate_batch_size, enable_cuda_graph
+    ):
+        fused_moe = super()._create_fused_moe(
+            weights, moe_config, max_generate_batch_size, enable_cuda_graph
+        )
+        if isinstance(fused_moe, FusedMoe) and self.top_k == 10:
+            executor = fused_moe.fused_experts
+            if executor.executor_type() == ExecutorType.CUTLASS_NVFP4:
+                from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.cutlass_nvfp4_executor import (
+                    CutlassNvfp4Executor,
+                    CutlassNvfp4PrefillTiling,
+                )
+
+                if (
+                    isinstance(executor, CutlassNvfp4Executor)
+                    and executor.ep_size == 2
+                    and executor.tp_size == 1
+                    and executor.w1.shape == (256, 1280, 160)
+                    and executor.w2.shape == (256, 2560, 40)
+                ):
+                    executor.prefill_tiling = CutlassNvfp4PrefillTiling(
+                        min_rows=32769, tile_rows=24576, top_k=self.top_k
+                    )
+        return fused_moe
+
     def prepare_shared_expert_overlap(self) -> None:
         """Allocate streams only for the explicitly qualified Qwen4 layout."""
         from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
-        from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import FusedMoe
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.cutlass_nvfp4_executor import (
             CutlassNvfp4Executor,
         )
@@ -78,7 +106,9 @@ class Qwen4MoeLayer(GenericMoeLayer):
         self._shared_input_ready = torch.cuda.Event()
         self._shared_output_ready = torch.cuda.Event()
 
-    def forward(self, hidden_states: torch.Tensor, expert_load=None) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, expert_load=None, *, prefill_workspace=None
+    ) -> torch.Tensor:
         if expert_load is not None:
             return super().forward(hidden_states, expert_load=expert_load)
         stream = self._shared_stream
@@ -101,7 +131,38 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and hidden_states.shape[1] == 2560
             and hidden_states.is_contiguous()
         ):
-            return super().forward(hidden_states)
+            shared = self.shared_expert
+            routed_args = {}
+            if prefill_workspace is not None:
+                routed_args["extra_expert_args"] = {
+                    "prefill_workspace": prefill_workspace
+                }
+            gate_up = None
+            # Routing and the shared gate/up projection see the same unsharded
+            # tokens. Keep their two weight scales and GEMMs independent.
+            if (
+                stream is None
+                and type(shared) is Qwen4DenseMLP
+                and shared.is_gated
+                and not shared._forward_pre_hooks
+                and not shared._forward_hooks
+                and "forward" not in shared.__dict__
+                and hidden_states.is_cuda
+                and hidden_states.ndim == 2
+                and hidden_states.shape[0] > 0
+                and hidden_states.shape[1] == 2560
+                and torch.version.hip is None
+                and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+            ):
+                pair = project_fp8_pair(hidden_states, self.gate, shared.up_proj)
+                if pair is not None:
+                    routed_args["router_logits"], gate_up = pair
+            if not routed_args:
+                return super().forward(hidden_states)
+            experts = self._forward_routed(hidden_states, **routed_args)
+            return self._add_shared_expert(
+                hidden_states, experts, shared_gate_up=gate_up
+            )
 
         main = torch.cuda.current_stream(hidden_states.device)
         capturing = torch.cuda.is_current_stream_capturing()

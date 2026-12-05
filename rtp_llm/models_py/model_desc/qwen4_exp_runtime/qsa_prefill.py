@@ -18,10 +18,12 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
     build_qsa_rope_from_logical_positions,
     is_qsa_rope_style,
 )
+from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+    write_aligned_prefill_cache,
+)
 
 from .qsa_cache_views import _block_table, _same_tensor_metadata, _typed_2d_pool
 from .qsa_selection import select_qsa_paged_tokens
-from .step_metadata import cached_step_value, tensor_signature
 
 
 def write_prefill_indexer_cache(
@@ -30,12 +32,14 @@ def write_prefill_indexer_cache(
     *,
     indexer: Any,
     rope_config: Any,
+    collect_stats: bool = True,
 ) -> tuple[list[int], torch.Tensor, torch.Tensor, dict]:
     """Write one ragged prefill projection to both side pools.
 
     This path requires zero prefixes. Page-aligned prefix reuse uses
     select_prefix_reuse_prefill_tokens and its paged writer instead.
     """
+    self.require_idle_side_cache()
     lengths = self._validate_mode_and_metadata(expect_prefill=True)
     token_count = int(raw_keys.shape[0]) if raw_keys.dim() == 2 else -1
     if token_count < 0 or sum(lengths) != token_count:
@@ -200,8 +204,6 @@ def write_prefill_indexer_cache(
             write_zero_prefix_prefill,
         )
 
-        if self._side_cache_undo is not None:
-            raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
         try:
             fused_result = write_zero_prefix_prefill(
                 raw_keys,
@@ -217,6 +219,7 @@ def write_prefill_indexer_cache(
                 page_size=kv_tokens_per_block,
                 norm_eps=float(indexer.norm_eps),
                 emit_dense_keys=True,
+                collect_stats=collect_stats,
                 host_cu_seqlens=(
                     getattr(self.main_inputs, "cu_seqlens", None)
                     if not self.main_inputs.is_cuda_graph
@@ -236,18 +239,17 @@ def write_prefill_indexer_cache(
         except ValueError:
             # Preserve the runtime's CU diagnostic; error-only checking
             # happens before either side pool was mutated by the writer.
-            if defer_cu:
-                check_cu_partition()
+            check_cu_partition()
             raise
         if fused_result is not None:
-            object.__setattr__(self, "_side_cache_undo", fused_result.pop("undo"))
+            self._side_cache_undo = fused_result.pop("undo")
             return lengths, rope_cos, rope_sin, fused_result
 
     # Unsupported geometry or aliased pages returned without a mutation.
     # The fallback writer still needs the ordinary partition preflight.
     if defer_cu:
         check_cu_partition()
-    result = self._write_indexer_cache_transactional(
+    result = self._write_indexer_cache_with_undo(
         raw_keys,
         cu_seqlens,
         start_positions,
@@ -262,6 +264,7 @@ def write_prefill_indexer_cache(
         kv_tokens_per_block=kv_tokens_per_block,
         state_tokens_per_block=int(self.indexer_state_cache.seq_size_per_block),
         norm_eps=float(indexer.norm_eps),
+        collect_stats=collect_stats,
     )
     return lengths, rope_cos, rope_sin, result
 
@@ -287,6 +290,7 @@ def select_draft_graph_tokens(
         write_draft_window_with_undo_,
     )
 
+    self.require_idle_side_cache()
     inputs = self.main_inputs
     if (
         not self.is_mtp_draft
@@ -418,8 +422,6 @@ def select_draft_graph_tokens(
             device=q.device,
             inv_freq=frequency,
         )
-    if self._side_cache_undo is not None:
-        raise RuntimeError("QSA draft graph side-cache transaction is already active")
     undo = write_draft_window_with_undo_(
         raw_keys,
         inputs.cu_seqlens_device,
@@ -434,7 +436,7 @@ def select_draft_graph_tokens(
         state_table,
         norm_eps=float(indexer.norm_eps),
     )
-    object.__setattr__(self, "_side_cache_undo", undo)
+    self._side_cache_undo = undo
     if prepared is None:
         rotated = apply_partial_rope(q, cos.unsqueeze(1), sin.unsqueeze(1))
         padded = rotated.index_select(0, sources).reshape(batch, lanes, heads, dim)
@@ -559,6 +561,7 @@ def _incremental_prefill_selection(
     the emitted token ids are absolute KV positions.
     """
     label = "draft incremental prefill" if draft else "prefix-reuse prefill"
+    self.require_idle_side_cache()
 
     token_count = int(raw_keys.shape[0]) if raw_keys.dim() == 2 else -1
     plan = self._draft_incremental_prefill_geometry(
@@ -596,7 +599,6 @@ def _incremental_prefill_selection(
         position_state.stage()
     triton_draft_window = (
         draft
-        and max(plan.lengths) <= 4
         and int(plan.ratio) == 4
         and int(plan.head_dim) == 128
         and int(plan.kv_tokens_per_block) == 128
@@ -607,15 +609,11 @@ def _incremental_prefill_selection(
             write_draft_window_with_undo_,
         )
 
-        if self._side_cache_undo is not None:
-            raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
         undo = write_draft_window_with_undo_(
             raw_keys,
             plan.cu_seqlens,
-            plan.prefixes.to(torch.int32).contiguous(),
-            self.main_inputs.input_lengths.to(
-                device=raw_keys.device, dtype=torch.int32
-            ).contiguous(),
+            plan.device_prefixes,
+            plan.device_lengths,
             plan.rope_cos,
             plan.rope_sin,
             indexer.k_norm_gamma,
@@ -625,9 +623,28 @@ def _incremental_prefill_selection(
             plan.state_table,
             norm_eps=float(indexer.norm_eps),
         )
-        object.__setattr__(self, "_side_cache_undo", undo)
-    elif draft or not _try_prefix_prefill_write(self, plan, raw_keys, indexer):
-        self._write_indexer_cache_transactional(
+        self._side_cache_undo = undo
+    elif (
+        not draft
+        and (undo := _try_prefix_prefill_write(self, plan, raw_keys, indexer))
+        is not None
+    ):
+        self._side_cache_undo = undo
+    elif plan.aligned_write is not None:
+        undo = write_aligned_prefill_cache(
+            raw_keys,
+            plan.rope_cos,
+            plan.rope_sin,
+            indexer.k_norm_gamma,
+            plan.kv_pool,
+            plan.state_pool,
+            plan.aligned_write,
+            ratio=plan.ratio,
+            norm_eps=float(indexer.norm_eps),
+        )
+        self._side_cache_undo = undo
+    else:
+        self._write_indexer_cache_with_undo(
             raw_keys,
             plan.cu_seqlens,
             plan.prefixes,
@@ -642,6 +659,7 @@ def _incremental_prefill_selection(
             kv_tokens_per_block=int(plan.kv_tokens_per_block),
             state_tokens_per_block=int(plan.state_tokens_per_block),
             norm_eps=float(indexer.norm_eps),
+            collect_stats=False,
             rope_is_token_aligned=True,
         )
 
@@ -730,36 +748,30 @@ def _try_prefix_prefill_write(context, plan, raw_keys, indexer):
         or plan.rope_cos.dtype != torch.bfloat16
         or plan.rope_sin.dtype != torch.bfloat16
     ):
-        return False
+        return None
 
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
         prepare_prefix_write_tables,
         write_prefix_prefill,
     )
 
-    inputs = context.main_inputs
-    cu = inputs.cu_seqlens_device
-    pool_sizes = (plan.state_pool.shape[0], plan.kv_pool.shape[0])
-    tables = cached_step_value(
-        context,
-        (
-            "prefix_prefill_write_tables",
-            tensor_signature(inputs.prefix_lengths),
-            tensor_signature(cu),
-            tensor_signature(plan.kv_table),
-            tensor_signature(plan.state_table),
-            tuple(plan.lengths),
-            pool_sizes,
-        ),
-        lambda: prepare_prefix_write_tables(
-            cu, plan.lengths, plan.prefixes, plan.kv_table, plan.state_table, pool_sizes
-        ),
-    )
-    if tables is None:
-        return False
-    if context._side_cache_undo is not None:
-        raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
-    undo = write_prefix_prefill(
+    cu = context.main_inputs.cu_seqlens_device
+    if plan.aligned_write is not None:
+        tables = plan.aligned_write.padded_block_tables()
+    elif context.is_mtp_draft:
+        tables = prepare_prefix_write_tables(
+            cu,
+            plan.lengths,
+            plan.prefixes,
+            plan.kv_table,
+            plan.state_table,
+            (plan.state_pool.shape[0], plan.kv_pool.shape[0]),
+        )
+        if tables is None:
+            return None
+    else:
+        return None
+    return write_prefix_prefill(
         raw_keys,
         cu,
         plan.lengths,
@@ -771,12 +783,35 @@ def _try_prefix_prefill_write(context, plan, raw_keys, indexer):
         tables,
         norm_eps=float(indexer.norm_eps),
     )
-    object.__setattr__(context, "_side_cache_undo", undo)
-    return True
+
+
+def _prefix_score_windows(lengths, chunk_rows):
+    # A rectangular batch already has request-relative score columns. Group
+    # whole requests only when they fit both the workspace and the same
+    # large-row TopK dispatch (33..8192 rows). Ragged requests stay packed.
+    length = lengths[0]
+    if length > 32 and len(lengths) > 1 and all(n == length for n in lengths):
+        requests = min(chunk_rows, 8192) // length
+        if requests >= 2:
+            for first in range(0, len(lengths), requests):
+                end = min(first + requests, len(lengths))
+                yield slice(first, end), slice(0, length), slice(
+                    first * length, end * length
+                )
+            return
+
+    offset = 0
+    for request, length in enumerate(lengths):
+        for start in range(0, length, chunk_rows):
+            end = min(start + chunk_rows, length)
+            yield slice(request, request + 1), slice(start, end), slice(
+                offset + start, offset + end
+            )
+        offset += length
 
 
 def _select_prefix_prefill_chunks(q, weights, plan):
-    """Bound score storage without padding the batch to its longest request."""
+    """Score packed suffixes against their own page tables within the logits budget."""
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
@@ -785,48 +820,42 @@ def _select_prefix_prefill_chunks(q, weights, plan):
     chunk_rows = max(1, _MAX_SCORE_WORKSPACE_BYTES // max(1, columns * 4))
     # Preserve the MMA producer used by a long batch even for a short tail.
     minimum_rows = min(16, chunk_rows) if max(plan.lengths) >= 16 else 1
-    output = torch.empty(
-        (q.shape[0], int(plan.token_budget) + int(plan.ratio) - 1),
-        dtype=torch.int32,
-        device=q.device,
-    )
-    offset = 0
-    for request, length in enumerate(plan.lengths):
-        table = plan.kv_table[request : request + 1]
-        for start in range(0, length, chunk_rows):
-            end = min(start + chunk_rows, length)
-            rows = end - start
-            queries = q[offset + start : offset + end]
-            row_weights = weights[offset + start : offset + end]
-            contexts = plan.compressed_lengths[request : request + 1, start:end]
-            if rows < minimum_rows:
-                padding = minimum_rows - rows
-                queries = torch.cat((queries, queries[-1:].expand(padding, -1, -1)))
-                row_weights = torch.cat(
-                    (row_weights, row_weights[-1:].expand(padding, -1))
-                )
-                contexts = torch.cat(
-                    (contexts, contexts.new_zeros((1, padding))), dim=1
-                )
-            logits = qsa_paged_indexer_score(
-                queries.unsqueeze(0),
-                row_weights,
-                plan.kv_pool.flatten(0, 1),
-                table,
-                contexts.contiguous(),
-                block_size=int(plan.kv_entries_per_block),
-                max_ctx_len=columns,
-                validate_block_table=False,
-            )
-            selected = select_qsa_paged_tokens(
-                logits[:rows],
-                plan.visible_lengths[request, start:end].to(torch.int32),
-                compress_ratio=int(plan.ratio),
-                token_budget=int(plan.token_budget),
-                validate_lengths=False,
-                scores_are_masked=True,
-            )
-            output[offset + start : offset + end].copy_(selected)
-            del logits, selected
-        offset += length
+    output = None
+    width = int(plan.token_budget) + int(plan.ratio) - 1
+    for requests, local, packed in _prefix_score_windows(plan.lengths, chunk_rows):
+        queries = q[packed]
+        row_weights = weights[packed]
+        contexts = plan.compressed_lengths[requests, local]
+        batch, rows = contexts.shape
+        live_rows = queries.shape[0]
+        if rows < minimum_rows:
+            # A short tail is always from a single request.
+            padding = minimum_rows - rows
+            queries = torch.cat((queries, queries[-1:].expand(padding, -1, -1)))
+            row_weights = torch.cat((row_weights, row_weights[-1:].expand(padding, -1)))
+            contexts = torch.cat((contexts, contexts.new_zeros((1, padding))), dim=1)
+        logits = qsa_paged_indexer_score(
+            queries.reshape(batch, -1, *q.shape[1:]),
+            row_weights,
+            plan.kv_pool.flatten(0, 1),
+            plan.kv_table[requests],
+            contexts.contiguous(),
+            block_size=int(plan.kv_entries_per_block),
+            max_ctx_len=columns,
+            validate_block_table=False,
+        )
+        selected = select_qsa_paged_tokens(
+            logits[:live_rows],
+            plan.visible_lengths[requests, local].reshape(-1).to(torch.int32),
+            compress_ratio=int(plan.ratio),
+            token_budget=int(plan.token_budget),
+            validate_lengths=False,
+            scores_are_masked=True,
+        )
+        if live_rows == q.shape[0]:
+            return selected
+        if output is None:
+            output = q.new_empty((q.shape[0], width), dtype=torch.int32)
+        output[packed].copy_(selected)
+        del logits, selected
     return output

@@ -27,6 +27,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 )
 
 from .step_metadata import (
+    cached_indexer_padding,
     cached_query_geometry,
     cached_step_value,
     cached_text_rope,
@@ -49,6 +50,7 @@ def select_decode_tokens(
     compression group, to the compressed KV pool).  The same projected q is
     then rotated and scored against every visible compressed entry.
     """
+    self.require_idle_side_cache()
     graph_decode = bool(self.main_inputs.is_cuda_graph)
     checks = self.take_prewrite_checks()
     input_lengths = self._validate_mode_and_metadata(
@@ -223,17 +225,21 @@ def select_decode_tokens(
         device=q.device,
     )
 
-    active = state_table.ne(0).any(dim=1) if self.main_inputs.is_s_padded else None
-
     if prepared is None:
         visible, compressed, _, block_starts = cached_query_geometry(
             self, sequence_lengths, 1, ratio
         )
         visible_token_lengths = visible.reshape(-1)
         compressed_lengths = compressed.reshape(-1)
-    if active is not None:
-        visible_token_lengths = torch.where(active, visible_token_lengths, 0)
-        compressed_lengths = torch.where(active, compressed_lengths, 0)
+    if self.main_inputs.is_s_padded:
+        _, visible, compressed = cached_indexer_padding(
+            self,
+            visible_token_lengths.view(-1, 1),
+            compressed_lengths.view(-1, 1),
+            state_table,
+        )
+        visible_token_lengths = visible.flatten()
+        compressed_lengths = compressed.flatten()
     compressed_capacity = int(kv_table.shape[1]) * kv_entries_per_block
     exceeds_capacity = host_max_compressed > compressed_capacity
     if exceeds_capacity:
@@ -301,8 +307,6 @@ def select_decode_tokens(
             "qwen4_exp QSA Graph decode requires the fixed-shape Triton writer"
         )
     if fused_writer:
-        if self._side_cache_undo is not None:
-            raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
         undo = write_decode_key_with_undo_(
             raw_keys,
             sequence_lengths,
@@ -315,10 +319,10 @@ def select_decode_tokens(
             state_table,
             norm_eps=float(indexer.norm_eps),
         )
-        object.__setattr__(self, "_side_cache_undo", undo)
+        self._side_cache_undo = undo
     else:
         cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device=q.device)
-        self._write_indexer_cache_transactional(
+        self._write_indexer_cache_with_undo(
             raw_keys,
             cu_seqlens,
             sequence_lengths.to(torch.int64),
@@ -333,6 +337,7 @@ def select_decode_tokens(
             kv_tokens_per_block=kv_tokens_per_block,
             state_tokens_per_block=int(self.indexer_state_cache.seq_size_per_block),
             norm_eps=float(indexer.norm_eps),
+            collect_stats=False,
             rope_is_token_aligned=True,
         )
 

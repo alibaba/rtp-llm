@@ -14,9 +14,7 @@ from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     exact_head_rms_norm,
 )
-from rtp_llm.models_py.modules.qwen4_exp.weight_views import (
-    Qwen4LinearFactory as LinearFactory,
-)
+from rtp_llm.models_py.modules.qwen4_exp.weight_views import Qwen4LinearFactory
 from rtp_llm.ops import HybridAttentionType, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs
 from rtp_llm.utils.model_weight import W
@@ -183,14 +181,18 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         ) != (self.hc_hidden_size,):
             raise RuntimeError("qwen4_exp MTP pre-FC norm weight shape is invalid")
 
-        embedding = None
+        embedding = hidden = None
         if inputs_embeds.is_cuda and torch.version.hip is None:
             from rtp_llm.models_py.kernels.cuda.qwen4_mtp_norm import (
                 try_mtp_embedding_rms_norm,
+                try_mtp_hidden_rms_norm,
             )
 
             embedding = try_mtp_embedding_rms_norm(
                 inputs_embeds, self.embedding_gamma, self.norm_eps
+            )
+            hidden = try_mtp_hidden_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
             )
         if embedding is None:
             embedding = exact_head_rms_norm(
@@ -199,7 +201,10 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         # The MTP pre-FC norm spans the entire HC stream, before the branch
         # reshape (SGLang Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared).
         # Main-model HC norms remain branch-local.
-        hidden = exact_head_rms_norm(input_hiddens, self.hidden_gamma, self.norm_eps)
+        if hidden is None:
+            hidden = exact_head_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
+            )
         hidden = hidden.unflatten(-1, (self.hc_mult, self.hidden_size))
 
         # fc_embedding/fc_hidden are hidden_size-wide matrices.  Apply them to
@@ -275,6 +280,7 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
             self.cuda_graph_position_id_len_factor(),
             int(inputs.input_ids.numel()),
             state_cache=self.kv_cache,
+            capture_groups=groups,
         )
 
     def _build_attn_meta(self, inputs, device, is_cuda_graph=False):
@@ -320,15 +326,16 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         if getattr(model_config, "enable_qwen4_ple", False):
             raise RuntimeError("qwen4_exp MTP model descriptor does not support PLE")
         weights = self.weight
+        linear_factory = Qwen4LinearFactory(parallelism_config)
         self.mtp_input_projection = Qwen4ExpMTPInputProjection(
             weights.get_global_weight(W.multi_tokens_predict_enorm),
             weights.get_global_weight(W.multi_tokens_predict_hnorm),
-            LinearFactory.create_linear_from_weights(
+            linear_factory.create_linear_from_weights(
                 weights.global_weights,
                 W.qwen4_mtp_fc_embedding_w,
                 hw_kernel_config=py_hw_kernel_config,
             ),
-            LinearFactory.create_linear_from_weights(
+            linear_factory.create_linear_from_weights(
                 weights.global_weights,
                 W.qwen4_mtp_fc_hidden_w,
                 hw_kernel_config=py_hw_kernel_config,

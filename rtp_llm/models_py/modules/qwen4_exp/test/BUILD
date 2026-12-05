@@ -120,6 +120,17 @@ models_py_test(
 )
 
 models_py_test(
+    name = "indexer_prefill_sm120_test",
+    src = "qsa/indexer_prefill_triton_test.py",
+    args = [
+        "IndexerPrefillTritonTest.test_cold_prefill_preserves_cached_bf16_rounding",
+        "IndexerPrefillTritonTest.test_packed_suffix_matches_runtime_cache_bytes_and_rollback",
+    ],
+    gpu = "RTX_5000_PRO_CU13",
+    deps = _REFERENCE_DEPS,
+)
+
+models_py_test(
     name = "moe_topk_triton_test",
     src = "moe/moe_topk_triton_test.py",
     gpu = "RTX_5000_PRO_CU13",
@@ -477,6 +488,7 @@ test_suite(
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_norm_rope_test",
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_paged_score_test",
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_prefill_score_test",
+        ":indexer_prefill_sm120_test",
         ":indexer_prefill_triton_test",
         ":indexer_rope_triton_test",
         ":main_qk_cache_test",

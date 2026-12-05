@@ -434,6 +434,9 @@ def chunk_gated_delta_rule_fwd_h(
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
     state_dtype: torch.dtype | None = None,
+    *,
+    reuse_u: bool = False,
+    state_workspace=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Args:
@@ -442,6 +445,8 @@ def chunk_gated_delta_rule_fwd_h(
             generic Triton fallback path and the Gluon/AMD CDNA4 path.
             If ``None``, defaults to fp32 on all backends to preserve
             precision (the kernel accumulates in fp32 internally).
+        reuse_u: allow the Triton recurrence to overwrite the private u
+            scratch supplied by recompute_w_u_fwd with its updated values.
     """
     # Gluon dispatch for AMD CDNA4 (MI355X): ~10-18% faster for TP2 H≤32 T≤64K
     try:
@@ -516,12 +521,21 @@ def chunk_gated_delta_rule_fwd_h(
         h_dtype = state_dtype
     # V-first cache layout, matches the on-disk ssm_states declaration
     # (B, blocks, H, V, K) and SGL main / FLA state_v_first=True.
-    h = k.new_empty(B, NT, H, V, K, dtype=h_dtype)
+    if state_workspace is not None and h_dtype == torch.float32:
+        shape = (B, NT, H, V, K)
+        size = B * NT * H * V * K * 4
+        h = state_workspace.bytes(size).view(h_dtype).view(shape)
+    else:
+        h = k.new_empty(B, NT, H, V, K, dtype=h_dtype)
     final_state = (
         k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
     )
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    v_new = None
+    if save_new_value:
+        # A CTA owns one sequence, head and disjoint V tile. It reads each
+        # token's u once before storing v_new at the same address.
+        v_new = u if reuse_u else torch.empty_like(u)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)

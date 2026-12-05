@@ -19,7 +19,9 @@ COMPRESS_RATIO = tl.constexpr(PREFILL_COMPRESS_RATIO)
 from rtp_llm.models_py.kernels.cuda.qsa.indexer_prefill import (
     _kv_snapshot,
     _kv_write,
+    _kv_write_packed,
     _metadata,
+    _prefix_write_tables,
     _restore_slots,
     _state_snapshot,
     _state_write,
@@ -89,6 +91,7 @@ def write_zero_prefix_prefill(
     page_size,
     norm_eps,
     emit_dense_keys=False,
+    collect_stats=True,
     host_cu_seqlens=None,
     host_kv_table=None,
     host_state_table=None,
@@ -167,6 +170,7 @@ def write_zero_prefix_prefill(
         page_size=page_size,
         norm_eps=norm_eps,
         emit_dense_keys=emit_dense_keys,
+        collect_stats=collect_stats,
     )
 
 
@@ -218,6 +222,52 @@ def prepare_prefix_write_tables(
 ):
     """Resolve each aligned suffix's destination pages once per forward."""
     pages = triton.cdiv(max(lengths), 128)
+    batch = len(lengths)
+    if (
+        cu.is_cuda
+        and torch.version.hip is None
+        and 0 < batch * pages <= 512
+        and kv_table.dtype == state_table.dtype == torch.int32
+    ):
+        # A single block can compare all writable page IDs, including aliases
+        # between requests. Physical IDs in the reused prefix are irrelevant.
+        expected = torch.tensor(
+            [0, *itertools.accumulate(lengths)],
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        ).to(cu.device, non_blocking=True)
+        kv = kv_table.new_empty((batch, pages))
+        state = state_table.new_empty((batch, pages))
+        flags = cu.new_empty((), dtype=torch.int32)
+        state_size, kv_size = pool_sizes
+        _prefix_write_tables[(1,)](
+            cu,
+            expected,
+            prefixes,
+            kv_table,
+            state_table,
+            kv,
+            state,
+            flags,
+            batch,
+            pages,
+            cu.stride(0),
+            prefixes.stride(0),
+            kv_table.shape[1],
+            *kv_table.stride(),
+            state_table.shape[1],
+            *state_table.stride(),
+            kv_size,
+            state_size,
+            triton.next_power_of_2(batch + 1),
+            max(2, triton.next_power_of_2(batch * pages)),
+            num_warps=4,
+        )
+        verdict = int(flags.item())
+        if verdict & 1:
+            raise ValueError("QSA prefill has invalid cu_seqlens or physical block ids")
+        return None if verdict & 2 else (kv, state)
     columns = (prefixes[:, None] // 128) + torch.arange(pages, device=cu.device)
 
     def suffix(table):
@@ -279,12 +329,15 @@ def _write_prefill_window(
     norm_eps,
     emit_dense_keys=False,
     packed_rope=False,
+    collect_stats=False,
 ):
     batch, maximum = len(lengths), max(lengths)
     pages, groups = triton.cdiv(maximum, page_size), maximum // 4
     device = raw_keys.device
-    # index_qk_proj exposes K as a strided slice of the joint Q/K output.
-    raw_keys = raw_keys.contiguous()
+    # Cold prefill uses its original contiguous projection and reduction layout.
+    # Its cached BF16 keys can change if the compiler reassociates this reduction.
+    if not packed_rope or raw_keys.stride(1) != 1:
+        raw_keys = raw_keys.contiguous()
     dense_keys = (
         torch.empty((batch, groups, 128), device=device, dtype=torch.bfloat16)
         if emit_dense_keys
@@ -330,7 +383,7 @@ def _write_prefill_window(
             PAGE=page_size,
             num_warps=4,
         )
-    if not packed_rope:
+    if collect_stats:
         token_state_slots = torch.empty(
             raw_keys.shape[0], dtype=torch.int64, device=device
         )
@@ -343,11 +396,27 @@ def _write_prefill_window(
             cu_seqlens,
             state_slots,
             state_pool,
+            raw_row_stride=raw_keys.stride(0),
             PAGES=pages,
             PAGE=page_size,
             num_warps=4,
         )
-        if groups:
+        if groups and packed_rope:
+            _kv_write_packed[(groups, batch)](
+                raw_keys,
+                cu_seqlens,
+                rope_cos,
+                rope_sin,
+                gamma,
+                kv_slots,
+                kv_pool,
+                GROUPS=groups,
+                raw_row_stride=raw_keys.stride(0),
+                EPS=norm_eps,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        elif groups:
             _kv_write[(groups, batch)](
                 raw_keys,
                 cu_seqlens,
@@ -361,11 +430,10 @@ def _write_prefill_window(
                 MAX_LENGTH=maximum,
                 EPS=norm_eps,
                 EMIT_DENSE=emit_dense_keys,
-                PACKED_ROPE=packed_rope,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-        if not packed_rope:
+        if collect_stats:
             _metadata[(batch, triton.cdiv(maximum, 128))](
                 cu_seqlens,
                 state_table,
@@ -382,14 +450,15 @@ def _write_prefill_window(
         restore_padded_indexer_cache(undo)
         torch.cuda.current_stream(device).synchronize()
         raise
-    if packed_rope:
-        return {"undo": undo}
-    return dict(
-        state_slots=token_state_slots,
-        kv_slots=token_kv_slots,
-        completed=completed,
-        num_state_writes=sum(lengths),
-        num_kv_writes=sum(n // 4 for n in lengths),
-        undo=undo,
-        **({"block_keys": dense_keys} if emit_dense_keys else {}),
-    )
+    result = {"undo": undo}
+    if emit_dense_keys:
+        result["block_keys"] = dense_keys
+    if collect_stats:
+        result.update(
+            state_slots=token_state_slots,
+            kv_slots=token_kv_slots,
+            completed=completed,
+            num_state_writes=sum(lengths),
+            num_kv_writes=sum(n // 4 for n in lengths),
+        )
+    return result

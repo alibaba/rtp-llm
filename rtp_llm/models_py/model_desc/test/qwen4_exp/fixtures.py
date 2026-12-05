@@ -200,6 +200,7 @@ class PLERuntimeFixture:
         self.model.config = SimpleNamespace(
             is_mtp=False,
             num_layers=2,
+            enable_qwen4_qsa=False,
             special_tokens=SimpleNamespace(eos_token_id=7),
         )
         self.model.parallelism_config = SimpleNamespace(

@@ -60,6 +60,7 @@ class QsaMainMetadataTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=owner.attn_inputs,
+            prefill_receipt=None,
             _target_verify_plan=SimpleNamespace(visible_lengths=visible),
             validate_before_projection=Mock(),
         )
@@ -84,6 +85,7 @@ class QsaMainMetadataTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=inputs,
+            prefill_receipt=None,
             _target_verify_plan=SimpleNamespace(visible_lengths=visible),
             validate_before_projection=Mock(),
             metadata_cache={},

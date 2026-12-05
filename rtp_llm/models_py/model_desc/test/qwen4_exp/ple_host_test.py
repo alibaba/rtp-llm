@@ -82,6 +82,33 @@ class PLEHostPagePairsTest(TestCase):
         self.assertEqual(blocks.tolist(), [2, 3])
         self.assertEqual(writable.tolist(), [True, True])
 
+    def test_upload_reuse_requires_the_same_host_pair(self):
+        table = torch.tensor([[1, 2], [3, 4]], device="cuda", dtype=torch.int32)
+        inputs = SimpleNamespace(kv_cache_block_id_device=table)
+        rows = torch.tensor([0, 1], device="cpu", dtype=torch.long)
+        pages = torch.tensor([1, 0], device="cpu", dtype=torch.long)
+        uploaded = {}
+
+        def blocks(row_indices, page_indices):
+            result, _ = PLECacheViews._physical_blocks_for_pairs(
+                inputs,
+                PLE_STATE_TAG,
+                row_indices,
+                page_indices,
+                5,
+                table.device,
+                uploaded_indices=uploaded,
+            )
+            return result.tolist()
+
+        self.assertEqual(blocks(rows, pages), [2, 3])
+        first_upload = uploaded[table.device][2]
+        self.assertEqual(blocks(rows, pages), [2, 3])
+        self.assertIs(uploaded[table.device][2], first_upload)
+        self.assertEqual(blocks(rows, pages.flip(0)), [1, 4])
+        self.assertIsNot(uploaded[table.device][2], first_upload)
+        self.assertEqual(blocks(rows.flip(0), pages), [4, 1])
+
     def test_host_staging_with_cuda_as_default_device(self):
         from rtp_llm.models_py.triton_kernels.causal_conv1d.causal_conv1d import (
             prepare_causal_conv1d_metadata,
