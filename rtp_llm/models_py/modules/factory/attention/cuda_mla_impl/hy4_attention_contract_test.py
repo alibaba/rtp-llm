@@ -38,16 +38,6 @@ class Hy4AttentionContractTest(unittest.TestCase):
             self.assertIs(result, impl.return_value)
             impl.support_parallelism_config.assert_called_once()
 
-    def test_fp8_constructor_preserves_glm_heads_and_accepts_explicit_padding(self):
-        def initialize(op, *args, **kwargs):
-            op.num_heads = 64
-
-        with mock.patch.object(sparse.SparseMlaOp, "__init__", initialize):
-            self.assertEqual(sparse.SparseMlaFp8Op().bf16_num_heads, 64)
-            self.assertEqual(
-                sparse.SparseMlaFp8Op(bf16_prefill_num_heads=128).bf16_num_heads, 128
-            )
-
     def setUp(self):
         self.q = torch.randn(2, 2, 4)
         self.kv = torch.zeros(2, 1, 4, dtype=torch.uint8)
@@ -59,7 +49,6 @@ class Hy4AttentionContractTest(unittest.TestCase):
     def _op(self, cls):
         op = cls.__new__(cls)
         op.num_heads = 2
-        op.bf16_num_heads = 2
         op.kv_lora_rank = 3
         op.qk_rope_head_dim = 1
         op.scale = 0.5

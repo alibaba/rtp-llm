@@ -37,22 +37,6 @@ class Hy4AttentionSinkTest(unittest.TestCase):
         self.assertTrue(torch.isneginf(padded_sink[3:]).all())
         self.assertEqual(torch.count_nonzero(padded_query[:, 3:]).item(), 0)
 
-    def test_bf16_prefill_can_override_fp8_head_envelope(self):
-        op = SparseMlaOp.__new__(SparseMlaOp)
-        op.num_heads = 64
-        query = torch.randn(2, 64, 8)
-        sink = torch.randn(64, dtype=torch.float32)
-
-        padded_query, padded_sink, actual_heads = op._pad_query_and_sink(
-            query, sink, kernel_heads=128
-        )
-
-        self.assertEqual(actual_heads, 64)
-        self.assertEqual(tuple(padded_query.shape), (2, 128, 8))
-        self.assertEqual(tuple(padded_sink.shape), (128,))
-        self.assertTrue(torch.isneginf(padded_sink[64:]).all())
-        self.assertEqual(torch.count_nonzero(padded_query[:, 64:]).item(), 0)
-
     def test_sink_head_count_must_match_unpadded_query(self):
         op = SparseMlaOp.__new__(SparseMlaOp)
         op.num_heads = 64

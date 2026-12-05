@@ -415,18 +415,28 @@ class SparseMlaFp8CPOpTest(TestCase):
         )
 
         device = self.device
-        op = object.__new__(SparseMlaFp8CPOp)
+        op = SparseMlaFp8CPOp(
+            num_heads=64,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            qk_nope_head_dim=128,
+            page_size=64,
+            softmax_extra_scale=1.0,
+            top_k=128,
+            parallelism_config=SimpleNamespace(
+                tp_rank=0,
+                tp_size=2,
+                prefill_cp_config=SimpleNamespace(kv_cache_sharded=True),
+            ),
+        )
         op.kv_restore_unpad_indices = torch.arange(2, dtype=torch.long, device=device)
-        op.kv_cache_write_op = SimpleNamespace(forward=lambda *_args, **_kwargs: None)
-        op.write_cache_store_impl = None
-        op.attn_inputs = None
-        op.kv_cache_sharded = True
+        op.kv_cache_write_op = SimpleNamespace(
+            kv_cache_type="fp8_ds_mla", forward=lambda *_args, **_kwargs: None
+        )
         op._gather = SimpleNamespace(
             total_kv_len=2,
             batch_size=1,
         )
-        op.kv_lora_rank = 512
-        op.qk_rope_head_dim = 64
         op.sharded_local_kv_lens = torch.tensor([64], dtype=torch.int32, device=device)
         op.sharded_workspace_starts = torch.tensor(
             [0], dtype=torch.int32, device=device
@@ -440,14 +450,12 @@ class SparseMlaFp8CPOpTest(TestCase):
         op.sharded_actual_total_local_kv_len = 64
         op.sharded_kv_restore_indices = torch.arange(2, dtype=torch.long, device=device)
         op.sharded_total_local_kv_len = 64
-        op.sharded_slot_mapping = None
         op.block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
         op.total_local_ids = torch.empty(0, dtype=torch.long, device=device)
         op.total_local_ids_is_identity = False
-        op.mla_params = None
 
         kv_cache = LayerKVCache()
-        kv_cache.kv_cache_base = torch.empty(
+        kv_cache.kv_cache_base = torch.zeros(
             (1, 64, 656), dtype=torch.uint8, device=device
         )
         q = torch.empty((2, 1, 1), dtype=torch.bfloat16, device=device)
@@ -457,15 +465,10 @@ class SparseMlaFp8CPOpTest(TestCase):
         batch_indice_d = torch.zeros(2, dtype=torch.int32, device=device)
 
         all_gather_shapes = []
-        cp_gather_shapes = []
 
         def _record_all_gather(tensor, group=None, **_kwargs):
             all_gather_shapes.append(tuple(tensor.shape))
             return tensor
-
-        def _record_cp_gather(_src, dst, *_args):
-            cp_gather_shapes.append(tuple(dst.shape))
-            dst.zero_()
 
         with patch(
             "rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_cp_impl.all_gather",
@@ -473,10 +476,6 @@ class SparseMlaFp8CPOpTest(TestCase):
         ), patch(
             "rtp_llm.models_py.modules.factory.attention.common.apply_write_cache_store",
             lambda *_args, **_kwargs: None,
-        ), patch.object(
-            rtp_llm_ops,
-            "cp_gather_and_upconvert_fp8_kv_cache_v2",
-            side_effect=_record_cp_gather,
         ):
             out = op.forward(
                 q,
@@ -494,7 +493,6 @@ class SparseMlaFp8CPOpTest(TestCase):
             [(2, 576), (64, 576)],
             "empty-Q sharded ranks must still join the KV all_gather",
         )
-        self.assertEqual(cp_gather_shapes, [(64, 576)])
 
     def test_total_local_ids_identity_detection(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_cp_impl.prefill_mha.cp_utils import (

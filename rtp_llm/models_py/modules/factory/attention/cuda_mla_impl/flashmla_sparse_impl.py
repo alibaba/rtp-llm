@@ -114,23 +114,6 @@ def _fp8_sparse_padded_heads(num_heads: int) -> int:
     return 64 if num_heads <= 64 else 128
 
 
-def _is_sm100_or_newer(device: Optional[torch.device] = None) -> bool:
-    if not torch.cuda.is_available():
-        return False
-    try:
-        return torch.cuda.get_device_capability(device)[0] >= 10
-    except (AssertionError, RuntimeError):
-        return False
-
-
-def _bf16_sparse_padded_heads(
-    num_heads: int, device: Optional[torch.device] = None
-) -> int:
-    """Return the head envelope required by BF16 sparse FlashMLA prefill."""
-    padding_multiple = 128 if _is_sm100_or_newer(device) else 64
-    return (num_heads + padding_multiple - 1) // padding_multiple * padding_multiple
-
-
 @dataclass
 class _GatherWorkspace:
     """Metadata for the gather + sparse_fwd prefill path.
@@ -146,13 +129,67 @@ class _GatherWorkspace:
     batch_size: int
 
 
+def _use_fp8_gather_path() -> bool:
+    return os.environ.get("USE_GATHER_PATH", "0") == "1"
+
+
+def _is_eager_prefill(
+    attn_inputs: Optional[PyAttentionInputs], use_cuda_graph: bool
+) -> bool:
+    return (
+        attn_inputs is not None
+        and getattr(attn_inputs, "is_prefill", False)
+        and not _is_multi_token_decode(attn_inputs)
+        and not use_cuda_graph
+    )
+
+
+def _build_gather_workspace(
+    mla_params: rtp_llm_ops.FlashInferMlaAttnParams,
+    block_table: torch.Tensor,
+    *,
+    use_host: bool = False,
+) -> Optional[_GatherWorkspace]:
+    """Slice prefill_ragged_kv_len_indptr_d and record the gather layout.
+
+    Returns None if total_kv_len == 0 (no prefill tokens).
+    """
+    batch_size = int(block_table.shape[0])
+    indptr = mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
+    host_indptr = (
+        getattr(mla_params, "prefill_ragged_kv_len_indptr_h", None)
+        if use_host
+        else None
+    )
+    if (
+        isinstance(host_indptr, torch.Tensor)
+        and host_indptr.device.type == "cpu"
+        and host_indptr.ndim == 1
+        and host_indptr.numel() >= batch_size + 1
+    ):
+        total_kv_len = int(host_indptr[batch_size].item())
+    else:
+        total_kv_len = int(indptr[batch_size].item())
+    if total_kv_len == 0:
+        return None
+    return _GatherWorkspace(
+        workspace_starts=indptr[:batch_size],
+        seq_lens=indptr[1:] - indptr[:batch_size],
+        total_kv_len=total_kv_len,
+        batch_size=batch_size,
+    )
+
+
 # ---------------------------------------------------------------------------
-# BF16 sparse MLA operator
+# Shared base + non-CP BF16 sparse MLA operator
 # ---------------------------------------------------------------------------
 
 
-class SparseMlaOp(object):
-    """BF16 sparse MLA: flash_mla_sparse_fwd on a flat KV buffer."""
+class _SparseMlaOpBase(object):
+    """Shared parameters and head/sink padding for non-CP and CP sparse MLA ops."""
+
+    # Sub-classes that consume KV in paged layout override this to True.
+    expects_paged_kv: bool = False
 
     def __init__(
         self,
@@ -179,8 +216,55 @@ class SparseMlaOp(object):
         self.block_table: Optional[torch.Tensor] = None
         self.mla_params: Optional[rtp_llm_ops.FlashInferMlaAttnParams] = None
 
-    # Sub-classes that consume KV in paged layout override this to True.
-    expects_paged_kv: bool = False
+    def _pad_query_and_sink(
+        self,
+        q: torch.Tensor,
+        attn_sink: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
+        """Pad HY V4 TP-local heads to FlashMLA's 64/128-head ABI.
+
+        Padded sinks are ``-inf`` so they add exactly zero to the softmax
+        denominator. A zero sink would incorrectly create an extra exp(0).
+        """
+        actual_heads = q.size(1)
+        if actual_heads > self.num_heads:
+            raise ValueError(
+                f"query has {actual_heads} heads but FlashMLA was planned for "
+                f"{self.num_heads}"
+            )
+        if attn_sink is not None and attn_sink.numel() != actual_heads:
+            raise ValueError(
+                f"attention sink has {attn_sink.numel()} heads, expected {actual_heads}"
+            )
+        if attn_sink is not None and attn_sink.device != q.device:
+            raise ValueError(
+                "attention sink and query must be on the same device, got "
+                f"{attn_sink.device} and {q.device}"
+            )
+        if actual_heads == self.num_heads:
+            return q, attn_sink, actual_heads
+        q_padded = (
+            maybe_pad_query_heads(q, self.num_heads)
+            if fuse_kernels_enabled()
+            else None
+        )
+        if q_padded is None:
+            q_padded = q.new_zeros((q.size(0), self.num_heads, q.size(2)))
+            q_padded[:, :actual_heads].copy_(q)
+        if attn_sink is not None:
+            sink_padded = torch.full(
+                (self.num_heads,),
+                -torch.inf,
+                dtype=torch.float32,
+                device=attn_sink.device,
+            )
+            sink_padded[:actual_heads].copy_(attn_sink)
+            attn_sink = sink_padded
+        return q_padded, attn_sink, actual_heads
+
+
+class SparseMlaOp(_SparseMlaOpBase):
+    """Non-CP sparse MLA base and BF16 flat-KV operator."""
 
     def plan(
         self,
@@ -224,52 +308,6 @@ class SparseMlaOp(object):
             HAS_PREFILL_WORKSPACE=False,
         )
         return global_2d.unsqueeze(1)
-
-    def _pad_query_and_sink(
-        self,
-        q: torch.Tensor,
-        attn_sink: Optional[torch.Tensor],
-        kernel_heads: Optional[int] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
-        """Pad HY V4 TP-local heads to FlashMLA's 64/128-head ABI.
-
-        Padded sinks are ``-inf`` so they add exactly zero to the softmax
-        denominator. A zero sink would incorrectly create an extra exp(0).
-        """
-        actual_heads = q.size(1)
-        kernel_heads = self.num_heads if kernel_heads is None else kernel_heads
-        if actual_heads > kernel_heads:
-            raise ValueError(
-                f"query has {actual_heads} heads but FlashMLA was planned for "
-                f"{kernel_heads}"
-            )
-        if attn_sink is not None and attn_sink.numel() != actual_heads:
-            raise ValueError(
-                f"attention sink has {attn_sink.numel()} heads, expected {actual_heads}"
-            )
-        if attn_sink is not None and attn_sink.device != q.device:
-            raise ValueError(
-                "attention sink and query must be on the same device, got "
-                f"{attn_sink.device} and {q.device}"
-            )
-        if actual_heads == kernel_heads:
-            return q, attn_sink, actual_heads
-        q_padded = (
-            maybe_pad_query_heads(q, kernel_heads) if fuse_kernels_enabled() else None
-        )
-        if q_padded is None:
-            q_padded = q.new_zeros((q.size(0), kernel_heads, q.size(2)))
-            q_padded[:, :actual_heads].copy_(q)
-        if attn_sink is not None:
-            sink_padded = torch.full(
-                (kernel_heads,),
-                -torch.inf,
-                dtype=torch.float32,
-                device=attn_sink.device,
-            )
-            sink_padded[:actual_heads].copy_(attn_sink)
-            attn_sink = sink_padded
-        return q_padded, attn_sink, actual_heads
 
     def forward(
         self,
@@ -320,80 +358,26 @@ class SparseMlaFp8DecodeParams(object):
         self.num_splits = num_splits
 
 
-class _SparseMlaPagedOp(SparseMlaOp):
-    """Shared paged-KV base for FP8 and NVFP4 sparse MLA operators."""
+class SparseMlaFp8Op(SparseMlaOp):
+    """FP8 sparse MLA. See module docstring for path selection."""
 
     expects_paged_kv = True
 
-    def __init__(self, *args, **kwargs):
-        self.use_cuda_graph = bool(kwargs.pop("use_cuda_graph", False))
-        bf16_prefill_num_heads = kwargs.pop("bf16_prefill_num_heads", None)
+    def __init__(
+        self,
+        *args,
+        use_cuda_graph: bool = False,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
-        self.bf16_num_heads = (
-            self.num_heads
-            if bf16_prefill_num_heads is None
-            else int(bf16_prefill_num_heads)
-        )
+        self.use_cuda_graph = use_cuda_graph
         # Gather workspace (None when path is disabled / no work to do)
         self._gather: Optional[_GatherWorkspace] = None
-
-    def _use_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> bool:
-        return (
-            attn_inputs is not None
-            and getattr(attn_inputs, "is_prefill", False)
-            and not _is_multi_token_decode(attn_inputs)
-            and not self.use_cuda_graph
-        )
-
-    def _plan_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> None:
-        self._gather = (
-            self._build_gather_workspace()
-            if self._use_gather_workspace(attn_inputs)
-            else None
-        )
-
-    def _build_gather_workspace(self) -> Optional[_GatherWorkspace]:
-        """Slice the prefill indptr and record the gather layout.
-
-        prefill_ragged_kv_len_indptr_d = [0, kv_len_0, kv_len_0+kv_len_1, ...].
-        The buffer can be longer than the actual batch, hence the [:batch+1] slice.
-        Returns None if total_kv_len == 0 (no prefill tokens).
-        """
-        assert self.mla_params is not None and self.block_table is not None
-        batch_size = int(self.block_table.shape[0])
-        indptr = self.mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
-        total_kv_len = int(indptr[batch_size].item())
-        if total_kv_len == 0:
-            return None
-        return _GatherWorkspace(
-            workspace_starts=indptr[:batch_size],
-            seq_lens=indptr[1:] - indptr[:batch_size],
-            total_kv_len=total_kv_len,
-            batch_size=batch_size,
-        )
-
-
-class SparseMlaFp8Op(_SparseMlaPagedOp):
-    """FP8 sparse MLA. See module docstring for path selection."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
         # In CUDA graph mode the captured kernels keep the scheduler storage
         # address. Replacing this object during replay leaves the graph with a
         # dangling/stale pointer, so plan() must refresh it in place.
         self._sched_meta = None
         self._sched_meta_key = None
-
-    def _use_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> bool:
-        return os.environ.get("USE_GATHER_PATH", "0") == "1" and super()._use_gather_workspace(
-            attn_inputs
-        )
 
     def _reset_sched_meta(self, num_q_tokens_per_head_k: int) -> None:
         key = (
@@ -444,8 +428,13 @@ class SparseMlaFp8Op(_SparseMlaPagedOp):
         # it on first call, then reuses it for the rest of the forward.
         self._reset_sched_meta(int(mla_params.batch_indice_h.shape[0]) * self.num_heads)
 
-        # Gather path: only for prefill, gated by env var.
-        self._plan_gather_workspace(attn_inputs)
+        # Gather path: only for eager prefill, gated by env var.
+        use_gather = _use_fp8_gather_path() and _is_eager_prefill(
+            attn_inputs, self.use_cuda_graph
+        )
+        self._gather = (
+            _build_gather_workspace(mla_params, block_table) if use_gather else None
+        )
 
     def forward(
         self,
@@ -471,11 +460,7 @@ class SparseMlaFp8Op(_SparseMlaPagedOp):
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """gather + flash_mla_sparse_fwd (prefill fast path)."""
-        q, attn_sink, actual_heads = self._pad_query_and_sink(
-            q,
-            attn_sink,
-            self.bf16_num_heads,
-        )
+        q, attn_sink, actual_heads = self._pad_query_and_sink(q, attn_sink)
         ws = self._gather
         assert (
             ws is not None
@@ -578,8 +563,104 @@ class SparseMlaFp8Op(_SparseMlaPagedOp):
 # ---------------------------------------------------------------------------
 
 
-class SparseMlaNvfp4Op(_SparseMlaPagedOp):
-    """NVFP4 paged KV cache operator delegating execution to ``Nvfp4MlaExecutor``.
+MAX_NVFP4_MLA_SELECTED_ROWS = 128 * 1024
+
+
+def _nvfp4_get_chunk_sched_meta(
+    chunk_metas: Dict[tuple[int, int, int], object],
+    chunk_q_len: int,
+    padded_heads: int,
+    topk: int,
+):
+    # With cache_seqlens=None, num_heads_k=1, is_fp8_kvcache=True, scheduler
+    # metadata depends solely on (chunk_q_len, padded_heads, topk) and is
+    # immutable once initialized; never wipe it mid-forward across chunks.
+    key = (chunk_q_len, padded_heads, topk)
+    meta = chunk_metas.get(key)
+    if meta is None:
+        meta, _ = get_mla_metadata(
+            cache_seqlens=None,
+            num_q_tokens_per_head_k=chunk_q_len * padded_heads,
+            topk=topk,
+            num_heads_q=padded_heads,
+            num_heads_k=1,
+            is_fp8_kvcache=True,
+        )
+        chunk_metas[key] = meta
+    return meta
+
+
+def _nvfp4_validate_graph_shape(op, q_len: int) -> None:
+    graph_shape = (int(q_len), int(op.num_heads), int(op.top_k))
+    if op._graph_sched_shape is None:
+        op._graph_sched_shape = graph_shape
+    elif op._graph_sched_shape != graph_shape:
+        raise ValueError(
+            "NVFP4 sparse MLA CUDA graph replay changed scheduler shape: "
+            f"captured={op._graph_sched_shape}, current={graph_shape}"
+        )
+    chunk_rows = max(1, MAX_NVFP4_MLA_SELECTED_ROWS // int(op.top_k))
+    for start in range(0, int(q_len), chunk_rows):
+        _nvfp4_get_chunk_sched_meta(
+            op._chunk_sched_metas,
+            min(chunk_rows, int(q_len) - start),
+            int(op.num_heads),
+            int(op.top_k),
+        )
+
+
+def _nvfp4_forward_selected(
+    op,
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    physical_indices: torch.Tensor,
+    attn_sink: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Decode / CUDA-graph path: stage selected NVFP4 rows to 656B FP8 pages."""
+    from . import nvfp4_mla_cache
+
+    q_pad, sink_pad, actual_heads = op._pad_query_and_sink(q, attn_sink)
+    indices = _topk_2d(physical_indices)
+    chunk_rows = max(1, MAX_NVFP4_MLA_SELECTED_ROWS // int(indices.size(1)))
+    sink_kwargs = {} if sink_pad is None else {"attn_sink": sink_pad}
+
+    def run_chunk(q_chunk: torch.Tensor, idx_chunk: torch.Tensor) -> torch.Tensor:
+        fp8_cache, remapped = nvfp4_mla_cache.gather_selected_mla_fp8(
+            kv,
+            idx_chunk,
+            deinterleave_rope=op.deinterleave_rope,
+        )
+        sched_meta = _nvfp4_get_chunk_sched_meta(
+            op._chunk_sched_metas,
+            int(q_chunk.size(0)),
+            int(q_chunk.size(1)),
+            int(idx_chunk.size(1)),
+        )
+        result, _ = flash_mla_with_kvcache(
+            q=q_chunk.unsqueeze(0),
+            k_cache=fp8_cache,
+            block_table=None,
+            head_dim_v=op.kv_lora_rank,
+            cache_seqlens=None,
+            tile_scheduler_metadata=sched_meta,
+            is_fp8_kvcache=True,
+            indices=remapped.unsqueeze(0),
+            softmax_scale=op.scale,
+            **sink_kwargs,
+        )
+        return result.squeeze(0)[:, :actual_heads]
+
+    if q_pad.size(0) <= chunk_rows:
+        return run_chunk(q_pad, indices)
+    output = q_pad.new_empty((q_pad.size(0), actual_heads, op.kv_lora_rank))
+    for start in range(0, q_pad.size(0), chunk_rows):
+        end = min(start + chunk_rows, q_pad.size(0))
+        output[start:end].copy_(run_chunk(q_pad[start:end], indices[start:end]))
+    return output
+
+
+class SparseMlaNvfp4Op(SparseMlaOp):
+    """NVFP4 paged KV cache operator.
 
     - Eager prefill (non-multi-token-decode): decodes unique KV rows once into
       BF16 ``[N, 576]`` (with QAD FP8-group128 Q/DQ on ``kv_c``) and runs
@@ -589,16 +670,21 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
       ``flash_mla_with_kvcache(is_fp8_kvcache=True)``.
     """
 
-    def __init__(self, *args, **kwargs):
-        from .nvfp4_sparse_mla_op import Nvfp4MlaExecutor
+    expects_paged_kv = True
 
-        deinterleave_rope = bool(kwargs.pop("deinterleave_rope", True))
+    def __init__(
+        self,
+        *args,
+        use_cuda_graph: bool = False,
+        deinterleave_rope: bool = True,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
-        self._nvfp4_executor = Nvfp4MlaExecutor(
-            kv_lora_rank=self.kv_lora_rank,
-            scale=self.scale,
-            deinterleave_rope=deinterleave_rope,
-        )
+        self.use_cuda_graph = use_cuda_graph
+        self._gather: Optional[_GatherWorkspace] = None
+        self.deinterleave_rope = deinterleave_rope
+        self._chunk_sched_metas: Dict[tuple[int, int, int], object] = {}
+        self._graph_sched_shape: Optional[tuple[int, int, int]] = None
 
     def plan(
         self,
@@ -608,12 +694,12 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
     ) -> None:
         super().plan(mla_params, block_table, attn_inputs)
         if self.use_cuda_graph:
-            self._nvfp4_executor.validate_graph_shape(
-                int(mla_params.batch_indice_h.shape[0]),
-                self.num_heads,
-                self.top_k,
-            )
-        self._plan_gather_workspace(attn_inputs)
+            _nvfp4_validate_graph_shape(self, int(mla_params.batch_indice_h.shape[0]))
+        self._gather = (
+            _build_gather_workspace(mla_params, block_table)
+            if _is_eager_prefill(attn_inputs, self.use_cuda_graph)
+            else None
+        )
 
     def forward(
         self,
@@ -636,23 +722,7 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
             )
         if physical_indices is None:
             physical_indices = self._convert_topk_indices_to_global(topk_indices)
-        return self._forward_selected(q, kv, physical_indices, attn_sink)
-
-    def _forward_selected(
-        self,
-        q: torch.Tensor,
-        kv: torch.Tensor,
-        physical_indices: torch.Tensor,
-        attn_sink: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        q, attn_sink, actual_heads = self._pad_query_and_sink(q, attn_sink)
-        return self._nvfp4_executor.forward_selected(
-            q,
-            kv,
-            physical_indices,
-            actual_heads=actual_heads,
-            attn_sink=attn_sink,
-        )
+        return _nvfp4_forward_selected(self, q, kv, physical_indices, attn_sink)
 
     def _forward_unique_paged(
         self,
@@ -663,21 +733,31 @@ class SparseMlaNvfp4Op(_SparseMlaPagedOp):
         ws: _GatherWorkspace,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, attn_sink, actual_heads = self._pad_query_and_sink(
-            q, attn_sink, self.bf16_num_heads
-        )
+        from .cp_topk_offsets_triton import offset_cp_topk
+        from .nvfp4_mla_cache import transcode_paged_nvfp4_mla_to_bf16
+
+        q, attn_sink, actual_heads = self._pad_query_and_sink(q, attn_sink)
         assert self.block_table is not None
-        return self._nvfp4_executor.forward_unique_paged(
-            q,
+        # Layer-local BF16 buffer mirrors SparseMlaFp8Op._forward_gather so the
+        # CUDA caching allocator reuses Indexer logits storage without pinning.
+        bf16_kv = transcode_paged_nvfp4_mla_to_bf16(
             kv,
-            topk_2d,
             self.block_table,
             ws.workspace_starts,
-            ws.workspace_starts[req_ids],
             ws.total_kv_len,
-            actual_heads=actual_heads,
-            attn_sink=attn_sink,
+            deinterleave_rope=self.deinterleave_rope,
         )
+        remapped = offset_cp_topk(topk_2d, ws.workspace_starts[req_ids])
+        sink_kwargs = {} if attn_sink is None else {"attn_sink": attn_sink}
+        out, _, _ = flash_mla_sparse_fwd(
+            q,
+            bf16_kv.unsqueeze(1),
+            remapped.unsqueeze(1),
+            self.scale,
+            d_v=self.kv_lora_rank,
+            **sink_kwargs,
+        )
+        return out[:, :actual_heads]
 
 
 # ---------------------------------------------------------------------------
@@ -749,9 +829,7 @@ class SparseMlaImpl(MlaImplBase):
             # Avoid the compatibility h128 lanes; the h64 specialization is
             # mathematically equivalent within BF16 rounding error.
             kernel_num_heads = _fp8_sparse_padded_heads(kernel_num_heads)
-            if op_cls.expects_paged_kv:
-                op_kwargs["bf16_prefill_num_heads"] = kernel_num_heads
-        self.fmha_impl: SparseMlaOp = op_cls(
+        self.fmha_impl: _SparseMlaOpBase = op_cls(
             kernel_num_heads,
             attn_configs.kv_lora_rank,
             attn_configs.rope_head_dim,

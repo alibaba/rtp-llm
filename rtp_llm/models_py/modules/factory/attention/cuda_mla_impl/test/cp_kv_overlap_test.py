@@ -1,5 +1,6 @@
 """CPU protocol tests; real multi-rank NCCL coverage lives in the GPU test."""
 
+import os
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -146,7 +147,7 @@ class CpKvOverlapTest(unittest.TestCase):
                                     and any(prefixes)
                                 )
                                 with patch.dict(
-                                    cp.os.environ,
+                                    os.environ,
                                     {"RTP_LLM_CP_KV_CROSS_LAYER": str(int(enabled))},
                                 ), patch.object(kv, "CrossLayerKvPrefetch") as factory:
                                     result = wrapper.begin_cross_layer_prefetch(cache)
@@ -833,14 +834,23 @@ class StagingRankMajorProtocolTest(unittest.TestCase):
                         op = SimpleNamespace(
                             block_table=table,
                             kv_cache_sharded=True,
+                            kv_owner_tokens_per_block=64,
+                            prefill_cp_size=cp_size,
+                            prefill_cp_rank=0,
                             sharded_slot_mapping=slots,
                             rank_major_slot_mapping=plan,
                             _rank_major_source_slots=slots,
                             kv_restore_unpad_indices=restore,
                             write_cache_store_impl=object(),
                         )
+                        cycle = 64 * cp_size
                         fmha = SimpleNamespace(
                             fmha_impl=op,
+                            fmha_params=SimpleNamespace(
+                                prefill_ragged_kv_len_indptr_h=torch.tensor(
+                                    [0, 3 * cycle, 7 * cycle], dtype=torch.int32
+                                )
+                            ),
                             overlap_kv=True,
                             attn_inputs=SimpleNamespace(
                                 is_prefill=True, kv_cache_kernel_block_id_host=table

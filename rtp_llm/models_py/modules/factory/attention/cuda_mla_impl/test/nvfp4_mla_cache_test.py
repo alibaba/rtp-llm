@@ -14,7 +14,7 @@ from rtp_llm.models_py.distributed import collective_torch
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
     flashmla_sparse_cp_impl,
     flashmla_sparse_impl,
-    nvfp4_sparse_mla_op,
+    nvfp4_mla_cache,
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.layered_prefill_cache import (
     ContiguousPrefillCache,
@@ -38,7 +38,7 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.pinned_mla_cache 
     PinnedMlaWorkingSet,
 )
 from rtp_llm.ops import KvCacheDataType
-from rtp_llm.ops.compute_ops import LayerKVCache
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 from rtp_llm.test.utils.port_util import PortManager
 
 
@@ -202,6 +202,11 @@ class Nvfp4MlaCacheTest(TestCase):
         nope = torch.randn((n, 512), device=self.device, dtype=torch.bfloat16)
         rope = torch.randn((n, 64), device=self.device, dtype=torch.bfloat16)
         return nope, rope
+
+    def _attn_inputs(self, is_prefill: bool) -> PyAttentionInputs:
+        attn_inputs = PyAttentionInputs()
+        attn_inputs.is_prefill = is_prefill
+        return attn_inputs
 
     def _plan(self, op, query_request_ids, block_table, attn_inputs=None):
         params = SimpleNamespace(
@@ -474,10 +479,11 @@ class Nvfp4MlaCacheTest(TestCase):
         )
         self.assertIsInstance(op, flashmla_sparse_impl.SparseMlaOp)
         self.assertNotIsInstance(op, flashmla_sparse_impl.SparseMlaFp8Op)
+        self.assertNotIsInstance(op, flashmla_sparse_cp_impl.SparseMlaCPOpBase)
         self.assertTrue(op.expects_paged_kv)
-        self._plan(op, row_to_request, table, SimpleNamespace(is_prefill=True))
+        self._plan(op, row_to_request, table, self._attn_inputs(is_prefill=True))
         self.assertIsNone(op._gather)
-        self.assertIn((4, 64, 64), op._nvfp4_executor._chunk_sched_metas)
+        self.assertIn((4, 64, 64), op._chunk_sched_metas)
         physical = op._convert_topk_indices_to_global(topk).squeeze(1)
         expected = self._ref_attention(q, fp8_pages, physical, op.scale)
 
@@ -500,11 +506,13 @@ class Nvfp4MlaCacheTest(TestCase):
         physical = op._convert_topk_indices_to_global(topk).squeeze(1)
         expected = self._ref_attention(q, fp8_pages, physical, op.scale)
         # Re-planning with the captured shape succeeds; changing q_len fails in plan().
-        self._plan(op, row_to_request, table, SimpleNamespace(is_prefill=False))
+        self._plan(op, row_to_request, table, self._attn_inputs(is_prefill=False))
         graph.replay()
         torch.testing.assert_close(captured, expected, rtol=0.02, atol=0.01)
         with self.assertRaisesRegex(ValueError, "CUDA graph replay changed scheduler"):
-            self._plan(op, row_to_request[:2], table, SimpleNamespace(is_prefill=False))
+            self._plan(
+                op, row_to_request[:2], table, self._attn_inputs(is_prefill=False)
+            )
 
         # Multi-chunk layer_id=0 regression: 5 queries with chunk_rows=2 runs
         # chunks of lengths (2, 2, 1) on layer_id=0 and must reuse immutable
@@ -524,11 +532,11 @@ class Nvfp4MlaCacheTest(TestCase):
             64,
             use_cuda_graph=False,
         )
-        self._plan(eager_op, req5, table, SimpleNamespace(is_prefill=False))
+        self._plan(eager_op, req5, table, self._attn_inputs(is_prefill=False))
         self.assertIsNone(eager_op._gather)
         physical5 = eager_op._convert_topk_indices_to_global(topk5).squeeze(1)
         expected5 = self._ref_attention(q5, fp8_pages, physical5, eager_op.scale)
-        with patch.object(nvfp4_sparse_mla_op, "MAX_NVFP4_MLA_SELECTED_ROWS", 128):
+        with patch.object(flashmla_sparse_impl, "MAX_NVFP4_MLA_SELECTED_ROWS", 128):
             out0 = eager_op.forward(q5, cache, topk5, layer_id=0)
             out1 = eager_op.forward(q5, cache, topk5, layer_id=1)
         torch.testing.assert_close(out0, expected5, rtol=0.02, atol=0.01)
@@ -593,11 +601,13 @@ class Nvfp4MlaCacheTest(TestCase):
         combined = torch.cat((local, remote_rows)).unsqueeze(1)
         op = flashmla_sparse_cp_impl.SparseMlaNvfp4CPOp(64, 512, 64, 128, 64, 1.0, 128)
         self.assertIsInstance(op, flashmla_sparse_cp_impl.SparseMlaCPOpBase)
+        self.assertNotIsInstance(op, flashmla_sparse_impl.SparseMlaOp)
         self.assertNotIsInstance(op, flashmla_sparse_cp_impl.SparseMlaFp8CPOp)
         fp8_cp = flashmla_sparse_cp_impl.SparseMlaFp8CPOp(
             64, 512, 64, 128, 64, 1.0, 128
         )
         self.assertIsInstance(fp8_cp, flashmla_sparse_cp_impl.SparseMlaCPOpBase)
+        self.assertNotIsInstance(fp8_cp, flashmla_sparse_impl.SparseMlaOp)
 
         op.precomputed_kv_offsets = torch.tensor(
             [0, 5], device=self.device, dtype=torch.int32
@@ -632,7 +642,7 @@ class Nvfp4MlaCacheTest(TestCase):
         fp8_pages[0, :12] = _nvfp4_mla_rows_to_fp8_ref(combined)
         want_fp8_attn = self._ref_attention(q, fp8_pages, expected_ids, op.scale)
         with patch.object(
-            nvfp4_sparse_mla_op,
+            nvfp4_mla_cache,
             "gather_selected_mla_fp8",
             side_effect=AssertionError("CP flat unique prefill must use BF16 path"),
         ):
@@ -754,7 +764,7 @@ class Nvfp4MlaCacheTest(TestCase):
                     self.assertTrue(torch.equal(got_rows, expected))
 
         # End-to-end SparseMlaNvfp4Op HBM prefill matches BF16 sparse_fwd bit-exact
-        # (and FP8 _forward_selected within tolerance).
+        # (and FP8 selected path within tolerance).
         op_table = torch.tensor(
             [[3, 1], [-1, -1], [2, 4]], dtype=torch.int32, device=self.device
         )
@@ -780,12 +790,12 @@ class Nvfp4MlaCacheTest(TestCase):
             batch_indice_d=q_req_ids,
             prefill_ragged_kv_len_indptr_d=op_indptr,
         )
-        op.plan(params, op_table, SimpleNamespace(is_prefill=True))
+        op.plan(params, op_table, self._attn_inputs(is_prefill=True))
         self.assertIsNotNone(op._gather)
         self.assertEqual(op._gather.total_kv_len, 200)
 
         with patch.object(
-            nvfp4_sparse_mla_op,
+            nvfp4_mla_cache,
             "gather_selected_mla_fp8",
             side_effect=AssertionError("prefill unique path must not expand T*topk"),
         ):
@@ -800,7 +810,7 @@ class Nvfp4MlaCacheTest(TestCase):
         torch.testing.assert_close(got_unique, want_bf16, rtol=0, atol=0)
 
         physical = op._convert_topk_indices_to_global(topk)
-        got_selected = op._forward_selected(q, cache, physical, None)
+        got_selected = op.forward(q, cache, topk, physical_indices=physical)
         torch.testing.assert_close(got_unique, got_selected, rtol=0.02, atol=0.01)
 
     def test_layered_prefill_cache_staging_block_zero_unique_paged(self):
@@ -833,12 +843,9 @@ class Nvfp4MlaCacheTest(TestCase):
             prefill_ragged_kv_len_indptr_h=indptr_h,
             prefill_ragged_kv_len_indptr_d=indptr_d,
         )
-        attn_inputs = SimpleNamespace(
-            is_prefill=True,
-            cache_store_inputs=None,
-            kv_cache_kernel_block_id_host=hbm_table_cpu,
-            kv_cache_block_id_host=hbm_table_cpu,
-        )
+        attn_inputs = self._attn_inputs(is_prefill=True)
+        attn_inputs.kv_cache_kernel_block_id_host = hbm_table_cpu
+        attn_inputs.kv_cache_block_id_host = hbm_table_cpu
         op.plan(params, hbm_table, attn_inputs)
         self.assertIsNotNone(op._gather)
         self.assertEqual(op._gather.total_kv_len, 256)
@@ -875,7 +882,7 @@ class Nvfp4MlaCacheTest(TestCase):
             with staged_mgr.attention(1, fmha, backing_view) as staged_kv:
                 self.assertEqual(int(op.block_table[0, 0].item()), 0)
                 with patch.object(
-                    nvfp4_sparse_mla_op,
+                    nvfp4_mla_cache,
                     "gather_selected_mla_fp8",
                     side_effect=AssertionError(
                         "staged prefill must take BF16 unique path"

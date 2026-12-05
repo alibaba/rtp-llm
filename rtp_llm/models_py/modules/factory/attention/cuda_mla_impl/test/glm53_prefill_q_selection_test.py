@@ -397,7 +397,6 @@ class QPreselectionCudaTest(unittest.TestCase):
             self.LATENT,
             self.ROPE,
         )
-        op.bf16_num_heads = self.HEADS
         op.scale = (self.NOPE + self.ROPE) ** -0.5
         op.use_cuda_graph = graph
         op.kv_restore_unpad_indices = torch.arange(data.rows, device=self.device)

@@ -590,16 +590,15 @@ class SparseMlaOpTest(TestCase):
             64,
             1.0,
             2048,
-            bf16_prefill_num_heads=64,
         )
         query = torch.randn(2, 64, 576, dtype=torch.bfloat16, device="cuda")
         sink = torch.randn(64, dtype=torch.float32, device="cuda")
 
         prepared_query, prepared_sink, actual_heads = op._pad_query_and_sink(
-            query, sink, op.bf16_num_heads
+            query, sink
         )
 
-        self.assertEqual(op.bf16_num_heads, 64)
+        self.assertEqual(op.num_heads, 64)
         self.assertEqual(actual_heads, 64)
         self.assertIs(prepared_query, query)
         self.assertIs(prepared_sink, sink)

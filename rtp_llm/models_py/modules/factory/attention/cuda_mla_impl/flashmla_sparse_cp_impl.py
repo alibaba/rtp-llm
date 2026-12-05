@@ -4,7 +4,6 @@ Mirrors flashmla_sparse_impl.py but with all-gather + restore + zig-zag q split.
 """
 
 import copy
-import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Dict, List, NamedTuple, Optional, Tuple, Union
@@ -51,9 +50,13 @@ from .flashmla_sparse_impl import (
     SparseMlaImpl,
     _allocate_prefill_fused_kv,
     _as_uint8,
+    _build_gather_workspace,
     _GatherWorkspace,
-    _SparseMlaPagedOp,
+    _nvfp4_forward_selected,
+    _nvfp4_validate_graph_shape,
+    _SparseMlaOpBase,
     _topk_2d,
+    _use_fp8_gather_path,
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
@@ -519,7 +522,21 @@ def _scatter_actual_to_padded(
 _KV_GATHER_STREAMS: Dict[int, torch.cuda.Stream] = {}
 
 
-class SparseMlaCPOpBase(_SparseMlaPagedOp):
+def _cp_parallelism(
+    parallelism_config: Optional[ParallelismConfig],
+) -> Tuple[int, int, bool]:
+    rank = int(getattr(parallelism_config, "tp_rank", 0))
+    size = int(getattr(parallelism_config, "tp_size", 1))
+    cp_cfg = getattr(parallelism_config, "prefill_cp_config", None)
+    sharded = bool(
+        cp_cfg is not None
+        and getattr(cp_cfg, "kv_cache_sharded", False)
+        and size > 1
+    )
+    return rank, size, sharded
+
+
+class SparseMlaCPOpBase(_SparseMlaOpBase):
     """Format-neutral base for context-parallel sparse MLA prefill operators.
 
     Owns CP planning, page-RR sharding metadata, gather workspace layout,
@@ -527,6 +544,8 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
     subclasses (``SparseMlaFp8CPOp``, ``SparseMlaNvfp4CPOp``) own kernel
     metadata and attention execution.
     """
+
+    expects_paged_kv = True
 
     def __init__(
         self,
@@ -539,7 +558,6 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
         top_k: int,
         parallelism_config: Optional[ParallelismConfig] = None,
         use_cuda_graph: bool = False,
-        bf16_prefill_num_heads: Optional[int] = None,
     ):
         super().__init__(
             num_heads=num_heads,
@@ -549,26 +567,22 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
             page_size=page_size,
             softmax_extra_scale=softmax_extra_scale,
             top_k=top_k,
-            use_cuda_graph=use_cuda_graph,
-            bf16_prefill_num_heads=bf16_prefill_num_heads,
+            parallelism_config=parallelism_config,
         )
+        self.use_cuda_graph = use_cuda_graph
+        self._gather: Optional[_GatherWorkspace] = None
         self.attn_inputs = None
         self.cp_info = None
-        self.prefill_cp_rank = int(getattr(parallelism_config, "tp_rank", 0))
-        self.prefill_cp_size = int(getattr(parallelism_config, "tp_size", 1))
+        self.prefill_cp_rank, self.prefill_cp_size, self.kv_cache_sharded = (
+            _cp_parallelism(parallelism_config)
+        )
         self.device = torch.cuda.current_device()
         self._kv_gather_stream: Optional[torch.cuda.Stream] = None
         # Default to kernel granularity (bpk == 1). SparseMlaCpImpl overrides
         # this with attn_configs.tokens_per_block right after construction so
         # page-RR sharding uses the same owner granularity as the C++
         # CPSlotMapper.
-        self.kv_owner_tokens_per_block = int(page_size)
-        cp_cfg = getattr(parallelism_config, "prefill_cp_config", None)
-        self.kv_cache_sharded = bool(
-            cp_cfg is not None
-            and getattr(cp_cfg, "kv_cache_sharded", False)
-            and self.prefill_cp_size > 1
-        )
+        self.kv_owner_tokens_per_block = page_size
 
         # Filled per-forward in plan(); read by forward() and create_params()
         self.kv_restore_unpad_indices: Optional[torch.Tensor] = None
@@ -609,24 +623,27 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
         self.kv_cache_write_op = None
         self.write_cache_store_impl = None
 
-    def _plan_kernel_metadata(self, n_q: int) -> None:
-        pass
+    def _use_host_plan(self) -> bool:
+        return (
+            not self.use_cuda_graph
+            and prefill_optimization_setting("RTP_LLM_CP_HOST_PLAN", "0") == "1"
+        )
 
-    def plan(
+    def _plan_cp(
         self,
         mla_params: rtp_llm_ops.FlashInferMlaAttnParams,
         block_table: torch.Tensor,
         attn_inputs: Optional[PyAttentionInputs] = None,
+        *,
+        prefer_bf16_gather: bool = True,
     ) -> None:
         self.block_table = block_table
         self.mla_params = mla_params
+        use_host = self._use_host_plan()
         attn_inputs = _cp_inputs_with_host_prefix(
             mla_params,
             attn_inputs,
-            use_host=(
-                not self.use_cuda_graph
-                and prefill_optimization_setting("RTP_LLM_CP_HOST_PLAN", "0") == "1"
-            ),
+            use_host=use_host,
         )
         self.attn_inputs = attn_inputs
         self.cp_info = attn_inputs.context_parallel_info
@@ -705,10 +722,7 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
                 self.prefill_cp_size,
                 self.prefill_cp_rank,
                 owner_tpb,
-                use_host=(
-                    not self.use_cuda_graph
-                    and prefill_optimization_setting("RTP_LLM_CP_HOST_PLAN", "0") == "1"
-                ),
+                use_host=use_host,
             )
             self.sharded_slot_mapping = _copy_or_replace_graph_tensor(
                 self.sharded_slot_mapping,
@@ -894,7 +908,6 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
             self._rank_major_source_slots = self.sharded_slot_mapping
 
         n_q = self.total_global_ids.size(0)
-        self._plan_kernel_metadata(n_q)
         new_req_ids = (
             mla_params.batch_indice_d[self.total_global_ids] if n_q > 0 else None
         )
@@ -906,26 +919,15 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
         )
 
         self._refresh_full_rope_positions(mla_params.positions_d, int(local_tokens))
-        self._plan_gather_workspace(attn_inputs)
+        self._plan_gather_workspace(prefer_bf16_gather=prefer_bf16_gather)
 
-    def _use_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> bool:
-        return (
-            (os.environ.get("USE_GATHER_PATH", "0") == "1" or self.kv_cache_sharded)
-            and attn_inputs is not None
-            and getattr(attn_inputs, "is_prefill", False)
-            and (not self.use_cuda_graph or self.kv_cache_sharded)
+    def _plan_gather_workspace(self, *, prefer_bf16_gather: bool = True) -> None:
+        # Sharded CP always needs the gather workspace for cross-rank all_gather.
+        # Unsharded CP uses it only as an eager-prefill BF16 optimization.
+        need_gather = self.kv_cache_sharded or (
+            prefer_bf16_gather and not self.use_cuda_graph
         )
-
-    def _plan_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> None:
-        self._gather = (
-            self._build_gather_workspace()
-            if self._use_gather_workspace(attn_inputs)
-            else None
-        )
+        self._gather = self._build_gather_workspace() if need_gather else None
         new_offsets = (
             self._gather.workspace_starts[self.precomputed_req_ids]
             if self._gather is not None and self.precomputed_req_ids is not None
@@ -944,26 +946,10 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
         CP's prepare() sets input_lengths = prefill_actual_input_lengths, so the
         indptr reflects per-request full KV length (same as non-CP impl)."""
         assert self.mla_params is not None and self.block_table is not None
-        batch_size = int(self.block_table.shape[0])
-        indptr = self.mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
-        host_indptr = getattr(self.mla_params, "prefill_ragged_kv_len_indptr_h", None)
-        use_host = (
-            not self.use_cuda_graph
-            and prefill_optimization_setting("RTP_LLM_CP_HOST_PLAN", "0") == "1"
-            and isinstance(host_indptr, torch.Tensor)
-            and host_indptr.device.type == "cpu"
-            and host_indptr.ndim == 1
-            and host_indptr.numel() >= batch_size + 1
-        )
-        # fill_params populates the eager host mirror before uploading indptr.
-        total_kv_len = int((host_indptr if use_host else indptr)[batch_size].item())
-        if total_kv_len == 0:
-            return None
-        return _GatherWorkspace(
-            workspace_starts=indptr[:batch_size],
-            seq_lens=indptr[1:] - indptr[:batch_size],
-            total_kv_len=total_kv_len,
-            batch_size=batch_size,
+        return _build_gather_workspace(
+            self.mla_params,
+            self.block_table,
+            use_host=self._use_host_plan(),
         )
 
     def _convert_topk_indices_to_global(
@@ -1167,53 +1153,6 @@ class SparseMlaCPOpBase(_SparseMlaPagedOp):
         self.full_rope_pos_ids = full_rope
 
     def write_kv(self, compressed_kv, k_pe, kv_cache, gathered_kv=None):
-        # Rank-major slots already eliminate restore. For logical slots, retain
-        # indexed quantize+write fusion without sacrificing the packed gather.
-        indexed_write = (
-            gathered_kv is None
-            and _prefill_optimization.ENABLED
-            and self._rank_major_write_slots() is None
-        )
-        if indexed_write:
-            gathered_ckv, gathered_k_pe, _ = self.gather_kv(
-                compressed_kv, k_pe, defer_restore=True
-            )
-
-            if (
-                _prefill_optimization.ENABLED
-                and kv_cache is not None
-                and self.kv_cache_write_op.kv_cache_type == "fp8_ds_mla"
-            ):
-                from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
-                    try_indexed_cache_write,
-                )
-
-                slots = (
-                    self.sharded_slot_mapping
-                    if self.kv_cache_sharded
-                    else self.mla_params.slot_mapping
-                )
-                if try_indexed_cache_write(
-                    gathered_ckv,
-                    gathered_k_pe,
-                    self.kv_restore_unpad_indices,
-                    slots,
-                    _as_uint8(kv_cache.kv_cache_base),
-                ):
-                    return
-
-            restored_ckv = gathered_ckv[self.kv_restore_unpad_indices]
-            restored_k_pe = gathered_k_pe[self.kv_restore_unpad_indices]
-            self.kv_cache_write_op.forward(
-                restored_ckv,
-                restored_k_pe,
-                kv_cache,
-                self.mla_params,
-                slot_mapping_override=(
-                    self.sharded_slot_mapping if self.kv_cache_sharded else None
-                ),
-            )
-            return
         if gathered_kv is None:
             gathered_kv = self.gather_kv(compressed_kv, k_pe)
         restored_ckv, restored_k_pe, gather_stream = gathered_kv
@@ -1249,7 +1188,6 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
         top_k: int,
         parallelism_config: Optional[ParallelismConfig] = None,
         use_cuda_graph: bool = False,
-        bf16_prefill_num_heads: Optional[int] = None,
     ):
         super().__init__(
             num_heads=num_heads,
@@ -1261,13 +1199,64 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
             top_k=top_k,
             parallelism_config=parallelism_config,
             use_cuda_graph=use_cuda_graph,
-            bf16_prefill_num_heads=bf16_prefill_num_heads,
         )
         self._fp8_kernel_metadata_q0: Optional[SparseMlaFp8DecodeParams] = None
         self._fp8_kernel_metadata_q0_key = None
 
-    def _plan_kernel_metadata(self, n_q: int) -> None:
-        self._refresh_fp8_kernel_metadata(n_q)
+    def plan(
+        self,
+        mla_params: rtp_llm_ops.FlashInferMlaAttnParams,
+        block_table: torch.Tensor,
+        attn_inputs: Optional[PyAttentionInputs] = None,
+    ) -> None:
+        self._plan_cp(
+            mla_params,
+            block_table,
+            attn_inputs,
+            prefer_bf16_gather=_use_fp8_gather_path(),
+        )
+        self._refresh_fp8_kernel_metadata(self.total_global_ids.size(0))
+
+    def write_kv(self, compressed_kv, k_pe, kv_cache, gathered_kv=None):
+        # Rank-major slots already eliminate restore. For logical slots, retain
+        # indexed quantize+write fusion without sacrificing the packed gather.
+        if (
+            gathered_kv is None
+            and _prefill_optimization.ENABLED
+            and kv_cache is not None
+            and self._rank_major_write_slots() is None
+            and self.kv_cache_write_op.kv_cache_type == "fp8_ds_mla"
+        ):
+            from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+                try_indexed_cache_write,
+            )
+
+            gathered_ckv, gathered_k_pe, _ = self.gather_kv(
+                compressed_kv, k_pe, defer_restore=True
+            )
+            slots = (
+                self.sharded_slot_mapping
+                if self.kv_cache_sharded
+                else self.mla_params.slot_mapping
+            )
+            if try_indexed_cache_write(
+                gathered_ckv,
+                gathered_k_pe,
+                self.kv_restore_unpad_indices,
+                slots,
+                _as_uint8(kv_cache.kv_cache_base),
+            ):
+                return
+            restored_ckv = gathered_ckv[self.kv_restore_unpad_indices]
+            restored_k_pe = gathered_k_pe[self.kv_restore_unpad_indices]
+            super().write_kv(
+                compressed_kv,
+                k_pe,
+                kv_cache,
+                gathered_kv=(restored_ckv, restored_k_pe, None),
+            )
+            return
+        super().write_kv(compressed_kv, k_pe, kv_cache, gathered_kv=gathered_kv)
 
     def _refresh_fp8_kernel_metadata(self, n_q: int) -> None:
         if n_q == 0:
@@ -1585,9 +1574,7 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
         """gather + flash_mla_sparse_fwd. After CP all-gather/restore/write, the paged
         cache has the full per-request KV; the CP plan supplies the per-q-token
         workspace offset for the sparse attention indices."""
-        q0, attn_sink, actual_heads = self._pad_query_and_sink(
-            q0, attn_sink, self.bf16_num_heads
-        )
+        q0, attn_sink, actual_heads = self._pad_query_and_sink(q0, attn_sink)
         ws = self._gather
         assert ws is not None and self.precomputed_kv_offsets is not None
         restore_indices = None
@@ -1665,9 +1652,8 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
             top_k: int,
             parallelism_config: Optional[ParallelismConfig] = None,
             use_cuda_graph: bool = False,
-            bf16_prefill_num_heads: Optional[int] = None,
         ):
-            _SparseMlaPagedOp.__init__(
+            _SparseMlaOpBase.__init__(
                 self,
                 num_heads=num_heads,
                 kv_lora_rank=kv_lora_rank,
@@ -1676,25 +1662,21 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
                 page_size=page_size,
                 softmax_extra_scale=softmax_extra_scale,
                 top_k=top_k,
-                use_cuda_graph=use_cuda_graph,
-                bf16_prefill_num_heads=bf16_prefill_num_heads,
+                parallelism_config=parallelism_config,
             )
+            self.use_cuda_graph = use_cuda_graph
+            self._gather: Optional[_GatherWorkspace] = None
             self.attn_inputs = None
             self.cp_info = None
-            self.prefill_cp_rank = int(getattr(parallelism_config, "tp_rank", 0))
-            self.prefill_cp_size = int(getattr(parallelism_config, "tp_size", 1))
+            self.prefill_cp_rank, self.prefill_cp_size, self.kv_cache_sharded = (
+                _cp_parallelism(parallelism_config)
+            )
             self.device = torch.cuda.current_device()
             # Default to kernel granularity (bpk == 1). SparseMlaCpImpl overrides
             # this with attn_configs.tokens_per_block right after construction so
             # page-RR sharding uses the same owner granularity as the C++
             # CPSlotMapper.
-            self.kv_owner_tokens_per_block = int(page_size)
-            cp_cfg = getattr(parallelism_config, "prefill_cp_config", None)
-            self.kv_cache_sharded = bool(
-                cp_cfg is not None
-                and getattr(cp_cfg, "kv_cache_sharded", False)
-                and self.prefill_cp_size > 1
-            )
+            self.kv_owner_tokens_per_block = page_size
 
             # Filled per-forward in plan(); read by forward() and create_params()
             self.kv_restore_unpad_indices: Optional[torch.Tensor] = None
@@ -2017,27 +1999,13 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
                     )
                 self.full_rope_pos_ids = None
 
-            self._plan_gather_workspace(attn_inputs)
+            self._plan_gather_workspace(prefer_bf16_gather=_use_fp8_gather_path())
 
         plan = _baseline_plan
 
         def _baseline__build_gather_workspace(self) -> Optional[_GatherWorkspace]:
-            """Record the gather layout from prefill_ragged_kv_len_indptr_d.
-
-            CP's prepare() sets input_lengths = prefill_actual_input_lengths, so the
-            indptr reflects per-request full KV length (same as non-CP impl)."""
             assert self.mla_params is not None and self.block_table is not None
-            batch_size = int(self.block_table.shape[0])
-            indptr = self.mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
-            total_kv_len = int(indptr[batch_size].item())
-            if total_kv_len == 0:
-                return None
-            return _GatherWorkspace(
-                workspace_starts=indptr[:batch_size],
-                seq_lens=indptr[1:] - indptr[:batch_size],
-                total_kv_len=total_kv_len,
-                batch_size=batch_size,
-            )
+            return _build_gather_workspace(self.mla_params, self.block_table)
 
         _build_gather_workspace = _baseline__build_gather_workspace
 
@@ -2251,9 +2219,7 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
             """gather + flash_mla_sparse_fwd. After CP all-gather/restore/write, the paged
             cache has the full per-request KV; the CP plan supplies the per-q-token
             workspace offset for the sparse attention indices."""
-            q0, attn_sink, actual_heads = self._pad_query_and_sink(
-                q0, attn_sink, self.bf16_num_heads
-            )
+            q0, attn_sink, actual_heads = self._pad_query_and_sink(q0, attn_sink)
             ws = self._gather
             assert ws is not None and self.precomputed_kv_offsets is not None
             fused_kv = prepared_kv
@@ -2319,9 +2285,6 @@ class SparseMlaFp8CPOp(SparseMlaCPOpBase):
 class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
     """Context-parallel NVFP4 sparse MLA prefill operator.
 
-    Sibling of ``SparseMlaFp8CPOp`` under ``SparseMlaCPOpBase``: inherits CP
-    planning, sharding metadata, and collective ``write_kv``, and delegates
-    NVFP4 execution to ``Nvfp4MlaExecutor``:
     - Sharded CP prefill (eager or CUDA graph) and non-sharded eager prefill
       decode unique rows to BF16 and run ``flash_mla_sparse_fwd``.
     - Non-sharded CP under CUDA graph stages selected rows to 656B FP8 and
@@ -2339,11 +2302,8 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
         top_k: int,
         parallelism_config: Optional[ParallelismConfig] = None,
         use_cuda_graph: bool = False,
-        bf16_prefill_num_heads: Optional[int] = None,
         deinterleave_rope: bool = True,
     ):
-        from .nvfp4_sparse_mla_op import Nvfp4MlaExecutor
-
         super().__init__(
             num_heads=num_heads,
             kv_lora_rank=kv_lora_rank,
@@ -2354,28 +2314,20 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
             top_k=top_k,
             parallelism_config=parallelism_config,
             use_cuda_graph=use_cuda_graph,
-            bf16_prefill_num_heads=bf16_prefill_num_heads,
         )
-        self._nvfp4_executor = Nvfp4MlaExecutor(
-            kv_lora_rank=self.kv_lora_rank,
-            scale=self.scale,
-            deinterleave_rope=bool(deinterleave_rope),
-        )
+        self.deinterleave_rope = deinterleave_rope
+        self._chunk_sched_metas: Dict[Tuple[int, int, int], object] = {}
+        self._graph_sched_shape: Optional[Tuple[int, int, int]] = None
 
-    def _use_gather_workspace(
-        self, attn_inputs: Optional[PyAttentionInputs]
-    ) -> bool:
-        return (
-            attn_inputs is not None
-            and getattr(attn_inputs, "is_prefill", False)
-            and (not self.use_cuda_graph or self.kv_cache_sharded)
-        )
-
-    def _plan_kernel_metadata(self, n_q: int) -> None:
+    def plan(
+        self,
+        mla_params: rtp_llm_ops.FlashInferMlaAttnParams,
+        block_table: torch.Tensor,
+        attn_inputs: Optional[PyAttentionInputs] = None,
+    ) -> None:
+        self._plan_cp(mla_params, block_table, attn_inputs)
         if self.use_cuda_graph and not self.kv_cache_sharded:
-            self._nvfp4_executor.validate_graph_shape(
-                n_q, self.num_heads, self.top_k
-            )
+            _nvfp4_validate_graph_shape(self, self.total_global_ids.size(0))
 
     def _gather_cp_history(self, kv_cache) -> torch.Tensor:
         from .nvfp4_mla_cache import gather_padded_nvfp4_mla_rows
@@ -2387,26 +2339,10 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
             self.sharded_workspace_starts,
             self.sharded_total_local_kv_len,
         )
-        # Exchange compact 336B NVFP4 bytes across CP ranks; the executor below
-        # decodes the gathered history rows into BF16 for flash_mla_sparse_fwd.
+        # Exchange compact 336B NVFP4 bytes across CP ranks; attention decodes
+        # the gathered history rows into BF16 for flash_mla_sparse_fwd.
         global_rank_major = all_gather(local, group=Group.TP, role="mla_history")
         return global_rank_major.reshape(-1, 1, local.size(-1))
-
-    def _attend_selected(
-        self,
-        q: torch.Tensor,
-        kv: torch.Tensor,
-        physical_indices: torch.Tensor,
-        attn_sink: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        q_pad, sink_pad, actual_heads = self._pad_query_and_sink(q, attn_sink)
-        return self._nvfp4_executor.forward_selected(
-            q_pad,
-            kv,
-            physical_indices,
-            actual_heads=actual_heads,
-            attn_sink=sink_pad,
-        )
 
     def _attend_nvfp4_cp(
         self,
@@ -2416,45 +2352,51 @@ class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
         packed_history: Optional[torch.Tensor],
         attn_sink: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        if packed_history is None:
-            ws = self._gather
-            if ws is not None and self.precomputed_kv_offsets is not None:
-                topk_2d = _topk_2d(topk)
-                q_pad, sink_pad, actual_heads = self._pad_query_and_sink(
-                    q, attn_sink, self.bf16_num_heads
-                )
-                assert self.block_table is not None
-                return self._nvfp4_executor.forward_unique_paged(
-                    q_pad,
-                    kv_cache.kv_cache_base,
-                    topk_2d,
-                    self.block_table,
-                    ws.workspace_starts,
-                    self.precomputed_kv_offsets,
-                    ws.total_kv_len,
-                    actual_heads=actual_heads,
-                    attn_sink=sink_pad,
-                )
-            physical_indices = self._convert_topk_indices_to_global(topk)
-            return self._attend_selected(
-                q, kv_cache.kv_cache_base, physical_indices, attn_sink
+        if packed_history is None and self._gather is None:
+            return _nvfp4_forward_selected(
+                self,
+                q,
+                kv_cache.kv_cache_base,
+                self._convert_topk_indices_to_global(topk),
+                attn_sink,
             )
-        physical_indices = offset_cp_topk(
-            _topk_2d(topk),
-            self.precomputed_kv_offsets,
-            self.sharded_kv_restore_indices,
-            packed_history.shape[0],
+        from .nvfp4_mla_cache import (
+            transcode_flat_nvfp4_mla_to_bf16,
+            transcode_paged_nvfp4_mla_to_bf16,
         )
-        q_pad, sink_pad, actual_heads = self._pad_query_and_sink(
-            q, attn_sink, self.bf16_num_heads
-        )
-        return self._nvfp4_executor.forward_flat_unique(
+
+        if packed_history is not None:
+            bf16_kv = transcode_flat_nvfp4_mla_to_bf16(
+                packed_history,
+                deinterleave_rope=self.deinterleave_rope,
+            )
+            indices = offset_cp_topk(
+                _topk_2d(topk),
+                self.precomputed_kv_offsets,
+                self.sharded_kv_restore_indices,
+                packed_history.shape[0],
+            )
+        else:
+            ws = self._gather
+            bf16_kv = transcode_paged_nvfp4_mla_to_bf16(
+                kv_cache.kv_cache_base,
+                self.block_table,
+                ws.workspace_starts,
+                ws.total_kv_len,
+                deinterleave_rope=self.deinterleave_rope,
+            )
+            indices = offset_cp_topk(_topk_2d(topk), self.precomputed_kv_offsets)
+        q_pad, sink_pad, actual_heads = self._pad_query_and_sink(q, attn_sink)
+        sink_kwargs = {} if sink_pad is None else {"attn_sink": sink_pad}
+        out, _, _ = flash_mla_sparse_fwd(
             q_pad,
-            packed_history,
-            physical_indices,
-            actual_heads=actual_heads,
-            attn_sink=sink_pad,
+            bf16_kv.unsqueeze(1),
+            indices.unsqueeze(1),
+            self.scale,
+            d_v=self.kv_lora_rank,
+            **sink_kwargs,
         )
+        return out[:, :actual_heads]
 
     def forward(
         self,
@@ -2513,21 +2455,15 @@ class SparseMlaCpImpl(SparseMlaImpl):
         is_cuda_graph: bool = False,
         parallelism_config: Optional[ParallelismConfig] = None,
     ) -> None:
-        cp_cfg = getattr(parallelism_config, "prefill_cp_config", None)
-        self._cp_rank = int(getattr(parallelism_config, "tp_rank", 0))
-        self._cp_size = int(getattr(parallelism_config, "tp_size", 1))
+        self._cp_rank, self._cp_size, self._kv_cache_sharded = _cp_parallelism(
+            parallelism_config
+        )
         # Build the optional direct-NCCL communicator before the first hot
         # gather (and, importantly, before any CUDA graph capture starts).
         # The communicator is process-group/device cached, so later layers are
         # a dictionary lookup only.
         if cp_opt_enabled() and self._cp_size > 1:
             warmup_pynccl(Group.TP)
-
-        self._kv_cache_sharded = bool(
-            cp_cfg is not None
-            and getattr(cp_cfg, "kv_cache_sharded", False)
-            and self._cp_size > 1
-        )
         # Owner (physical) block size used by the C++ KVCacheAllocator /
         # CPSlotMapper to decide RR ownership. May be larger than the kernel
         # block size (bpk = owner_tpb / kernel_tpb >= 1). All page-RR sharding
