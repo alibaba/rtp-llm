@@ -1862,6 +1862,20 @@ int64_t CostSchedulerKernelInternal::discreteRefinementBudgetUs(
     return std::max<int64_t>(0, optimizationTimeBudgetUs - elapsedUs);
 }
 
+bool CostSchedulerKernelInternal::canFinishGreedyConstruction(
+    size_t requestCount, size_t completedRequests, int64_t elapsedUs, int64_t budgetUs)
+{
+    // Keep exact/unbudgeted replay and tiny builds unchanged. After a few rows,
+    // stop spending the refinement budget on a candidate that cannot finish at
+    // the measured construction rate; a partial candidate is never adopted.
+    if (budgetUs < 0 || completedRequests >= requestCount || completedRequests < 8 ||
+        elapsedUs <= 0) {
+        return true;
+    }
+    return static_cast<long double>(elapsedUs) * requestCount <=
+           static_cast<long double>(budgetUs) * completedRequests;
+}
+
 bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
@@ -1937,6 +1951,11 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
         queues[winner].push_back(request);
         committedValues[winner] = winnerValue;
         candidate.push_back(static_cast<uint32_t>(winner));
+        if (!canFinishGreedyConstruction(requestCount, candidate.size(),
+                                         autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                         constructionBudget)) {
+            break;
+        }
     }
     const bool complete = candidate.size() == requestCount && !expired();
     const auto improve = [&](uint32_t *assignment, double &loss, int64_t budget,
