@@ -8,6 +8,7 @@
 #include "aios/navi_sched/service/NaviSchedRole.h"
 #include "aios/navi_sched/common/NaviSchedScheduleData.h"
 #include "navi/engine/AsyncPipe.h"
+#include <atomic>
 
 namespace navi_sched {
 
@@ -62,6 +63,10 @@ public:
         const NaviSchedWorkloadSnapshot &snapshot,
         const std::vector<int64_t> &coveredNativeBatchIds = {},
         const std::vector<uint64_t> *waitingRequestIds = nullptr) const;
+    bool enablePhysicalAdmissionSource();
+    bool reportPhysicalAdmissionLoad(
+        int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+        const std::vector<uint64_t> &managedWaitingIds) const;
     bool setBackendExecutionPipelineStages(size_t stages) const;
     bool beginObservedBackendExecution(int64_t eventTimeUs = 0, int32_t requestCount = 0) const;
     bool endObservedBackendExecution(int64_t eventTimeUs = 0) const;
@@ -154,6 +159,7 @@ private:
     mutable int64_t _lastBackendExecutionBusyTimeUs = 0;
     mutable int64_t _lastBackendExecutionBusyReportTimeUs = 0;
     std::shared_ptr<AbortMetrics> _abortMetrics = std::make_shared<AbortMetrics>();
+    std::atomic<bool> _physicalAdmissionSource{false};
     bool _stoppingReported = false;
 };
 

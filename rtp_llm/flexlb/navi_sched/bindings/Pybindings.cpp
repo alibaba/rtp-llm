@@ -429,6 +429,23 @@ public:
     {
     }
 
+    bool enableEarlySubmission()
+    {
+        std::lock_guard<std::mutex> lock(_forwardState->mutex);
+        if (_forwardState->enabled || !_agent || !_agent->enablePhysicalAdmissionSource())
+            return false;
+        _forwardState->earlySubmission = true;
+        return true;
+    }
+
+    bool reportPhysicalAdmissionLoad(
+        int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+        const std::vector<uint64_t> &managedWaitingIds) const
+    {
+        return _agent && _agent->reportPhysicalAdmissionLoad(
+            running, waiting, managedRunning, managedWaiting, managedWaitingIds);
+    }
+
     bool enableForwarding()
     {
         if (!_agent) {
@@ -541,6 +558,7 @@ public:
                 }
                 state->touchQueue.emplace_back(std::move(touch));
                 state->condition.notify_one();
+                if (state->earlySubmission) state->notification.notify();
             });
         if (!enabled) {
             _agent->setForwardCancelHandler({});
@@ -591,7 +609,8 @@ public:
             state->condition.wait_for(
                 lock, std::chrono::milliseconds(timeoutMs), [state] {
                     return !state->enabled || !state->forwardQueue.empty() ||
-                           !state->cancelledRequests.empty();
+                           !state->cancelledRequests.empty() ||
+                           (state->earlySubmission && !state->touchQueue.empty());
                 });
         }
         if (!state->enabled || state->forwardQueue.empty()) {
@@ -1374,6 +1393,7 @@ private:
         std::unordered_set<uint64_t> queuedForwardRequestIds;
         std::unordered_set<uint64_t> queuedTouchRequestIds;
         bool enabled = false;
+        bool earlySubmission = false;
     };
 
     struct BatchReadyState {
@@ -1398,6 +1418,7 @@ NaviSchedBlockHashesConstPtr blockHashesFromPython(const py::iterable &values)
 
 void bindNaviSchedData(py::module_ &m)
 {
+    m.attr("VLLM_EARLY_SUBMISSION_VERSION") = 1;
     m.attr("VLLM_WAITING_REQUEST_IDS_VERSION") = 1;
     m.attr("VLLM_ADMISSION_WORKLOAD_VERSION") = 1;
     m.attr("VLLM_SHARED_EXECUTION_SAMPLES_VERSION") = 1;
@@ -1451,6 +1472,9 @@ void bindNaviSchedData(py::module_ &m)
                                });
     py::class_<NaviSchedBatchFinishReporter, NaviSchedBatchFinishReporterPtr>(
         m, "_VLLMBatchHandle")
+        .def("use_physical_execution_latency",
+             &NaviSchedBatchFinishReporter::usePhysicalExecutionLatency,
+             py::call_guard<py::gil_scoped_release>())
         .def(
             "report_cache_publication_failed",
             [](NaviSchedBatchFinishReporter &self, const std::vector<uint64_t> &full,
@@ -1493,6 +1517,12 @@ void bindNaviSchedData(py::module_ &m)
         .def("start_batch", &VLLMAgentBridge::startBatch, py::arg("batch_id"),
              py::arg("requests"),
              py::arg("prefix_cache_prompt_tokens") = std::map<uint64_t, int64_t>(),
+             py::call_guard<py::gil_scoped_release>())
+        .def("enable_early_submission", &VLLMAgentBridge::enableEarlySubmission,
+             py::call_guard<py::gil_scoped_release>())
+        .def("report_physical_admission_load", &VLLMAgentBridge::reportPhysicalAdmissionLoad,
+             py::arg("running"), py::arg("waiting"), py::arg("managed_running"),
+             py::arg("managed_waiting"), py::arg("managed_waiting_ids"),
              py::call_guard<py::gil_scoped_release>())
         .def("enable_forwarding", &VLLMAgentBridge::enableForwarding,
              py::call_guard<py::gil_scoped_release>())

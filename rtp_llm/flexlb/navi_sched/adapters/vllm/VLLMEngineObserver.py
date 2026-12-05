@@ -134,6 +134,7 @@ class _AgentConfig:
     residual_idle_decay_start_ms: int
     residual_idle_decay_end_ms: int
     engine_stage_audit_enabled: bool = False
+    early_submit_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> "_AgentConfig":
@@ -230,6 +231,7 @@ class _AgentConfig:
             residual_idle_decay_end_ms=int(
                 os.environ.get("VLLM_NAVI_SCHED_RESIDUAL_IDLE_DECAY_END_MS", "300000")
             ),
+            early_submit_enabled=_read_bool_env("VLLM_NAVI_SCHED_EARLY_SUBMIT", False),
             engine_stage_audit_enabled=_read_bool_env(
                 "VLLM_NAVI_SCHED_ENGINE_STAGE_AUDIT_ENABLED", False
             ),
@@ -1217,6 +1219,24 @@ class _NaviSchedScheduler:
                     pass
 
     def _add_request(self, request, timing):
+        if getattr(self._observer, "_early_submit_enabled", False) and getattr(
+            request, "_navi_early_forwarded", False
+        ):
+            request_id = self._observer._navi_request_id(request)
+            with self._observer._early_adoption_lock:
+                entry = self._observer._early_requests.get(request_id)
+                if entry is None or entry.cancelled or entry.failed:
+                    # An ABORT may overtake the already queued ADD.
+                    timing["phase"] = "done"
+                    return
+                if entry.adopted_state is None:
+                    self._scheduler.add_request(request)
+                    request._navi_early_admitted = True
+                    timing["phase"] = "done"
+                    return
+                # Formation overtook this ADD. Its original batch now owns
+                # admission, so continue through the unchanged normal path.
+                request._navi_early_forwarded = False
         # DashLLM also delivers Master-forwarded ADDs through this same
         # EngineCore queue. Keep their admission metadata so execution does
         # not register an already-owned request as a second local batch.
@@ -1723,6 +1743,11 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         scheduler_config = vllm_config.scheduler_config
         config = _AgentConfig.from_env()
         self._engine_stage_audit_enabled = config.engine_stage_audit_enabled
+        self._early_submit_enabled = config.early_submit_enabled
+        if self._early_submit_enabled and not self._native_ingress:
+            raise ValueError("early submission requires native vLLM ingress")
+        self._early_requests = {}
+        self._early_adoption_lock = threading.RLock()
         self._execution_geometry_enabled = (
             self._native_ingress and config.execution_geometry_enabled
         )
@@ -2010,6 +2035,18 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 "NaviSched PP workload timing requires a matching C++ bridge"
             )
             self._pp_workload_timing_enabled = False
+        if getattr(self, "_early_submit_enabled", False):
+            if (
+                not self._observed_execution_window_training
+                or getattr(naviSchedModule(), "VLLM_EARLY_SUBMISSION_VERSION", 0) != 1
+            ):
+                self.shutdown()
+                raise RuntimeError(
+                    "early submission requires matching native execution-window support"
+                )
+            if not self._bridge.enable_early_submission():
+                self.shutdown()
+                raise RuntimeError("failed to enable early submission accounting")
         if not self._bridge.enable_forwarding():
             self.shutdown()
             raise RuntimeError("failed to enable NaviSched Agent forwarding")
@@ -2375,6 +2412,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         decoder = MsgpackDecoder(forward_request_type(EngineCoreRequest))
         while True:
             self._poll_v6d_cache_source()
+            if getattr(self, "_early_submit_enabled", False):
+                self._drain_forward_request_touches(decoder, msgspec.msgpack)
             if not self._drain_cancelled_requests(EngineCoreRequestType):
                 if self._forward_stop.wait(0.1):
                     return
@@ -2479,6 +2518,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         pending = set()
         try:
             while not self._forward_stop.is_set():
+                if getattr(self, "_early_submit_enabled", False):
+                    self._drain_forward_request_touches(decoder, msgspec.msgpack)
                 continuation = self._render_continuation
                 log_progress = getattr(continuation, "log_progress", None)
                 if log_progress is not None:
@@ -2872,10 +2913,290 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 accepted_time_ns=int(native_touch.accepted_time_ns),
             )
             self._preprocessed_cache_touches[request_id] = touch
+            if getattr(
+                self, "_early_submit_enabled", False
+            ) and self._submit_early_request(request_id, touch):
+                continue
             with self._cache_touch_lock:
                 self._cache_touch_queue.append(
                     (request_id, preprocessed[0], touch.accepted_time_ns)
                 )
+
+    def _submit_early_request(self, request_id, touch) -> bool:
+        from .VLLMEarlySubmission import EarlyRequest
+        from vllm.v1.engine import EngineCoreRequestType
+
+        # Rendering and unsupported multimodal requests retain their original
+        # validation/admission path. The maintenance workload uses plain text.
+        if getattr(touch.engine_request, "mm_features", None) or getattr(
+            touch.engine_request, "navi_sched_render_call", None
+        ):
+            return False
+        with self._early_adoption_lock:
+            if request_id in self._early_requests:
+                return True
+            entry = EarlyRequest(
+                request_id,
+                touch.engine_request,
+                touch.preprocessed_request,
+                touch.accepted_time_ns,
+            )
+            self._early_requests[request_id] = entry
+            try:
+                cancelled = self._register_response_requests(
+                    [(request_id, touch.engine_request)]
+                )
+                entry.cancelled = request_id in cancelled
+                if entry.claim_submission():
+                    request = touch.preprocessed_request[0]
+                    request._navi_early_forwarded = True
+                    self._engine_core.input_queue.put_nowait(
+                        (EngineCoreRequestType.ADD, touch.preprocessed_request)
+                    )
+            except BaseException:
+                entry.failed = True
+                self._fail_forward_responses(
+                    (request_id,), "early vLLM request submission failed"
+                )
+                self._remove_response_requests((request_id,))
+                raise
+        return True
+
+    @staticmethod
+    def _early_finish_ns(state, early):
+        completed = [
+            step.completed_ns
+            for entry in early.values()
+            for step in entry.steps.values()
+            if step.completed_ns > 0
+        ]
+        if completed:
+            return max(completed)
+        observed = [getattr(entry, "terminal_ns", 0) for entry in early.values()]
+        return max(observed, default=0) or time.perf_counter_ns()
+
+    def _adopt_early_requests(self, state, processed, early) -> None:
+        from .VLLMEarlySubmission import unique_steps
+
+        entries = []
+        for key, _ in processed:
+            entry = early.get(key)
+            if entry is None:
+                continue
+            entry.adopted_state = state
+            entries.append(entry)
+            request = entry.preprocessed_request[0]
+            if getattr(request, "_navi_early_admitted", False):
+                state.arrived_request_ids.add(key)
+                state.requests[key] = request
+                self._scheduled_forward_batches[key] = state
+                self._forward_request_states[str(request.request_id)] = state
+                request._navi_forward_batch_id = state.batch_id
+                request._navi_plan_trace_request_id = key
+                request._navi_plan_trace_batch_id = state.batch_id
+                state.admission_ready = True
+            if entry.initial_cache_hit_tokens is not None:
+                state.initial_cache_hits[key] = entry.initial_cache_hit_tokens
+                state.initial_external_cache_hits[key] = (
+                    entry.initial_external_cache_hit_tokens
+                )
+                if entry.execution_policy_input is not None:
+                    state.initial_execution_policy_inputs[key] = (
+                        entry.execution_policy_input
+                    )
+            if entry.prefill_complete:
+                state.completed_prefill_request_ids.add(key)
+            elif entry.terminal or int(getattr(request, "num_output_tokens", 0)) > 0:
+                prompt = int(request.num_prompt_tokens)
+                computed = int(getattr(request, "num_computed_tokens", 0))
+                cached = int(getattr(request, "num_cached_tokens", -1))
+                if computed < prompt or cached < 0:
+                    raise RuntimeError(
+                        "early request terminated without complete prefill evidence"
+                    )
+                state.initial_cache_hits.setdefault(key, min(prompt, cached))
+                state.initial_external_cache_hits.setdefault(key, -1)
+                state.completed_prefill_request_ids.add(key)
+        records = unique_steps(entries)
+        if not records and not state.completed_prefill_request_ids:
+            return
+        earliest = min(records, key=lambda value: value.started_ns) if records else None
+        state.execution_started_ns = (
+            earliest.started_ns
+            if earliest is not None
+            else self._early_finish_ns(state, early)
+        )
+        if earliest is not None:
+            state.execution_start_state = getattr(
+                earliest, "execution_start_state", None
+            )
+        active = set(state.request_ids) - state.cancelled_request_ids
+        state.handle = _execution_timing_probe.batch_begin(
+            state, self._bridge.start_forward_batch, state.native_batch, list(active)
+        )
+        if state.handle is None or not state.handle.use_physical_execution_latency():
+            raise RuntimeError("failed to adopt early physical batch timing")
+        for record in records:
+            members = active.intersection(record.prefill_tokens)
+            if not members:
+                continue
+            if record.completed_ns == 0:
+                state.pending_prefill_steps += 1
+                continue
+            if not record.success:
+                raise RuntimeError("cannot adopt failed early execution as success")
+            state.execution_step_count += 1
+            state.chunk_count += 1
+            state.execution_step_ms += (
+                max(
+                    0,
+                    record.completed_ns
+                    - max(record.started_ns, state.execution_started_ns),
+                )
+                / 1e6
+            )
+            tokens = sum(record.prefill_tokens[key] for key in members)
+            state.execution_prefill_request_count += len(members)
+            state.execution_prefill_tokens += tokens
+            state.execution_decode_request_count += record.decode_request_count
+            state.execution_decode_tokens += record.decode_tokens
+            state.completed_prefill_request_ids.update(
+                members.intersection(record.completed_request_ids)
+            )
+            exclusive = (
+                tokens == getattr(record, "total_prefill_tokens", tokens)
+                and record.decode_request_count == 0
+                and record.decode_tokens == 0
+            )
+            state.projected_execution_exclusive &= exclusive
+            if exclusive and record.global_padded_tokens is not None:
+                state.geometry_execution_step_count += 1
+                state.global_padded_tokens += record.global_padded_tokens
+        if active and all(
+            key in state.initial_execution_policy_inputs for key in active
+        ):
+            resolved = [
+                (
+                    key,
+                    *state.initial_execution_policy_inputs[key],
+                    state.initial_external_cache_hits.get(key, -1),
+                )
+                for key in active
+            ]
+            if not self._bridge.resolve_forward_execution_cache(state.handle, resolved):
+                raise RuntimeError("failed to adopt early execution cache features")
+            state.execution_cache_reported = True
+
+    def _report_physical_admission_load(self, scheduler) -> None:
+        running = tuple(getattr(scheduler, "running", ()) or ())
+        waiting = tuple(getattr(scheduler, "waiting", ()) or ())
+        requests = getattr(scheduler, "requests", {})
+        managed_running = sum(
+            not bool(getattr(request, "navi_sched_local_fallback", False))
+            for request in running
+        )
+        managed_waiting_ids = []
+        for value in waiting:
+            request = (
+                value if hasattr(value, "request_id") else requests.get(str(value))
+            )
+            if request is not None and not bool(
+                getattr(request, "navi_sched_local_fallback", False)
+            ):
+                managed_waiting_ids.append(self._navi_request_id(request))
+        if not self._bridge.report_physical_admission_load(
+            len(running),
+            len(waiting),
+            managed_running,
+            len(managed_waiting_ids),
+            managed_waiting_ids,
+        ):
+            raise RuntimeError(
+                "failed to update physical early-submission admission state"
+            )
+
+    def _record_early_prefill(
+        self,
+        entry,
+        execution_step,
+        request,
+        cache_hit_tokens,
+        external_cache_hits,
+        local_cache_hits,
+        prefill_tokens,
+        completes,
+    ) -> None:
+        from .VLLMEarlySubmission import EarlyStep
+
+        record = getattr(execution_step, "early_step", None)
+        if record is None:
+            record = EarlyStep(execution_step.started_ns)
+            execution_step.early_step = record
+        record.prefill_tokens[entry.request_id] = prefill_tokens
+        if completes:
+            record.completed_request_ids.add(entry.request_id)
+        entry.record_step(record)
+        if entry.initial_cache_hit_tokens is None:
+            entry.initial_cache_hit_tokens = cache_hit_tokens
+            entry.initial_external_cache_hit_tokens = (
+                external_cache_hits
+                if local_cache_hits >= 0
+                and external_cache_hits >= 0
+                and local_cache_hits + external_cache_hits == cache_hit_tokens
+                else -1
+            )
+            boundary = getattr(request, "shared_prefix_boundary", None)
+            if type(boundary) is int and 0 <= boundary <= request.num_prompt_tokens:
+                entry.execution_policy_input = (
+                    int(request.num_prompt_tokens),
+                    cache_hit_tokens,
+                    boundary,
+                )
+
+    def _settle_early_step(self, execution_step, completed_ns, success) -> None:
+        record = getattr(execution_step, "early_step", None)
+        if record is None:
+            return
+        record.completed_ns = completed_ns
+        record.success = success
+        record.global_padded_tokens = execution_step.global_padded_tokens
+        record.decode_request_count = execution_step.decode_request_count
+        record.decode_tokens = execution_step.decode_tokens
+        record.total_prefill_tokens = execution_step.prefill_tokens
+        record.total_prefill_request_count = execution_step.prefill_request_count
+        by_state = {}
+        for request_id, tokens in record.prefill_tokens.items():
+            entry = self._early_requests.get(request_id)
+            if entry is None:
+                continue
+            if not success:
+                entry.failed = True
+            state = entry.adopted_state
+            if (
+                state is None
+                or state.released
+                or request_id in state.cancelled_request_ids
+            ):
+                continue
+            progress = by_state.get(id(state))
+            if progress is None:
+                progress = next(
+                    (
+                        value
+                        for value in execution_step.batch_progress
+                        if value.state is state
+                    ),
+                    None,
+                )
+                if progress is None:
+                    progress = _BatchProgress(state.handle, state)
+                    execution_step.batch_progress.append(progress)
+                by_state[id(state)] = progress
+            if request_id not in state.cancelled_request_ids:
+                progress.prefill_request_count += 1
+                progress.prefill_tokens += tokens
+                if request_id in record.completed_request_ids:
+                    progress.completed_request_ids.add(request_id)
 
     def _promote_arrived_cache_touches(self, scheduler) -> None:
         if self._native_ingress and self._v6d_scheduler is not None:
@@ -2969,7 +3290,13 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     request_id,
                 )
 
-    def _enqueue_forward_batch(
+    def _enqueue_forward_batch(self, *args, **kwargs) -> None:
+        if getattr(self, "_early_submit_enabled", False):
+            with self._early_adoption_lock:
+                return self._enqueue_forward_batch_impl(*args, **kwargs)
+        return self._enqueue_forward_batch_impl(*args, **kwargs)
+
+    def _enqueue_forward_batch_impl(
         self,
         native_batch,
         decoded,
@@ -2992,7 +3319,23 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     or request_id in self._scheduled_forward_batches
                 ):
                     raise ValueError("duplicate NaviSched forwarded request id")
-            cancelled_request_ids = self._register_response_requests(decoded)
+            early = (
+                {
+                    key: self._early_requests[key]
+                    for key in request_ids
+                    if key in self._early_requests
+                }
+                if getattr(self, "_early_submit_enabled", False)
+                else {}
+            )
+            if any(entry.adopted_state is not None for entry in early.values()):
+                raise ValueError("early request was already adopted by a native batch")
+            cancelled_request_ids = self._register_response_requests(
+                [(key, value) for key, value in decoded if key not in early]
+            )
+            cancelled_request_ids.update(
+                key for key, entry in early.items() if entry.cancelled or entry.failed
+            )
         except Exception:
             self._fail_forward_responses(
                 native_batch.request_ids,
@@ -3025,6 +3368,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         if cancelled_request_ids:
             self._abort_forward_requests(state, set(cancelled_request_ids))
             if state.released:
+                for key in early:
+                    self._early_requests.pop(key, None)
                 return
 
         scheduler = getattr(engine_core, "scheduler", None)
@@ -3072,7 +3417,9 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     self._preprocessed_cache_touches.pop(request_id, None)
                     continue
                 touch = self._preprocessed_cache_touches.pop(request_id, None)
-                if touch is not None and touch.engine_request is request:
+                if request_id in early:
+                    preprocessed = early[request_id].preprocessed_request
+                elif touch is not None and touch.engine_request is request:
                     preprocessed = touch.preprocessed_request
                 else:
                     preprocessed = engine_core.preprocess_add_request(request)
@@ -3115,10 +3462,14 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         for request_id, _ in processed:
             self._pending_forward_batches[request_id] = state
 
+        if early:
+            self._adopt_early_requests(state, processed, early)
         self._report_prepared_workload("queued_admission", state)
         submitted_request_ids = []
         try:
             for request_id, value in processed:
+                if request_id in early and early[request_id].enqueued:
+                    continue
                 submit_timing = state.submit_timing
                 if submit_timing is not None:
                     submit_timing[request_id][
@@ -3156,6 +3507,18 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 self._release_forward_batch(state)
             self._report_prepared_workload("submission_failed")
             raise
+
+        if early:
+            self._refresh_and_report_workload(
+                engine_core.scheduler,
+                tuple(state.external_request_ids.values()),
+                "early_adoption",
+                admitted_state=state,
+            )
+            with state.lock:
+                completed = self._claim_forward_batch_prefill_complete(state)
+            if completed:
+                self._finish_batch(state, self._early_finish_ns(state, early))
 
     def _register_media_cache_mappings(
         self, native_batch, processed, media_predictions=None
@@ -3293,6 +3656,17 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         except Exception:
             logger.exception("failed to receive cancelled NaviSched VLLM requests")
             return False
+        if getattr(self, "_early_submit_enabled", False):
+            with self._early_adoption_lock:
+                for request_id in request_ids:
+                    entry = self._early_requests.get(request_id)
+                    if entry is not None:
+                        entry.cancelled = True
+                        if entry.adopted_state is None:
+                            # Native cancellation can retire the pending batch
+                            # without ever producing a ready-batch callback.
+                            # A queued ADD sees the missing entry and is dropped.
+                            self._early_requests.pop(request_id, None)
         self._discard_cache_touch_requests(request_ids)
         tracked_cancellations = {}
         mapped_request_ids = {}
@@ -3420,6 +3794,12 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 )
             published = False
         if terminal:
+            if getattr(self, "_early_submit_enabled", False):
+                with self._early_adoption_lock:
+                    entry = self._early_requests.get(request_id)
+                    if entry is not None:
+                        entry.terminal = True
+                        entry.terminal_ns = time.perf_counter_ns()
             self._remove_response_requests((request_id,))
         if not published:
             self._deactivate_response_requests((request_id,))
@@ -4317,11 +4697,32 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         )
 
     def _synchronize_workload_locked(self, scheduler, request_ids):
+        hidden = set()
+        if getattr(self, "_early_submit_enabled", False):
+            self._report_physical_admission_load(scheduler)
+            hidden = {
+                str(entry.engine_request.request_id)
+                for entry in tuple(self._early_requests.values())
+                if entry.adopted_state is None
+            }
+            if hidden:
+                from .VLLMEarlySubmission import VisibleWorkloadScheduler
+
+                scheduler = VisibleWorkloadScheduler(scheduler, hidden)
         (
             changed_request_ids,
             inflight_scheduled_tokens,
             active_scheduled_tokens,
         ) = self._capture_execution_workload_state(request_ids)
+        if hidden:
+            changed_request_ids -= hidden
+            hidden_tokens = sum(inflight_scheduled_tokens.get(key, 0) for key in hidden)
+            inflight_scheduled_tokens = {
+                key: count
+                for key, count in inflight_scheduled_tokens.items()
+                if key not in hidden
+            }
+            active_scheduled_tokens = max(0, active_scheduled_tokens - hidden_tokens)
         self._refresh_workload_contributions(
             scheduler, changed_request_ids, inflight_scheduled_tokens
         )
@@ -4765,9 +5166,14 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         if not scheduled_work_registered:
             self._register_scheduled_work(scheduler_output)
         try:
-            self._prepare_execution_step(
-                scheduler_output, scheduler.requests.get, execution_step
-            )
+            with (
+                self._early_adoption_lock
+                if getattr(self, "_early_submit_enabled", False)
+                else nullcontext()
+            ):
+                self._prepare_execution_step(
+                    scheduler_output, scheduler.requests.get, execution_step
+                )
         except Exception:
             self._abort_execution_step(execution_step)
             logger.exception("failed to start NaviSched vLLM batch")
@@ -4909,6 +5315,9 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             step_decode_requests=execution_step.decode_request_count,
             step_decode_tokens=execution_step.decode_tokens,
         )
+        early_step = getattr(execution_step, "early_step", None)
+        if early_step is not None:
+            early_step.execution_start_state = start_state
         for progress in execution_step.batch_progress:
             state = progress.state
             if state is None:
@@ -5114,7 +5523,12 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 logger.exception("failed to report NaviSched vLLM execution step")
         if execution_step.batch_progress or execution_step.prefill_tokens > 0:
             try:
-                self._complete_execution_step(execution_step, future, completed_ns)
+                with (
+                    self._early_adoption_lock
+                    if getattr(self, "_early_submit_enabled", False)
+                    else nullcontext()
+                ):
+                    self._complete_execution_step(execution_step, future, completed_ns)
             except Exception:
                 self._discard_pd_output(execution_step.scheduler_output_key)
                 self._abort_execution_step(execution_step)
@@ -5375,6 +5789,22 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 }
             )
             if state is None:
+                early_request = (
+                    self._early_requests.get(request_id)
+                    if getattr(self, "_early_submit_enabled", False)
+                    else None
+                )
+                if early_request is not None:
+                    self._record_early_prefill(
+                        early_request,
+                        execution_step,
+                        request,
+                        cache_hit_tokens,
+                        external_cache_hits,
+                        local_cache_hits,
+                        prefill_tokens,
+                        computed_after_schedule >= request.num_prompt_tokens,
+                    )
                 retained_state = self._forward_request_state(external_request_id)
                 if retained_state is not None:
                     if not retained_state.released:
@@ -5400,7 +5830,10 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                         if 0 <= prefix_cache_hits <= request.num_prompt_tokens
                         else computed_before_schedule
                     )
-                if computed_after_schedule >= request.num_prompt_tokens:
+                if (
+                    computed_after_schedule >= request.num_prompt_tokens
+                    and early_request is None
+                ):
                     completed_local_requests.append((request, request_id))
                 continue
 
@@ -5663,6 +6096,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             int(error is None),
             execution_step.started_ns,
         )
+        if getattr(self, "_early_submit_enabled", False):
+            self._settle_early_step(execution_step, completed_ns, error is None)
         if error is not None:
             self._discard_pd_output(execution_step.scheduler_output_key)
             self._abort_execution_step(execution_step)
@@ -6391,6 +6826,11 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             if self._scheduled_forward_batches.get(request_id) is state:
                 self._scheduled_forward_batches.pop(request_id, None)
         self._release_native_forward_batch(native_batch)
+        if getattr(self, "_early_submit_enabled", False):
+            for key in state.request_ids:
+                entry = self._early_requests.get(key)
+                if entry is not None and entry.adopted_state is state:
+                    self._early_requests.pop(key, None)
 
     def _release_forward_batch(self, state) -> None:
         with state.lock:

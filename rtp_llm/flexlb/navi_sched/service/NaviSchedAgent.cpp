@@ -207,6 +207,14 @@ struct NaviSchedBatchFinishReporter::State {
     {
     }
 
+    bool usePhysicalExecutionLatency()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (finished) return false;
+        physicalExecutionLatency = true;
+        return true;
+    }
+
     bool beginExecution()
     {
         auto batchR = agentBatchR.lock();
@@ -386,6 +394,9 @@ struct NaviSchedBatchFinishReporter::State {
             if (!batchR || !latencyInputR || !reportR || !inflightState) {
                 return false;
             }
+            if (physicalExecutionLatency &&
+                (!backendExecutionSample || backendExecutionSample->wallTimeUs < 0))
+                return false;
             if (finished || !started || requests.empty() ||
                 (backendExecutionSample &&
                  (backendExecutionSample->globalPaddedTokens > 0 ||
@@ -419,8 +430,8 @@ struct NaviSchedBatchFinishReporter::State {
             if (!batchR->finishBatch(
                     batchId, requests, executionState, &completedRequests,
                     nativePreparationMs,
-                    backendExecutionSample ? backendExecutionSample->executionFinishTimeUs
-                                           : 0)) {
+                    backendExecutionSample && !physicalExecutionLatency
+                        ? backendExecutionSample->executionFinishTimeUs : 0)) {
                 return false;
             }
             finished = true;
@@ -459,10 +470,12 @@ struct NaviSchedBatchFinishReporter::State {
         const bool hasProjectedGeometry =
             backendExecutionSample &&
             backendExecutionSample->projectedExecutionStepCount > 0;
+        const auto validationLatencyMs = physicalExecutionLatency
+            ? backendExecutionSample->wallTimeUs / 1000.0 : executionState.batchLatencyMs;
         const bool latencySubmitted =
             hasProjectedGeometry
                 ? latencyInputR->submitBatchFinishedWithProjectedExecutionGeometry(
-                      completedRequests, executionState.batchLatencyMs,
+                      completedRequests, validationLatencyMs,
                       executionState.backendQueueLatencyMs,
                       executionState.predictedQueueLatencyMs,
                       executionState.predictedExecutionLatencyMs,
@@ -485,7 +498,7 @@ struct NaviSchedBatchFinishReporter::State {
 
             : hasGeometry
                 ? latencyInputR->submitBatchFinishedWithExecutionGeometry(
-                      completedRequests, executionState.batchLatencyMs,
+                      completedRequests, validationLatencyMs,
                       executionState.backendQueueLatencyMs,
                       executionState.predictedQueueLatencyMs,
                       executionState.predictedExecutionLatencyMs,
@@ -504,7 +517,7 @@ struct NaviSchedBatchFinishReporter::State {
                       backendExecutionSample->executionStepCount,
                       backendExecutionSample->globalPaddedTokens)
                 : latencyInputR->submitBatchFinished(
-                      completedRequests, executionState.batchLatencyMs,
+                      completedRequests, validationLatencyMs,
                       executionState.backendQueueLatencyMs,
                       executionState.predictedQueueLatencyMs,
                       executionState.predictedExecutionLatencyMs,
@@ -687,6 +700,7 @@ struct NaviSchedBatchFinishReporter::State {
     }
 
     int64_t batchId = 0;
+    bool physicalExecutionLatency = false;
     std::vector<uint64_t> ownedRequestIds;
     std::weak_ptr<AgentBatchR> agentBatchR;
     std::weak_ptr<AgentLatencyInputR> agentLatencyInputR;
@@ -714,6 +728,11 @@ NaviSchedBatchFinishReporter::~NaviSchedBatchFinishReporter()
     if (_state) {
         _state->finishAbnormally();
     }
+}
+
+bool NaviSchedBatchFinishReporter::usePhysicalExecutionLatency()
+{
+    return _state && _state->usePhysicalExecutionLatency();
 }
 
 bool NaviSchedBatchFinishReporter::beginExecution()
@@ -1800,7 +1819,8 @@ bool NaviSchedAgentImpl::reportObservedWorkload(
     const auto revision = _agentReportR ? _agentReportR->reportWorkloadUpdated(
                                               snapshot, coveredNativeBatchIds)
                                         : 0;
-    if (revision > 0 && _agentBatchR) {
+    if (revision > 0 && _agentBatchR &&
+        !_physicalAdmissionSource.load(std::memory_order_relaxed)) {
         const bool filtered = snapshot.admissionRunningRequestCount >= 0;
         _agentBatchR->updateAdmissionExecutionShare(
             snapshot.runningRequestCount, snapshot.waitingRequestCount,
@@ -1811,6 +1831,29 @@ bool NaviSchedAgentImpl::reportObservedWorkload(
             waitingRequestIds);
     }
     return revision > 0;
+}
+
+bool NaviSchedAgentImpl::enablePhysicalAdmissionSource()
+{
+    if (!_agentBatchR) return false;
+    _physicalAdmissionSource.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+bool NaviSchedAgentImpl::reportPhysicalAdmissionLoad(
+    int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+    const std::vector<uint64_t> &managedWaitingIds) const
+{
+    if (!_agentBatchR || !_physicalAdmissionSource.load(std::memory_order_relaxed) ||
+        running < 0 || waiting < 0 || managedRunning < 0 || managedWaiting < 0 ||
+        managedRunning > running || managedWaiting > waiting ||
+        managedWaitingIds.size() > static_cast<size_t>(managedWaiting)) return false;
+    std::unordered_set<uint64_t> seen;
+    for (const auto id : managedWaitingIds)
+        if (id == 0 || !seen.insert(id).second) return false;
+    _agentBatchR->updateAdmissionExecutionShare(running, waiting, managedRunning, managedWaiting);
+    _agentBatchR->updateBackendWaitingRequests(managedWaiting, managedRunning, &managedWaitingIds);
+    return true;
 }
 
 bool NaviSchedAgentImpl::setBackendExecutionPipelineStages(size_t stages) const
@@ -3032,6 +3075,19 @@ bool NaviSchedAgent::reportObservedWorkload(
 {
     return _impl && _impl->reportObservedWorkload(snapshot, coveredNativeBatchIds,
                                                   &waitingRequestIds);
+}
+
+bool NaviSchedAgent::enablePhysicalAdmissionSource()
+{
+    return _impl && _impl->enablePhysicalAdmissionSource();
+}
+
+bool NaviSchedAgent::reportPhysicalAdmissionLoad(
+    int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+    const std::vector<uint64_t> &managedWaitingIds) const
+{
+    return _impl && _impl->reportPhysicalAdmissionLoad(
+        running, waiting, managedRunning, managedWaiting, managedWaitingIds);
 }
 
 bool NaviSchedAgent::setBackendExecutionPipelineStages(size_t stages) const

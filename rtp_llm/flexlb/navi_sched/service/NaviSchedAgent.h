@@ -33,6 +33,7 @@ public:
 
 public:
     bool beginExecution();
+    bool usePhysicalExecutionLatency();
     bool startBatch(const std::vector<uint64_t> &requestIds);
     bool startBatch(const std::vector<uint64_t> &requestIds,
                     int64_t executionStartTimeUs);
@@ -140,6 +141,10 @@ public:
     bool reportObservedWorkload(const NaviSchedWorkloadSnapshot &snapshot,
                                 const std::vector<int64_t> &coveredNativeBatchIds,
                                 const std::vector<uint64_t> &waitingRequestIds) const;
+    bool enablePhysicalAdmissionSource();
+    bool reportPhysicalAdmissionLoad(
+        int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+        const std::vector<uint64_t> &managedWaitingIds) const;
     bool setBackendExecutionPipelineStages(size_t stages) const;
     bool beginObservedBackendExecution(int64_t eventTimeUs = 0, int32_t requestCount = 0) const;
     bool endObservedBackendExecution(int64_t eventTimeUs = 0) const;
