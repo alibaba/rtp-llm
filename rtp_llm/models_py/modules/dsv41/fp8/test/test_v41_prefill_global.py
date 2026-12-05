@@ -214,6 +214,14 @@ def _rope_probe(X, FREQ, O, D: tl.constexpr):
 
 
 class PrefillGlobalGateTest(unittest.TestCase):
+
+    def test_fully_masked_pair_channel_has_zero_weight(self):
+        values = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+        scores = torch.tensor([[[-torch.inf, 0.0], [-torch.inf, -torch.inf]]])
+        norm = torch.ones(2)
+        expected = rms_norm(torch.tensor([[0.0, 2.0]]), norm, 1e-6).bfloat16()
+        torch.testing.assert_close(compress_pairs(values, scores, norm, 1e-6), expected)
+
     def test_cpu_fallback(self):
         c = _case(8, 2, device="cpu")
         self.assertIsNone(_compress(c))
@@ -223,6 +231,14 @@ class PrefillGlobalGateTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class PrefillGlobalCudaTest(unittest.TestCase):
+
+    def test_pair_with_fully_masked_channels(self):
+        c = _case(8, 2)
+        c.scores[:, ::3] = -torch.inf
+        latent = _compress(c)
+        self.assertIsNotNone(latent)
+        self.assertTrue(torch.isfinite(latent).all())
+        torch.testing.assert_close(latent, _latent_reference(c), atol=0, rtol=0)
 
     def test_compress_and_state_single_launch(self):
         for rows, batch, offset, mapped in (

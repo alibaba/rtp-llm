@@ -526,7 +526,9 @@ def rms_norm(x, weight, eps):
 
 def compress_pairs(values, scores, norm_weight, eps):
     """Pool consecutive non-overlapping pairs independently for each channel."""
-    weights = torch.softmax(scores.float(), dim=-2)
+    weights = torch.softmax(scores.float(), dim=-2).masked_fill(
+        torch.isneginf(scores), 0.0
+    )
     latent = (values.float() * weights).sum(-2)
     return rms_norm(latent, norm_weight, eps).to(torch.bfloat16)
 
