@@ -1744,8 +1744,6 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         config = _AgentConfig.from_env()
         self._engine_stage_audit_enabled = config.engine_stage_audit_enabled
         self._early_submit_enabled = config.early_submit_enabled
-        if self._early_submit_enabled and not self._native_ingress:
-            raise ValueError("early submission requires native vLLM ingress")
         self._early_requests = {}
         self._early_adoption_lock = threading.RLock()
         self._execution_geometry_enabled = (
@@ -2036,13 +2034,10 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             )
             self._pp_workload_timing_enabled = False
         if getattr(self, "_early_submit_enabled", False):
-            if (
-                not self._observed_execution_window_training
-                or getattr(naviSchedModule(), "VLLM_EARLY_SUBMISSION_VERSION", 0) != 1
-            ):
+            if getattr(naviSchedModule(), "VLLM_EARLY_SUBMISSION_VERSION", 0) != 1:
                 self.shutdown()
                 raise RuntimeError(
-                    "early submission requires matching native execution-window support"
+                    "early submission requires matching native bridge support"
                 )
             if not self._bridge.enable_early_submission():
                 self.shutdown()
@@ -5805,6 +5800,10 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                         prefill_tokens,
                         computed_after_schedule >= request.num_prompt_tokens,
                     )
+                    # This request is already owned by its pending native
+                    # batch. Keep physical step/token accounting above, but
+                    # never register it as a second local request or sample.
+                    continue
                 retained_state = self._forward_request_state(external_request_id)
                 if retained_state is not None:
                     if not retained_state.released:
