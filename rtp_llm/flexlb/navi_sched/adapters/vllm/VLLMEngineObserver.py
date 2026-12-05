@@ -1418,6 +1418,7 @@ class _NaviSchedScheduler:
 
         states = self._observer._matching_forward_batches(requested)
         held_results = []
+        prepared_changed = False
         for state in states:
             cancelled_ids = {
                 request_id
@@ -1434,7 +1435,11 @@ class _NaviSchedScheduler:
                 ):
                     request.status = finished_status
                     held_results.append(request)
+            with state.lock:
+                cancelled_before = len(state.cancelled_request_ids)
             self._observer._abort_forward_requests(state, cancelled_ids)
+            with state.lock:
+                prepared_changed |= len(state.cancelled_request_ids) != cancelled_before
 
         native_results = self._scheduler.finish_requests(request_ids, finished_status)
         native_ids = {
@@ -1459,9 +1464,22 @@ class _NaviSchedScheduler:
                 changed_request_ids.update(self._observer._workload_contributions)
         else:
             changed_request_ids.update(requested)
-        self._observer._refresh_and_report_workload(
-            self._scheduler, changed_request_ids, "finish_requests"
-        )
+        refresh_scheduler = requested is None or bool(native_results)
+        if not refresh_scheduler:
+            with self._observer._workload_lock:
+                refresh_scheduler = any(
+                    request_id in self._observer._workload_contributions
+                    for request_id in changed_request_ids
+                )
+            if not refresh_scheduler:
+                with self._observer._execution_lock:
+                    refresh_scheduler = bool(self._observer._workload_dirty_request_ids)
+        if refresh_scheduler:
+            self._observer._refresh_and_report_workload(
+                self._scheduler, changed_request_ids, "finish_requests"
+            )
+        elif prepared_changed:
+            self._observer._report_prepared_workload("finish_requests")
         return native_results + [
             (request.request_id, request.client_index)
             if native_returns_pairs else request
