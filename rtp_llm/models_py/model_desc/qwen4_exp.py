@@ -6,7 +6,7 @@ from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.qwen4_exp_config import IndexerGeometry, ple_eos_token_id
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_ROPE_POS_TAG,

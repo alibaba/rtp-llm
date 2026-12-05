@@ -1,4 +1,8 @@
+from __future__ import annotations
+
+import sys
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -6,7 +10,29 @@ from rtp_llm.models_py.utils.profiler import (
     _NOOP_RECORD_FUNCTION_RANGE,
     record_function_ranges_enabled,
 )
-from rtp_llm.ops.compute_ops import PyModelOutputs
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import PyModelOutputs
+else:
+    PyModelOutputs: Any = None
+    if "rtp_llm.ops.compute_ops" in sys.modules:
+        _compute_ops = sys.modules["rtp_llm.ops.compute_ops"]
+        if _compute_ops is not None:
+            try:
+                PyModelOutputs = _compute_ops.PyModelOutputs
+            except AttributeError:
+                PyModelOutputs = None
+
+
+def _py_model_outputs_cls() -> Any:
+    global PyModelOutputs
+    output_cls = PyModelOutputs
+    if output_cls is None:
+        from rtp_llm.ops.compute_ops import PyModelOutputs as _PyModelOutputs
+
+        PyModelOutputs = _PyModelOutputs
+        output_cls = _PyModelOutputs
+    return output_cls
 
 CanonicalHiddenHook = Callable[
     [torch.Tensor, torch.Tensor | None],
@@ -268,18 +294,20 @@ class CaptureContext:
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> PyModelOutputs:
+        py_model_outputs = _py_model_outputs_cls()
+
         canonical_final = self._canonical_final
         if canonical_final is None:
             if self._enabled:
                 raise RuntimeError(
                     "active capture context is missing canonical final hook"
                 )
-            return PyModelOutputs(hidden_states)
+            return py_model_outputs(hidden_states)
         final_hidden_states = canonical_final(hidden_states, residual)
         if not self._enabled:
-            return PyModelOutputs(final_hidden_states)
+            return py_model_outputs(final_hidden_states)
 
-        outputs = PyModelOutputs(final_hidden_states)
+        outputs = py_model_outputs(final_hidden_states)
         if self._capture_error is None:
             try:
                 captured_hidden_states = self._captured_hidden_states

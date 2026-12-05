@@ -6,7 +6,7 @@ py_test_deps = [
 py_test (
     name = "rocm_norm_test",
     srcs = ["rocm_norm_test.py"],
-    deps = py_test_deps,
+    deps = py_test_deps + ["//rtp_llm/models_py:new_weight_loader"],
     timeout = "eternal",
     tags = ["rocm"],
     exec_properties = {'gpu':'MI308X-ROCM7'},

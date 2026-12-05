@@ -1,191 +1,104 @@
-from typing import TYPE_CHECKING, Any, List, Optional
+import json
+import os
+from typing import Any, Dict
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig, MoeWeight
-from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
-from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
-from rtp_llm.models.qwen_v2 import QWenV2, QWenV2Weight
-from rtp_llm.models.qwen_v2_moe import Qwen2Moe, QWenV2MoeWeight
-from rtp_llm.utils.model_weight import (
-    CkptWeightInfo,
-    W,
-    identity,
-    stack_,
-    stack_moe_w1,
-    transpose,
-)
+from rtp_llm.models.qwen_v2 import QWenV2
 
 
-class QWenV3MoeWeight(QWenV2MoeWeight):
-    def __init__(
-        self,
-        model_config,
-        parallelism_config,
-        hw_kernel_config,
-        kv_cache_config,
-        merge_lora=False,
-        vit_config=None,
-        prefix="",
-        **kwargs: Any
-    ):
-        super().__init__(
-            model_config=model_config,
-            parallelism_config=parallelism_config,
-            hw_kernel_config=hw_kernel_config,
-            kv_cache_config=kv_cache_config,
-            merge_lora=merge_lora,
-            vit_config=vit_config,
-            prefix=prefix,
-            **kwargs
-        )
-        self.bias = False
-
-    def _get_hf_ffn_layer_weight_info(self, layer_id: int):
-        moe_config = MoeConfig(
-            expert_num=self.expert_num_,
-            align_size=self._align_size,
-            routed_scaling_factor=1.0,
-        )
-        return [
-            MoeWeight(
-                sub_weights=[
-                    MoeAtomicWeight(
-                        W.moe_gate,
-                        [CkptWeightInfo("model.layers.{i}.mlp.gate.weight", identity)],
-                        transpose,
-                        config=moe_config,
-                    ),
-                    MoeAtomicWeight(
-                        W.moe_w1,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.experts.{expert_id}.up_proj.weight",
-                                identity,
-                            )
-                        ]
-                        + [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.experts.{expert_id}.gate_proj.weight",
-                                identity,
-                            )
-                        ],
-                        stack_moe_w1,
-                        config=moe_config,
-                    ),
-                    MoeAtomicWeight(
-                        W.moe_w2,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
-                                identity,
-                            )
-                        ],
-                        stack_,
-                        config=moe_config,
-                    ),
-                ],
-                config=moe_config,
-            ),
-        ]
-
-
-class Qwen3Moe(Qwen2Moe):
-    @staticmethod
-    def get_weight_cls():
-        return QWenV3MoeWeight
-
+class Qwen3Moe(QWenV2):
     @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)
+        Qwen3Moe._from_hf(config, ckpt_path)
         config.qk_norm = True
         config.moe_style = 1
         return config
 
-    def _create_python_model(self):
-        from rtp_llm.models_py.model_desc.generic_moe import GenericMoeModel
+    @classmethod
+    def _from_hf(cls, config: ModelConfig, ckpt_path: str):
+        config_path = os.path.join(ckpt_path, "config.json")
+        if not os.path.exists(config_path):
+            raise Exception("qwen3 moe should have config.json")
+        with open(config_path) as reader:
+            content = reader.read()
+            config_json = json.loads(content)
+        Qwen3Moe.load_moe_config(config, config_json)
 
-        model_config = self.model_config
-        parallelism_config = self.parallelism_config
-        fmha_config = self.fmha_config
-        py_hw_kernel_config = self.hw_kernel_config
-        moe_config = self.moe_config
-        max_generate_batch_size = self.max_generate_batch_size
-
-        self.py_model = GenericMoeModel(
-            model_config,
-            parallelism_config,
-            self.weight,
-            moe_config,
-            max_generate_batch_size=max_generate_batch_size,
-            fmha_config=fmha_config,
-            py_hw_kernel_config=py_hw_kernel_config,
+    @classmethod
+    def load_moe_config(cls, config: ModelConfig, config_json: Dict[str, Any]):
+        config.moe_k = config_json["num_experts_per_tok"]
+        config.expert_num = config_json["num_experts"]
+        # Set inter_size and moe_inter_size for hybrid MoE
+        config.moe_inter_size = config_json["moe_intermediate_size"]
+        config.inter_size = (
+            config_json["shared_expert_intermediate_size"]
+            if "shared_expert_intermediate_size" in config_json
+            else 0
         )
-        return self.py_model
+        # Qwen MoE has one independently-sized shared expert when the shared
+        # width is present; it does not use DeepSeek's width-multiple encoding.
+        config.n_shared_experts = int(config.inter_size > 0)
+        config.layernorm_eps = (
+            config_json["rms_norm_eps"] if "rms_norm_eps" in config_json else 1e-06
+        )
+        config.has_moe_norm = (
+            config_json["norm_topk_prob"] if "norm_topk_prob" in config_json else False
+        )
+        # step for moe layer
+        config.moe_style = 2 if config.n_shared_experts > 0 else 1
+        moe_step = config_json["decoder_sparse_step"]
 
-
-class Qwen3MoeEagle3Weight(QWenV2Weight):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.bias = False
-        self._use_qk_norm = True
-
-    def _get_weight_info(self):
-        layer_weights: List[List[WeightModule]] = []
-        weights = [
-            AtomicWeight(
-                W.embedding,
-                [CkptWeightInfo(self.prefix + "model.embed_tokens.weight", identity)],
-                identity,
-            ),
-            AtomicWeight(
-                W.lm_head,
-                [CkptWeightInfo(self.prefix + "lm_head.weight", identity)],
-                identity,
-            ),
+        # todo
+        # qwen moe is supposed to have different inter size for moe and normal layers
+        # so there should be two config for ffnlayer
+        if moe_step != 1:
+            raise Exception("Partial moe weights for qwen3 is not implemented yet!")
+        config.moe_layer_index = [
+            i for i in range(moe_step - 1, config.num_layers, moe_step)
         ]
-        assert self._num_layers == 1
-        for layer in range(self._num_layers):
-            layer_weights_tmp = self._get_hf_layer_weight_info(layer)
-            layer_weights_tmp.extend(
-                [
-                    AtomicWeight(
-                        W.eagle3_fc_proj,
-                        [CkptWeightInfo("fc.weight", identity)],
-                        transpose,
-                    ),
-                    AtomicWeight(
-                        W.eagle3_fc_norm_gamma,
-                        [CkptWeightInfo("model.layers.0.hidden_norm.weight", identity)],
-                        identity,
-                    ),
-                    AtomicWeight(
-                        W.eagle3_input_norm_gamma,
-                        [
-                            CkptWeightInfo(
-                                "model.layers.0.input_layernorm.weight", identity
-                            )
-                        ],
-                        identity,
-                    ),
-                ]
-            )
-            layer_weights.append(layer_weights_tmp)
-
-        return ModelWeightInfo(layer_weights=layer_weights, weights=weights)
 
 
 class Qwen3MoeEagle3(QWenV2):
     @classmethod
     def _create_config(cls, ckpt_path: str):
-        config = super()._create_config(ckpt_path)
+        from rtp_llm.models_py.new_models.qwen3_moe_eagle3.proposal import (
+            Eagle3FullVocabularyDraft,
+        )
+
+        with open(os.path.join(ckpt_path, "config.json")) as reader:
+            raw = json.load(reader)
+        ids = Eagle3FullVocabularyDraft.capture_ids(raw)
+        config = cls._create_config_from_json(ckpt_path, raw)
+        config.capture_aux_hidden_layer_ids = list(ids)
+        scaling = raw["rope_scaling"] if "rope_scaling" in raw and raw["rope_scaling"] else {}
+        if scaling:
+            rope_type = (
+                scaling["rope_type"]
+                if "rope_type" in scaling
+                else (scaling["type"] if "type" in scaling else None)
+            )
+            if rope_type != "llama3":
+                raise ValueError("unsupported EAGLE3 RoPE scaling")
+            rope = config.attn_config.rope_config
+            rope.style = 6
+            rope.scale = scaling["factor"]
+            rope.factor1 = scaling["low_freq_factor"]
+            rope.factor2 = scaling["high_freq_factor"]
+            rope.max_pos = scaling["original_max_position_embeddings"]
         return config
 
-    @staticmethod
-    def get_weight_cls():
-        return Qwen3MoeEagle3Weight
+    @classmethod
+    def speculative_weight_alias_names(cls, target_model, draft_config):
+        from rtp_llm.models_py.new_models.qwen3_moe_eagle3.proposal import (
+            target_vocabulary_loans,
+        )
+
+        return target_vocabulary_loans(target_model.model_config)
 
 
 register_model("qwen_3_moe", Qwen3Moe, ["Qwen3MoeForCausalLM"])
 register_model("qwen_3_moe_eagle3", Qwen3MoeEagle3, ["Qwen3MoeForCausalLMEagle"])
+register_model("qwen_3_moe-mtp", Qwen3MoeEagle3, [])
 register_model("qwen3_coder_moe", Qwen3Moe, [])

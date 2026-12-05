@@ -1,15 +1,18 @@
-from typing import Optional, Type
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional, Type
 
 import torch
 from torch import nn
 
-from rtp_llm.ops.compute_ops import (
-    CacheStoreWriter,
-    KVCache,
-    LayerKVCache,
-    PyAttentionInputs,
-    PyCacheStoreInputs,
-)
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import (
+        CacheStoreWriter,
+        KVCache,
+        LayerKVCache,
+        PyAttentionInputs,
+        PyCacheStoreInputs,
+    )
 
 
 class WriteCacheStoreOp(nn.Module):

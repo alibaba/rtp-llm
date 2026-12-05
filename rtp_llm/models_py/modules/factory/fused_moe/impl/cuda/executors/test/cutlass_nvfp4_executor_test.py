@@ -7,9 +7,10 @@ import torch
 from rtp_llm.config.quant_config import QWEN4_FP8_NVFP4_RECIPE
 from rtp_llm.config.qwen4_exp_config import resolve_qwen4_parallelism
 from rtp_llm.device.device_impl import CudaImpl
-from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
+from rtp_llm.models_py.quant_methods.nvfp4_quantization import (
     quantize_expert_to_nvfp4,
 )
+from rtp_llm.models_py.utils.quant_layout import swizzle_nvfp4_scales
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     ExpertForwardPayload,
 )
@@ -60,7 +61,7 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
 
         from rtp_llm.device.device_impl import GpuImpl
 
-        def initialize(device):
+        def initialize(device, *, engine_args=None):
             device.py_env_configs = SimpleNamespace(moe_config=moe)
 
         with (
@@ -127,19 +128,12 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         "requires SM120 NVIDIA GPU",
     )
     def test_tensor_parallel_loader_split_and_dynamic_graph(self):
-        from rtp_llm.config.quant_config import ModelOptFp4Config
         from rtp_llm.config.server_config_setup import set_parallelism_config
-        from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig
-        from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
-            OnlineModelOptFp4MoeWeight,
-        )
         from rtp_llm.ops import ParallelismConfig
-        from rtp_llm.utils.model_weight import CkptWeightInfo
 
         torch.manual_seed(85)
         experts, hidden, inter = 4, 2560, 640
         raw = {}
-        descriptors = []
         for wn, sn, an, ins, shape in [
             (W.moe_w1, W.moe_s1, W.moe_w1_s2, W.moe_w1_i_s, (2 * inter, hidden)),
             (W.moe_w2, W.moe_s2, W.moe_w2_s2, W.moe_w2_i_s, (hidden, inter)),
@@ -153,25 +147,34 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
             q, s, a = zip(*quantized)
             raw[wn], raw[sn], raw[an] = map(torch.stack, (q, s, a))
             raw[ins] = torch.full((experts,), 32 / 2688.0, device="cuda")
-            descriptors.append(
-                OnlineModelOptFp4MoeWeight(
-                    MoeAtomicWeight(
-                        wn,
-                        [CkptWeightInfo("unused")],
-                        config=MoeConfig(expert_num=experts),
-                    ),
-                    ModelOptFp4Config(bits=4, group_size=16, is_quanted=False),
-                )
-            )
 
         def prepared(values):
             return {
                 name: (
-                    CudaImpl.swizzle_blockscale(value)
+                    swizzle_nvfp4_scales(value)
                     if name in (W.moe_s1, W.moe_s2)
                     else value
                 )
                 for name, value in values.items()
+            }
+
+        def split_tp(values, tp_size, tp_rank):
+            def split_gate_up(t):
+                first, second = t.chunk(2, dim=1)
+                return torch.cat(
+                    [first.chunk(tp_size, dim=1)[tp_rank], second.chunk(tp_size, dim=1)[tp_rank]],
+                    dim=1,
+                ).contiguous()
+
+            return {
+                W.moe_w1: split_gate_up(values[W.moe_w1]),
+                W.moe_s1: split_gate_up(values[W.moe_s1]),
+                W.moe_w1_s2: values[W.moe_w1_s2],
+                W.moe_w1_i_s: values[W.moe_w1_i_s],
+                W.moe_w2: values[W.moe_w2].chunk(tp_size, dim=2)[tp_rank].contiguous(),
+                W.moe_s2: values[W.moe_s2].chunk(tp_size, dim=2)[tp_rank].contiguous(),
+                W.moe_w2_s2: values[W.moe_w2_s2],
+                W.moe_w2_i_s: values[W.moe_w2_i_s],
             }
 
         qc = FusedMoEQuantConfig(quant_dtype=torch.uint8, block_shape=[16, 16])
@@ -186,25 +189,7 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         )
         parts = []
         for rank in range(2):
-            lc = SimpleNamespace(
-                tp_size=2,
-                tp_rank=rank,
-                ep_size=1,
-                ep_rank=0,
-                dp_size=1,
-                dp_rank=0,
-                ffn_tp_size=2,
-                ffn_tp_rank=rank,
-                hidden_size=hidden,
-                head_num=24,
-                head_num_kv=2,
-                size_per_head=256,
-                moe_pure_tp_mode=True,
-                bit=4,
-            )
-            local = {}
-            for descriptor in descriptors:
-                local.update(descriptor._split(raw, lc))
+            local = split_tp(raw, 2, rank)
             self.assertEqual(local[W.moe_w1].shape, (experts, inter, hidden // 2))
             self.assertEqual(local[W.moe_w2].shape, (experts, hidden, inter // 4))
             self.assertTrue(torch.equal(local[W.moe_w1_s2], raw[W.moe_w1_s2]))
@@ -409,7 +394,7 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
                 sf.append(sc)
                 a.append(alpha)
             values[wn] = torch.stack(q)
-            values[sn] = CudaImpl.swizzle_blockscale(torch.stack(sf))
+            values[sn] = swizzle_nvfp4_scales(torch.stack(sf))
             values[an] = torch.stack(a)
             values[ins] = torch.full((E,), 32 / 2688.0, device="cuda")
         ex = CutlassNvfp4Executor(
@@ -510,7 +495,7 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         ):
             qs, ss, aa = zip(*(quantize_expert_to_nvfp4(e) for e in w))
             values[wn] = torch.stack(qs)
-            values[sn] = CudaImpl.swizzle_blockscale(torch.stack(ss))
+            values[sn] = swizzle_nvfp4_scales(torch.stack(ss))
             values[an] = torch.stack(aa)
             values[ins] = torch.full((E,), 32 / 2688.0, device="cuda")
         ex = CutlassNvfp4Executor(

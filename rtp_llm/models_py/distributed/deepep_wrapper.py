@@ -10,7 +10,8 @@ import os
 import threading
 from dataclasses import dataclass
 from enum import IntEnum, auto
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Optional, Tuple, Union
 
 import torch
 from torch.distributed import ProcessGroup
@@ -190,7 +191,22 @@ class DeepepWrapperConfig:
         is_per_group_fp4 = (
             quant_config is not None and quant_config.get_method() == "modelopt_fp4"
         )
-        if not is_quantized or is_block_quantized or is_per_group_fp4:
+        # One buffer serves every layer. When the checkpoint permits floating
+        # experts, reserve a bucket safe for masked BF16 even though other
+        # layers can use a smaller per-token quantized bucket. Exclusions can
+        # be regexes: do not try to infer their meaning from a substring.
+        mixed_per_token = False
+        if is_per_act_token:
+            mixed_per_token = bool(quant_config.exclude_modules) or bool(
+                quant_config.ignore_patterns
+            )
+        if (
+            not is_quantized
+            or is_block_quantized
+            or is_per_group_fp4
+            or mixed_per_token
+            or quant_config.get_method() == "pertensor_quant"
+        ):
             matched_tokens = [64, 128]
         elif is_per_act_token:
             matched_tokens = [
@@ -275,14 +291,15 @@ class DeepEPWrapper:
     @classmethod
     def get_instance(
         cls,
-        config: DeepepWrapperConfig,
+        config: Union[DeepepWrapperConfig, MoEConfigAdapter],
     ) -> "DeepEPWrapper":
         """Return the initialized DeepEP wrapper instance (thread-safe).
 
         Does not perform initialization. Call init_deepep_wrapper before calling this.
 
         Args:
-            config: DeepepWrapperConfig to verify against current instance
+            config: Full allocation key, or a layer adapter that must match
+                the initialized engine topology and requested token limit.
 
         Returns:
             The initialized DeepEPWrapper instance
@@ -298,6 +315,12 @@ class DeepEPWrapper:
             if cls._instance is None:
                 raise RuntimeError(
                     "DeepEP state is inconsistent, _initialized is True but _instance is None"
+                )
+            if issubclass(type(config), MoEConfigAdapter):
+                # Capacity is a property of the engine allocation, not the
+                # current layer's quantizer. Still compare every other field.
+                config = DeepepWrapperConfig.from_config_adapter(
+                    config, cls._instance.ll_num_max_token_per_rank
                 )
             if not cls._instance._config.equal(config):
                 raise RuntimeError(

@@ -151,9 +151,7 @@ AccuracyChecker::AccuracyChecker(const ModelConfig&       model_config,
     parallelism_config_(parallelism_config) {}
 
 torch::Tensor AccuracyChecker::makeCheckPrompt(size_t len) {
-    int64_t token_size = model_config_.embedding_size ?
-                             std::min(model_config_.embedding_size, model_config_.vocab_size) :
-                             model_config_.vocab_size;
+    const auto token_size = model_config_.syntheticPromptVocabSize();
     RTP_LLM_CHECK_WITH_INFO(token_size > 0, "accuracy check prompt token range must be positive");
     // Keep qualification reproducible across restarts and avoid consuming the
     // serving RNG state. The affine sequence varies with length while staying

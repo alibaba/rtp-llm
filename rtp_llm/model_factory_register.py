@@ -154,34 +154,6 @@ def ensure_all_models_registered() -> None:
 
 
 def _register_builtin_lazy_models() -> None:
-    register_lazy_model("bloom", "rtp_llm.models.bloom", ["BloomForCausalLM"])
-    register_lazy_model(
-        "chatglm2",
-        "rtp_llm.models.chat_glm_v2",
-        ["ChatGLMModel"],
-        ["THUDM/chatglm2-6b", "THUDM/chatglm2-6b-int4", "THUDM/chatglm2-6b-32k"],
-    )
-    register_lazy_model("chat_glm_2", "rtp_llm.models.chat_glm_v2")
-    register_lazy_model(
-        "chatglm3",
-        "rtp_llm.models.chat_glm_v3",
-        support_hf_repos=[
-            "THUDM/chatglm3-6b",
-            "THUDM/chatglm3-6b-base",
-            "THUDM/chatglm3-6b-32k",
-        ],
-    )
-    register_lazy_model("chat_glm_3", "rtp_llm.models.chat_glm_v3")
-    register_lazy_model(
-        "chatglm4",
-        "rtp_llm.models.chat_glm_v4",
-        support_hf_repos=["THUDM/glm4-9b-chat", "THUDM/glm-4-9b-chat"],
-    )
-    register_lazy_model(
-        "chatglm4v",
-        "rtp_llm.models.chat_glm_v4_vision",
-        support_hf_repos=["THUDM/glm-4v-9b"],
-    )
     register_lazy_model(
         "cosyvoice_qwen", "rtp_llm.models.cosyvoice_qwen", ["CosyQwen2ForCausalLM"]
     )
@@ -219,23 +191,9 @@ def _register_builtin_lazy_models() -> None:
         "rtp_llm.models.deepseek_vl2.deepseek_vl2",
         ["DeepseekVL2ForCausalLM"],
     )
-    register_lazy_model("falcon", "rtp_llm.models.falcon", ["FalconForCausalLM"])
-    register_lazy_model("gpt_neox", "rtp_llm.models.gpt_neox", ["GPTNeoXForCausalLM"])
-    register_lazy_model("gpt_neox_13b", "rtp_llm.models.gpt_neox")
     register_lazy_model(
         "llama", "rtp_llm.models.llama", ["LlamaForCausalLM", "YiForCausalLM"]
     )
-    register_lazy_model("internlm", "rtp_llm.models.llama", ["InternLMForCausalLM"])
-    register_lazy_model("internlm2", "rtp_llm.models.llama", ["InternLM2ForCausalLM"])
-    register_lazy_model("xverse", "rtp_llm.models.llama", ["XverseForCausalLM"])
-    register_lazy_model("aquila", "rtp_llm.models.llama", ["AquilaModel"])
-    register_lazy_model("mistral", "rtp_llm.models.llama", ["MistralForCausalLM"])
-    register_lazy_model("baichuan", "rtp_llm.models.llama", ["BaichuanForCausalLM"])
-    register_lazy_model("baichuan2", "rtp_llm.models.llama")
-    register_lazy_model("gemma", "rtp_llm.models.llama", ["GemmaForCausalLM"])
-    register_lazy_model("cohere", "rtp_llm.models.llama", ["CohereForCausalLM"])
-    register_lazy_model("mpt", "rtp_llm.models.mpt")
-    register_lazy_model("phi", "rtp_llm.models.phi")
     register_lazy_model("qwen", "rtp_llm.models.qwen", ["QWenLMHeadModel"])
     register_lazy_model("qwen_7b", "rtp_llm.models.qwen")
     register_lazy_model("qwen_13b", "rtp_llm.models.qwen")
@@ -245,12 +203,11 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("qwen_2_embedding", "rtp_llm.models.qwen_v2")
     register_lazy_model("qwen_tool", "rtp_llm.models.qwen_v2")
     register_lazy_model("qwen_2-mtp", "rtp_llm.models.qwen_v2")
-    register_lazy_model(
-        "qwen_2_moe", "rtp_llm.models.qwen_v2_moe", ["Qwen2MoeForCausalLM"]
-    )
     register_lazy_model("qwen_3", "rtp_llm.models.qwen_v3", ["Qwen3ForCausalLM"])
     register_lazy_model(
-        "qwen_3_dspark", "rtp_llm.models.qwen_3_dspark", ["Qwen3DSparkForCausalLM"]
+        "qwen_3_dspark",
+        "rtp_llm.models.qwen_3_dspark",
+        ["Qwen3DSparkForCausalLM", "Qwen3DSparkModel"],
     )
     register_lazy_model(
         "qwen_3_dflash", "rtp_llm.models.qwen_3_dflash", ["DFlashDraftModel"]
@@ -260,8 +217,11 @@ def _register_builtin_lazy_models() -> None:
         "qwen_3_moe", "rtp_llm.models.qwen_v3_moe", ["Qwen3MoeForCausalLM"]
     )
     register_lazy_model(
-        "qwen_3_moe_eagle3", "rtp_llm.models.qwen_v3_moe", ["Qwen3MoeForCausalLMEagle"]
+        "qwen_3_moe_eagle3",
+        "rtp_llm.models.qwen_v3_moe",
+        ["Qwen3MoeForCausalLMEagle"],
     )
+    register_lazy_model("qwen_3_moe-mtp", "rtp_llm.models.qwen_v3_moe")
     register_lazy_model("qwen3_coder_moe", "rtp_llm.models.qwen_v3_moe")
     register_lazy_model(
         "qwen3_next", "rtp_llm.models.qwen3_next.qwen3_next", ["Qwen3NextForCausalLM"]
@@ -299,7 +259,6 @@ def _register_builtin_lazy_models() -> None:
         "qwen4_exp_mtp",
         "rtp_llm.models.qwen4_exp.qwen4_exp_mtp",
     )
-    register_lazy_model("qwen_vl", "rtp_llm.models.qwen_vl", ["QWenMLMHeadModel"])
     register_lazy_model(
         "qwen2_vl",
         "rtp_llm.models.qwen2_vl",
@@ -318,8 +277,6 @@ def _register_builtin_lazy_models() -> None:
         "rtp_llm.models.qwen3_vl_moe",
         ["Qwen3VLMoeForConditionalGeneration"],
     )
-    register_lazy_model("qwen_v2_audio", "rtp_llm.models.qwen_v2_audio")
-    register_lazy_model("llava", "rtp_llm.models.llava", ["LlavaLlamaForCausalLM"])
     register_lazy_model(
         "bert",
         "rtp_llm.models.bert",
@@ -341,7 +298,6 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "megatron_bert", "rtp_llm.models.megatron_bert", ["MegatronBertModel"]
     )
-    register_lazy_model("mixtral", "rtp_llm.models.mixtral", ["MixtralForCausalLM"])
     register_lazy_model(
         "glm4_moe", "rtp_llm.models.glm4_moe", support_hf_repos=["Glm4MoeForCausalLM"]
     )
@@ -357,13 +313,6 @@ def _register_builtin_lazy_models() -> None:
         "kimi_linear",
         "rtp_llm.models.kimi_linear.kimi_linear",
         ["KimiLinearForCausalLM"],
-    )
-    register_lazy_model(
-        "gpt_bigcode", "rtp_llm.models.starcoder", ["GPTBigCodeForCausalLM"]
-    )
-    register_lazy_model("wizardcoder", "rtp_llm.models.starcoder")
-    register_lazy_model(
-        "starcoder2", "rtp_llm.models.starcoder2", ["Starcoder2ForCausalLM"]
     )
 
 
@@ -395,41 +344,7 @@ class ModelDict:
     @staticmethod
     def get_ft_model_type_by_config(config: Dict[str, Any]) -> Optional[str]:
         if config.get("architectures", []):
-            # hack for ChatGLMModel: chatglm and chatglm2 use same architecture
             architecture = config.get("architectures")[0]
-            if architecture in ["ChatGLMModel", "ChatGLMForConditionalGeneration"]:
-                _name_or_path = config.get("_name_or_path", "")
-                if (
-                    not config.get("multi_query_attention", False)
-                    or "chatglm-6b" in _name_or_path
-                ):
-                    return "chatglm"
-                elif "chatglm3" in _name_or_path:
-                    return "chatglm3"
-                elif "glm-4-" in _name_or_path:
-                    return "chatglm4"
-                elif "glm-4v" in _name_or_path:
-                    return "chatglm4v"
-                else:
-                    return "chatglm2"
-            if architecture == "QWenLMHeadModel":
-                if config.get("visual"):
-                    if config["visual"].get("layers"):
-                        return "qwen_vl"
-                    else:
-                        return "qwen_vl_1b8"
-            if architecture == "BaichuanForCausalLM":
-                vocab_size = config.get("vocab_size", 64000)
-                if vocab_size == 125696:
-                    return "baichuan2"
-                else:
-                    return "baichuan"
-            if architecture == "GPTNeoXForCausalLM":
-                vocab_size = config.get("vocab_size", 50432)
-                if vocab_size == 250752:
-                    return "gpt_neox_13b"
-                else:
-                    return "gpt_neox"
             return ModelDict.get_ft_model_type_by_hf_architectures(architecture)
         else:
             logging.warning(f"config have no architectures: {config}")

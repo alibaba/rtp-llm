@@ -6,7 +6,9 @@ This module contains helper functions for FMHA implementations including:
 - KV cache offset management
 """
 
-from typing import Any, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -14,7 +16,9 @@ from rtp_llm.models_py.modules.base.common.kvcache_store import WriteCacheStoreO
 from rtp_llm.models_py.modules.base.common.kvcache_store import (
     create_write_cache_store_impl as _create_write_cache_store_impl,
 )
-from rtp_llm.ops.compute_ops import KVCache, LayerKVCache, PyAttentionInputs
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import KVCache, LayerKVCache, PyAttentionInputs
 
 
 def reshape_paged_kv_cache(

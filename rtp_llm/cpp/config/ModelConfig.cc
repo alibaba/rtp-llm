@@ -4,11 +4,20 @@
 #include "rtp_llm/cpp/model_utils/activation_types.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
+#include <algorithm>
 #include <limits>
 #include <sstream>
 #include <string>
 
 namespace rtp_llm {
+
+int64_t ModelConfig::syntheticPromptVocabSize() const {
+    // Synthetic text prompts use original token IDs, not output-head indices
+    // or multimodal placeholders. Keep the legacy embedding bound if set.
+    return std::min({vocab_size,
+                     input_vocab_size == 0 ? vocab_size : input_vocab_size,
+                     embedding_size == 0 ? vocab_size : embedding_size});
+}
 
 // Helper functions to convert enums to strings
 static std::string taskTypeToString(TaskType task_type) {

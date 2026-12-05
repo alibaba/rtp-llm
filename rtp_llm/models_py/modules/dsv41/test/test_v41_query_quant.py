@@ -59,7 +59,7 @@ class QueryQuantGateTest(unittest.TestCase):
                 linear = Mock(return_value=projected, N=640)
                 linear.forward_quantized.return_value = projected.flatten(0, 1)
                 attn = SimpleNamespace(
-                    wq_b=Mock(spec=V41MXFP8Linear),
+                    wq_b=V41MXFP8Linear.__new__(V41MXFP8Linear),
                     wq_a_wkv=linear,
                     q_norm=torch.ones(128, dtype=torch.bfloat16),
                     q_lora_rank=128,
@@ -108,7 +108,7 @@ class QueryQuantGateTest(unittest.TestCase):
 
     def test_quant_backend_selection_falls_back_before_projection(self):
         attn = SimpleNamespace(
-            wq_b=Mock(spec=V41MXFP8Linear),
+            wq_b=V41MXFP8Linear.__new__(V41MXFP8Linear),
             wq_a_wkv=Mock(),
             q_norm=None,
             q_lora_rank=1280,
@@ -116,7 +116,7 @@ class QueryQuantGateTest(unittest.TestCase):
         with patch(
             "rtp_llm.models_py.modules.dsv41._v41_query_quant.is_supported",
             return_value=True,
-        ):
+        ) as is_supported_mock:
             for setting in ("v2", " V2 ", "invalid"):
                 with patch.dict(os.environ, {"DSV4_FP8_QUANT_KERNEL": setting}):
                     self.assertIsNone(
@@ -126,6 +126,7 @@ class QueryQuantGateTest(unittest.TestCase):
                 self.assertIsNone(
                     try_project_quantized_qkv(attn, torch.empty(4096, 128))
                 )
+        self.assertEqual(is_supported_mock.call_count, 4)
         attn.wq_a_wkv.assert_not_called()
 
 

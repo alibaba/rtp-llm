@@ -80,7 +80,9 @@ class DSparkCudaGraphContractTest(unittest.TestCase):
             input_hiddens=torch.zeros((1, aux_width - 1)),
             attention_inputs=SimpleNamespace(
                 input_lengths=torch.tensor([1], dtype=torch.int32),
+                input_lengths_device=None,
                 prefix_lengths=torch.tensor([0], dtype=torch.int32),
+                prefix_lengths_device=None,
             ),
         )
 

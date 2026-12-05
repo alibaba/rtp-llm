@@ -28,6 +28,13 @@ from rtp_llm.model_factory_register import register_model
 from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.server.server_args.server_args import setup_args
 
+# clear=True must preserve gpu_lock isolation across Torch lazy initialization.
+_PINNED_DEVICES = {
+    name: os.environ[name]
+    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+    if name in os.environ
+}
+
 
 def fake_init(self, *args, **kwargs):
     self.model_config = None
@@ -128,6 +135,7 @@ class TestGetWorldInfo(TestCase):
     @patch.dict(
         "os.environ",
         {
+            **_PINNED_DEVICES,
             "TP_SIZE": "2",
             "PP_SIZE": "1",
             "WORLD_SIZE": "2",

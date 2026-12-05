@@ -72,6 +72,18 @@ class QuantizationConfig(ABC):
 
     _registry = weakref.WeakValueDictionary()
 
+    # Static defaults for optional subclass attributes so callers use direct
+    # attribute access instead of getattr().
+    supported_model_types: Optional[Tuple[str, ...]] = None
+    mixed_attention: bool = False
+    source_fp8_block_size: Optional[int] = None
+    hybrid_attn_quant_method: Optional[str] = None
+    weight_block_size: Optional[List[int]] = None
+    activation_dynamic: Optional[bool] = None
+    load_chunk_rows: Optional[int] = None
+    model_recipe: Optional[str] = None
+    desc_act: bool = False
+
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__()
         # mapping is updated by models as they initialize
@@ -80,6 +92,26 @@ class QuantizationConfig(ABC):
         self._group_size = group_size
         self._is_quanted = is_quanted
         self.exclude_modules: set = set()
+
+    def is_dynamic(self) -> Optional[bool]:
+        """Return whether per-tensor activation scales are dynamic, or None to use default."""
+        return None
+
+    @property
+    def ignore_patterns(self) -> List[str]:
+        """Return layer-name exclusion patterns defined by this quantization config."""
+        return []
+
+    def ignored_modules(self) -> List[str]:
+        """Return the unified, normalized list of excluded layer/module patterns."""
+        patterns: List[str] = []
+        for source in (self.ignore_patterns, self.exclude_modules):
+            if not source:
+                continue
+            for item in source:
+                if item not in patterns:
+                    patterns.append(item)
+        return patterns
 
     @property
     def bits(self):
@@ -256,7 +288,7 @@ class QuantizationConfig(ABC):
                 and isinstance(activation_config, dict)
             ):
                 quant_method = Fp8PerTensorCompressedQuantConfig.get_method()
-                return Fp8PerTensorCompressedQuantConfig.from_config(
+                result = Fp8PerTensorCompressedQuantConfig.from_config(
                     {
                         "bits": bits,
                         "method": quant_method,
@@ -267,6 +299,9 @@ class QuantizationConfig(ABC):
                         "weight_scale_suffix": ".weight_scale",
                     }
                 )
+                if "ignore" in quant_config and quant_config["ignore"]:
+                    result.exclude_modules = set(quant_config["ignore"])
+                return result
             elif (
                 weight_type == "int"
                 and bits == 8
@@ -419,9 +454,26 @@ class QuantizationConfig(ABC):
         }
         if quant_config.get("scale_fmt") is not None:
             normalized_config["scale_fmt"] = quant_config["scale_fmt"]
+        if quant_method in ("awq", "gptq"):
+            if quant_method == "gptq":
+                for key in ("format", "checkpoint_format"):
+                    if key in quant_config:
+                        normalized_config[key] = quant_config[key]
+            for key in ("modules_to_not_convert", "exclude", "exclude_modules"):
+                if key in quant_config:
+                    normalized_config[key] = quant_config[key]
+            return cls.from_config(normalized_config)
         result = cls.from_config(normalized_config)
-        if quant_config and "exclude" in quant_config:
-            result.exclude_modules = set(quant_config["exclude"])
+        if quant_config:
+            excluded = set(
+                quant_config["exclude"]
+                if "exclude" in quant_config and quant_config["exclude"]
+                else ()
+            )
+            if "ignore" in quant_config and quant_config["ignore"]:
+                excluded.update(quant_config["ignore"])
+            if excluded:
+                result.exclude_modules = excluded
         return result
 
 
@@ -438,7 +490,9 @@ class WeightOnlyInt8PerChannelQuantConfig(QuantizationConfig):
         return "weight_only_per_col"
 
     def get_supported_compute_dtypes(self) -> List[torch.dtype]:
-        return [torch.float32, torch.float16, torch.bfloat16]
+        # Both the CUDA mixed-dtype GEMM and its packed-weight Triton kernel
+        # consume FP16/BF16 activations; this is W8A16, not W8A32.
+        return [torch.float16, torch.bfloat16]
 
     def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
         return [torch.float32, torch.float16, torch.bfloat16, torch.int8]
@@ -791,9 +845,26 @@ class Int8PerTensorQuantConfig(QuantizationConfig):
         return Int8PerTensorQuantConfig()
 
 
+def _groupwise_exclusions(config: Dict[str, Any]) -> set:
+    # HF and RTP exporters use different field names for projections kept
+    # floating point. Losing one makes the loader expect packed INT tensors.
+    result = set()
+    for name in ("modules_to_not_convert", "exclude", "exclude_modules"):
+        entries = config[name] if name in config else None
+        if entries is None:
+            continue
+        if type(entries) not in (list, tuple, set) or not all(
+            type(entry) is str and entry.strip() for entry in entries
+        ):
+            raise ValueError(f"{name} must be a collection of non-empty module names")
+        result.update(entry.strip() for entry in entries)
+    return result
+
+
 class AWQConfig(QuantizationConfig):
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self.exclude_modules = _groupwise_exclusions(kwargs)
 
     @classmethod
     def get_method(cls) -> str:
@@ -817,6 +888,17 @@ class AWQConfig(QuantizationConfig):
 class GPTQConfig(QuantizationConfig):
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self.exclude_modules = _groupwise_exclusions(kwargs)
+        formats = [
+            kwargs[key] for key in ("format", "checkpoint_format")
+            if key in kwargs and kwargs[key] is not None
+        ]
+        if any(fmt not in ("gptq", "gptq_v2") for fmt in formats):
+            raise ValueError(f"Unsupported GPTQ checkpoint format: {formats!r}")
+        if len(set(formats)) > 1:
+            raise ValueError(f"Conflicting GPTQ checkpoint formats: {formats!r}")
+        # Original AutoGPTQ files without a format encode zero - 1.
+        self.checkpoint_format = formats[0] if formats else "gptq"
 
     @classmethod
     def get_method(cls) -> str:
@@ -835,6 +917,39 @@ class GPTQConfig(QuantizationConfig):
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
         return GPTQConfig(**config)
+
+
+_NVFP4_STRATEGY_BACKENDS = {
+    "nvfp4_marlin": "marlin",
+    "nvfp4_cutlass": "cutlass",
+    "fp4_no_dp": "trtllm",
+    "fp4_ep_normal": "trtllm",
+    "fp4_ep_low_latency": "cutedsl",
+}
+
+
+def resolve_nvfp4_backend(config):
+    """Select one layout for both checkpoint preparation and MoE dispatch."""
+    if config is None:
+        return "trtllm"
+    backend = config.fp4_moe_op
+    strategy = config.moe_strategy
+    required = (
+        _NVFP4_STRATEGY_BACKENDS[strategy]
+        if strategy in _NVFP4_STRATEGY_BACKENDS
+        else None
+    )
+    if required is not None:
+        if backend not in ("auto", required):
+            raise ValueError(f"{strategy} requires FP4_MOE_OP=auto or {required}, got {backend}")
+        return required
+    if backend in ("cutlass", "marlin"):
+        raise ValueError(f"FP4_MOE_OP={backend} requires MOE_STRATEGY=nvfp4_{backend}")
+    if backend == "auto":
+        if config.use_deepep_moe and config.use_deepep_low_latency:
+            return "cutedsl"
+        return "trtllm"
+    return backend
 
 
 class ModelOptFp4Config(QuantizationConfig):

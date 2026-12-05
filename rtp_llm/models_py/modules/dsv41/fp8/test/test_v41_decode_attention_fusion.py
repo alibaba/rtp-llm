@@ -1239,7 +1239,7 @@ class V41DecodeTopKFusionCUDA(unittest.TestCase):
         lengths = torch.tensor([8, 900], dtype=torch.int32, device="cuda")
         self.assertTrue(self.impl.is_supported(logits, lengths, 512))
         self.assertTrue(self.impl.is_supported(logits.bfloat16(), lengths, 512))
-        with patch.object(self.impl, "_TOPK_V3_OK", False):
+        with patch.object(self.impl, "_has_topk_v3", return_value=False):
             self.assertFalse(self.impl.is_supported(logits, lengths, 512))
         for values, lens, count in (
             (logits.to(torch.float16), lengths, 512),

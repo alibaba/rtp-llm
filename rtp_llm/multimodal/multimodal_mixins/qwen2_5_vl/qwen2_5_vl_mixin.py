@@ -1,4 +1,5 @@
 import contextlib
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from rtp_llm.config.py_config_modules import VitConfig
@@ -30,8 +31,7 @@ from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
-from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
-from rtp_llm.model_loader.weight_module import CustomAtomicWeight
+from rtp_llm.models.downstream_modules.custom_module import CustomAtomicWeight
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
 from rtp_llm.multimodal.multimodal_mixins.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VisionTransformerPretrainedModel,
@@ -274,10 +274,12 @@ class Qwen2_5_VLWeightInfo(BaseMultiModalDeployWeightInfo):
                         split_func=sp_id,
                     )
                 )
-        return ModelWeightInfo(layer_weights=[], weights=weights)
+        return SimpleNamespace(layer_weights=[], weights=weights)
 
 
 class Qwen2_5_VLMixin(Qwen2_VLMixin):
+    _new_vision_embedding = Qwen2_5_VLImageEmbedding
+
     def _init_multimodal(self):
         self.mm_part = Qwen2_5_VLImageEmbedding(self.mm_related_params)
         self.mm_related_params.vit_weights = Qwen2_VLVitWeight(

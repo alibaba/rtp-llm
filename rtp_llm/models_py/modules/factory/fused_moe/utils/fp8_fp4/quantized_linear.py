@@ -223,6 +223,18 @@ class Mxfp8Linear(nn.Module):
         self.weight = weight
         self.weight_scales = self.pack_scales(scale)
 
+    @property
+    def N(self) -> int:
+        return self.out_features
+
+    @property
+    def K(self) -> int:
+        return self.in_features
+
+    @property
+    def v41_runtime_linear(self):
+        return self
+
     def pack_scales(self, scale: torch.Tensor) -> torch.Tensor:
         if not is_mxfp8_scale(self.weight, scale):
             raise ValueError(

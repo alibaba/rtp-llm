@@ -1,3 +1,5 @@
+load("//rtp_llm/models_py:checkpoint_test_platforms.bzl", "checkpoint_reader_test_env")
+
 filegroup(
     name = "testdata",
     srcs = glob([
@@ -228,6 +230,16 @@ py_test(
     target_compatible_with = select({
         "@//:using_cuda13_x86": [],
         "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "deepseek_v41_newloader_test",
+    srcs = ["deepseek_v41_newloader_test.py"],
+    env = checkpoint_reader_test_env(),
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:new_loader_core", "//rtp_llm:fastsafetensors"] + select({
+        "@//:using_rocm": ["//rtp_llm:fast-safetensors"],
+        "//conditions:default": [],
     }),
 )
 

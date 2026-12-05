@@ -74,12 +74,19 @@ class Qwen3DSparkConfigTest(unittest.TestCase):
         values = {
             "hidden_size": 4096,
             "vocab_size": 248320,
+            "input_vocab_size": 248320,
             "data_type": DataType.TYPE_BF16,
             "enable_fp32_lm_head": True,
             "normalize_lm_head_weight": False,
+            "is_mtp": False,
+            "enable_output_vocab_pruning": False,
         }
         target = SimpleNamespace(model_config=SimpleNamespace(**values))
-        draft = SimpleNamespace(dspark_share_target_lm_head=True, **values)
+        draft = SimpleNamespace(
+            dspark_share_target_lm_head=True,
+            _dspark_shared_target_weights=None,
+            **values,
+        )
         self.assertEqual(
             Qwen3DSpark.speculative_weight_alias_names(target, draft), (W.lm_head,)
         )
@@ -97,7 +104,10 @@ class Qwen3DSparkConfigTest(unittest.TestCase):
                 setattr(draft, name, values[name])
 
     def test_checkpoint_owned_head_never_borrows_target_weights(self):
-        draft = SimpleNamespace(dspark_share_target_lm_head=False)
+        draft = SimpleNamespace(
+            dspark_share_target_lm_head=False,
+            _dspark_shared_target_weights=None,
+        )
         self.assertEqual(Qwen3DSpark.speculative_weight_alias_names(None, draft), ())
 
     def test_legacy_config_without_head_source_keeps_checkpoint_head(self):

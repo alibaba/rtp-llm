@@ -522,7 +522,12 @@ class DenseSiluGroupQuantTest(TestCase):
         for hidden in (513, 3073):
             with self.subTest(hidden=hidden):
                 x = torch.empty((128, 2 * hidden), device="cuda", dtype=torch.bfloat16)
-                q, scales = self._outputs(x)
+                q = torch.empty(
+                    (128, hidden), dtype=torch.float8_e4m3fn, device=x.device
+                )
+                scales = torch.empty(
+                    ((hidden // 128) // 4, 128), dtype=torch.int32, device=x.device
+                ).transpose(-1, -2)
                 with self.assertRaisesRegex(RuntimeError, "hidden divisible by 512"):
                     self._fused(x, q, scales)
 

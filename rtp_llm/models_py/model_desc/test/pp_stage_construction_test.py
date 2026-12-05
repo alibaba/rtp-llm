@@ -8,113 +8,6 @@ from torch import nn
 from rtp_llm.config.layer_partition import even_split_counts
 
 
-def make_qwen3(pp_size, pp_rank, num_layers=8, counts=None, is_mtp=False):
-    """Construct Qwen3Model with heavy building blocks mocked out."""
-    from rtp_llm.models_py.model_desc import qwen3
-
-    config = SimpleNamespace(
-        num_layers=num_layers,
-        vocab_size=100,
-        layernorm_eps=1e-6,
-        capture_aux_hidden_layer_ids=None,
-        hidden_state_capture_layer_ids=[],
-        is_mtp=is_mtp,
-    )
-    parallelism_config = SimpleNamespace(
-        pp_size=pp_size,
-        pp_rank=pp_rank,
-        tp_size=1,
-        dp_size=1,
-        world_rank=pp_rank,
-        pp_stage_layer_counts=(
-            counts if counts is not None else even_split_counts(num_layers, pp_size)
-        ),
-    )
-    weights = SimpleNamespace(
-        weights={idx: f"layer_{idx}" for idx in range(num_layers)},
-        get_global_weight=lambda name: f"global_{name}",
-    )
-    module_stub = lambda *args, **kwargs: nn.Module()  # noqa: E731
-    with patch.object(
-        qwen3, "Embedding", Mock(side_effect=module_stub)
-    ) as mock_emb, patch.object(
-        qwen3, "Qwen3DecoderLayer", Mock(side_effect=module_stub)
-    ) as mock_layer, patch.object(
-        qwen3, "RMSNorm", Mock(side_effect=module_stub)
-    ) as mock_norm, patch(
-        "rtp_llm.models_py.model_desc.module_base.get_device_type"
-    ):
-        model = qwen3.Qwen3Model(
-            config,
-            parallelism_config,
-            weights,
-            max_generate_batch_size=1,
-        )
-    return model, mock_emb, mock_layer, mock_norm
-
-
-class Qwen3StageConstructionTest(unittest.TestCase):
-    def test_tail_draft_builds_all_its_layers_with_target_partition_unchanged(self):
-        model, mock_emb, mock_layer, mock_norm = make_qwen3(
-            pp_size=2,
-            pp_rank=1,
-            num_layers=2,
-            counts=[16, 16],
-            is_mtp=True,
-        )
-        self.assertEqual(list(model.layer_ids()), [0, 1])
-        self.assertEqual([call.args[2] for call in mock_layer.call_args_list], [0, 1])
-        mock_emb.assert_called_once()
-        mock_norm.assert_called_once()
-        self.assertEqual(
-            (model.parallelism_config.pp_size, model.parallelism_config.pp_rank),
-            (2, 1),
-        )
-        self.assertEqual(model.parallelism_config.pp_stage_layer_counts, [16, 16])
-
-    def test_pp_size_1_builds_everything(self):
-        model, mock_emb, mock_layer, mock_norm = make_qwen3(pp_size=1, pp_rank=0)
-        self.assertIsNotNone(model.embed_tokens)
-        self.assertIsNotNone(model.norm)
-        self.assertEqual(len(model.layers), 8)
-        self.assertEqual(list(model.layer_ids()), list(range(8)))
-        mock_emb.assert_called_once()
-        mock_norm.assert_called_once()
-        self.assertEqual(mock_layer.call_count, 8)
-
-    def test_first_stage_builds_embedding_and_front_layers(self):
-        model, mock_emb, mock_layer, mock_norm = make_qwen3(pp_size=2, pp_rank=0)
-        self.assertIsNotNone(model.embed_tokens)
-        self.assertIsNone(model.norm)  # final norm belongs to the last stage
-        self.assertEqual(list(model.layer_ids()), [0, 1, 2, 3])
-        self.assertEqual(len(model.layers), 4)
-        mock_emb.assert_called_once()
-        mock_norm.assert_not_called()
-        # Decoder layers are constructed with GLOBAL layer ids.
-        built_ids = [call.args[2] for call in mock_layer.call_args_list]
-        self.assertEqual(built_ids, [0, 1, 2, 3])
-
-    def test_last_stage_builds_norm_and_back_layers(self):
-        model, mock_emb, mock_layer, mock_norm = make_qwen3(pp_size=2, pp_rank=1)
-        self.assertIsNone(model.embed_tokens)  # embedding on first stage only
-        self.assertIsNotNone(model.norm)
-        self.assertEqual(list(model.layer_ids()), [4, 5, 6, 7])
-        self.assertEqual(len(model.layers), 4)
-        mock_emb.assert_not_called()
-        mock_norm.assert_called_once()
-        built_ids = [call.args[2] for call in mock_layer.call_args_list]
-        self.assertEqual(built_ids, [4, 5, 6, 7])
-
-    def test_middle_stage_builds_neither_global_component(self):
-        model, mock_emb, mock_layer, mock_norm = make_qwen3(pp_size=3, pp_rank=1)
-        self.assertIsNone(model.embed_tokens)
-        self.assertIsNone(model.norm)
-        # 8 layers / 3 stages -> 3/3/2; middle stage owns [3, 6).
-        self.assertEqual(list(model.layer_ids()), [3, 4, 5])
-        mock_emb.assert_not_called()
-        mock_norm.assert_not_called()
-
-
 class Qwen3NextPPBoundaryTest(unittest.TestCase):
     """qwen3_next fuses add-norm, so the stage boundary carries both
     hidden_states and residual: non-first stages resume both from
@@ -276,10 +169,10 @@ class Qwen3NextPPAuxCaptureTest(unittest.TestCase):
             weights=[{} for _ in range(sum(counts))],
             get_global_weight=lambda name: torch.ones(4),
         )
-        with patch.object(
-            qn, "Embedding", side_effect=lambda *args: Embedding()
-        ), patch.object(
-            qn, "RMSResNorm", side_effect=lambda *args, **kwargs: Norm()
+        with patch(
+            "rtp_llm.models_py.modules.Embedding", return_value=Embedding()
+        ), patch(
+            "rtp_llm.models_py.modules.RMSResNorm", return_value=Norm()
         ), patch.object(
             qn.Qwen3NextModel,
             "_decoder_layer_cls",
@@ -404,60 +297,6 @@ class Qwen3NextPPAuxCaptureTest(unittest.TestCase):
             else:
                 self.assertNotIn("mtp_aux_hidden_states", inputs)
             self.assertEqual(tuple(inputs["residual"].shape), (5, 4))
-
-
-class Qwen3PPBoundaryTest(unittest.TestCase):
-    """qwen3 adds the residual inside each layer, so the stage boundary
-    carries a single {"hidden_states"} tensor.
-    """
-
-    def _make_model(self, pp_rank):
-        from rtp_llm.models_py.model_desc import qwen3 as q3
-
-        model = object.__new__(q3.Qwen3Model)
-        nn.Module.__init__(model)
-        model.embed_tokens = None  # non-first-stage entry
-        model.kv_cache = None
-        model.parallelism_config = SimpleNamespace(
-            pp_size=3, pp_rank=pp_rank, pp_stage_layer_counts=[1, 1, 1]
-        )
-        layer = Mock(side_effect=lambda h, *a, **k: h)  # echo layer
-        model.layers = [layer]
-        model.norm = Mock(side_effect=lambda h: h + 1.0) if pp_rank == 2 else None
-        model.layer_num = 3
-        model.config = SimpleNamespace(
-            hidden_state_capture_layer_ids=[], num_layers=3, is_mtp=False
-        )
-        model._init_capture_context(
-            model._capture_canonical_layer, model._capture_canonical_final
-        )
-        model.prepare_fmha_impl = Mock(return_value=None)
-        return model, q3
-
-    def _make_inputs(self, torch_mod, intermediates=None):
-        return SimpleNamespace(
-            input_hiddens=torch_mod.zeros(2, 4),
-            pp_intermediates=intermediates or {},
-            capture_hidden_states=False,
-        )
-
-    def test_non_last_stage_emits_single_hidden_key(self):
-        model, q3 = self._make_model(pp_rank=1)
-        upstream_hidden = torch.full((2, 4), 3.0)
-        inputs = self._make_inputs(torch, {"hidden_states": upstream_hidden})
-        outputs = model.forward(inputs)
-        self.assertEqual(set(outputs.pp_intermediates), {"hidden_states"})
-        torch.testing.assert_close(
-            outputs.pp_intermediates["hidden_states"], upstream_hidden
-        )
-
-    def test_last_stage_norms_and_emits_no_intermediates(self):
-        model, q3 = self._make_model(pp_rank=2)
-        upstream_hidden = torch.full((2, 4), 3.0)
-        inputs = self._make_inputs(torch, {"hidden_states": upstream_hidden})
-        outputs = model.forward(inputs)
-        self.assertFalse(outputs.pp_intermediates)
-        torch.testing.assert_close(outputs.hidden_states, upstream_hidden + 1.0)
 
 
 if __name__ == "__main__":

@@ -2,21 +2,11 @@ import json
 import logging
 import math
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.model_loader.load_config import LoadMethod
 from rtp_llm.models.base_model import BaseModel
-from rtp_llm.models.llama_weight import GemmaWeightInfo, LlamaWeightInfo
-from rtp_llm.ops import (
-    FMHAConfig,
-    HWKernelConfig,
-    KVCacheConfig,
-    MoeConfig,
-    ParallelismConfig,
-    VitConfig,
-)
 
 
 def compute_intermediate_size(n, ffn_dim_multiplier=1, multiple_of=256):
@@ -31,10 +21,6 @@ class Llama(BaseModel):
         if scale <= 1:
             return 1.0
         return 0.1 * math.log(scale) + 1.0
-
-    @staticmethod
-    def get_weight_cls():
-        return LlamaWeightInfo
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> PyModelConfig:
@@ -144,99 +130,4 @@ class Llama(BaseModel):
         return config
 
 
-class Baichuan(Llama):
-    @classmethod
-    def _create_config(cls, ckpt_path: str) -> PyModelConfig:
-        config = Llama._create_config(ckpt_path)
-        if config.num_layers == 40:  # 13B
-            config.attn_config.rope_config.style = 0
-            config.attn_config.rope_config.dim = 0
-            config.use_attention_linear_bias = True
-        config.special_tokens.bos_token_id = -1
-        return config
-
-
-class Baichuan2(Baichuan):
-    @classmethod
-    def _create_config(cls, ckpt_path: str) -> PyModelConfig:
-        config = Baichuan._create_config(ckpt_path)
-        config.normalize_lm_head_weight = True
-        return config
-
-
-class Gemma(Llama):
-    def __init__(
-        self,
-        model_config: PyModelConfig,
-        parallelism_config: ParallelismConfig,
-        hw_kernel_config: HWKernelConfig,
-        kv_cache_config: KVCacheConfig,
-        fmha_config: FMHAConfig,
-        moe_config: MoeConfig,
-        max_generate_batch_size: int,
-        load_method: LoadMethod,
-        vit_config: Optional[VitConfig],
-        merge_lora: bool,
-        force_cpu_load_weights: bool = False,
-        loader_recycle_handles: bool = False,
-        moe_pure_tp_preshard: bool = False,
-        **kwargs,
-    ):
-        if fmha_config.enable_open_source_fmha:
-            logging.warn(
-                "opensource fmha does not support head dim 256, thus disabled for gemma model"
-            )
-            os.environ["ENABLE_OPENSOURCE_FMHA"] = "OFF"
-        super().__init__(
-            model_config=model_config,
-            parallelism_config=parallelism_config,
-            hw_kernel_config=hw_kernel_config,
-            kv_cache_config=kv_cache_config,
-            fmha_config=fmha_config,
-            moe_config=moe_config,
-            max_generate_batch_size=max_generate_batch_size,
-            load_method=load_method,
-            vit_config=vit_config,
-            merge_lora=merge_lora,
-            force_cpu_load_weights=force_cpu_load_weights,
-            loader_recycle_handles=loader_recycle_handles,
-            moe_pure_tp_preshard=moe_pure_tp_preshard,
-            # Everything BaseModel grows later, resident_weights_config included, reaches it
-            # through here; this override exists only to set one env var first.
-            **kwargs,
-        )
-
-    @staticmethod
-    def get_weight_cls():
-        return GemmaWeightInfo
-
-    @classmethod
-    def _create_config(cls, ckpt_path: str) -> PyModelConfig:
-        config = Llama._create_config(ckpt_path)
-        config.has_post_decoder_layernorm = True
-        config.input_embedding_scalar = config.hidden_size**0.5
-        config.attn_config.rope_config.dim = config.attn_config.size_per_head
-        config.activation_type = "gated-gelu"
-        return config
-
-
-class Cohere(Llama):
-    @classmethod
-    def _create_config(cls, ckpt_path: str) -> PyModelConfig:
-        config = Llama._create_config(ckpt_path)
-        config.attn_config.rope_config.style = 0
-        config.norm_type = "layernorm"
-        config.qk_norm = True
-        return config
-
-
-register_model("internlm", Llama, ["InternLMForCausalLM"])
-register_model("internlm2", Llama, ["InternLM2ForCausalLM"])
 register_model("llama", Llama, ["LlamaForCausalLM", "YiForCausalLM"])
-register_model("xverse", Llama, ["XverseForCausalLM"])
-register_model("aquila", Llama, ["AquilaModel"])
-register_model("mistral", Llama, ["MistralForCausalLM"])
-register_model("baichuan", Baichuan, ["BaichuanForCausalLM"])
-register_model("baichuan2", Baichuan2)
-register_model("gemma", Gemma, ["GemmaForCausalLM"])
-register_model("cohere", Cohere, ["CohereForCausalLM"])

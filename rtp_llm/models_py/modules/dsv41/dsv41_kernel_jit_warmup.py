@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from functools import partial
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 
@@ -137,18 +138,73 @@ def warmup_v41_mega_jit(model, *, max_m, device, decode):
         common._run_deepgemm_warmup_launches_serialized("DSV41 MegaAttention", launch)
 
 
+@runtime_checkable
+class _V41RuntimeLinearProvider(Protocol):
+    v41_runtime_linear: Any
+
+
+@runtime_checkable
+class _V41Group32Attention(Protocol):
+    v41_group32_attention: bool
+
+
+@runtime_checkable
+class _HasWqAWkv(Protocol):
+    wq_a_wkv: Any
+
+
+@runtime_checkable
+class _HasWoAGroupsV41(Protocol):
+    _wo_a_groups_v41: Any
+
+
+def _v41_runtime_linear(module):
+    try:
+        return module.v41_runtime_linear
+    except AttributeError:
+        return None
+
+
+def _is_v41_group32_attention(module) -> bool:
+    try:
+        flag = module.v41_group32_attention
+    except AttributeError:
+        return False
+    return bool(flag)
+
+
 def collect_v41_dense_shapes(model):
     """Keep MXFP8 separate from V4's group128 FP8/FP4 scale contracts."""
     linears, outputs = {}, {}
+
+    def add_linear(name, module):
+        linear = _v41_runtime_linear(module)
+        if linear is not None:
+            key = (int(linear.N), int(linear.K))
+            linears.setdefault(key, (name, linear))
+
     for name, module in model.named_modules():
-        if type(module).__name__ == "V41MXFP8Linear":
-            key = (int(module.N), int(module.K))
-            linears.setdefault(key, (name, module))
-        if type(module).__name__ == "AttentionV41FP8":
+        add_linear(name, module)
+        if _is_v41_group32_attention(module):
             weight = getattr(module, "_wo_a_stk_w", None)
             if isinstance(weight, torch.Tensor):
                 key = tuple(int(dim) for dim in weight.shape)
                 outputs.setdefault(key, (name, module))
+            # NewLoader deliberately does not register these derived views as
+            # checkpoint owners. Do not lose their real launch shapes.
+            try:
+                wq_a_wkv = module.wq_a_wkv
+            except AttributeError:
+                pass
+            else:
+                add_linear(f"{name}.wq_a_wkv", wq_a_wkv)
+            try:
+                wo_a_groups = module._wo_a_groups_v41
+            except AttributeError:
+                pass
+            else:
+                for i, linear in enumerate(wo_a_groups):
+                    add_linear(f"{name}._wo_a_groups_v41.{i}", linear)
     return linears, outputs
 
 
@@ -263,10 +319,15 @@ def _shared_expert_signatures(model):
         try:
             includes_shared = moe._routed_includes_shared
         except AttributeError:
-            includes_shared = False
+            try:
+                includes_shared = moe.fused_moe.includes_shared_expert
+            except AttributeError:
+                includes_shared = False
         if includes_shared:
             continue
         shared = moe.shared_experts
+        if shared is None:
+            continue
         dim, inter = int(shared.w13.K), int(shared.w13.N) // 2
         if (
             dim <= 0
@@ -275,7 +336,12 @@ def _shared_expert_signatures(model):
             or (int(shared.w2.N), int(shared.w2.K)) != (dim, inter)
         ):
             raise ValueError(f"invalid V41 shared-expert geometry: {name}")
-        strategy = moe._strategy
+        try:
+            strategy = moe._strategy
+            strategy_name = strategy.name
+        except AttributeError:
+            strategy = moe.fused_moe.fused_experts
+            strategy_name = moe.strategy_name
         # Mega returns its BF16 buffer; the other standalone strategies return
         # contiguous FP32 accumulators. Do not call forward/setup_runtime here:
         # those mutate shared runtime buffers and can enter EP collectives.
@@ -283,16 +349,23 @@ def _shared_expert_signatures(model):
             routed = strategy._mega_y
         except AttributeError:
             routed = None
-        if isinstance(routed, torch.Tensor):
+        if issubclass(type(routed), torch.Tensor):
             if routed.ndim != 2 or routed.shape[1] != dim:
                 raise ValueError(f"invalid V41 routed output geometry: {name}")
             routed_dtype, routed_stride = routed.dtype, tuple(routed.stride())
-        elif strategy.name == "mega":
+        elif strategy_name in (
+            "mega",
+            "mega_moe",
+            "mega_moe_se",
+            "mega_moe_fp8",
+            "mega_moe_fp8_se",
+            "mega_moe_fused",
+        ):
             routed_dtype, routed_stride = torch.bfloat16, (dim, 1)
-        elif strategy.name in ("local_loop", "grouped_fp4", "deepep"):
+        elif strategy_name in ("local_loop", "grouped_fp4", "deepep"):
             routed_dtype, routed_stride = torch.float32, (dim, 1)
         else:
-            raise ValueError(f"unknown V41 routed output contract: {strategy.name}")
+            raise ValueError(f"unknown V41 routed output contract: {strategy_name}")
         clamp = max(float(shared.swiglu_limit), 0.0)
         signatures.setdefault((dim, inter, clamp, routed_dtype, routed_stride), name)
     return signatures
@@ -609,14 +682,14 @@ def warmup_v41_decode_query_jit(model, *, max_m, device):
     common._assert_not_capturing()
     signatures = {}
     for name, attn in model.named_modules():
-        if type(attn).__name__ != "AttentionV41FP8":
+        if not _is_v41_group32_attention(attn):
             continue
         linear = getattr(attn, "wq_a_wkv", None)
         norm = getattr(attn, "q_norm", None)
         rank = int(attn.q_lora_rank)
         if (
-            type(linear).__name__ != "V41MXFP8Linear"
-            or type(attn.wq_b).__name__ != "V41MXFP8Linear"
+            _v41_runtime_linear(linear) is None
+            or _v41_runtime_linear(attn.wq_b) is None
             or not isinstance(norm, torch.Tensor)
             or norm.dtype != torch.bfloat16
             or norm.shape != (rank,)

@@ -1,14 +1,15 @@
+from __future__ import annotations
+
 import importlib.util
 import logging
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from librtp_compute_ops import LayerKVCache, PyAttentionInputs, get_scalar_type
 from rtp_llm.ops.attention_input_utils import select_prefill_position_ids
 from libth_transformer_config import (
     AttentionConfigs,
@@ -16,6 +17,9 @@ from libth_transformer_config import (
     check_rope_cache,
     get_rope_cache_once,
 )
+
+if TYPE_CHECKING:
+    from librtp_compute_ops import LayerKVCache, PyAttentionInputs
 
 
 class DecodeRopeContractError(RuntimeError):
@@ -143,6 +147,8 @@ class FusedRopeKVCachePrefillOpBase:
         # them for models such as Qwen3-VL whose mRoPE positions have three axes;
         # shuffle indices are only a fallback for models without position IDs.
         position_ids = select_prefill_position_ids(attn_inputs)
+
+        from librtp_compute_ops import get_scalar_type
 
         params = FusedRopeAttnParams(
             kv_cache_offset,
@@ -485,6 +491,8 @@ class FusedRopeKVCacheDecodeOp:
             # The params object is retained by attention implementations even
             # when RoPE is disabled, but its sequence lengths are never consumed.
             sequence_lengths_device = attn_inputs.sequence_lengths
+        from librtp_compute_ops import get_scalar_type
+
         return FusedRopeAttnParams(
             kv_cache_offset,
             kv_cache_offset_h,

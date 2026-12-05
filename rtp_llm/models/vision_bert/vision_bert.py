@@ -1,5 +1,5 @@
 from rtp_llm.model_factory_register import register_model
-from rtp_llm.models.bert import Bert, BertWeightInfo
+from rtp_llm.models.bert import Bert
 from rtp_llm.models.vision_bert.configuration_mbert import MBertRelConfig
 from rtp_llm.utils.util import get_config_from_path
 
@@ -32,10 +32,6 @@ class VisionBert(Bert):
         config.mm_related_params.config["ckpt_path"] = config.ckpt_path
         config.mm_model_config.is_multimodal = True
         return config
-
-    @staticmethod
-    def get_weight_cls():
-        return BertWeightInfo
 
 
 register_model("vision_bert", VisionBert, ["VisionBert"])

@@ -25,7 +25,6 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple, Union
 # call.  Matches vLLM's ``deepseek_v4_attention.py:325`` exactly (same
 # API, same recipe).  Validated by ``test/test_wo_a_batched_vs_loop.py``
 # — bit-identical output + 3.5-4.4× speedup at decode B∈{1..256}.
-import deep_gemm  # noqa: E402
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -68,6 +67,9 @@ from rtp_llm.models_py.modules.dsv4.fp8._pool_reader import (
 from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_byte_sliced import (
     CPByteSlicedSlotCompaction,
     build_cp_byte_sliced_slot_compaction,
+)
+from rtp_llm.models_py.modules.dsv4.fp8._wo_a_layout import (
+    prepare_wo_a_stacked as _prepare_wo_a_stacked,
 )
 from rtp_llm.models_py.modules.dsv4.fp8.compressor import CompressorFP8, CompressorMeta
 from rtp_llm.models_py.modules.dsv4.fp8.indexer import IndexerFP8
@@ -331,36 +333,6 @@ def _repack_v4_fp8_scale_to_int32(scale: torch.Tensor) -> torch.Tensor:
     idx = torch.arange(N, device=scale.device) // 128
     scale_rep = scale.float().index_select(-2, idx)
     return get_mn_major_tma_aligned_packed_ue8m0_tensor(scale_rep)
-
-
-def _prepare_wo_a_stacked(
-    weight_fp8: torch.Tensor,
-    scale_raw: torch.Tensor,
-    G: int,
-    R: int,
-    K: int,
-) -> tuple:
-    """Stack V4 wo_a ckpt (``[G*R, K]`` fp8 + ``[G*R/128, K/128]`` e8m0fnu)
-    into the ``fp8_einsum``-expected layout, computed once at init:
-
-    - weight: ``[G, R, K]`` fp8 contiguous (free view)
-    - scale : ``[G, R, K/512]`` int32 UE8M0 packed, MN-major TMA-aligned
-      (stride ``(K/512 * tma_R, 1, tma_R)``)
-
-    Cast e8m0fnu → fp32, row-repeat by 128 along R so
-    ``get_mn_major_tma_aligned_packed_ue8m0_tensor`` (which operates on
-    fp32 ``[*, mn, k/128]``) sees the full [G, R, K/128] grid.  The helper
-    floor-log2 bitcasts each block scale and packs 4 UE8M0 bytes per
-    int32; output shape ``[G, R, K/512]`` matches
-    ``deep_gemm.fp8_einsum(..., recipe=(1, 1, 128))`` expectations."""
-    from deep_gemm.utils.layout import get_mn_major_tma_aligned_packed_ue8m0_tensor
-
-    w_stk = weight_fp8.view(G, R, K).contiguous()
-    scale_fp32 = scale_raw.float().view(G, R // 128, K // 128)
-    idx = torch.arange(R, device=scale_raw.device) // 128
-    scale_rep = scale_fp32.index_select(-2, idx).contiguous()  # [G, R, K/128]
-    s_stk = get_mn_major_tma_aligned_packed_ue8m0_tensor(scale_rep)
-    return w_stk, s_stk
 
 
 def _v4_fp8_linear(w: torch.Tensor, s: torch.Tensor):
@@ -1062,15 +1034,35 @@ class AttentionFP8(nn.Module):
             self.compressor = None
             self.indexer = None
 
-        # Phase E5b: kv_cache register_buffer retired.  KV storage now lives
-        # exclusively in the framework BlockPools (SWA_KV + CSA_KV / HCA_KV);
-        # prefill reads via ``_gather_kv_cache_dense_from_pool``, prefill
-        # writes via ``_prefill_write_swa_fp8_paged`` + ``_prefill_paged_write_compressed``,
-        # decode reads/writes via ``forward_decode``'s paged paths.
-        kv_cache_size = window_size + (
-            max_seq_len // compress_ratio if compress_ratio else 0
+        self._init_runtime_state(
+            compress_ratio=compress_ratio,
+            compress_rope_theta=compress_rope_theta,
+            rope_theta=rope_theta,
+            rope_factor=rope_factor,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            original_seq_len=original_seq_len,
+            max_seq_len=max_seq_len,
+            head_dim=head_dim,
+            rope_head_dim=rope_head_dim,
+            index_head_dim=index_head_dim,
         )
 
+    def _init_runtime_state(
+        self,
+        *,
+        compress_ratio: int,
+        compress_rope_theta: float,
+        rope_theta: float,
+        rope_factor: float,
+        beta_fast: int,
+        beta_slow: int,
+        original_seq_len: int,
+        max_seq_len: int,
+        head_dim: int,
+        rope_head_dim: int,
+        index_head_dim: int,
+    ) -> None:
         # Per-layer freqs_cis: SWA-only uses base rope_theta with no yarn,
         # CSA/HCA uses compress_rope_theta with yarn (when original_seq_len > 0).
         # Store scalars so we can re-compute after `to_empty`(meta) — otherwise
@@ -1924,8 +1916,16 @@ class AttentionFP8(nn.Module):
     def can_fuse_prefill_attn_norm_input_quant(
         self, x: torch.Tensor, norm_weight: torch.Tensor
     ) -> bool:
+        def _supports_fused_norm_quant(layer):
+            try:
+                return layer.supports_fused_prefill_norm_quant
+            except AttributeError:
+                return True
+
         return (
             self._can_reuse_qkv_input_quant()
+            and _supports_fused_norm_quant(self.wq_a)
+            and _supports_fused_norm_quant(self.wkv)
             and getattr(self.wq_a, "scale_ue8m0", False)
             and x.dim() == 2
             and x.dtype == torch.bfloat16
@@ -1977,6 +1977,8 @@ class AttentionFP8(nn.Module):
         M, G, _K = o_fp8.shape
         R = self.o_lora_rank
         out = torch.empty(M, G, R, dtype=torch.bfloat16, device=o_fp8.device)
+        import deep_gemm
+
         deep_gemm.fp8_einsum(
             "bhr,hdr->bhd",
             (o_fp8, o_scale),

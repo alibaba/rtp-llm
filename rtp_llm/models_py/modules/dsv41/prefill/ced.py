@@ -1010,19 +1010,43 @@ class CEDPlan:
     def _can_use_original_routing(self, ffn, x):
         from rtp_llm.models_py.modules.dsv41.moe.mega_gate import can_use_mega_gate
 
+        try:
+            strategy = ffn._strategy
+            use_gate_pack = ffn._use_gate_pack()
+            fake_balance_expert = strategy.fake_balance_expert
+            ep_size = strategy.cfg.ep_size
+            ep_rank = strategy.cfg.ep_rank
+        except AttributeError:
+            try:
+                runtime = ffn._runtime
+                if runtime is None:
+                    return False
+                moe = runtime._moe
+                use_gate_pack = (
+                    x.ndim == 2
+                    and moe._model_type == "deepseek_v41"
+                    and moe.eplb_stats is None
+                    and moe.fused_moe.supports_gate_pack
+                    and not moe.gate.hash
+                    and moe.gate.can_prepare_gate_payload(x, None)
+                )
+                fake_balance_expert = None
+                ep_size = ffn.ep_size
+                ep_rank = ffn.ep_rank
+            except AttributeError:
+                return False
         group = self.exchange.group
-        cfg = ffn._strategy.cfg
         # EPLB's replica hash uses the original expert rank and row number.
         eplb = ffn.eplb_layer
         peer_ranks = torch.distributed.get_process_group_ranks(group)
         return (
-            ffn._use_gate_pack()
-            and ffn._strategy.fake_balance_expert is None
+            use_gate_pack
+            and fake_balance_expert is None
             and (
                 eplb is None
                 or (
-                    peer_ranks == list(range(cfg.ep_size))
-                    and cfg.ep_rank == self.original_context.cp_rank
+                    peer_ranks == list(range(ep_size))
+                    and ep_rank == self.original_context.cp_rank
                 )
             )
             and can_use_mega_gate(x, ffn.gate)

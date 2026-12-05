@@ -5,7 +5,6 @@ test_suite(
     name = "qwen4_cpu",
     tests = [
         "//rtp_llm/cpp/cache/test:tp_cache_transfer_layout_test",
-        "//rtp_llm/model_loader/test:nvfp4_cache_test",
         "//rtp_llm/models/qwen4_exp/test:qwen4_config",
         "//rtp_llm/models_py/modules/qwen4_exp/test:indexer_compressor_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:indexer_cpu_contract_test",
@@ -28,7 +27,6 @@ test_suite(
         "//rtp_llm/models_py/kernels/cuda/qsa/test:topk_test",
         "//rtp_llm/models_py/triton_kernels/common/test:silu_fp8_quant_test",
         "//rtp_llm/cpp/models/test:native_lm_head_test",
-        "//rtp_llm/models/qwen4_exp/test:full_fp8_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:qwen4_runtime",
         "//rtp_llm/models_py/modules/qwen4_exp/test:decode_rope_stride_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:decode_snapshot_test",

@@ -6,7 +6,6 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.models.base_model import BaseModel
 from rtp_llm.models.hybrid_kv_cache import build_hybrid_kv_cache_spec_descs
-from rtp_llm.models.kimi_linear.kimi_linear_weight import KimiLinearWeight
 from rtp_llm.ops import HybridAttentionType, KVCacheSpecType
 
 
@@ -181,28 +180,6 @@ class KimiLinear(BaseModel):
 
     def support_cuda_graph(self) -> bool:
         return True
-
-    def _create_python_model(self):
-        from rtp_llm.models_py.utils.arch import is_cuda
-
-        if not is_cuda():
-            raise RuntimeError("KimiLinear is only supported in cuda arch")
-        from rtp_llm.models_py.model_desc.kimi_linear import KimiLinearModel
-
-        self.py_model = KimiLinearModel(
-            self.model_config,
-            self.parallelism_config,
-            self.weight,
-            self.moe_config,
-            max_generate_batch_size=self.max_generate_batch_size,
-            fmha_config=self.fmha_config,
-            py_hw_kernel_config=self.hw_kernel_config,
-        )
-        return self.py_model
-
-    @staticmethod
-    def get_weight_cls():
-        return KimiLinearWeight
 
 
 register_model("kimi_linear", KimiLinear, ["KimiLinearForCausalLM"])

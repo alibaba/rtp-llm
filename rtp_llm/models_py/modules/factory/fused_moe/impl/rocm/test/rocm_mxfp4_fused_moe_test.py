@@ -10,7 +10,7 @@ Test procedure
 1. Synthesize random BF16 MoE weights (w1/w2) and quantize them to MXFP4 using the
    same reference path as aiter (uint8 packed weights, uint8 E8M0 scales, block
    size 32 along the last dimension).
-2. Apply ``shuffle_moe_weight`` so weights match the layout expected at runtime.
+2. Apply ``prepare_moe_weight_layout`` so weights match the layout expected at runtime.
 3. Build random hidden states and router top-k indices, then compute MoE output via:
    - Reference: dequantize MXFP4 to BF16 and run ``torch_moe_ref`` in PyTorch.
    - Under test: ``RocmExpertsMXFp4.execute`` (ROCm fused MoE kernel).
@@ -42,8 +42,8 @@ try:
     from aiter.ops.shuffle import shuffle_weight  # noqa: F401
 
     from rtp_llm.config.model_config import ModelConfig
-    from rtp_llm.device import get_current_device
-    from rtp_llm.device.device_impl import is_gfx950
+    from rtp_llm.device.architecture import is_gfx950
+    from rtp_llm.models_py.quant_methods.moe_layout import prepare_moe_weight_layout
     from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
         MoEConfigAdapter,
     )
@@ -238,7 +238,6 @@ class _MXFp4MoeBaseTest(unittest.TestCase):
         self.device = "cuda"
         torch.set_default_device(self.device)
         torch.manual_seed(42)
-        self.runtime_device = get_current_device()
 
     def _build_payload(self, M, K, E, top_k):
         hidden_states = (
@@ -275,17 +274,17 @@ class _MXFp4MoeBaseTest(unittest.TestCase):
         w2q, s2 = self._quantize_weight(w2_ref)
 
         weights = {
-            W.moe_w1: self.runtime_device.shuffle_moe_weight(
-                w1q, torch.uint8, W.moe_w1
+            W.moe_w1: prepare_moe_weight_layout(
+                w1q, projection="gate_up", is_scale=False
             ).contiguous(),
-            W.moe_w2: self.runtime_device.shuffle_moe_weight(
-                w2q, torch.uint8, W.moe_w2
+            W.moe_w2: prepare_moe_weight_layout(
+                w2q, projection="down", is_scale=False
             ).contiguous(),
-            W.moe_s1: self.runtime_device.shuffle_moe_weight(
-                s1, torch.uint8, W.moe_s1
+            W.moe_s1: prepare_moe_weight_layout(
+                s1, projection="gate_up", is_scale=True
             ).contiguous(),
-            W.moe_s2: self.runtime_device.shuffle_moe_weight(
-                s2, torch.uint8, W.moe_s2
+            W.moe_s2: prepare_moe_weight_layout(
+                s2, projection="down", is_scale=True
             ).contiguous(),
         }
         w1_deq = _swap_gate_up(_dequant_mxfp4(w1q, s1))
