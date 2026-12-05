@@ -21,7 +21,9 @@ _LOCK = threading.Lock()
 
 @lru_cache(maxsize=16)
 def _device_supported(device):
-    return torch.cuda.get_device_capability(device)[0] == 10
+    return (
+        torch.version.hip is None and torch.cuda.get_device_capability(device)[0] == 10
+    )
 
 
 @triton.jit

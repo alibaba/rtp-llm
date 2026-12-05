@@ -70,6 +70,8 @@ def _bf16_ulp_distance(actual: torch.Tensor, expected: torch.Tensor) -> torch.Te
 
 
 class V41NormQuantHostTest(unittest.TestCase):
+
+    @patch.object(torch.version, "hip", None)
     def test_blackwell_gate_is_cached_by_device_and_cpu_never_queries(self):
         candidate._device_supported.cache_clear()
         self.addCleanup(candidate._device_supported.cache_clear)
@@ -94,6 +96,19 @@ class V41NormQuantHostTest(unittest.TestCase):
                 candidate.rmsnorm_group32_quant(torch.empty(1, 5120), torch.empty(5120))
             )
             self.assertFalse(candidate.warmup("cpu"))
+
+    def test_hip_device_never_queries_cuda(self):
+        candidate._device_supported.cache_clear()
+        self.addCleanup(candidate._device_supported.cache_clear)
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=AssertionError("CUDA query"),
+            ),
+        ):
+            self.assertFalse(candidate._device_supported(torch.device("cuda")))
 
     def test_warmup_refuses_capture_before_allocating(self):
         with patch.object(
