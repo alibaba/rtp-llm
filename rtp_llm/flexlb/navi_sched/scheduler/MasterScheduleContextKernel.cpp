@@ -521,27 +521,15 @@ bool MasterScheduleContextKernel::prepareAdmission(
 void MasterScheduleContextKernel::updateExecutionUtilization(
     const NaviSchedScheduleContext &context, bool enabled)
 {
-    long double sum = 0.0;
     long double weightedSum = 0.0;
     long double totalThroughput = 0.0;
-    bool hasThroughputReports = false;
     ClusterExecutionUtilization cluster;
     autil::legacy::json::JsonArray utilizationNodes;
     _executionUtilizationReportingNodes = 0;
-    // Admission observes all ready nodes, including cold-start routes.
     for (const auto &node : context._scheduleNodes) {
         const auto busy = node.getExecutionBusyUtilization();
-        if (node.getWorkloadRevision() > 0) {
-            cluster.add(busy, node.getExecutionRunningRequests(),
-                        node.getExecutionWaitingRequests());
-        }
         const auto value = node.getExecutionUtilization();
         const auto throughput = node.getTokenThroughput();
-        if (value >= 0.0 && std::isfinite(throughput) && throughput >= 0.0) {
-            hasThroughputReports = true;
-            weightedSum += value * throughput;
-            totalThroughput += throughput;
-        }
         if (context._replay) {
             autil::legacy::json::JsonMap sample;
             sample["effective"] = value;
@@ -549,28 +537,25 @@ void MasterScheduleContextKernel::updateExecutionUtilization(
             sample["token_throughput"] = throughput;
             utilizationNodes.emplace_back(std::move(sample));
         }
-        if (value >= 0.0) {
-            sum += value;
-            ++_executionUtilizationReportingNodes;
+        if (!std::isfinite(value) || value < 0.0 ||
+            !std::isfinite(throughput) || throughput <= 0.0) {
+            continue;
+        }
+        weightedSum += value * static_cast<long double>(throughput);
+        totalThroughput += throughput;
+        ++_executionUtilizationReportingNodes;
+        if (node.getWorkloadRevision() > 0) {
+            cluster.add(busy, node.getExecutionRunningRequests(),
+                        node.getExecutionWaitingRequests());
         }
     }
     if (context._replay) {
         context._replay->schedulerInfo["admission_utilization_nodes"] =
             std::move(utilizationNodes);
     }
-    _averageExecutionUtilization =
-        _executionUtilizationReportingNodes > 0
-            ? static_cast<double>(sum / _executionUtilizationReportingNodes)
-            : 0.0;
-    if (hasThroughputReports) {
-        _averageExecutionUtilization = totalThroughput > 0.0
-            ? static_cast<double>(weightedSum / totalThroughput) : 0.0;
-    }
+    _averageExecutionUtilization = totalThroughput > 0.0
+        ? static_cast<double>(weightedSum / totalThroughput) : 0.0;
     _clusterExecutionUtilization = cluster;
-    if (_executionUtilizationConfig.globalScaling && !hasThroughputReports) {
-        _averageExecutionUtilization = cluster.effective();
-        _executionUtilizationReportingNodes = cluster.nodes;
-    }
     if (enabled) {
         _executionUtilizationController.update(
             _executionUtilizationConfig, _averageExecutionUtilization,

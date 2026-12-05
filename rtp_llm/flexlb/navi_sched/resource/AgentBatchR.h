@@ -289,7 +289,8 @@ public:
         return _tokenThroughput;
     }
 private:
-    mutable CompletedStepTokenCapacity _completedStepTokenCapacity;
+    // First-use compilation must not seed the retained capacity estimate.
+    mutable CompletedStepTokenCapacity _completedStepTokenCapacity{2};
     mutable uint64_t _pendingWindowInputTokens = 0;
     mutable uint64_t _pendingWindowOutputTokens = 0;
     mutable uint64_t _windowInputTokens = 0;

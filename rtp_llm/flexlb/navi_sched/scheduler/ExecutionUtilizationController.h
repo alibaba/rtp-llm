@@ -109,9 +109,18 @@ private:
 // Unfinished steps keep their previous capacity weight across timer boundaries.
 class CompletedStepTokenCapacity {
 public:
+    explicit CompletedStepTokenCapacity(size_t warmupSteps = 0)
+        : _remainingWarmupSteps(warmupSteps)
+    {
+    }
+
     void add(uint64_t tokens, int64_t elapsedUs, size_t pipelineStages)
     {
         if (tokens == 0 || elapsedUs <= 0 || pipelineStages == 0) return;
+        if (_remainingWarmupSteps > 0) {
+            --_remainingWarmupSteps;
+            return;
+        }
         _tokens += tokens;
         _occupiedSlotUs += static_cast<long double>(elapsedUs) / pipelineStages;
     }
@@ -128,6 +137,7 @@ public:
     }
 
 private:
+    size_t _remainingWarmupSteps = 0;
     long double _tokens = 0;
     long double _occupiedSlotUs = 0;
     double _capacity = -1.0;
