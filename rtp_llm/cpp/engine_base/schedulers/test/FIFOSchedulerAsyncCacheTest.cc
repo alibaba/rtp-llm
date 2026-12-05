@@ -15,12 +15,15 @@
 #define private public
 #define protected public
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PriorityScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
@@ -50,6 +53,36 @@ std::shared_ptr<LoadAsyncContext> makeControlledAllocatorContext() {
     }
     return context;
 }
+
+namespace {
+class CountingStorageBackend final: public StorageBackend {
+public:
+    explicit CountingStorageBackend(bool hit, bool fail): hit_(hit), fail_(fail) {}
+    ~CountingStorageBackend() override { shutdown(); }
+    std::atomic<int> matches{0};
+    std::atomic<int> reads{0};
+    struct MatchMeta: StorageBackendMatchMeta {};
+
+private:
+    bool initImpl() override { return true; }
+    StorageMatchResult matchImpl(const StorageRequest& request) override {
+        ++matches;
+        if (fail_) {
+            throw std::runtime_error("injected storage lookup failure");
+        }
+        return hit_ ? StorageMatchResult{request.keys->size(), std::make_shared<MatchMeta>()}
+                    : StorageMatchResult{request.local_matched_blocks_num, nullptr};
+    }
+    void readImpl(const StorageRequest& request, const std::shared_ptr<StorageBackendMatchMeta>& meta) override {
+        EXPECT_TRUE(std::dynamic_pointer_cast<MatchMeta>(meta));
+        EXPECT_FALSE(request.empty());
+        ++reads;
+    }
+    const bool hit_;
+    const bool fail_;
+    void writeImpl(const StorageRequest&) override {}
+};
+}  // namespace
 
 class FIFOSchedulerAsyncCacheTest: public DeviceTestBase {
 protected:
@@ -106,12 +139,14 @@ protected:
                                    bool                    enable_memory_cache = false,
                                    int                     max_new_tokens      = 1,
                                    const std::vector<int>& variable_num_beams  = {},
-                                   RoleType                role_type           = RoleType::PDFUSION) {
+                                   RoleType                role_type           = RoleType::PDFUSION,
+                                   bool                    enable_remote_cache = false) {
         ResourceContext resource_context;
         resource_context.cache_manager       = cache_manager_;
         resource_context.reuse_cache         = reuse_cache;
         resource_context.enable_memory_cache = enable_memory_cache;
         resource_context.role_type           = role_type;
+        resource_context.enable_remote_cache = enable_remote_cache;
 
         ModelConfig model_config;
         model_config.max_seq_len = 8192;
@@ -127,6 +162,97 @@ protected:
         query->input_ids                     = torch::tensor(input_tokens, torch::kInt32);
         query->generate_config               = generate_config;
         return std::make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    }
+
+    void checkDeferredKvShortage(bool release_before_retry, bool remote_hit = false, bool remote_failure = false) {
+        // Six usable pages. Low owns three and an external lease owns two.
+        cache_config_ = test::makeSimpleMhaCacheConfig(1, 7, 64, DataType::TYPE_FP16, 1, 4);
+        cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+        auto allocator = std::make_shared<CoordinatorCacheManager>(cache_config_, AllocationType::DEVICE, nullptr, 0.0, RoleType::DECODE);
+        ASSERT_TRUE(allocator->init());
+        auto backend = std::make_shared<CountingStorageBackend>(remote_hit, remote_failure);
+        KVCacheConfig kv_config;
+        kv_config.enable_remote_cache = true;
+        ParallelismConfig parallel;
+        auto tree = createBlockTreeCache(cache_config_, kv_config, allocator, parallel, backend);
+        ASSERT_TRUE(tree);
+        allocator->attachBlockTreeCache(tree);
+        cache_manager_->coordinator_manager_ = allocator;
+        cache_manager_->block_tree_cache_ = tree;
+
+        ModelConfig model;
+        model.max_seq_len = 8192;
+        RuntimeConfig runtime;
+        runtime.max_generate_batch_size = 8;
+        runtime.fifo_scheduler_config.max_batch_tokens_size = 8192;
+        PDSepConfig pd;
+        pd.role_type = RoleType::DECODE;
+        PriorityScheduler scheduler(runtime, model, pd, parallel, cache_manager_);
+        auto make_stream = [&](int priority, bool reuse) {
+            auto stream = createStream(std::vector<int>(128, priority), reuse, false, 16, {}, RoleType::DECODE, true);
+            stream->generateConfig()->pd_separation = true;
+            stream->generateInput()->priority = priority;
+            stream->generateInput()->request_deadline_ms = currentTimeMs() + 60000;
+            stream->setPrefillTpSize(1);
+            stream->setIsContextStream(true);
+            return stream;
+        };
+
+        auto low = make_stream(20, false);
+        ASSERT_TRUE(scheduler.enqueue(low).ok());
+        ASSERT_TRUE(scheduler.schedule().ok());
+        ASSERT_EQ(low->curBlocksNum(), 3);
+        // Deliver the first token produced by Prefill without starting a P2P server.
+        low->setIsContextStream(false);
+        low->setSeqLength(129);
+        ASSERT_TRUE(scheduler.schedule().ok());
+        ASSERT_EQ(low->getStatus(), StreamState::RUNNING);
+
+        const auto pool = allocator->groupBlockPools().front();
+        auto held = pool->malloc(2);
+        ASSERT_TRUE(held);
+        pool->incRef(*held);
+        auto high = make_stream(90, true);
+        ASSERT_TRUE(scheduler.enqueue(high).ok());
+        ASSERT_TRUE(scheduler.schedule().ok());
+        auto load = std::dynamic_pointer_cast<LoadAsyncContext>(high->streamCacheResource().allocator_load_context_);
+        ASSERT_TRUE(load);
+        load->waitDone();
+        ASSERT_EQ(load->mallocStatus(), MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+        std::weak_ptr<LoadAsyncContext> failed_load = load;
+        load.reset();
+        ASSERT_EQ(pool->freeBlocksNum(), 1u);
+        if (release_before_retry) {
+            pool->decRef(*held);
+        }
+
+        ASSERT_TRUE(scheduler.schedule().ok());
+        EXPECT_EQ(backend->matches.load(), 1);
+        // waitDone can wake just before the backend worker drops its callback reference.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!failed_load.expired() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(failed_load.expired());
+        if (release_before_retry) {
+            EXPECT_FALSE(low->hasError());
+            EXPECT_EQ(high->curBlocksNum(), 3);
+            load = std::dynamic_pointer_cast<LoadAsyncContext>(high->streamCacheResource().allocator_load_context_);
+            ASSERT_TRUE(load);
+            load->waitDone();
+            EXPECT_TRUE(load->success());
+        } else {
+            EXPECT_EQ(low->statusInfo().code(), ErrorCode::PRIORITY_PREEMPTED);
+            EXPECT_EQ(high->curBlocksNum(), 0);
+            pool->decRef(*held);
+            ASSERT_TRUE(scheduler.schedule().ok());
+            load = std::dynamic_pointer_cast<LoadAsyncContext>(high->streamCacheResource().allocator_load_context_);
+            ASSERT_TRUE(load);
+            load->waitDone();
+            EXPECT_TRUE(load->success());
+            EXPECT_EQ(backend->matches.load(), 2);
+        }
+        EXPECT_EQ(backend->reads.load(), remote_hit ? 1 : 0);
     }
 
     void installReadinessAllocator(ContextSelector selector) {
@@ -178,7 +304,6 @@ protected:
         initial_malloc_calls_ = 0;
 
         ON_CALL(*mock_allocator_, totalBlocksNum()).WillByDefault(testing::Return(64));
-        ON_CALL(*mock_allocator_, getNeedBlocks(testing::_)).WillByDefault(testing::Return(1));
         ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))
             .WillByDefault(testing::Invoke([this](const MallocInfo&) {
                 ++initial_malloc_calls_;
@@ -214,6 +339,30 @@ std::shared_ptr<LoadAsyncContext> makePendingBatchDecodeLoad() {
 }
 
 }  // namespace
+
+TEST_F(FIFOSchedulerAsyncCacheTest, DeferredKvShortagePreemptsLowerPriority) {
+    checkDeferredKvShortage(false);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, DeferredKvShortageUsesCapacityReleasedBeforeAdmission) {
+    checkDeferredKvShortage(true);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, DeferredRemoteHitPreemptsLowerPriority) {
+    checkDeferredKvShortage(false, true);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, DeferredRemoteHitReadsIntoNewTargetsAfterCapacityReturns) {
+    checkDeferredKvShortage(true, true);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, FailedRemoteLookupsStillPreemptForLocalMaterialization) {
+    checkDeferredKvShortage(false, false, true);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, FailedRemoteLookupUsesReleasedLocalCapacity) {
+    checkDeferredKvShortage(true, false, true);
+}
 
 TEST_F(FIFOSchedulerAsyncCacheTest, testBatchDecodeAllocationTimeoutDoesNotFailLoadingPeer) {
     // Keep one allocator reserve block: with two free blocks only the one-token peer fits.

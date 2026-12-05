@@ -11,6 +11,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PriorityScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PPScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
@@ -454,13 +455,23 @@ void NormalEngine::initScheduler() {
             RTP_LLM_LOG_WARNING("pdfusion_scheduler_mode [ratio] is ignored because role_type [%d] is not PDFUSION",
                                 static_cast<int>(pd_sep_config.role_type));
         }
-        scheduler_.reset(new FIFOScheduler(runtime_config,
-                                           model_config_,
-                                           pd_sep_config,
-                                           parallelism_config,
-                                           resource_context_.cache_manager,
-                                           metrics_reporter_));
-        RTP_LLM_LOG_INFO("create fifo scheduler done");
+        if (runtime_config.fifo_scheduler_config.enable_priority_scheduling) {
+            scheduler_.reset(new PriorityScheduler(runtime_config,
+                                                   model_config_,
+                                                   pd_sep_config,
+                                                   parallelism_config,
+                                                   resource_context_.cache_manager,
+                                                   metrics_reporter_));
+            RTP_LLM_LOG_INFO("create priority scheduler done");
+        } else {
+            scheduler_.reset(new FIFOScheduler(runtime_config,
+                                               model_config_,
+                                               pd_sep_config,
+                                               parallelism_config,
+                                               resource_context_.cache_manager,
+                                               metrics_reporter_));
+            RTP_LLM_LOG_INFO("create fifo scheduler done");
+        }
     }
 }
 

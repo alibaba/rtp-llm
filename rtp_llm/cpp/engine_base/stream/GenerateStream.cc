@@ -1252,14 +1252,32 @@ void GenerateStream::setReserveStep(size_t reserve_step) {
     complete_token_ids_->setReserveStep(static_cast<int>(reserve_step));
 }
 
+bool GenerateStream::tryAbortRunning(ErrorCode code, const std::string& msg) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (getStatus() != StreamState::RUNNING || generate_status_->checkFinished() || hasErrorWithoutLock()
+        || isPPInflight()) {
+        return false;
+    }
+    reportEventWithoutLock(StreamEvents::Error, code, msg);
+    return true;
+}
+
 StreamState GenerateStream::moveToNext() {
+    return advanceStateMachine(/*defer_running_malloc_error=*/false).state;
+}
+
+GenerateStream::RunningStepResult GenerateStream::tryAdvanceRunning() {
+    return advanceStateMachine(/*defer_running_malloc_error=*/true);
+}
+
+GenerateStream::RunningStepResult GenerateStream::advanceStateMachine(bool defer_running_malloc_error) {
     // Grow capacity from the published bound without waiting for accepted
     // tokens. Any required join must remain outside mutex_: specUpdate uses it.
     if (!prepareMtpCacheForNextStep()) {
         waitPendingAsyncBookkeeping();
     }
 
-    StreamState            state;
+    RunningStepResult      result;
     bool                   should_report_metric = false;
     std::optional<int64_t> handoff_to_running_us;
     {
@@ -1268,14 +1286,15 @@ StreamState GenerateStream::moveToNext() {
         const auto old_status = getStatus();
         // Errors may arrive while several PP chunks still own this request's KV.
         if (isPPInflight()) {
-            return old_status;
+            return {old_status, false};
         }
         // Chunked context rounds must not take the decode-time KV growth path.
         if (old_status == StreamState::RUNNING && chunkedPrefillEnabled() && isContextStream()
             && !generate_status_->checkFinished()) {
-            return old_status;
+            return {old_status, false};
         }
-        state                 = generate_status_->moveToNext();
+        result = defer_running_malloc_error ? generate_status_->tryAdvanceRunning()
+                                            : RunningStepResult{generate_status_->moveToNext(), false};
         const auto new_status = getStatus();
         if (old_status == StreamState::LOADING_CACHE && new_status != StreamState::LOADING_CACHE
             && cache_exposed_wait_start_us_ > 0) {
@@ -1324,7 +1343,7 @@ StreamState GenerateStream::moveToNext() {
         notifyLocalCleanupProgress();
         reportMetricOnce();
     }
-    return state;
+    return result;
 }
 
 bool GenerateStream::prepareMtpCacheForNextStep() {

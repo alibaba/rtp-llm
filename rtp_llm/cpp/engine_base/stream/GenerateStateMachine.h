@@ -57,7 +57,13 @@ public:
         events_.clearLoadInitiated();
     }
 
-    StreamState moveToNext();
+    struct RunningStepResult {
+        StreamState state       = StreamState::WAITING;
+        bool        kv_shortage = false;
+    };
+
+    StreamState       moveToNext();
+    RunningStepResult tryAdvanceRunning();
 
     StreamState getStatus() const {
         return status.load(std::memory_order_acquire);
@@ -92,7 +98,8 @@ public:
 private:
     void handleWaiting();
     void handleLoading();
-    void handleRunning();
+    // Returns false when defer_malloc_error is true and incrKVBlock() failed.
+    bool handleRunning(bool defer_malloc_error = false);
     void transitionToRunning();
     void releaseResource();
 

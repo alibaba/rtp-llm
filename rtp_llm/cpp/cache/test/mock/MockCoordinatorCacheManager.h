@@ -58,7 +58,6 @@ protected:
     MOCK_METHOD(bool, doInit, (), (override));
     MOCK_METHOD(MallocResult, incrMalloc, (const MallocInfo&), (override));
     MOCK_METHOD(MallocResult, initMallocForCommonLen, (const MallocInfo&), (override));
-    MOCK_METHOD(int, getNeedBlocks, (const MallocInfo&), (const, override));
     MOCK_METHOD(int,
                 estimateInitialBatchPeakNeedBlocks,
                 (int               seq_len,

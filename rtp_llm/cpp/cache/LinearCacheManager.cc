@@ -329,6 +329,53 @@ bool LinearCacheManager::mallocForDecode(BlockIds&            block_ids,
                       required_positions);
 }
 
+int LinearCacheManager::incrMallocNeedBlocks(const BlockIds&          block_ids,
+                                             int                      seq_len,
+                                             bool                     is_decode,
+                                             bool                     enable_reuse_cache,
+                                             int                      reserve_step,
+                                             const RequiredPositions& required_positions) const {
+    const bool   is_prefill         = !is_decode;
+    const int    current_blocks_len = static_cast<int>(block_ids.blocksNum());
+    const int    total_slots        = needBlocksNum(seq_len, 0, reserve_step);
+    const size_t reclaimed          = block_ids.reclaimedPrefixBlocks();
+    const int    sequence_slots     = needBlocksNum(seq_len, 0, 0);
+    if ((reclaimed > 0 && sequence_slots <= static_cast<int>(reclaimed))
+        || std::any_of(required_positions.begin(), required_positions.end(), [reclaimed](size_t pos) {
+               return pos < reclaimed;
+           })) {
+        return -1;
+    }
+    auto should_materialize = [&](int pos) {
+        if (static_cast<size_t>(pos) < reclaimed) {
+            return false;
+        }
+        if (required_positions.count(static_cast<size_t>(pos)) != 0) {
+            return true;
+        }
+        if (is_prefill) {
+            return pos >= current_blocks_len && shouldMaterializeBlock(pos, seq_len, 0, enable_reuse_cache);
+        }
+        const int seq_slots = needBlocksNum(seq_len, 0);
+        return pos >= std::max(0, seq_slots - std::max(1, static_cast<int>(activeTailBlocks())));
+    };
+
+    int         need_alloc_blocks = 0;
+    const auto& existing_blocks   = block_ids.blocks();
+    const int   existing_scan     = std::min(current_blocks_len, total_slots);
+    for (int i = 0; i < existing_scan; ++i) {
+        if (should_materialize(i) && isNullBlockIdx(existing_blocks[static_cast<size_t>(i)])) {
+            ++need_alloc_blocks;
+        }
+    }
+    for (int i = current_blocks_len; i < total_slots; ++i) {
+        if (should_materialize(i)) {
+            ++need_alloc_blocks;
+        }
+    }
+    return need_alloc_blocks;
+}
+
 bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
                                     int                      seq_len,
                                     int                      reserve_step,

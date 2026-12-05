@@ -30,6 +30,12 @@ public:
                                        int       reserve_step       = 0,
                                        int       extra_tail_blocks  = 0) override;
     int  needBlocksNum(int seq_len, int current_blocks = 0, int reserve_step = 0) const override;
+    int  incrMallocNeedBlocks(const BlockIds&          block_ids,
+                              int                      seq_len,
+                              bool                     is_decode,
+                              bool                     enable_reuse_cache = false,
+                              int                      reserve_step       = 0,
+                              const RequiredPositions& required_positions = {}) const override;
     int            estimatePeakNeedBlocks(int                     seq_len,
                                           const BlockIndicesType& current_block_indices,
                                           int                     remaining_tokens,

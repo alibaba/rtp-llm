@@ -24,6 +24,19 @@ class LoadOperation;
 class BlockTree;
 class BlockTreeCacheMetricsReporter;
 
+// One completed lookup can be used to allocate fresh targets on the next admission.
+// Source identities are weak. No callbacks, old target blocks or load operations are retained.
+struct StorageMatchRetry {
+    std::weak_ptr<LoadContextCoordinator> coordinator;
+    std::weak_ptr<StorageBackend>         backend;
+    TransferTask                          task;
+    size_t                                local_blocks;
+    std::shared_ptr<const CacheKeysType>  keys;
+    std::vector<std::string>              group_tags;
+    // A failed query can only retry the local-prefix allocation.
+    std::optional<StorageMatchResult>     match;
+};
+
 struct LoadMatchResult {
     // Keep bool-returning callbacks source-compatible. A callback failure that
     // does not provide a capacity verdict is terminal rather than eligible for
@@ -80,7 +93,8 @@ public:
 
     void                       setMatchCallback(MatchCallback callback);
     void                       setSettlementReadyCallback(SettlementReadyCallback callback);
-    void                       startBackendMatch();
+    MallocStatus                       startBackendMatch(std::unique_ptr<StorageMatchRetry> retry = nullptr);
+    std::unique_ptr<StorageMatchRetry> takeMatchForRetry();
     void                       setTargetBlocks(size_t desc_index, std::vector<BlockIdxType> target_blocks);
     bool                       createLoadOperations(BlockTree& tree);
     const std::vector<size_t>& newLoadIndices() const {
@@ -127,7 +141,7 @@ private:
     void markAborted();
     void subscribeToJoinedLoads();
     void unsubscribeFromJoinedLoads();
-    void onBackendMatch(size_t matched_blocks_num, std::shared_ptr<StorageBackendMatchMeta> match_meta, bool success);
+    void onBackendMatch(size_t matched_blocks_num, std::shared_ptr<StorageBackendMatchMeta> match_meta, bool success, bool remember_shortage = true);
     void onBackendRead(ErrorInfo error);
     void failBeforeCommit();
     void failCommit();
@@ -164,6 +178,8 @@ private:
     mutable std::atomic<State> backend_deadline_state_{State::SUCCEEDED};
     std::atomic<bool>          commit_started_{false};
     bool                       committed_{false};
+
+    std::unique_ptr<StorageMatchRetry> retry_match_;  // guarded by mutex_
 
     std::mutex backend_match_mutex_;
 

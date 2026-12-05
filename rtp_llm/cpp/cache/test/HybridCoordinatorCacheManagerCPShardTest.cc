@@ -1,7 +1,7 @@
 // CP-shard (Stage 5, Plan A) UTs for CoordinatorCacheManager.
 //
 // These exercise the cp_slot_mapper plumbing in initMallocForCommonLen,
-// incrMalloc, insertIntoCache, and getNeedBlocks. The shape of the tests
+// incremental allocation and cache insertion. The shape of the tests
 // piggybacks on the helpers in HybridTypeCoordinatorCacheManagerTest.cc but
 // keeps the configuration self-contained so the two files build cleanly
 // alongside each other.
@@ -112,7 +112,7 @@ protected:
     }
 };
 
-TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroupsReuseLength) {
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillGrowthUsesEachGroupsReuseLength) {
     auto config                    = makeCPHybridConfig();
     config.reuse_cache_tail_blocks = 3;
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -131,7 +131,12 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroups
     resource->mutableBlockIds(0, "full").assign(full);
     auto       tokens = makeTokens(1, 24, 4);
     MallocInfo info{resource, tokens};
-    EXPECT_EQ(allocator->getNeedBlocks(info), 3);  // Two Linear tails and one rank-local Full block.
+    info.enable_remove_skipped_blocks = false;
+    const auto full_before   = full_pool->freeBlocksNum();
+    const auto linear_before = linear_pool->freeBlocksNum();
+    ASSERT_TRUE(allocator->malloc(info).success);
+    EXPECT_EQ(linear_before - linear_pool->freeBlocksNum(), 2u);
+    EXPECT_EQ(full_before - full_pool->freeBlocksNum(), 1u);
     allocator->free({resource, tokens});
 }
 

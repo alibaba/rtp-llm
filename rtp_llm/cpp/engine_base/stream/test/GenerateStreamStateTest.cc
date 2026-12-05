@@ -111,7 +111,6 @@ protected:
     std::shared_ptr<testing::NiceMock<MockCoordinatorCacheManager>> installRetryableInitMalloc() {
         auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
         ON_CALL(*allocator, totalBlocksNum()).WillByDefault(testing::Return(64));
-        ON_CALL(*allocator, getNeedBlocks(testing::_)).WillByDefault(testing::Return(1));
         ON_CALL(*allocator, initMallocForCommonLen(testing::_))
             .WillByDefault(testing::Return(MallocResult{false, 0, 0, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED}));
         cache_manager_->coordinator_manager_ = allocator;

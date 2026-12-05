@@ -1636,7 +1636,11 @@ class ServerArgsSetTest(TestCase):
             py_env_configs.runtime_config.fifo_scheduler_config.max_batch_kv_len,
             16384,
         )
+        self.assertTrue(
+            py_env_configs.runtime_config.fifo_scheduler_config.enable_priority_scheduling
+        )
         self.assertEqual(restored_fifo_config.max_batch_kv_len, 16384)
+        self.assertTrue(restored_fifo_config.enable_priority_scheduling)
         # Old pickles carry only the two original slots; every field added later
         # must fall back to its default instead of raising.
         fifo_config_type = type(py_env_configs.runtime_config.fifo_scheduler_config)
@@ -1646,6 +1650,7 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(legacy_fifo_config.max_batch_tokens_size, 8192)
         self.assertEqual(legacy_fifo_config.max_inited_kv_cache_streams, 0)
         self.assertEqual(legacy_fifo_config.max_batch_tokens_without_cache, 0)
+        self.assertTrue(legacy_fifo_config.enable_priority_scheduling)
         seven_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
         seven_slot_fifo_config.__setstate__((32, 8192, "ratio", "2", False, 16, 2048))
         self.assertEqual(seven_slot_fifo_config.max_batch_tokens_without_cache, 2048)
@@ -2542,6 +2547,27 @@ class ServerArgsSetTest(TestCase):
             py_env_configs.runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode,
             "",
         )
+        self.assertTrue(
+            py_env_configs.runtime_config.fifo_scheduler_config.enable_priority_scheduling
+        )
+
+        sys.argv = ["prog", "--enable_priority_scheduling", "false"]
+        importlib.reload(rtp_llm.server.server_args.server_args)
+        py_env_configs = rtp_llm.server.server_args.server_args.setup_args()
+        self.assertFalse(
+            py_env_configs.runtime_config.fifo_scheduler_config.enable_priority_scheduling
+        )
+
+        os.environ["ENABLE_PRIORITY_SCHEDULING"] = "false"
+        try:
+            sys.argv = ["prog"]
+            importlib.reload(rtp_llm.server.server_args.server_args)
+            py_env_configs = rtp_llm.server.server_args.server_args.setup_args()
+            self.assertFalse(
+                py_env_configs.runtime_config.fifo_scheduler_config.enable_priority_scheduling
+            )
+        finally:
+            os.environ.pop("ENABLE_PRIORITY_SCHEDULING", None)
 
         sys.argv = [
             "prog",

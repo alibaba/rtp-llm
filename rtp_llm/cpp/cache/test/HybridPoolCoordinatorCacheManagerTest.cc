@@ -730,8 +730,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, LinearReplayReservesOnlyTheCurrent
 
     // The three proposed tokens stay in the existing 4-token FULL page until
     // they cross its boundary; only one additional FULL page is needed here.
-    EXPECT_EQ(allocator->getNeedBlocks(info), 3);
+    const auto free_before = allocator->freeBlocksNum();
     ASSERT_TRUE(allocator->malloc(info).success);
+    EXPECT_EQ(free_before - allocator->freeBlocksNum(), 3u);
     ASSERT_EQ(resource->blocksNum(0, "linear"), 1u);
     ASSERT_EQ(resource->blocksNum(0, "full"), 2u);
     EXPECT_EQ(validBlockCount(resource->blocks(0, "linear")), 1u);
@@ -753,8 +754,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, OrdinaryLinearGroupReservesProposa
 
     // Initial Prefill allocates the prompt state. Incremental Decode adds
     // the three LINEAR proposal slots.
-    EXPECT_EQ(allocator->getNeedBlocks(info), 3);
+    const auto free_before = allocator->freeBlocksNum();
     ASSERT_TRUE(allocator->malloc(info).success);
+    EXPECT_EQ(free_before - allocator->freeBlocksNum(), 3u);
     ASSERT_EQ(resource->blocksNum(0, "linear"), 1u);
 
     ASSERT_TRUE(allocator->malloc(info).success);
@@ -1384,7 +1386,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, InitAllocationEvictsOnlyForRemaini
     }
 }
 
-// hasAvailableBlocksForReserve via reserve_block_ratio
+// ---------------------------------------------------------------------------
+// Initial capacity checks with reserve_block_ratio
 // ---------------------------------------------------------------------------
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, ReserveRatioIsAppliedToEachGroupPoolForInitMalloc) {
@@ -2166,13 +2169,12 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DeferredBackendMatchReportsSWAPool
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, ReserveCheckIsBypassedWhenMallocInfoLacksContext) {
-    // hasAvailableBlocksForReserve returns true when info has no resource/tokens.
     auto config    = makeTinyMultiPoolHybridConfig();
     auto allocator = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
     MallocInfo info{};
-    EXPECT_TRUE(allocator->hasAvailableBlocksForReserve(info, /*reserve_blocks=*/9999));
+    EXPECT_EQ(allocator->evaluateInitCapacity(info, /*reserve_blocks=*/9999), MallocStatus::NONE);
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, InitMallocRollbackFreesPartiallyAllocatedGroupBlocks) {

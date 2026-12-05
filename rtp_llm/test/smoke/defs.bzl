@@ -116,6 +116,7 @@ SMOKE_FRAMEWORK_DEPS = [
     "//rtp_llm:partial_json_parser",
     "//rtp_llm:openai",
     "//rtp_llm/test/utils:device_resource",
+    "//rtp_llm/test/smoke:concurrent_request_helper",
 ]
 
 SMOKE_CASE_TAGS = ["smoke_case", "manual"]

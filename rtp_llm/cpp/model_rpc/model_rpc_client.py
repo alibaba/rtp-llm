@@ -41,6 +41,7 @@ from rtp_llm.server.request_headers import (
     dashscope_greennet_metadata,
     extract_correlation_request_id,
     extract_trace_id,
+    resolve_qos_priority,
 )
 from rtp_llm.telemetry import CURRENT_TRACE_STATE
 from rtp_llm.telemetry import attributes as trace_attrs
@@ -741,6 +742,9 @@ def _trans_jsonable_options(
 def trans_input(input_py: GenerateInput):
     input_pb = GenerateInputPB()
     input_pb.request_id = input_py.request_id
+    input_pb.priority = resolve_qos_priority(
+        getattr(input_py, "headers", None), input_py.generate_config, default=0
+    )
     input_pb.enqueued_by_master = bool(
         getattr(input_py, "enqueued_by_master", False)
     )

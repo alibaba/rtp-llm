@@ -566,6 +566,116 @@ TEST(LoadAsyncContextTest, AllocatorCallbackPreservesRetryableCapacityStatus) {
     coordinator->shutdown();
 }
 
+TEST(LoadAsyncContextTest, RetryUsesSameMatchMetadataAndFreshPhysicalTargetsOnce) {
+    size_t commits = 0, aborts = 0;
+    auto coordinator = makeCoordinator(commits, aborts);
+    auto backend = std::make_shared<ManualBackend>();
+    auto pool = std::make_shared<TestBlockPool>();
+    initBackend(*backend, pool);
+    const auto old_block = pool->malloc().value();
+    const auto new_block = pool->malloc().value();
+    pool->incRef(old_block);
+    pool->incRef(new_block);
+    auto make_context = [&] {
+        auto query = makeRequest(1);
+        query.request_id = 81;
+        return coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(query));
+    };
+    auto original = make_context();
+    original->setMatchCallback([&](LoadAsyncContext& load, size_t) {
+        load.setBackendTargetBlock(0, 0, old_block);
+        return LoadMatchResult{false, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
+    });
+    auto meta = std::make_shared<TestMatchMeta>();
+    original->startBackendMatch();
+    backend->completeMatch(1, meta);
+    ASSERT_TRUE(original->done());
+    ASSERT_FALSE(backend->readPending());
+
+    auto match = original->takeMatchForRetry();
+    ASSERT_TRUE(match);
+    EXPECT_FALSE(original->takeMatchForRetry());
+    std::weak_ptr<LoadAsyncContext> old_context = original;
+    original.reset();
+    ASSERT_TRUE(old_context.expired());
+
+    const auto retry = make_context();
+    retry->setMatchCallback([&](LoadAsyncContext& load, size_t matches) {
+        EXPECT_EQ(matches, 1u);
+        EXPECT_EQ(load.backendHandles()[0][0].block, NULL_BLOCK_IDX);
+        load.setBackendTargetBlock(0, 0, new_block);
+        return load.commit();
+    });
+    ASSERT_EQ(retry->startBackendMatch(std::move(match)), MallocStatus::NONE);
+    EXPECT_FALSE(match);
+    EXPECT_EQ(pool->refCount(old_block), 1u);
+    EXPECT_EQ(pool->refCount(new_block), 2u);
+    backend->completeRead();
+    EXPECT_TRUE(retry->success());
+    EXPECT_EQ(backend->readMatchMeta(), meta);
+    EXPECT_EQ(backend->readDeadline(), backend->matchDeadline());
+    auto next = make_context();
+    next->setMatchCallback([](LoadAsyncContext& load, size_t) { return load.commit(); });
+    next->startBackendMatch(std::move(match));
+    EXPECT_FALSE(next->done());
+    backend->completeMatch(0);
+    EXPECT_TRUE(next->success());
+
+    pool->decRef(old_block);
+    pool->decRef(new_block);
+    coordinator->shutdown();
+}
+
+TEST(LoadAsyncContextTest, ChangedRequestAndExpiredMatchUseFreshBackendQuery) {
+    for (const std::string reason : {"keys", "request", "local prefix", "groups", "backend", "coordinator", "expired"}) {
+        SCOPED_TRACE(reason);
+        size_t commits = 0, aborts = 0;
+        auto coordinator = makeCoordinator(commits, aborts);
+        auto backend = std::make_shared<ManualBackend>(reason == "expired" ? std::chrono::milliseconds(100)
+                                                                           : std::chrono::seconds(10));
+        auto pool = std::make_shared<TestBlockPool>();
+        const auto topology = makeTopology({CacheGroupType::FULL, CacheGroupType::FULL});
+        const std::vector<DeviceBlockPoolPtr> pools{pool, std::make_shared<TestBlockPool>()};
+        initBackend(*backend, topology, pools);
+        auto next_backend = backend;
+        if (reason == "backend") {
+            next_backend = std::make_shared<ManualBackend>();
+            initBackend(*next_backend, topology, pools);
+        }
+        auto next_coordinator = reason == "coordinator" ? makeCoordinator(commits, aborts) : coordinator;
+        auto make_context = [&](bool next) {
+            auto request = makeRequest(next && reason == "keys" ? 2 : 1);
+            request.request_id = next && reason == "request" ? 2 : 1;
+            const size_t local = next && reason == "local prefix" ? 1 : 0;
+            request.local_matched_blocks_num = local;
+            if (next && reason == "groups") {
+                request.handles[0][0].tag = "group_1";
+            }
+            return (next ? next_coordinator : coordinator)
+                ->create({}, {}, {}, local, 0, 0, {}, next ? next_backend : backend, std::move(request));
+        };
+        auto original = make_context(false);
+        original->setMatchCallback([](LoadAsyncContext&, size_t) {
+            return LoadMatchResult{false, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
+        });
+        original->startBackendMatch();
+        backend->completeMatch(0);
+        ASSERT_EQ(original->mallocStatus(), MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+        if (reason == "expired") {
+            std::this_thread::sleep_until(backend->matchDeadline() + std::chrono::milliseconds(1));
+        }
+        auto retry = make_context(true);
+        retry->setMatchCallback([](LoadAsyncContext& load, size_t) { return load.commit(); });
+        auto match = original->takeMatchForRetry();
+        ASSERT_TRUE(match);
+        EXPECT_EQ(retry->startBackendMatch(std::move(match)), MallocStatus::NONE);
+        EXPECT_FALSE(retry->done());
+        next_backend->completeMatch(reason == "local prefix" ? 1 : 0);
+        EXPECT_TRUE(retry->success());
+        coordinator->shutdown();
+    }
+}
+
 TEST(LoadAsyncContextTest, CommitFailureNotifiesWithoutCallingAbort) {
     size_t aborts        = 0;
     size_t notifications = 0;

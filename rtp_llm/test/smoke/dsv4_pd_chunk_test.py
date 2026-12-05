@@ -13,15 +13,21 @@ from threading import Barrier
 import requests
 from transformers import AutoTokenizer
 
+from rtp_llm.test.smoke.concurrent_request_helper import assert_priority_preemption
+
 # The shared runner's imports use the same smoke package root as entry.py.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from smoke.multi_inst_case_runner import PdSeperationCaseRunner  # noqa: E402
 from smoke.task_info import TaskInfo, TaskStates  # noqa: E402
 
+DECODE_SLOTS_PER_DP_RANK = 2
+DECODE_DP_SIZE = 2
+TOTAL_DECODE_SLOTS = DECODE_SLOTS_PER_DP_RANK * DECODE_DP_SIZE
+
 
 class _PDChunkRunner(PdSeperationCaseRunner):
     def curl_server(self, server_manager):
-        self.test_case.check_requests(server_manager)
+        self.test_case.check_requests(server_manager, self.server_managers)
         return TaskStates()
 
 
@@ -63,6 +69,7 @@ class DSV4PDChunkTest(unittest.TestCase):
                 " --cp_rotate_method ALL_GATHER --use_deepep_low_latency 0",
                 "decode": common_args
                 + " --role_type DECODE --tp_size 1 --dp_size 2 --ep_size 2"
+                f" --max_generate_batch_size {DECODE_SLOTS_PER_DP_RANK}"
                 " --cp_rotate_method PREFILL_CP --prefill_cp_size 2"
                 " --use_deepep_low_latency 1",
             },
@@ -105,7 +112,7 @@ class DSV4PDChunkTest(unittest.TestCase):
         )
         return actual
 
-    def check_requests(self, server):
+    def check_requests(self, server, role_managers):
         prefix = "Read the archive and answer the final instruction.\n"
         while len(self.tokenizer.encode(prefix)) < self.chunk_size:
             prefix += (
@@ -173,6 +180,19 @@ class DSV4PDChunkTest(unittest.TestCase):
         self.assertTrue(any(rows > 1 for _, rows in shapes), shapes)
         self.assertTrue(
             all(0 < tokens <= self.chunk_size for tokens, _ in shapes), shapes
+        )
+
+        assert_priority_preemption(
+            self,
+            port=server.port,
+            target_manager=role_managers["decode"],
+            total_slots=TOTAL_DECODE_SLOTS,
+            all_role_managers={
+                "prefill": role_managers["prefill"],
+                "decode": role_managers["decode"],
+            },
+            extra_generate_config={"can_use_pd_separation": True},
+            output_dir=self.output_dir,
         )
 
 

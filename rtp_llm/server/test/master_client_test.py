@@ -212,28 +212,37 @@ class MasterClientBatchPayloadTest(unittest.IsolatedAsyncioTestCase):
     async def test_schedule_payload_priority_from_qos_header(self):
         client = _CaptureMasterClient()
 
+        request = _FakeInput(headers={"x-dashscope-inner-qos-level": "70"})
+        original_config = request.generate_config
+        original_config.qos_priority = 30
+        prefill_input = _FakeInputPB()
         await client.get_backend_role_addrs(
             block_cache_keys=[1],
             cache_key_block_size=1024,
-            input=_FakeInput(headers={"x-dashscope-inner-qos-level": "70"}),
+            input=request,
             request_id=101,
-            input_pb=_FakeInputPB(),
+            input_pb=prefill_input,
         )
 
         self.assertEqual(client.calls[0]["request_pb"].priority, 70)
+        self.assertEqual(prefill_input.priority, 70)
+        self.assertIs(request.generate_config, original_config)
+        self.assertEqual(original_config.qos_priority, 30)
 
     async def test_schedule_payload_priority_defaults_when_header_missing(self):
         client = _CaptureMasterClient()
+        prefill_input = _FakeInputPB()
 
         await client.get_backend_role_addrs(
             block_cache_keys=[1],
             cache_key_block_size=1024,
             input=_FakeInput(headers={}),
             request_id=102,
-            input_pb=_FakeInputPB(),
+            input_pb=prefill_input,
         )
 
         self.assertEqual(client.calls[0]["request_pb"].priority, 50)
+        self.assertEqual(prefill_input.priority, 0)
 
     async def test_schedule_payload_priority_invalid_header_no_raise(self):
         client = _CaptureMasterClient()

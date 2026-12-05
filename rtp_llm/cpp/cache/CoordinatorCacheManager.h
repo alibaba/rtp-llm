@@ -29,6 +29,7 @@ namespace rtp_llm {
 
 class CPSlotMapper;
 class LoadAsyncContext;
+struct StorageMatchRetry;
 class BlockTreeCache;
 struct BlockTreeMatchResult;
 using BlockTreeCachePtr = std::shared_ptr<BlockTreeCache>;
@@ -94,6 +95,7 @@ public:
                                     const std::string& pool_tag            = {}) const;
 
     MallocResult malloc(const MallocInfo& malloc_info);
+    MallocResult malloc(const MallocInfo& malloc_info, std::unique_ptr<StorageMatchRetry> retry);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
     ErrorInfo    admitWriteBackDecodeCache(const CacheKeysType&               cache_keys,
@@ -180,14 +182,6 @@ protected:
                                       LoadAsyncContext*                        load_context,
                                       std::optional<double>                    max_kv_ratio,
                                       const std::map<DeviceBlockPool*, size_t>& available) const;
-    // Which capacity metrics_list evaluateInitCapacity() is allowed to consult.
-    // TOTAL_ONLY answers "can this request ever fit"; TOTAL_AND_AVAILABLE also
-    // answers "can it fit right now".
-    enum class InitCapacityMode {
-        TOTAL_ONLY,
-        TOTAL_AND_AVAILABLE,
-    };
-
     virtual bool   doInit();
     virtual size_t reserveBlocksForPoolMetrics(size_t pool_index) const;
     virtual size_t reservableFreeBlocksNum() const;
@@ -196,11 +190,11 @@ protected:
     // PERMANENT (the request can never fit), an available-capacity shortfall is
     // RETRYABLE (the pools are momentarily full) so the stream stays WAITING
     // instead of being errored out under cache pressure.
-    virtual MallocStatus
-    evaluateInitCapacity(const MallocInfo& malloc_info, size_t reserve_blocks, InitCapacityMode mode) const;
+    virtual MallocStatus evaluateInitCapacity(const MallocInfo&                     malloc_info,
+                                              size_t                                reserve_blocks,
+                                              const std::vector<RequiredPositions>* required_positions = nullptr) const;
     virtual MallocResult incrMalloc(const MallocInfo& malloc_info);
     virtual MallocResult initMallocForCommonLen(const MallocInfo& malloc_info);
-    virtual int          getNeedBlocks(const MallocInfo& malloc_info) const;
     struct InitBlockDemand {
         // Added to the planner's result when checking the request's complete
         // footprint against pool total.
@@ -293,13 +287,10 @@ protected:
                                                       size_t                 reserve_blocks,
                                                       const PreparedKVCache& prepared,
                                                       bool                   has_load_context) const;
-    virtual bool         hasAvailableBlocksForReserve(const MallocInfo& malloc_info, size_t reserve_blocks) const;
-    virtual void         logMallocFailure(const MallocInfo& malloc_info,
-                                          const char*       phase,
-                                          int               failed_batch,
-                                          int               failed_group,
-                                          bool              incremental,
-                                          int               failed_need_blocks) const;
+    void logIncrementalMallocFailure(const MallocInfo& malloc_info,
+                                     int               failed_batch,
+                                     int               failed_group,
+                                     int               failed_need_blocks) const;
     size_t               loadTargetPosition(size_t                               path_index,
                                             const std::string&                   tag,
                                             const std::shared_ptr<CPSlotMapper>& mapper,
@@ -315,10 +306,6 @@ protected:
     std::vector<int>                       full_group_ids_;
     std::vector<int>                       linear_group_ids_;
     std::vector<int>                       swa_group_ids_;
-    MallocStatus                           evaluateInitCapacityImpl(const MallocInfo&                     malloc_info,
-                                                                    size_t                                reserve_blocks,
-                                                                    InitCapacityMode                      mode,
-                                                                    const std::vector<RequiredPositions>* required_positions) const;
     int                                    validateGroupIdForLayer(int layer_id, int group_id) const;
     int                                    defaultGroupIdForLayer(int layer_id) const;
     size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only) const;

@@ -108,3 +108,11 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         "请增大 prefill_chunk_size 或减小 num_return_sequences；预算建议至少为最大返回序列数×seq_size_per_block。"
         "使用 force_batch、beam、logits、loss、hidden_states、all_probs 或多模态输入的请求将被拒绝。",
     )
+    fifo_scheduler_group.add_argument(
+        "--enable_priority_scheduling",
+        env_name="ENABLE_PRIORITY_SCHEDULING",
+        bind_to=[(fifo_scheduler_config, "enable_priority_scheduling")],
+        type=str2bool,
+        default=True,
+        help="是否默认启用 PriorityScheduler（按请求优先级调度与抢占，未带优先级默认按 50 处理）；设置为 false 时回退为纯 FIFOScheduler。",
+    )

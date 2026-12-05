@@ -2992,7 +2992,7 @@ TEST_F(DSV4AllocatorTest, ChunkMallocSharesCommonSparseBanksAndKeepsPrivateTail)
         int            chunk_tokens;
         bool           reuse_cache;
         size_t         physical_blocks;
-        int            expected_need_blocks;
+        size_t         expected_allocated_blocks;
         size_t         first_required_position;
     };
     for (const auto& test_case : {TestCase{CacheGroupType::LINEAR, 1, 20, 8, false, 3, 8, 2},
@@ -3038,7 +3038,7 @@ TEST_F(DSV4AllocatorTest, ChunkMallocSharesCommonSparseBanksAndKeepsPrivateTail)
             const auto need = sparse_group->getNeedBlocks(0, test_case.prompt_tokens, 0, 0, false, {2, 3, 4});
             EXPECT_EQ(need.extra_blocks, 3);
         }
-        EXPECT_EQ(allocator->getNeedBlocks(info), test_case.expected_need_blocks);
+        const auto total_free_before = allocator->freeBlocksNum();
         if (test_case.batch_size > 1) {
             auto occupied = pool->malloc();
             ASSERT_TRUE(occupied.has_value());
@@ -3049,6 +3049,7 @@ TEST_F(DSV4AllocatorTest, ChunkMallocSharesCommonSparseBanksAndKeepsPrivateTail)
             pool->decRef(*occupied);
         }
         ASSERT_TRUE(allocator->malloc(info).success);
+        EXPECT_EQ(total_free_before - allocator->freeBlocksNum(), test_case.expected_allocated_blocks);
         const size_t banks = test_case.physical_blocks;
         EXPECT_EQ(pool->availableBlocksNum(), free_before - banks);
         const auto owning = resource->blocks(0, "linear");

@@ -1124,47 +1124,29 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, MtpLayoutProjectionRecountsActiveL
     EXPECT_TRUE(layout.at("full", 0).kv_addr.defined());
 }
 
-TEST_F(HybridTypeCoordinatorCacheManagerTest, GetNeedBlocksUsesGroupGetNeedBlocksAndReuseFlag) {
+TEST_F(HybridTypeCoordinatorCacheManagerTest, InitialMallocSharesFullPrefixAndHonorsLinearReusePolicy) {
     auto config    = makeTinyHybridConfig();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
+    auto tokens = makeCompleteTokenIds(/*batch_size=*/2, /*seq_length=*/12, /*seq_size_per_block=*/4);
+    tokens->setReserveStep(2);
+    auto check = [&](bool reuse, bool pd_tail_only, size_t expected) {
+        auto resource = makeBatchResource(/*batch_size=*/2, config, CacheKeysType{100, 101, 102, 103});
+        MallocInfo info{resource, tokens};
+        info.enable_cache_lookup        = reuse;
+        info.reuse_cache                = reuse;
+        info.pd_decode_linear_tail_only = pd_tail_only;
+        const auto free_before = allocator->freeBlocksNum();
+        ASSERT_TRUE(allocator->malloc(info).success);
+        EXPECT_EQ(free_before - allocator->freeBlocksNum(), expected);
+        allocator->free({resource, tokens});
+    };
 
-    // batch=2, seq_len=12 (3 resources), reserve_step=2
-    auto token_ids = makeCompleteTokenIds(/*batch_size=*/2, /*seq_length=*/12, /*seq_size_per_block=*/4);
-    token_ids->setReserveStep(2);
-
-    // Reuse disabled: linear group keeps only tail for common blocks; decode reserve does not affect the Linear prefill
-    // allocation. full group contributes common=3, extra=1.
-    {
-        auto       batch_res = makeBatchResource(/*batch_size=*/2, config, CacheKeysType{100, 101, 102, 103});
-        MallocInfo info{batch_res, token_ids};
-        info.enable_cache_lookup = false;
-        info.reuse_cache         = false;
-        // common_total = full(3) + linear(1) = 4
-        // extra_total  = full(1) + linear(0) = 1
-        // total = 4 + 2*1 = 6
-        EXPECT_EQ(allocator->getNeedBlocks(info), 6);
-    }
-
-    // Reuse enabled but no existing blocks: linear group uses configured last n.
-    {
-        auto       batch_res = makeBatchResource(/*batch_size=*/2, config, CacheKeysType{100, 101, 102, 103});
-        MallocInfo info{batch_res, token_ids};
-        info.enable_cache_lookup = true;
-        info.reuse_cache         = true;
-        // full: common=3 extra=1
-        // linear: common=2, extra=0
-        // common_total = 3 + 2 = 5
-        // Since #1574 the Linear prefill need excludes reserve slots, so the
-        // LINEAR extra share is zero (extra_total = 1 + 0 = 1, total = 5 + 2*1 = 7).
-        EXPECT_EQ(allocator->getNeedBlocks(info), 7);
-
-        // PD decode tail-only disables only LINEAR reuse.  Its historical sparse
-        // slots therefore cannot inflate admission; FULL keeps the same reuse
-        // accounting and the demand returns to the no-linear-reuse total.
-        info.pd_decode_linear_tail_only = true;
-        EXPECT_EQ(allocator->getNeedBlocks(info), 6);
-    }
+    // Three shared FULL pages plus one private page per batch. LINEAR keeps one
+    // checkpoint without reuse (also in PD tail-only mode) and two with reuse.
+    check(false, false, 6);
+    check(true, false, 7);
+    check(true, true, 6);
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossFullAndLinearGroups) {

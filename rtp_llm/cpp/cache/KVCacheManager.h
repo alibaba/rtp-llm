@@ -73,6 +73,7 @@ public:
 
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
+    MallocResult malloc(const MallocInfo& malloc_info, std::unique_ptr<StorageMatchRetry> retry);
     void         free(const FreeInfo& free_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);

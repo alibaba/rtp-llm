@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWriteWorkerUtil.h"
@@ -474,6 +475,10 @@ const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) co
 // 显存管理和缓存分配
 
 MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
+    return malloc(malloc_info, nullptr);
+}
+
+MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info, std::unique_ptr<StorageMatchRetry> retry) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t malloc_begin_time_us = currentTimeUs();
     RTP_LLM_CHECK(malloc_info.batch_kv_cache_resource && malloc_info.complete_token_ids);
@@ -506,7 +511,7 @@ MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     }
     reportPrefillCacheHitMetrics(malloc_info, keys_initialized_now);
 
-    MallocResult  result             = coordinator_manager_->malloc(malloc_info);
+    MallocResult  result             = coordinator_manager_->malloc(malloc_info, std::move(retry));
     const int64_t malloc_end_time_us = currentTimeUs();
     result.malloc_begin_time_us      = malloc_begin_time_us;
     if (result.load_attempted) {
@@ -867,13 +872,13 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
         const auto& pool = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
             const auto& blocks = resource->blocks(batch, group.tag);
-            size_t begin = blocks.size() > 2 ? blocks.size() - 2 : 0;
+            size_t begin = LinearReplayPlan::mutableTailBegin(blocks.size());
             if (min_processed_length >= 0) {
                 // Capacity checks require two tail slots at seqLength (processed + 1).
                 // Proposal slots and previous reservations must not move that tail forward.
                 const size_t seq_slots =
                     (static_cast<size_t>(min_processed_length) + group.seqSizePerBlock()) / group.seqSizePerBlock();
-                begin = std::min(begin, seq_slots > 2 ? seq_slots - 2 : 0);
+                begin = std::min(begin, LinearReplayPlan::mutableTailBegin(seq_slots));
             }
             active_begins.push_back({batch, group.tag, begin});
             for (size_t position = begin; position < blocks.size(); ++position) {

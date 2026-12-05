@@ -42,7 +42,7 @@ public:
     using FIFOSchedulerBase::runningStreamsSize;
     std::vector<EngineScheduleInfo::TaskInfo> waitingTaskList() override;
 
-private:
+protected:
     using StreamGroup      = std::list<GenerateStreamPtr>;
     using StreamGroupQueue = std::list<StreamGroup>;
     using CaptureSet       = std::set<GenerateStreamPtr>;
@@ -90,6 +90,15 @@ private:
     // Group-aware shadow of FIFOSchedulerBase::countInitedKVCacheStreams(): streams parked
     // in the group queues also hold inited KV blocks and must count against the limit.
     size_t countInitedKVCacheStreams() const;
+
+    enum class WaitingBlockReason { NONE, MAX_INITED_KV_STREAMS, CONCURRENCY_SLOT, KV_ALLOCATION_FAILED };
+
+    // Minimal extension hooks for priority scheduling & Cancel-style victim marking.
+    virtual bool shouldSkipWaitingAfterKvBlock(const GenerateStreamPtr& waiter,
+                                               const GenerateStreamPtr& kv_blocked_waiter) const {
+        return false;
+    }
+    virtual void onWaitingAdmissionBlocked(const GenerateStreamPtr& blocked_waiter, WaitingBlockReason reason) {}
     size_t groupQueueStreamsSize(const StreamGroupQueue& group_queue) const;
     void   accountBatchMetrics(const GenerateStreamPtr& new_stream);
     bool   waitPredicate() override;
