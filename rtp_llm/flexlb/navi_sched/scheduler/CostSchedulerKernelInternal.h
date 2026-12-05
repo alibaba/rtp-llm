@@ -327,6 +327,15 @@ public:
                                    size_t nodeEnd, NodeGradient *nodeGradients,
                                    double *gradients, int64_t *forwardUs = nullptr,
                                    int64_t *backwardUs = nullptr);
+    static double forwardBackwardNodeRangeLocked(const NaviSchedScheduleContext &context,
+                                   const float *costs, const double *weights,
+                                   const int64_t *requestTokenCounts,
+                                   const double *inverseRequestTokenCounts,
+                                   double tokenNormalizationDenominator, double lambda,
+                                   double latencyWeightConcavity, size_t nodeBegin,
+                                   size_t nodeEnd, NodeGradient *nodeGradients,
+                                   double *gradients, const uint32_t *lockedNodes, int64_t *forwardUs = nullptr,
+                                   int64_t *backwardUs = nullptr);
     static double forwardDiscrete(const NaviSchedScheduleContext &context,
                                   const float *costs, const uint32_t *nodeIndexes,
                                   const int64_t *requestTokenCounts,
@@ -349,6 +358,12 @@ public:
                                   const double *inverseRequestTokenCounts,
                                   size_t requestCount, size_t nodeBegin, size_t nodeEnd,
                                   const NodeGradient *nodeGradients, double *gradients);
+    static void backwardNodeRangeLocked(const NaviSchedScheduleContext &context,
+                                  const float *costs, const double *weights,
+                                  const int64_t *requestTokenCounts,
+                                  const double *inverseRequestTokenCounts,
+                                  size_t requestCount, size_t nodeBegin, size_t nodeEnd,
+                                  const NodeGradient *nodeGradients, double *gradients, const uint32_t *lockedNodes);
     static void initializeWeights(double *weights, size_t requestCount, size_t nodeCount,
                                   uint64_t randomSeed = 0);
     static void initializeWeights(double *weights,
@@ -396,7 +411,7 @@ private:
                                    double latencyWeightConcavity, size_t nodeBegin,
                                    size_t nodeEnd, NodeGradient *nodeGradients,
                                    double *firstTerms, double *secondTerms, double *gradients,
-                                   int64_t *forwardUs, int64_t *backwardUs);
+                                   int64_t *forwardUs, int64_t *backwardUs, const uint32_t *lockedNodes = nullptr);
     static bool improveGroupedAssignment(
         const NaviSchedScheduleContext &context, const float *costs,
         uint32_t *nodeIndexes, const int64_t *requestTokenCounts,

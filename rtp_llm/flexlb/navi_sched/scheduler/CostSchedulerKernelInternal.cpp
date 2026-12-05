@@ -1040,13 +1040,28 @@ double CostSchedulerKernelInternal::forwardBackwardNodeRange(
                                lambda, latencyWeightConcavity, nodeBegin, nodeEnd,
                                nodeGradients, nullptr, nullptr, gradients, forwardUs, backwardUs);
 }
+double CostSchedulerKernelInternal::forwardBackwardNodeRangeLocked(
+    const NaviSchedScheduleContext &context, const float *costs, const double *weights,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    size_t nodeBegin, size_t nodeEnd, NodeGradient *nodeGradients, double *gradients, const uint32_t *lockedNodes, int64_t *forwardUs, int64_t *backwardUs)
+{
+    if (nodeBegin != nodeEnd && (!nodeGradients || !gradients)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    // Preserve the two objective reductions while reusing each node's hot rows.
+    return forwardNodeRangeImpl(context, costs, weights, requestTokenCounts,
+                               inverseRequestTokenCounts, tokenNormalizationDenominator,
+                               lambda, latencyWeightConcavity, nodeBegin, nodeEnd,
+                               nodeGradients, nullptr, nullptr, gradients, forwardUs, backwardUs, lockedNodes);
+}
 
 double CostSchedulerKernelInternal::forwardNodeRangeImpl(
     const NaviSchedScheduleContext &context, const float *costs, const double *weights,
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
     double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
     size_t nodeBegin, size_t nodeEnd, NodeGradient *nodeGradients, double *firstTerms,
-    double *secondTerms, double *gradients, int64_t *forwardUs, int64_t *backwardUs)
+    double *secondTerms, double *gradients, int64_t *forwardUs, int64_t *backwardUs, const uint32_t *lockedNodes)
 {
     double sum1 = 0.0;
     double sum2 = 0.0;
@@ -1062,9 +1077,9 @@ double CostSchedulerKernelInternal::forwardNodeRangeImpl(
         if (!gradients) return;
         const auto forwardEndUs = timed ? autil::TimeUtility::monotonicTimeUs() : 0;
         const auto localNode = nodeIndex - nodeBegin;
-        backwardNodeRange(context, costs, weights, requestTokenCounts,
+        backwardNodeRangeLocked(context, costs, weights, requestTokenCounts,
                           inverseRequestTokenCounts, requestCount, nodeIndex, nodeIndex + 1,
-                          nodeGradients + localNode, gradients + localNode * requestCount);
+                          nodeGradients + localNode, gradients + localNode * requestCount, lockedNodes);
         const auto backwardEndUs = timed ? autil::TimeUtility::monotonicTimeUs() : 0;
         if (forwardUs) *forwardUs += forwardEndUs - nodeBeginUs;
         if (backwardUs) *backwardUs += backwardEndUs - forwardEndUs;
@@ -2240,6 +2255,16 @@ void CostSchedulerKernelInternal::backwardNodeRange(
     size_t requestCount, size_t nodeBegin, size_t nodeEnd,
     const NodeGradient *nodeGradients, double *gradients)
 {
+    backwardNodeRangeLocked(context, costs, weights, requestTokenCounts, inverseRequestTokenCounts,
+                           requestCount, nodeBegin, nodeEnd, nodeGradients, gradients, nullptr);
+}
+
+void CostSchedulerKernelInternal::backwardNodeRangeLocked(
+    const NaviSchedScheduleContext &context, const float *costs, const double *weights,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    size_t requestCount, size_t nodeBegin, size_t nodeEnd,
+    const NodeGradient *nodeGradients, double *gradients, const uint32_t *lockedNodes)
+{
     for (size_t nodeIndex = nodeBegin; nodeIndex < nodeEnd; ++nodeIndex) {
         auto localNodeIndex = nodeIndex - nodeBegin;
         const auto &nodeGradient = nodeGradients[localNodeIndex];
@@ -2258,8 +2283,9 @@ void CostSchedulerKernelInternal::backwardNodeRange(
                                      ? context.getCacheHitBlockCountsSnapshot(nodeIndex)
                                      : nullptr;
         if (!geometry && nodeGradient.queueHitMember != 0.0 && !queueInputs) {
-            std::fill(gradientRow, gradientRow + requestCount,
-                      std::numeric_limits<double>::quiet_NaN());
+            for (size_t request = 0; request < requestCount; ++request)
+                gradientRow[request] = lockedNodes && lockedNodes[request] != UINT32_MAX
+                    ? 0.0 : std::numeric_limits<double>::quiet_NaN();
             continue;
         }
         if (nodeGradient.capacitySplit) {
@@ -2272,6 +2298,10 @@ void CostSchedulerKernelInternal::backwardNodeRange(
             // Specialize once per node instead of checking policies for every request.
             const auto writeGradients = [&](auto capacitySplit) {
                 for (size_t request = 0; request < requestCount; ++request) {
+                    if (lockedNodes && lockedNodes[request] != UINT32_MAX) {
+                        gradientRow[request] = 0.0;
+                        continue;
+                    }
                     const double derivative = decltype(capacitySplit)::value
                         ? gradientRow[request] : costRow[request];
                     // Keep the original additions, including the inactive policy terms.
@@ -2291,6 +2321,10 @@ void CostSchedulerKernelInternal::backwardNodeRange(
         }
         auto calculateGradients = [&](auto lookupEnabled) {
             for (size_t requestIndex = 0; requestIndex < requestCount; ++requestIndex) {
+                if (lockedNodes && lockedNodes[requestIndex] != UINT32_MAX) {
+                    gradientRow[requestIndex] = 0.0;
+                    continue;
+                }
                 bool queueHit = queueInputs && context.getCacheHitBlockCount(
                                                    *queueInputs, requestIndex) > 0;
                 auto requestCostDerivative = nodeGradient.capacitySplit
@@ -2493,9 +2527,9 @@ bool CostSchedulerKernelInternal::optimize(
             stepAlpha = repairAlpha;
         }
         const auto backwardBeginUs = autil::TimeUtility::monotonicTimeUs();
-        backwardNodeRange(context, costs, weights, requestTokenCounts,
+        backwardNodeRangeLocked(context, costs, weights, requestTokenCounts,
                           inverseRequestTokenCounts.data(), requestCount, 0, nodeCount,
-                          nodeGradients.data(), gradients.data());
+                          nodeGradients.data(), gradients.data(), locks.nodes.data());
         auto backwardEndUs = autil::TimeUtility::monotonicTimeUs();
         if (replayInfo && replayInfo->enabled) {
             const auto collectionBeginUs = autil::TimeUtility::monotonicTimeUs();

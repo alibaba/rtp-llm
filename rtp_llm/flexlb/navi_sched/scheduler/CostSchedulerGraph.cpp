@@ -759,11 +759,11 @@ bool CostSchedulerGraphState::runRow(size_t workerIndex, size_t iteration)
     const auto materializeEndUs = autil::TimeUtility::monotonicTimeUs();
     int64_t forwardUs = 0;
     int64_t backwardUs = 0;
-    worker.forwardValue = CostSchedulerKernelInternal::forwardBackwardNodeRange(
+    worker.forwardValue = CostSchedulerKernelInternal::forwardBackwardNodeRangeLocked(
         *_context, _costs.get(), _weights.get(), _requestTokenCounts.get(),
         _inverseRequestTokenCounts.get(), _tokenNormalizationDenominator, _config.lambda,
         _config.latencyWeightConcavity, range.first, range.second,
-        worker.nodeGradients.get(), worker.gradients.get(), &forwardUs, &backwardUs);
+        worker.nodeGradients.get(), worker.gradients.get(), _locks.nodes.data(), &forwardUs, &backwardUs);
     const auto gradientEndUs = autil::TimeUtility::monotonicTimeUs();
     if (!std::isfinite(worker.forwardValue)) {
         fail();
