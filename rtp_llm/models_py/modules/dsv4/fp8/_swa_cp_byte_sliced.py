@@ -24,59 +24,46 @@ def build_cp_byte_sliced_slot_compaction(
     gather_lens: Optional[torch.Tensor] = None,
 ) -> CPByteSlicedSlotCompaction:
     """Precompute the block compaction used by CP byte-sliced SWA kernels."""
-    full_entries_per_block = int(full_entries_per_block)
+    del num_blocks, validation_site, negative_mode
+    feb = int(full_entries_per_block)
     slots = (
         slot_mapping.reshape(-1)
         .to(dtype=torch.int64, device=slot_mapping.device)
         .contiguous()
     )
-
-    gather_lens_saved: Optional[torch.Tensor] = None
-    gather_lens_cpu: Tuple[int, ...] = ()
-    if gather_lens is not None:
-        gather_lens_saved = (
-            gather_lens.detach()
-            .reshape(-1)
-            .to(device=slots.device, dtype=torch.int32)
-            .contiguous()
-            .clone()
-        )
-        gather_lens_cpu = tuple(
-            int(v) for v in gather_lens_saved.to(device="cpu").tolist()
-        )
-
-    valid = slots >= 0
-    valid_slots = slots[valid]
-    if valid_slots.numel() == 0:
-        return CPByteSlicedSlotCompaction(
-            unique_blocks=torch.empty((0,), dtype=torch.long, device=slots.device),
-            compact_slots=torch.full_like(slot_mapping, -1, dtype=torch.long),
-            gather_lens_cpu=gather_lens_cpu,
-            contiguous_block_start=-1,
-            gather_lens=gather_lens_saved,
-        )
-
-    block_ids = valid_slots // full_entries_per_block
-    block_offsets = valid_slots % full_entries_per_block
-    unique_blocks, inverse = torch.unique(block_ids, sorted=True, return_inverse=True)
-    compact_flat = torch.full_like(slots, -1)
-    compact_flat[valid] = (
-        inverse.to(torch.long) * full_entries_per_block + block_offsets
+    gl_saved = (
+        gather_lens.detach()
+        .reshape(-1)
+        .to(device=slots.device, dtype=torch.int32)
+        .contiguous()
+        .clone()
+        if gather_lens is not None
+        else None
     )
-    contiguous_block_start = -1
-    if gather_lens is not None:
-        # Only prefix reads consume the contiguous-block fast path. Writers do
-        # not need a host copy of GPU metadata and must remain launch-ahead.
-        unique_blocks_cpu = unique_blocks.detach().cpu().tolist()
-        contiguous_block_start = int(unique_blocks_cpu[0])
-        if int(unique_blocks_cpu[-1]) - contiguous_block_start + 1 != len(
-            unique_blocks_cpu
-        ):
-            contiguous_block_start = -1
+    gl_cpu = (
+        tuple(int(v) for v in gl_saved.cpu().tolist()) if gl_saved is not None else ()
+    )
+    valid = slots >= 0
+    vslots = slots[valid]
+    if vslots.numel() == 0:
+        return CPByteSlicedSlotCompaction(
+            torch.empty((0,), dtype=torch.long, device=slots.device),
+            torch.full_like(slot_mapping, -1, dtype=torch.long),
+            gl_cpu,
+            -1,
+            gl_saved,
+        )
+    ub, inv = torch.unique(vslots // feb, sorted=True, return_inverse=True)
+    cf = torch.full_like(slots, -1)
+    cf[valid] = inv.to(torch.long) * feb + (vslots % feb)
+    cstart = -1
+    if gl_saved is not None:
+        ub_cpu = ub.detach().cpu().tolist()
+        cstart = (
+            int(ub_cpu[0])
+            if int(ub_cpu[-1]) - int(ub_cpu[0]) + 1 == len(ub_cpu)
+            else -1
+        )
     return CPByteSlicedSlotCompaction(
-        unique_blocks=unique_blocks,
-        compact_slots=compact_flat.view_as(slot_mapping).contiguous(),
-        gather_lens_cpu=gather_lens_cpu,
-        contiguous_block_start=contiguous_block_start,
-        gather_lens=gather_lens_saved,
+        ub, cf.view_as(slot_mapping).contiguous(), gl_cpu, cstart, gl_saved
     )

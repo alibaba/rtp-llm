@@ -11,10 +11,9 @@ None. Otherwise routing picks top-k from biased scores; weights are pulled
 from un-biased scores.
 
 Optional fused-Triton fast path for ``score_func='sqrtsoftplus' + non-hash``
-(see ``_use_fused_gate``); env-gated by ``MOE_GATE_FUSED`` (default ON).
+(see ``_use_fused_gate``; enabled by default, controlled via ``fused_gate``).
 """
 
-import os
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -29,15 +28,24 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import ExpertGat
 # fused kernel.  ~4× per-call speedup, identical top-k indices vs eager.
 try:
     from rtp_llm.models_py.triton_kernels.moe.gate_fused import (
+        fused_moe_gate,
         fused_sqrtsoftplus_gate,
         fused_sqrtsoftplus_hash_gate,
     )
 
     _GATE_FUSED_OK = True
 except Exception:  # pragma: no cover
+    fused_moe_gate = None
     fused_sqrtsoftplus_gate = None
     fused_sqrtsoftplus_hash_gate = None
     _GATE_FUSED_OK = False
+
+try:
+    from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+        try_bf16_mega_gate,
+    )
+except Exception:  # pragma: no cover
+    try_bf16_mega_gate = None
 
 
 def _use_fused_gate(score_func: str, x_size_0: int, topk: int) -> bool:
@@ -52,10 +60,8 @@ def _use_fused_gate(score_func: str, x_size_0: int, topk: int) -> bool:
     elementwise + topk launches per layer into one kernel, which compounds
     nicely with launch-overhead-bound regimes (small prefill, decode).
 
-    Set ``MOE_GATE_FUSED=0`` to revert to the eager epilogue for debugging.
+    Pass ``fused_gate=False`` to revert to the eager epilogue for debugging.
     """
-    if os.environ.get("MOE_GATE_FUSED", "1") == "0":
-        return False
     if score_func != "sqrtsoftplus":
         return False
     if x_size_0 == 0 or not 1 <= topk <= 32:
@@ -117,6 +123,22 @@ class Gate(nn.Module):
     Otherwise, top-k from biased scores; weights pulled from un-biased scores.
     """
 
+    _fp32_gemm: bool = False
+    _fused_gate: bool = True
+    _prefill_gate_chunk_rows: int = 0
+    _has_visual_tokens: bool = False
+    _w_bf16: Optional[torch.Tensor] = None
+    weight: Optional[torch.Tensor] = None
+    bias: Optional[torch.Tensor] = None
+    bias_vl: Optional[torch.Tensor] = None
+    hash: bool = False
+    fuse_hash_gate: bool = False
+    tid2eid: Optional[torch.Tensor] = None
+    vocab_size: int = 0
+    route_scale: float = 1.0
+    score_func: str = "softmax"
+    topk: int = 0
+
     def __init__(
         self,
         layer_id: int,
@@ -128,6 +150,8 @@ class Gate(nn.Module):
         n_hash_layers: int = 0,
         vocab_size: int = 0,
         layer_weights: Optional[Dict[str, torch.Tensor]] = None,
+        fp32_gemm: bool = False,
+        fused_gate: bool = True,
     ):
         """``layer_weights`` is the framework's per-layer dict
         (``ModelWeights.weights[layer_id]``) keyed by ``W``. Reads
@@ -142,6 +166,8 @@ class Gate(nn.Module):
         self.hash = layer_id < n_hash_layers
         self.fuse_hash_gate = False
         self.vocab_size = int(vocab_size)
+        self._fp32_gemm = bool(fp32_gemm)
+        self._fused_gate = bool(fused_gate)
         from rtp_llm.utils.model_weight import W
 
         assert (
@@ -218,6 +244,12 @@ class Gate(nn.Module):
             getattr(self, "_has_visual_tokens", False)
         )
 
+    def _get_ced_row_projection(self):
+        try:
+            return self._ced_row_projection
+        except AttributeError:
+            return None
+
     def can_prepare_gate_payload(
         self,
         x: torch.Tensor,
@@ -227,7 +259,8 @@ class Gate(nn.Module):
 
         if (
             x.size(0) == 0
-            or os.environ.get("MOE_GATE_FP32", "0") == "1"
+            or self._fp32_gemm
+            or not self._fused_gate
             or self._visual_routing_active()
             or not _use_fused_gate(self.score_func, x.size(0), self.topk)
         ):
@@ -277,11 +310,21 @@ class Gate(nn.Module):
                 torch.zeros((0, self.topk), dtype=torch.float32, device=x.device),
                 torch.zeros((0, self.topk), dtype=torch.long, device=x.device),
             )
+        try:
+            mega_gate_fn = try_bf16_mega_gate
+        except NameError:
+            mega_gate_fn = None
+        if mega_gate_fn is not None:
+            mega_result = mega_gate_fn(self, x, input_ids)
+            if mega_result is not None:
+                return mega_result
+        fp32_gemm = bool(self._fp32_gemm)
+        fused_gate = bool(self._fused_gate)
         # BF16 GEMM with FP32 epilogue replaces the
         # FP32-everywhere path that previously emitted SIMT sgemm 128x128
         # (127× × 1.15 ms = 145 ms in the 64k+CP=4 trace).  Score numerics
         # then run in FP32 through softplus/sqrt/topk, same as before.
-        if os.environ.get("MOE_GATE_FP32", "0") == "1":
+        if fp32_gemm:
             scores = self._project_scores(x.float(), self.weight.float())
         else:
             scores = self._bf16_scores(x)
@@ -289,6 +332,7 @@ class Gate(nn.Module):
                 self.hash
                 and self.fuse_hash_gate
                 and not self._visual_routing_active()
+                and fused_gate
                 and _use_fused_gate(self.score_func, x.size(0), self.topk)
             ):
                 assert input_ids is not None
@@ -307,6 +351,7 @@ class Gate(nn.Module):
             not self.hash
             and self.bias is not None
             and not self._visual_routing_active()
+            and fused_gate
             and _use_fused_gate(self.score_func, x.size(0), self.topk)
         ):
             return fused_sqrtsoftplus_gate(
@@ -315,6 +360,46 @@ class Gate(nn.Module):
                 topk=self.topk,
                 route_scale=float(self.route_scale),
                 norm_eps=1e-12,
+            )
+
+        try:
+            fused_general_gate = fused_moe_gate
+        except NameError:
+            fused_general_gate = None
+        visual_active = self._visual_routing_active()
+        if (
+            fused_general_gate is not None
+            and not self.hash
+            and self._get_ced_row_projection() is None
+            and fused_gate
+            and not fp32_gemm
+            and scores.is_cuda
+            and self.score_func in ("softmax", "sigmoid", "sqrtsoftplus", "identity")
+            and (
+                self.score_func != "sqrtsoftplus" or self.bias is None or visual_active
+            )
+            and 1 <= self.topk <= 32
+            and (self.bias is not None or not visual_active)
+        ):
+            bias_arg = None if self.bias is None else self.bias.contiguous()
+            use_vl = (
+                visual_active
+                and input_ids is not None
+                and bias_arg is not None
+                and self.bias_vl is not None
+            )
+            return fused_general_gate(
+                scores.contiguous(),
+                bias_arg,
+                topk=self.topk,
+                score_func=self.score_func,
+                route_scale=float(self.route_scale),
+                norm_eps=1e-12,
+                normalize=self.score_func != "softmax",
+                bias_vl=self.bias_vl.contiguous() if use_vl else None,
+                image_token_mask=(
+                    input_ids.reshape(-1) >= self.vocab_size if use_vl else None
+                ),
             )
 
         if self.score_func == "softmax":

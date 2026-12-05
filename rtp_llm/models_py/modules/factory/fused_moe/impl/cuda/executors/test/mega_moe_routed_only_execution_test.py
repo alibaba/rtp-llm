@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import tempfile
 import unittest
@@ -27,6 +28,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
     resolve_moe_max_tokens_per_rank,
     synchronized_moe_chunk_plan,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+    prepare_capture_stream_barrier,
+)
 from rtp_llm.utils.model_weight import W
 
 _WORLD_SIZE = 2
@@ -51,6 +55,70 @@ def _assert_outputs_do_not_alias(expected: torch.Tensor, actual: torch.Tensor) -
     assert not expected.is_set_to(actual)
     if expected.numel() and actual.numel():
         assert expected.data_ptr() != actual.data_ptr()
+
+
+def _assert_graph_has_no_memops(graph: torch.cuda.CUDAGraph) -> None:
+    cudart = ctypes.CDLL("libcudart.so")
+    cudart.cudaGraphGetNodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    cudart.cudaGraphNodeGetType.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    raw, count = ctypes.c_void_p(graph.raw_cuda_graph()), ctypes.c_size_t(0)
+    assert cudart.cudaGraphGetNodes(raw, None, ctypes.byref(count)) == 0
+    nodes = (ctypes.c_void_p * count.value)()
+    assert cudart.cudaGraphGetNodes(raw, nodes, ctypes.byref(count)) == 0
+    node_types = []
+    for node in nodes:
+        ntype = ctypes.c_int(-1)
+        assert cudart.cudaGraphNodeGetType(node, ctypes.byref(ntype)) == 0
+        node_types.append(ntype.value)
+    # cudaGraphNodeTypeMemcpy=1, cudaGraphNodeTypeMemset=2
+    assert (
+        1 not in node_types and 2 not in node_types
+    ), f"unexpected memops: {node_types}"
+
+
+def _verify_cuda_graph(mega, reference, device: torch.device, seed_base: int) -> None:
+    torch.manual_seed(seed_base)
+    graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
+    graph_ids = torch.arange(2, dtype=torch.long, device=device)
+    with torch.inference_mode():
+        reference(graph_x, input_ids=graph_ids, expert_load=None)
+        _sync_ranks_for_mega(device)
+        mega(graph_x, input_ids=graph_ids, expert_load=None)
+    torch.cuda.synchronize(device)
+    capture_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(capture_stream):
+        prepare_capture_stream_barrier(device)
+    _sync_ranks_for_mega(device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.inference_mode(), torch.cuda.graph(graph, stream=capture_stream):
+        graph_actual = mega(graph_x, input_ids=graph_ids, expert_load=None)
+    _assert_graph_has_no_memops(graph)
+    torch.manual_seed(seed_base + 100)
+    graph_x.copy_(torch.randn_like(graph_x))
+    graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
+    with torch.inference_mode():
+        graph_expected = reference(
+            graph_x, input_ids=graph_ids, expert_load=None
+        ).clone()
+        graph_actual.fill_(float("nan"))
+    assert torch.isnan(graph_actual).all()
+    _sync_ranks_for_mega(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+    assert torch.isfinite(graph_actual).all()
+    _assert_outputs_do_not_alias(graph_expected, graph_actual)
+    graph_error = (graph_actual.float() - graph_expected.float()).abs()
+    graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
+    assert graph_error.mean().item() / graph_baseline < 0.05
+    graph.reset()
 
 
 def _ue8m0_ones(*shape: int, device: torch.device) -> torch.Tensor:
@@ -333,36 +401,7 @@ def _worker(
         if not run_graph:
             return
         assert num_layers == 1, "CUDA Graph coverage uses one production layer"
-        torch.manual_seed(20261100 + rank)
-        graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
-        graph_ids = torch.arange(2, dtype=torch.long, device=device)
-        with torch.inference_mode():
-            reference(graph_x, input_ids=graph_ids, expert_load=None)
-            _sync_ranks_for_mega(device)
-            mega(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.cuda.synchronize(device)
-        _sync_ranks_for_mega(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_actual = mega(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.manual_seed(20261200 + rank)
-        graph_x.copy_(torch.randn_like(graph_x))
-        graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
-        with torch.inference_mode():
-            graph_expected = reference(
-                graph_x, input_ids=graph_ids, expert_load=None
-            ).clone()
-            graph_actual.fill_(float("nan"))
-        assert torch.isnan(graph_actual).all()
-        _sync_ranks_for_mega(device)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-        assert torch.isfinite(graph_actual).all()
-        _assert_outputs_do_not_alias(graph_expected, graph_actual)
-        graph_error = (graph_actual.float() - graph_expected.float()).abs()
-        graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
-        assert graph_error.mean().item() / graph_baseline < 0.05
+        _verify_cuda_graph(mega, reference, device, 20261100 + rank)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -492,36 +531,7 @@ def _se_worker(
 
         if not run_graph:
             return
-        torch.manual_seed(20263200 + rank)
-        graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
-        graph_ids = torch.arange(2, dtype=torch.long, device=device)
-        with torch.inference_mode():
-            reference(graph_x, input_ids=graph_ids, expert_load=None)
-            _sync_ranks_for_mega(device)
-            mega_se(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.cuda.synchronize(device)
-        _sync_ranks_for_mega(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_actual = mega_se(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.manual_seed(20263300 + rank)
-        graph_x.copy_(torch.randn_like(graph_x))
-        graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
-        with torch.inference_mode():
-            graph_expected = reference(
-                graph_x, input_ids=graph_ids, expert_load=None
-            ).clone()
-            graph_actual.fill_(float("nan"))
-        assert torch.isnan(graph_actual).all()
-        _sync_ranks_for_mega(device)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-        assert torch.isfinite(graph_actual).all()
-        _assert_outputs_do_not_alias(graph_expected, graph_actual)
-        graph_error = (graph_actual.float() - graph_expected.float()).abs()
-        graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
-        assert graph_error.mean().item() / graph_baseline < 0.05
+        _verify_cuda_graph(mega_se, reference, device, 20263200 + rank)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

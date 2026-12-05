@@ -519,7 +519,9 @@ class AttentionInputRoutingTest(unittest.TestCase):
     def test_dspark_commit_publishes_only_with_swa_inputs(self):
         model = object.__new__(DeepSeekV4DSparkModel)
         nn.Module.__init__(model)
-        model.v4 = SimpleNamespace(layers=[object(), object()])
+        model.v4 = SimpleNamespace(
+            layers=[SimpleNamespace(attn=None), SimpleNamespace(attn=None)]
+        )
         published = []
 
         class DraftKVCache:

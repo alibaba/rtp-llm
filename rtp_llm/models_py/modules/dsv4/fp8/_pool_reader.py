@@ -1,189 +1,96 @@
-"""Per-iteration compressed-K pool reader for DSV4 prefill (Stage 5b-3).
-
-Two implementations behind a single ``fill(out=workspace, ...)`` interface so
-attention/indexer call sites stay agnostic of CP storage layout:
-
-* ``LocalPoolReader`` — single-rank / non-sharded. Forwards directly to
-  ``dequantize_and_gather_k_cache``.
-* ``CPShardedPoolReader`` — Stage 5b. Each CP rank physically owns
-  ``1/cp_size`` of the request's blocks (RR by ``logical_block_idx %
-  cp_size``). The reader follows the branch
-  ``feat/support_distributed_cp_kvcache_rebase`` per-iteration pattern
-  (mirrors ``flashmla_sparse_cp_impl.py``):
-
-    1. Each rank gathers its OWNED prefix slice from the local pool into a
-       packed FP8 ``[total_local_kv, 584]`` uint8 buffer (one Triton call per
-       fill, NOT per-request).
-    2. ONE NCCL ``all_gather`` produces
-       ``[cp_size * total_local_kv, 584]``.
-    3. Pre-built ``restore_indices`` (from
-       ``cp.build_kv_allgather_restore_indices``) reorder the gathered
-       buffer into request-concatenated logical token order.
-    4. The restored packed slots are dequantized locally to BF16 and scattered
-       into ``out[r, offset:offset+seq_lens[r], :]`` per request (the
-       workspace contract used by ``_attn_via_workspace`` / indexer).
-
-Compared to a per-request gather loop this collapses ``B`` collectives into
-one and avoids ``B`` Triton kernel launches.
-"""
+"""Per-iteration compressed-K pool reader for DSV4 prefill."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
-from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except Exception:
+    triton = tl = None
+    _TRITON_AVAILABLE = False
+
+from rtp_llm.models_py.distributed.collective_torch import all_gather
+from rtp_llm.models_py.modules.dsv4 import cp as _cp
 from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
-from rtp_llm.models_py.modules.dsv4.cp import (
+from rtp_llm.models_py.modules.dsv4.cp import (  # noqa: F401
     CPContext,
-    cp_actual_owned_kv_len,
-    cp_actual_owned_kv_lens,
-    cp_padded_local_kv_len,
     cp_padded_local_kv_lens,
 )
+from rtp_llm.models_py.modules.dsv4.fp8 import _swa_dequant_triton as _sd
+from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_prefetch import _acquire_cp_buffer
 from rtp_llm.models_py.modules.dsv4.fp8._swa_dequant_triton import (
-    ENTRY_BYTES,
-    cp_direct_flat_pack_enabled,
-    dequantize_and_gather_k_cache,
-    dequantize_packed_k_cache_flat,
-    gather_k_cache_packed,
-    try_gather_k_cache_packed_to_flat,
     try_restore_dequantize_scatter_packed_k_cache_flat,
 )
 
+ENTRY_BYTES = _sd.ENTRY_BYTES
+
 
 class CompressedKPoolReader:
-    """Materialize per-request compressed K from the paged pool into the
-    workspace slice ``out[r, offset:offset+seq_lens[r], :]``.
-
-    Implementations match the contract of ``dequantize_and_gather_k_cache``
-    so attention / indexer call sites are agnostic to the underlying
-    storage layout (full local pool vs CP-sharded across ranks).
-    """
-
-    def fill(
-        self,
-        *,
-        out: torch.Tensor,
-        k_cache: torch.Tensor,
-        seq_lens: torch.Tensor,
-        gather_lens: Optional[torch.Tensor],
-        block_table: torch.Tensor,
-        block_size: int,
-        offset: int,
-    ) -> None:
+    def fill(self, **kw) -> None:
         raise NotImplementedError
 
 
 class LocalPoolReader(CompressedKPoolReader):
-    def fill(
-        self,
-        *,
-        out: torch.Tensor,
-        k_cache: torch.Tensor,
-        seq_lens: torch.Tensor,
-        gather_lens: Optional[torch.Tensor],
-        block_table: torch.Tensor,
-        block_size: int,
-        offset: int,
-    ) -> None:
-        dequantize_and_gather_k_cache(
-            out=out,
-            k_cache=k_cache,
-            seq_lens=seq_lens,
-            gather_lens=gather_lens,
-            block_table=block_table,
-            block_size=block_size,
-            offset=offset,
+    def fill(self, **kw) -> None:
+        a = (kw["out"], kw["k_cache"], kw["seq_lens"], kw["gather_lens"])
+        b = (kw["block_table"], kw["block_size"], kw["offset"])
+        cud = kw["cu_dst_offsets"] if "cu_dst_offsets" in kw else None
+        mth = kw["max_tokens_hint"] if "max_tokens_hint" in kw else 0
+        _sd.dequantize_and_gather_k_cache(
+            *a, *b, cu_dst_offsets=cud, max_tokens_hint=mth
         )
+
+
+def _lp_la(rq: torch.Tensor, c: CPContext, obs: int, lp=None, la=None):
+    dev, cs, cr = rq.device, c.cp_size, c.cp_rank
+    lp = _cp.cp_padded_local_kv_lens(rq, cs, obs) if lp is None else lp
+    la = _cp.cp_actual_owned_kv_lens(rq, cs, obs, cr) if la is None else la
+    return lp.to(device=dev, dtype=torch.int32), la.to(device=dev, dtype=torch.int32)
 
 
 @dataclass
 class CPShardConfig:
-    """Per-prefill-iteration CP shard metadata.
-
-    Fields:
-      * ``cp_ctx`` — CP context for the all_gather collective.
-      * ``per_req_total_kv_lens`` — ``[B]`` int64 — per-request KV length to
-        gather (== prefix that lives RR-sharded across ranks).
-      * ``restore_indices`` — ``[total_logical_kv]`` int64. Pre-built by
-        ``cp.build_kv_allgather_restore_indices(per_req_total_kv_lens,
-        cp_size, block_size, device)``.
-      * ``block_size`` — pool block entries used by ``gather_k_cache_packed``.
-      * ``owner_block_size`` — logical owner block entries used by CP restore.
-      * ``total_local_kv`` — sum of per-rank local lengths (==
-        ``ceil(T_r/(owner_block_size*cp_size)) * owner_block_size`` per req,
-        summed).
-    """
-
     cp_ctx: CPContext
     per_req_total_kv_lens: torch.Tensor
     restore_indices: torch.Tensor
     block_size: int
     total_local_kv: int
     owner_block_size: int = 0
-    seq_lens_total: Optional[int] = None
-    local_seq_lens_padded: Optional[torch.Tensor] = None
-    local_seq_lens_actual: Optional[torch.Tensor] = None
+    seq_lens_total: int | None = None
+    local_seq_lens_padded: torch.Tensor | None = None
+    local_seq_lens_actual: torch.Tensor | None = None
     max_local_seq_len_padded: int = 0
-    has_local_seq_len_actual: Optional[bool] = None
+    has_local_seq_len_actual: bool | None = None
 
     def __post_init__(self) -> None:
-        owner_block_size = int(self.owner_block_size or self.block_size)
-        self.owner_block_size = owner_block_size
-        if self.seq_lens_total is None:
-            # Legacy/test callers may not carry the independently computed host
-            # total. The restore shape is still a safe host-side fallback.
-            self.seq_lens_total = int(self.restore_indices.numel())
-        else:
-            self.seq_lens_total = int(self.seq_lens_total)
-        if self.seq_lens_total < 0:
+        self.owner_block_size = obs = int(self.owner_block_size or self.block_size)
+        ri, slt = self.restore_indices, self.seq_lens_total
+        self.seq_lens_total = st = int(ri.numel() if slt is None else slt)
+        if st < 0 or int(ri.numel()) != st:
             raise ValueError(
-                f"seq_lens_total must be non-negative, got {self.seq_lens_total}"
+                f"invalid restore_indices/seq_lens_total: {ri.numel()} vs {st}"
             )
-        if int(self.restore_indices.numel()) != self.seq_lens_total:
-            raise ValueError(
-                f"restore_indices rows ({self.restore_indices.numel()}) != host "
-                f"seq_lens total ({self.seq_lens_total})"
-            )
-
-        device = self.per_req_total_kv_lens.device
-        if self.local_seq_lens_padded is None:
-            self.local_seq_lens_padded = cp_padded_local_kv_lens(
-                self.per_req_total_kv_lens,
-                self.cp_ctx.cp_size,
-                owner_block_size,
-            ).to(device=device, dtype=torch.int32)
-        else:
-            self.local_seq_lens_padded = self.local_seq_lens_padded.to(
-                device=device, dtype=torch.int32
-            )
-
-        if self.local_seq_lens_actual is None:
-            self.local_seq_lens_actual = cp_actual_owned_kv_lens(
-                self.per_req_total_kv_lens,
-                self.cp_ctx.cp_size,
-                owner_block_size,
-                self.cp_ctx.cp_rank,
-            ).to(device=device, dtype=torch.int32)
-        else:
-            self.local_seq_lens_actual = self.local_seq_lens_actual.to(
-                device=device, dtype=torch.int32
-            )
-
-        if self.max_local_seq_len_padded == 0 and self.local_seq_lens_padded.numel():
-            if self.local_seq_lens_padded.numel() == 1:
-                self.max_local_seq_len_padded = int(self.total_local_kv)
+        lpp, lpa = self.local_seq_lens_padded, self.local_seq_lens_actual
+        lp, la = _lp_la(self.per_req_total_kv_lens, self.cp_ctx, obs, lpp, lpa)
+        self.local_seq_lens_padded, self.local_seq_lens_actual = lp, la
+        if self.max_local_seq_len_padded == 0 or self.has_local_seq_len_actual is None:
+            n = int(lp.numel())
+            if n > 1 and lp.is_cuda and la.numel() > 0 and la.is_cuda:
+                s2 = torch.stack([lp.max().to(torch.int64), la.max().to(torch.int64)])
+                mp, ma = (int(x) for x in s2.tolist())
             else:
-                self.max_local_seq_len_padded = int(
-                    self.local_seq_lens_padded.max().item()
-                )
-        if self.has_local_seq_len_actual is None and self.local_seq_lens_actual.numel():
-            self.has_local_seq_len_actual = (
-                int(self.local_seq_lens_actual.max().item()) > 0
-            )
+                v = self.total_local_kv if n == 1 else (lp.max().item() if n else 0)
+                mp, ma = int(v), (int(la.max().item()) if la.numel() else 0)
+            self.max_local_seq_len_padded = self.max_local_seq_len_padded or mp
+            if self.has_local_seq_len_actual is None:
+                self.has_local_seq_len_actual = ma > 0
 
 
 @dataclass
@@ -197,495 +104,336 @@ class CPShardedPoolReadHandle:
     out: torch.Tensor
     seq_lens: torch.Tensor
     offset: int
-    done_event: Optional[torch.cuda.Event] = None
+    cu_dst_offsets: torch.Tensor | None = None
+    done_event: torch.cuda.Event | None = None
     work_waited: bool = False
 
 
 class CPShardedPoolReader(CompressedKPoolReader):
-    """Per-iteration: gather owned packed FP8 → all_gather → restore → dequant."""
-
     def __init__(self, shard_config: CPShardConfig) -> None:
         self.cfg = shard_config
 
-    def fill(
-        self,
-        *,
-        out: torch.Tensor,
-        k_cache: torch.Tensor,
-        seq_lens: torch.Tensor,
-        gather_lens: Optional[torch.Tensor],
-        block_table: torch.Tensor,
-        block_size: int,
-        offset: int,
-    ) -> None:
-        self._validate_call(block_size=block_size, gather_lens=gather_lens)
-        device = out.device
-
-        local_flat = self._build_local_flat(
-            k_cache=k_cache,
-            block_table=block_table,
-            block_size=block_size,
-            device=device,
+    def _tp_all_gather(self, lf, dev, key, stream=None):
+        prof = "dsv4.cp.all_gather.pool_reader.gather_cmp"
+        kw = {
+            "stream": stream,
+            "ag_fn": all_gather,
+            "allow_into": _cp.direct_collective_enabled(),
+            "err_pfx": "CP pool reader",
+        }
+        return _sd._cp_tp_all_gather(
+            lf, dev, self.cfg.cp_ctx.cp_size, ENTRY_BYTES, key, prof, **kw
         )
 
-        # Step 3: all_gather across cp ranks → [cp_size * total_local_kv, 584].
-        # Use raw rank-major all_gather; cp_all_gather_full_async asserts
-        # T_local == cp_ctx.chunk_length (prefill-token space), but
-        # local_flat lives in KV-pool-entry space (block-aligned).
-        # INVARIANT: the compressor writer (cp_wait_gather_full + _launch)
-        # always lands its pool writes on the current stream, so NCCL
-        # stream-ordering alone suffices for visibility. No CPU-blocking
-        # synchronize() here — at ~60 layers × per-fill it would serialize
-        # the prefill pipeline. If the writer ever moves to a side stream,
-        # add ``current_stream.wait_event(writer_event)`` instead.
-        with record_function_range("dsv4.cp.all_gather.pool_reader.gather_cmp.launch"):
-            gathered = all_gather(local_flat, group=Group.TP)
-        # gathered shape is rank-major: [cp_size * total_local_kv, 584].
+    def _prep(self, kw, key, stream=None):
+        self._validate_call(kw["block_size"], kw["gather_lens"])
+        dev, bt, bs = kw["out"].device, kw["block_table"], kw["block_size"]
+        a = {"k_cache": kw["k_cache"], "block_table": bt, "block_size": bs}
+        lf = self._build_local_flat(**a, device=dev)
+        return lf, self._tp_all_gather(lf, dev, key, stream=stream)
 
-        # Step 4: restore to request-concatenated logical order.
-        self._restore_dequant_scatter(gathered, out, seq_lens, offset)
+    def fill(self, **kw) -> None:
+        _, gat = self._prep(kw, "pool_reader.sync.gathered")
+        cud = kw["cu_dst_offsets"] if "cu_dst_offsets" in kw else None
+        self._restore_dequant_scatter(
+            gat, kw["out"], kw["seq_lens"], kw["offset"], cu_dst_offsets=cud
+        )
 
-    def start_fill_async(
-        self,
-        *,
-        out: torch.Tensor,
-        k_cache: torch.Tensor,
-        seq_lens: torch.Tensor,
-        gather_lens: Optional[torch.Tensor],
-        block_table: torch.Tensor,
-        block_size: int,
-        offset: int,
-        stream: torch.cuda.Stream,
-    ) -> Optional[CPShardedPoolReadHandle]:
-        """Launch only the CP all-gather stage on ``stream``.
+    def build_local_flat(
+        self, *, k_cache, block_table, block_size, gather_lens=None, device=None
+    ) -> torch.Tensor:
+        self._validate_call(block_size, gather_lens)
+        dev = k_cache.device if device is None else device
+        return self._build_local_flat(
+            k_cache=k_cache, block_table=block_table, block_size=block_size, device=dev
+        )
 
-        The local pack stays on the caller's current stream.  The communication
-        stream waits for it, and ``prepare_fill_async`` later queues restore /
-        dequant / scatter on the shared post stream.
-        """
-        self._validate_call(block_size=block_size, gather_lens=gather_lens)
-        if (
-            stream is None
-            or not out.is_cuda
-            or not torch.distributed.is_initialized()
-            or torch.cuda.is_current_stream_capturing()
-        ):
+    def start_fill_async(self, **kw) -> CPShardedPoolReadHandle | None:
+        self._validate_call(kw["block_size"], kw["gather_lens"])
+        st, out = kw["stream"], kw["out"]
+        ok = st is not None and out.is_cuda and torch.distributed.is_initialized()
+        if not ok or torch.cuda.is_current_stream_capturing():
             return None
+        lf, (gat, work, ev, cur) = self._prep(kw, "pool_reader.async.gathered", st)
+        sl, off = kw["seq_lens"], kw["offset"]
+        cud = kw["cu_dst_offsets"] if "cu_dst_offsets" in kw else None
+        return CPShardedPoolReadHandle(lf, gat, work, ev, st, cur, out, sl, off, cud)
 
-        cfg = self.cfg
-        device = out.device
-        local_flat = self._build_local_flat(
-            k_cache=k_cache,
-            block_table=block_table,
-            block_size=block_size,
-            device=device,
-        )
-
-        from rtp_llm.models_py.distributed import collective_torch
-
-        process_group = collective_torch._get_group(Group.TP)
-        world_size = torch.distributed.get_world_size(process_group)
-        if world_size != cfg.cp_ctx.cp_size:
-            raise RuntimeError(
-                f"CP pool reader world_size({world_size}) != cp_size({cfg.cp_ctx.cp_size})"
-            )
-
-        current_stream = torch.cuda.current_stream(device)
-        stream.wait_stream(current_stream)
-        with torch.cuda.stream(stream):
-            gathered = torch.empty(
-                (world_size * int(local_flat.shape[0]), ENTRY_BYTES),
-                dtype=local_flat.dtype,
-                device=device,
-            )
-            with record_function_range(
-                "dsv4.cp.all_gather.pool_reader.gather_cmp.launch"
-            ):
-                work = torch.distributed.all_gather_into_tensor(
-                    gathered,
-                    local_flat,
-                    group=process_group,
-                    async_op=True,
-                )
-            try:
-                completion_event = torch.cuda.Event()
-                completion_event.record(stream)
-            except Exception:
-                # Drain the in-flight NCCL Work before propagating; the
-                # caller never sees the pending handle, so nothing else
-                # would wait it.
-                work.wait()
-                current_stream.wait_stream(stream)
-                raise
-
-        return CPShardedPoolReadHandle(
-            local_flat=local_flat,
-            gathered=gathered,
-            work=work,
-            completion_event=completion_event,
-            stream=stream,
-            producer_stream=current_stream,
-            out=out,
-            seq_lens=seq_lens,
-            offset=offset,
-        )
-
-    def prepare_fill_async(
-        self,
-        handle: CPShardedPoolReadHandle,
-        *,
-        stream: torch.cuda.Stream,
-    ) -> None:
+    def prepare_fill_async(self, handle, *, stream, cu_dst_offsets=None) -> None:
         if handle.done_event is not None:
             return
         if stream is None:
             raise ValueError("prepare_fill_async requires an explicit stream")
-        current_stream = torch.cuda.current_stream(handle.out.device)
-        # ``out`` is the caller's workspace.  Queue postprocess after any
-        # current-stream writes to that workspace; otherwise disjoint-looking
-        # range updates can still race through a future caller change.
-        stream.wait_stream(current_stream)
+        h = handle
+        cu_eff = h.cu_dst_offsets if cu_dst_offsets is None else cu_dst_offsets
+        stream.wait_stream(torch.cuda.current_stream(h.out.device))
         with torch.cuda.stream(stream):
-            stream.wait_event(handle.completion_event)
-            # NCCL Work.wait() is stream-affine: call it while the consumer
-            # stream is current so restore/scatter below is fenced correctly.
+            stream.wait_event(h.completion_event)
             with record_function_range(
                 "dsv4.cp.all_gather.pool_reader.gather_cmp.wait_work"
             ):
-                self._wait_fill_work_once(handle)
+                self._wait_fill_work_once(h)
             try:
                 self._restore_dequant_scatter(
-                    handle.gathered,
-                    handle.out,
-                    handle.seq_lens,
-                    handle.offset,
+                    h.gathered, h.out, h.seq_lens, h.offset, cu_dst_offsets=cu_eff
                 )
             finally:
                 try:
-                    handle.done_event = torch.cuda.Event()
-                    handle.done_event.record(stream)
+                    ev = torch.cuda.Event()
+                    ev.record(stream)
+                    h.done_event = ev
                 except Exception:
                     stream.synchronize()
                     raise
 
-    def wait_fill_async(self, handle: CPShardedPoolReadHandle) -> None:
-        done_event = handle.done_event
-        current_stream = torch.cuda.current_stream(handle.out.device)
-        terminal_event = done_event or handle.completion_event
-        current_stream.wait_event(terminal_event)
-        if handle.producer_stream != current_stream:
-            handle.producer_stream.wait_event(terminal_event)
-        if done_event is not None:
-            handle.stream.wait_event(done_event)
-        self._wait_fill_work_once(handle)
-
-    def discard_fill_async(self, handle: CPShardedPoolReadHandle) -> None:
-        self.wait_fill_async(handle)
+    def wait_fill_async(self, h: CPShardedPoolReadHandle) -> None:
+        cur = torch.cuda.current_stream(h.out.device)
+        ev = h.done_event or h.completion_event
+        cur.wait_event(ev)
+        if h.producer_stream != cur:
+            h.producer_stream.wait_event(ev)
+        if h.done_event is not None:
+            h.stream.wait_event(h.done_event)
+        self._wait_fill_work_once(h)
 
     @staticmethod
-    def _wait_fill_work_once(handle: CPShardedPoolReadHandle) -> None:
-        if not handle.work_waited:
-            handle.work.wait()
-            handle.work_waited = True
+    def _wait_fill_work_once(h: CPShardedPoolReadHandle) -> None:
+        if not h.work_waited:
+            if h.work is not None:
+                h.work.wait()
+            h.work_waited = True
 
-    def _validate_call(
-        self,
-        *,
-        block_size: int,
-        gather_lens: Optional[torch.Tensor],
-    ) -> None:
+    def _validate_call(self, block_size: int, gather_lens) -> None:
         if self.cfg.block_size != block_size:
             raise ValueError(
                 f"block_size mismatch: cfg={self.cfg.block_size} call={block_size}"
             )
         if gather_lens is not None:
             raise NotImplementedError(
-                "CPShardedPoolReader does not support gather_lens yet; "
-                "pass full per-request seq_lens or add suffix-aware restore/scatter."
+                "CPShardedPoolReader does not support gather_lens yet; pass full seq_lens."
             )
 
     def _build_local_flat(
-        self,
-        *,
-        k_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        block_size: int,
-        device: torch.device,
+        self, *, k_cache, block_table, block_size, device
     ) -> torch.Tensor:
-        cfg = self.cfg
-        # Step 1: gather owned slice into packed [total_local_kv, 584] uint8.
-        # Two distinct per-rank lengths matter here:
-        #   * padded — what each rank's local buffer is sized for; uniform
-        #     across ranks so all_gather has matching shapes.
-        #   * actual — how many KV entries this rank's pool ACTUALLY holds
-        #     valid data for. The compressor's CP-sharded write path only
-        #     populates owned logical blocks (logical_idx % cp_size ==
-        #     cp_rank), AND the last owned block may be partial. Reading
-        #     past `actual` lands on uninitialized FP8 bytes that decode to
-        #     NaN and propagate through all_gather → restore → workspace.
-        local_seq_lens_padded = cfg.local_seq_lens_padded
-        local_seq_lens_actual = cfg.local_seq_lens_actual
-        assert local_seq_lens_padded is not None
-        assert local_seq_lens_actual is not None
-        if local_seq_lens_padded.device != device:
-            local_seq_lens_padded = local_seq_lens_padded.to(device=device)
-        if local_seq_lens_actual.device != device:
-            local_seq_lens_actual = local_seq_lens_actual.to(device=device)
-        if cp_direct_flat_pack_enabled():
-            local_flat = torch.empty(
-                (cfg.total_local_kv, ENTRY_BYTES),
-                dtype=torch.uint8,
-                device=device,
+        c, kc, bt, bs = self.cfg, k_cache, block_table, block_size
+        lp, la = c.local_seq_lens_padded.to(device=device), c.local_seq_lens_actual.to(
+            device=device
+        )
+        has_act = bool(c.has_local_seq_len_actual)
+        if _sd.cp_direct_flat_pack_enabled():
+            lf = _acquire_cp_buffer(
+                device,
+                "pool_reader.local_flat",
+                (c.total_local_kv, ENTRY_BYTES),
+                allow_grow=_cp.direct_collective_enabled(),
             )
-            if try_gather_k_cache_packed_to_flat(
-                local_flat,
-                k_cache,
-                block_table,
-                local_seq_lens_padded,
-                local_seq_lens_actual,
-                block_size=block_size,
-                has_actual_tokens=bool(cfg.has_local_seq_len_actual),
+            if _sd.try_gather_k_cache_packed_to_flat(
+                lf, kc, bt, lp, la, block_size=bs, has_actual_tokens=has_act
             ):
-                return local_flat
-
-        # Use the rank's existing block_table directly — Stage 5a guarantees
-        # block_table[r, :] holds this rank's local entries in compact form.
-        # zeros() (not empty()) so the [actual, padded) tail of each request
-        # is a deterministic 0 and contributes nothing to the gather.
-        local_packed = torch.zeros(
-            (
-                int(local_seq_lens_padded.shape[0]),
-                cfg.max_local_seq_len_padded,
-                ENTRY_BYTES,
-            ),
-            dtype=torch.uint8,
-            device=device,
-        )
-        if local_packed.shape[1] > 0 and bool(cfg.has_local_seq_len_actual):
-            gather_k_cache_packed(
-                out=local_packed,
-                k_cache=k_cache,
-                seq_lens=local_seq_lens_actual,
-                gather_lens=None,
-                block_table=block_table,
-                block_size=block_size,
-                offset=0,
-            )
-        # Step 2: pack to flat [total_local_kv, 584] (drop per-row padding).
-        return _pack_padded_to_flat(
-            local_packed,
-            local_seq_lens_padded,
-            cfg.total_local_kv,
-            ENTRY_BYTES,
-        )
+                return lf
+        sh = (int(lp.shape[0]), c.max_local_seq_len_padded, ENTRY_BYTES)
+        packed = torch.zeros(sh, dtype=torch.uint8, device=device)
+        if packed.shape[1] > 0 and has_act:
+            _sd.gather_k_cache_packed(packed, kc, la, None, bt, bs, 0)
+        return _pack_padded_to_flat(packed, lp, c.total_local_kv, ENTRY_BYTES)
 
     def _restore_dequant_scatter(
-        self,
-        gathered: torch.Tensor,
-        out: torch.Tensor,
-        seq_lens: torch.Tensor,
-        offset: int,
+        self, gathered, out, seq_lens, offset, *, cu_dst_offsets=None
     ) -> None:
-        cfg = self.cfg
-        D = out.shape[-1]
-        if int(seq_lens.numel()) != int(cfg.per_req_total_kv_lens.numel()):
+        c, g, sl, cud = self.cfg, gathered, seq_lens, cu_dst_offsets
+        bn = int(c.per_req_total_kv_lens.numel())
+        if int(sl.numel()) != bn:
             raise ValueError(
-                f"restore seq_lens batch ({seq_lens.numel()}) != configured batch "
-                f"({cfg.per_req_total_kv_lens.numel()})"
+                f"restore seq_lens batch ({sl.numel()}) != configured ({bn})"
             )
         with record_function_range("dsv4.cp.all_gather.pool_reader.gather_cmp.restore"):
-            if try_restore_dequantize_scatter_packed_k_cache_flat(
-                out,
-                gathered,
-                cfg.restore_indices,
-                seq_lens,
-                offset,
-                seq_lens_total=int(cfg.seq_lens_total),
-            ):
+            kw = {"seq_lens_total": int(c.seq_lens_total), "cu_dst_offsets": cud}
+            fn = try_restore_dequantize_scatter_packed_k_cache_flat
+            if fn(out, g, c.restore_indices, sl, offset, **kw):
                 return
-
-            restored_packed = gathered[cfg.restore_indices].contiguous()
-
-            # Step 5: dequant locally after communication. This keeps NCCL payload
-            # at 584B/token instead of 1024B/token BF16 [512].
-            restored = torch.empty(
-                (int(restored_packed.shape[0]), D),
-                dtype=out.dtype,
-                device=out.device,
-            )
-            dequantize_packed_k_cache_flat(restored, restored_packed)
-
-            # Step 6: scatter restored into out[r, offset:offset+T_r, :].
-            _scatter_flat_to_workspace(restored, out, seq_lens, offset)
+            rp = g[c.restore_indices].contiguous()
+            dt, dev = out.dtype, out.device
+            restored = torch.empty((rp.shape[0], out.shape[-1]), dtype=dt, device=dev)
+            _sd.dequantize_packed_k_cache_flat(restored, rp)
+            _scatter_flat_to_workspace(restored, out, sl, offset, cu_dst_offsets=cud)
 
 
-def _pack_padded_to_flat(
-    padded: torch.Tensor, lens: torch.Tensor, total: int, D: int
-) -> torch.Tensor:
-    """Drop per-row padding → flat [total, D].
+if _TRITON_AVAILABLE:
 
-    Vectorized: build per-token ``(b_idx, s_idx)`` via repeat_interleave +
-    arange − cu_starts, then advanced-index in one shot. Replaces a
-    per-request Python loop with B .item() syncs (~B per layer per
-    reader).
-    """
+    @triton.jit(do_not_specialize=["total", "bsz", "D", "off", "s0", "s1", "o0", "o1"])
+    def _scatter_flat_to_workspace_kernel(
+        src_p,
+        dst_p,
+        len_p,
+        cu_p,
+        total,
+        bsz,
+        D,
+        off,
+        s0,
+        s1,
+        o0,
+        o1,
+        TM: tl.constexpr,
+        BD: tl.constexpr,
+        BB: tl.constexpr,
+        SCAT: tl.constexpr,
+        HCU: tl.constexpr,
+    ):
+        to = tl.program_id(0).to(tl.int64) * TM + tl.arange(0, TM)
+        tv = to < total
+        bo = tl.arange(0, BB)
+        ln = tl.load(len_p + bo, mask=bo < bsz, other=0).to(tl.int64)
+        en = tl.cumsum(ln, axis=0)
+        st = en - ln
+        bi = tl.sum((to[:, None] >= en[None, :]).to(tl.int32), axis=1)
+        vb = tv & (bi >= 0) & (bi < bsz)
+        sb = tl.where(vb, bi, 0).to(tl.int64)
+        ir = to - tl.sum(tl.where(bi[:, None] == bo[None, :], st[None, :], 0), axis=1)
+        dc = tl.arange(0, BD)
+        mk = (vb if SCAT else tv)[:, None] & (dc[None, :] < D)
+        s0_ = s0.to(tl.int64)
+        s1_ = s1.to(tl.int64)
+        o0_ = o0.to(tl.int64)
+        o1_ = o1.to(tl.int64)
+        o64 = off.to(tl.int64)
+        if SCAT:
+            sp = src_p + to[:, None] * s0_ + dc[None, :]
+            if HCU:
+                db = tl.load(cu_p + sb, mask=vb, other=0).to(tl.int64)
+                orow = (db + o64 + ir) * o0_
+            else:
+                orow = sb * o0_ + (o64 + ir) * o1_
+            dp = dst_p + orow[:, None] + dc[None, :]
+        else:
+            sp = src_p + sb[:, None] * s0_ + ir[:, None] * s1_ + dc[None, :]
+            dp = dst_p + to[:, None] * o0_ + dc[None, :]
+        tl.store(dp, tl.load(sp, mask=mk, other=0), mask=mk)
+
+
+def _flat_batch_and_local_idx(lens: torch.Tensor, total: int, device: torch.device):
+    B, ll = int(lens.shape[0]), lens.to(device=device, dtype=torch.int64)
+    idx = torch.arange(B, device=device, dtype=torch.int64)
+    bi = torch.repeat_interleave(idx, ll, output_size=total)
+    cs = torch.zeros(B, device=device, dtype=torch.int64)
+    if B > 1:
+        cs[1:] = torch.cumsum(ll[:-1], dim=0)
+    tok = torch.arange(total, device=device, dtype=torch.int64)
+    return bi, tok - cs.index_select(0, bi)
+
+
+def _contig(t, dev):
+    return (
+        t if (t.device == dev and t.is_contiguous()) else t.to(device=dev).contiguous()
+    )
+
+
+def _pack_padded_to_flat(padded, lens, total: int, D: int) -> torch.Tensor:
     if total == 0:
         return torch.empty((0, D), dtype=padded.dtype, device=padded.device)
-    device = padded.device
-    lens_l = lens.to(device=device, dtype=torch.int64)
-    B = int(lens_l.shape[0])
+    dev, B = padded.device, int(lens.shape[0])
     if B == 1:
         return padded[0, :total, :].contiguous()
-    b_idx = torch.repeat_interleave(
-        torch.arange(B, device=device, dtype=torch.int64),
-        lens_l,
-        output_size=total,
-    )
-    cu_starts = torch.zeros(B, device=device, dtype=torch.int64)
-    if B > 1:
-        cu_starts[1:] = torch.cumsum(lens_l[:-1], dim=0)
-    s_idx = torch.arange(
-        total, device=device, dtype=torch.int64
-    ) - cu_starts.index_select(0, b_idx)
-    return padded[b_idx, s_idx]
+    ok = _TRITON_AVAILABLE and padded.is_cuda and padded.dim() == 3
+    if ok and int(padded.stride(2)) == 1 and 0 < B <= 256 and 0 < D <= 2048:
+        ld = _contig(lens, dev)
+        out = torch.empty((total, D), dtype=padded.dtype, device=dev)
+        a = (padded, out, ld, ld, total, B, D, 0)
+        st = (int(padded.stride(0)), int(padded.stride(1)), int(out.stride(0)), 0)
+        k = (triton.next_power_of_2(D), triton.next_power_of_2(B))
+        _scatter_flat_to_workspace_kernel[(triton.cdiv(total, 8),)](
+            *a, *st, TM=8, BD=k[0], BB=k[1], SCAT=False, HCU=False, num_warps=4
+        )
+        return out
+    bi, si = _flat_batch_and_local_idx(lens, total, dev)
+    return padded[bi, si]
 
 
 def _scatter_flat_to_workspace(
-    restored: torch.Tensor, out: torch.Tensor, seq_lens: torch.Tensor, offset: int
-) -> None:
-    """Copy restored[r-th-slice] → out[r, offset:offset+T_r, :].
-
-    Vectorized: build per-token ``(b_idx, col_idx)`` and use
-    ``out.index_put_`` for a single GPU op. Replaces a per-request loop
-    with B .item() syncs.
-    """
-    total = int(restored.shape[0])
-    if total == 0:
+    restored, out, seq_lens, offset: int, cu_dst_offsets=None
+):
+    if (total := int(restored.shape[0])) == 0:
         return
-    device = restored.device
-    seq_lens_l = seq_lens.to(device=device, dtype=torch.int64)
-    B = int(seq_lens_l.shape[0])
-    if B == 1:
+    dev, B = restored.device, int(seq_lens.shape[0])
+    if cu_dst_offsets is None and B == 1:
         out[0, offset : offset + total, :].copy_(restored)
         return
-    b_idx = torch.repeat_interleave(
-        torch.arange(B, device=device, dtype=torch.int64),
-        seq_lens_l,
-        output_size=total,
+    has_cu = cu_dst_offsets is not None
+    if has_cu:
+        assert out.dim() == 2 and int(cu_dst_offsets.numel()) >= B
+    D = int(restored.shape[1]) if restored.dim() == 2 else 0
+    ok_d = (has_cu and int(out.stride(1)) == 1) or (
+        not has_cu and out.dim() == 3 and int(out.stride(2)) == 1
     )
-    cu_starts = torch.zeros(B, device=device, dtype=torch.int64)
-    if B > 1:
-        cu_starts[1:] = torch.cumsum(seq_lens_l[:-1], dim=0)
-    col_idx = (
-        torch.arange(total, device=device, dtype=torch.int64)
-        - cu_starts.index_select(0, b_idx)
-        + offset
-    )
-    out.index_put_((b_idx, col_idx), restored, accumulate=False)
+    ok_t = _TRITON_AVAILABLE and restored.is_cuda and out.is_cuda and out.device == dev
+    if (
+        ok_t
+        and ok_d
+        and restored.dtype == out.dtype
+        and restored.dim() == 2
+        and int(restored.stride(1)) == 1
+        and 0 < B <= 256
+        and 0 < D <= 2048
+    ):
+        sl_d = _contig(seq_lens, dev)
+        cu_d = _contig(cu_dst_offsets[:B], dev) if has_cu else sl_d
+        a = (restored, out, sl_d, cu_d, total, B, D, int(offset))
+        st = (
+            int(restored.stride(0)),
+            0,
+            int(out.stride(0)),
+            0 if has_cu else int(out.stride(1)),
+        )
+        k = (triton.next_power_of_2(D), triton.next_power_of_2(B))
+        _scatter_flat_to_workspace_kernel[(triton.cdiv(total, 8),)](
+            *a, *st, TM=8, BD=k[0], BB=k[1], SCAT=True, HCU=has_cu, num_warps=4
+        )
+        return
+    bi, si = _flat_batch_and_local_idx(seq_lens, total, dev)
+    if not has_cu:
+        out.index_put_((bi, si + offset), restored, accumulate=False)
+    else:
+        dst = cu_dst_offsets[:B].to(device=dev, dtype=torch.int64).index_select(0, bi)
+        out.index_copy_(0, dst + offset + si, restored)
 
 
 def make_compressed_k_pool_reader(
-    cp_ctx: Optional[CPContext],
+    cp_ctx: CPContext | None,
     kv_cache_sharded: bool,
-    per_req_total_kv_lens: Optional[torch.Tensor] = None,
-    block_size: Optional[int] = None,
-    owner_block_size: Optional[int] = None,
-    total_kv_len: Optional[int] = None,
+    per_req_total_kv_lens: torch.Tensor | None = None,
+    block_size: int | None = None,
+    owner_block_size: int | None = None,
+    total_kv_len: int | None = None,
 ) -> CompressedKPoolReader:
-    """Pick the right reader for this prefill iteration.
-
-    Returns ``LocalPoolReader`` unless CP sharding is on with cp_size>1 and
-    at least one request has non-zero KV to gather. In the sharded case,
-    builds ``CPShardConfig`` with ``restore_indices`` pre-computed via
-    ``cp.build_kv_allgather_restore_indices``.
-    """
-    if not kv_cache_sharded:
-        return LocalPoolReader()
-    if cp_ctx is None or cp_ctx.cp_size <= 1:
+    if not kv_cache_sharded or cp_ctx is None or cp_ctx.cp_size <= 1:
         return LocalPoolReader()
     if per_req_total_kv_lens is None or block_size is None:
-        raise ValueError(
-            "kv_cache_sharded + cp_size>1 requires per_req_total_kv_lens and "
-            "block_size; got None. Pass torch.zeros(B, dtype=int64) only when "
-            "this iteration has no compressed-K rows to restore."
-        )
-    if total_kv_len is not None:
-        if int(total_kv_len) <= 0:
-            return LocalPoolReader()
-    elif not torch.any(per_req_total_kv_lens > 0):
+        m = "kv_cache_sharded + cp_size>1 requires per_req_total_kv_lens and block_size"
+        raise ValueError(m)
+    req_n = int(per_req_total_kv_lens.numel())
+    if (total_kv_len is not None and int(total_kv_len) <= 0) or req_n == 0:
         return LocalPoolReader()
-    # Lazy import to avoid circular: cp.py imports nothing from here.
-    from rtp_llm.models_py.modules.dsv4.cp import build_kv_allgather_restore_indices
-
-    device = per_req_total_kv_lens.device
-    owner_bs = int(owner_block_size or block_size)
-    if owner_bs <= 0:
-        raise ValueError(f"owner_block_size must be positive, got {owner_bs}")
-    batch_size = int(per_req_total_kv_lens.numel())
-    if batch_size == 1 and total_kv_len is not None:
-        total_local = cp_padded_local_kv_len(
-            int(total_kv_len), cp_ctx.cp_size, owner_bs
-        )
-        max_local = total_local
-        actual_local = cp_actual_owned_kv_len(
-            int(total_kv_len),
-            cp_ctx.cp_size,
-            owner_bs,
-            cp_ctx.cp_rank,
-        )
-        has_actual = actual_local > 0
-        local_lens = torch.full(
-            (1,), total_local, dtype=torch.int32, device=device
-        )
-        local_actual_lens = torch.full(
-            (1,), actual_local, dtype=torch.int32, device=device
-        )
+    if (obs := int(owner_block_size or block_size)) <= 0:
+        raise ValueError(f"owner_block_size must be positive, got {obs}")
+    rq, dev = per_req_total_kv_lens, per_req_total_kv_lens.device
+    if req_n == 1 and total_kv_len is not None:
+        tot_h, cs, cr = int(total_kv_len), cp_ctx.cp_size, cp_ctx.cp_rank
+        tot_loc = max_loc = _cp.cp_padded_local_kv_len(tot_h, cs, obs)
+        act = _cp.cp_actual_owned_kv_len(tot_h, cs, obs, cr)
+        has_act = act > 0
+        lp, la = [
+            torch.full((1,), v, dtype=torch.int32, device=dev) for v in (tot_loc, act)
+        ]
     else:
-        local_lens = cp_padded_local_kv_lens(
-            per_req_total_kv_lens, cp_ctx.cp_size, owner_bs
-        ).to(device=device, dtype=torch.int32)
-        local_actual_lens = cp_actual_owned_kv_lens(
-            per_req_total_kv_lens, cp_ctx.cp_size, owner_bs, cp_ctx.cp_rank
-        ).to(device=device, dtype=torch.int32)
-        # Host scalars are needed to size the per-layer flat gather buffers. Keep
-        # these syncs in metadata construction; the read/restore hot path below must
-        # stay kernel-only aside from the single NCCL wait.
-        total_local = int(local_lens.sum().item())
-        if not local_lens.numel():
-            max_local = 0
-        elif local_lens.numel() == 1:
-            max_local = total_local
-        else:
-            max_local = int(local_lens.max().item())
-        has_actual = (
-            int(local_actual_lens.max().item()) > 0
-            if local_actual_lens.numel()
-            else False
-        )
-    restore = build_kv_allgather_restore_indices(
-        per_req_total_kv_lens,
-        cp_ctx.cp_size,
-        owner_bs,
-        device,
-        total_kv_len=total_kv_len,
-        total_local_kv=total_local,
-    )
-    return CPShardedPoolReader(
-        CPShardConfig(
-            cp_ctx=cp_ctx,
-            per_req_total_kv_lens=per_req_total_kv_lens,
-            restore_indices=restore,
-            block_size=block_size,
-            total_local_kv=total_local,
-            owner_block_size=owner_bs,
-            seq_lens_total=(
-                int(total_kv_len)
-                if total_kv_len is not None
-                else int(restore.numel())
-            ),
-            local_seq_lens_padded=local_lens,
-            local_seq_lens_actual=local_actual_lens,
-            max_local_seq_len_padded=max_local,
-            has_local_seq_len_actual=has_actual,
-        )
-    )
+        src = rq.to(dtype=torch.int64) if dev.type == "cpu" else rq
+        lp, la = _lp_la(src, cp_ctx, obs)
+        vs = [x.to(torch.int64) for x in (src.sum(), lp.sum(), lp.max(), la.max())]
+        tot_raw, tot_loc, max_loc, max_act = (int(v) for v in torch.stack(vs).tolist())
+        if (tot_h := int(total_kv_len) if total_kv_len is not None else tot_raw) <= 0:
+            return LocalPoolReader()
+        has_act = max_act > 0
+    kw = {"total_kv_len": tot_h, "total_local_kv": tot_loc}
+    res = _cp.build_kv_allgather_restore_indices(rq, cp_ctx.cp_size, obs, dev, **kw)
+    p = (cp_ctx, rq, res, block_size, tot_loc, obs, tot_h)
+    return CPShardedPoolReader(CPShardConfig(*p, lp, la, max_loc, has_act))

@@ -1,35 +1,4 @@
-"""DeepSeek-V4 Compressor — FP8 KV pool path (per-token state pool).
-
-Companion to ``compressor.py`` (BF16 path). Single class for both pool
-flavors; ``head_dim`` selects the writer kernel + FP8 KV slot layout:
-
-  * ``head_dim == 512`` (CSA / HCA): per-slot 584B striped layout
-    (448 fp8 NoPE + 64 bf16 RoPE + 8 UE8M0 scales). Reader:
-    ``flash_mla_sparse_fwd`` after dequant.
-
-  * ``head_dim == 128`` (indexer compressor): per-slot 132B grouped
-    layout (128 fp8 K + 4-byte fp32 scale). Reader: DeepGEMM
-    ``fp8_paged_mqa_logits``.
-
-Post-commit ``e76867719`` ("fix - align state size to 256") the C++
-state pools (INDEXER_STATE / CSA_STATE / HCA_STATE) all use
-``entries_per_block=256``: every token gets its own slot. We mirror
-vLLM's ``DeepseekCompressor`` flow:
-
-  1. ``_save_partial_states_kernel`` writes per-token (kv | score+ape)
-     into the framework-allocated state pool.
-  2. ``_fused_kv_compress_norm_rope_insert_*_attn`` self-skips
-     non-boundary tokens, otherwise gathers the ``(1+overlap)*ratio``
-     window from the state pool, does softmax → RMSNorm → RoPE → FP8
-     UE8M0 quant → KV-pool slot store.
-
-Public API:
-  * ``set_pool_context(kv_view, kv_bt, kv_eb, state_view, state_bt,
-    state_eb, state_tokens_per_block, kv_tokens_per_block)`` — shared with
-    ``PoolBackedModule``.
-  * ``forward(x, start_pos, sequence_lengths=None)`` for prefill.
-  * ``forward_decode_vectorized(x, start_pos)`` for batched decode.
-"""
+"""DeepSeek-V4 Compressor — FP8 KV pool path (per-token state pool)."""
 
 from __future__ import annotations
 
@@ -40,384 +9,72 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
+from rtp_llm.models_py.modules.dsv4 import cp as _cp
 from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
-from rtp_llm.ops.compute_ops import rtp_llm_ops
-
-_CUBLAS_GEMM_BF16_BF16_FP32 = getattr(rtp_llm_ops, "cublas_gemm_bf16_bf16_fp32", None)
-
-
-def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """F.linear(x, weight) with BF16 operands and FP32 accumulation/output."""
-    assert x.dtype == torch.bfloat16, f"expected BF16 input, got {x.dtype}"
-    assert weight.dtype == torch.bfloat16, f"expected BF16 weight, got {weight.dtype}"
-    assert x.is_contiguous(), "expected contiguous input"
-    assert weight.is_contiguous(), "expected contiguous weight"
-    assert (
-        _CUBLAS_GEMM_BF16_BF16_FP32 is not None
-    ), "cublas_gemm_bf16_bf16_fp32 op is not built"
-    leading_shape = x.shape[:-1]
-    x_2d = x.reshape(-1, x.shape[-1])
-    out_2d = _CUBLAS_GEMM_BF16_BF16_FP32(x_2d, weight)
-    return out_2d.reshape(*leading_shape, weight.shape[0])
-
-
-from rtp_llm.models_py.modules.dsv4.cp import (
-    _CP_ROLE_INDEXER,
-    _CP_ROLE_MAIN,
-    CPContext,
-    cp_all_gather_full_async,
-    cp_should_gather,
-    cp_wait_gather_full,
-)
-from rtp_llm.models_py.modules.dsv4.fp8._compressor_consts import (
-    INDEXER_ENTRY_BYTES,
-    INDEXER_HEAD_DIM,
-    KV_ENTRY_BYTES,
-    KV_HEAD_DIM,
-)
-from rtp_llm.models_py.modules.dsv4.fp8._compressor_vllm_triton import (
-    build_cos_sin_cache,
-    run_fused_compress_kv_write,
-    run_save_partial_states,
+from rtp_llm.models_py.modules.dsv4.fp8 import _compressor_consts as _cc
+from rtp_llm.models_py.modules.dsv4.fp8 import _compressor_cp_state as _cs
+from rtp_llm.models_py.modules.dsv4.fp8 import _compressor_vllm_triton as _cvt
+from rtp_llm.models_py.modules.dsv4.fp8 import _fused_compressor_meta_triton as fcmt
+from rtp_llm.models_py.modules.dsv4.fp8._compressor_cp_state import (
+    _build_cp_full_state_read_cache,
+    _cp_sliced_state_read_needed,
 )
 from rtp_llm.models_py.modules.dsv4.fp8._kv_cache_utils import PoolBackedModule
+from rtp_llm.ops.compute_ops import rtp_llm_ops
 
-# Process-local cache for the device-side cos_sin tensor derived from a
-# given freqs_cis source. DSV4 has ~91 CompressorFP8 instances (main +
-# indexer + indexer.compressor per layer), so active instances share one cache
-# tensor. Weak values prevent this module global from pinning a previous model's
-# large device allocation across unload/reload; each running compressor keeps a
-# strong ``self._cos_sin_cache`` reference, so eviction cannot cause UAF.
-_SHARED_COS_SIN_CACHE: weakref.WeakValueDictionary[
-    Tuple[int, torch.device, Tuple[int, ...], torch.dtype], torch.Tensor
-] = weakref.WeakValueDictionary()
+cp_all_gather_full_async = _cp.cp_all_gather_full_async
+cp_wait_gather_full = _cp.cp_wait_gather_full
+build_cos_sin_cache = _cvt.build_cos_sin_cache
+run_fused_compress_kv_write = _cvt.run_fused_compress_kv_write
+run_save_partial_states = _cvt.run_save_partial_states
 
-
-@dataclass(frozen=True)
-class _CPStateReadSelection:
-    block_ids: torch.Tensor
-    read_block_table: torch.Tensor
+try:
+    _CUBLAS_GEMM_BF16_BF16_FP32 = rtp_llm_ops.cublas_gemm_bf16_bf16_fp32
+except AttributeError:
+    _CUBLAS_GEMM_BF16_BF16_FP32 = None
+_SHARED_COS_SIN_CACHE = weakref.WeakValueDictionary()
+_T, _OptT = torch.Tensor, Optional[torch.Tensor]
 
 
-def _select_cp_state_read_tail_blocks(
-    state_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    *,
-    seq_start_per_req: torch.Tensor,
-    token_count: int,
-    state_tokens_per_block: int,
-) -> Optional[_CPStateReadSelection]:
-    if (
-        token_count <= 1
-        or state_tokens_per_block <= 0
-        or block_table.dim() != 2
-        or int(block_table.shape[1]) <= 0
-    ):
-        return None
-
-    bt = block_table.to(device=state_cache.device, dtype=torch.long).contiguous()
-    B = min(int(bt.shape[0]), int(seq_start_per_req.numel()))
-    max_blocks = int(bt.shape[1])
-    read_bt = torch.zeros_like(bt)
-    if B <= 0:
-        return _CPStateReadSelection(
-            block_ids=torch.empty((0,), device=bt.device, dtype=torch.long),
-            read_block_table=read_bt.to(dtype=block_table.dtype),
-        )
-
-    suffix_len = int(token_count) - 1
-    block_tokens = int(state_tokens_per_block)
-    # Correctness relies on prefix-cache match producing reuse lengths aligned
-    # to the state block size. With that invariant, the prefix suffix window
-    # [seq_start - suffix_len, seq_start) is fully covered by the tail state
-    # block below. If the cache match granularity is changed to allow
-    # unaligned seq_start_per_req, this must be changed back to a multi-block
-    # selector. Do not add a runtime alignment check here: seq_start_per_req is
-    # a CUDA tensor on the hot path, and checking it on host would reintroduce
-    # the device-host sync this path is meant to avoid.
-    starts = seq_start_per_req[:B].to(device=bt.device, dtype=torch.long).reshape(B)
-    last_pos = (starts - 1).clamp_min(0)
-    last_block = last_pos // block_tokens
-    cols = (last_block % max_blocks).view(B, 1)
-
-    block_ids = bt[:B].gather(1, cols).reshape(-1)
-    slot_valid = (starts > 0) & (block_ids > 0)
-    block_ids = torch.where(slot_valid, block_ids, torch.zeros_like(block_ids))
-    block_ids = block_ids.contiguous()
-
-    slot_ids = torch.arange(1, B + 1, device=bt.device, dtype=torch.long)
-    slot_ids = torch.where(slot_valid, slot_ids, torch.zeros_like(slot_ids))
-    read_bt[:B].scatter_(1, cols, slot_ids.view(B, 1).to(dtype=read_bt.dtype))
-    return _CPStateReadSelection(
-        block_ids=block_ids,
-        read_block_table=read_bt.to(dtype=block_table.dtype),
+def _linear_bf16_bf16_fp32(x: _T, w: _T) -> _T:
+    assert x.dtype == torch.bfloat16 == w.dtype
+    assert (
+        _CUBLAS_GEMM_BF16_BF16_FP32 is not None
+        and x.is_contiguous()
+        and w.is_contiguous()
     )
-
-
-def _select_cp_state_read_blocks(
-    state_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    *,
-    seq_start_per_req: Optional[torch.Tensor],
-    token_count: int,
-    state_tokens_per_block: int,
-) -> _CPStateReadSelection:
-    if seq_start_per_req is not None:
-        selection = _select_cp_state_read_tail_blocks(
-            state_cache,
-            block_table,
-            seq_start_per_req=seq_start_per_req,
-            token_count=token_count,
-            state_tokens_per_block=state_tokens_per_block,
-        )
-        if selection is not None:
-            return selection
-
-    bt = block_table.to(device=state_cache.device, dtype=torch.long).contiguous()
-    # Conservative fallback for legacy callers without per-request prefix
-    # metadata. The optimized CP prefill path should provide seq_start_per_req
-    # and return above.
-    flat_ids = bt.reshape(-1)
-    valid = flat_ids > 0
-    block_ids = flat_ids[valid]
-    needed_valid = valid.view_as(bt)
-
-    read_bt = torch.zeros_like(bt)
-    if int(block_ids.numel()) > 0:
-        inverse = torch.arange(
-            int(block_ids.numel()), device=bt.device, dtype=torch.long
-        )
-        read_bt[needed_valid] = (inverse + 1).to(read_bt.dtype)
-    return _CPStateReadSelection(
-        block_ids=block_ids,
-        read_block_table=read_bt.to(dtype=block_table.dtype),
-    )
-
-
-def _fill_cp_state_read_cache(
-    read_cache: torch.Tensor,
-    gathered: torch.Tensor,
-    cp_size: int,
-    num_blocks: int,
-    local_eb: int,
-    hidden: int,
-) -> torch.Tensor:
-    read_cache[0].zero_()
-    if num_blocks <= 0:
-        return read_cache
-    dst = read_cache[1:].view(num_blocks, cp_size, local_eb, hidden)
-    src = gathered.view(cp_size, num_blocks, local_eb, hidden)
-    # One strided copy beats the per-rank loop (cp_size separate kernel
-    # launches accumulate to ~cp_size * 50us of launch overhead per layer).
-    dst.copy_(src.permute(1, 0, 2, 3))
-    return read_cache
-
-
-# Selections only depend on (block_table, seq_start_per_req, token_count,
-# state_tokens_per_block, state_cache.shape[1]); all of these are the same
-# across every layer that shares the same CompressorMeta (i.e. all layers of
-# the same attention-type within a single prefill). Cache by meta identity so
-# layers 2..N reuse layer 1's tail-block selection instead of relaunching
-# small tensor ops per layer.
-# A WeakKeyDictionary auto-evicts when the per-forward meta is garbage
-# collected, so we don't need explicit invalidation.
-_CP_STATE_READ_SELECTION_CACHE: (
-    "weakref.WeakKeyDictionary[Any, _CPStateReadSelection]"
-) = weakref.WeakKeyDictionary()
-
-
-def _build_cp_full_state_read_cache(
-    state_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    cp_size: int,
-    *,
-    seq_start_per_req: Optional[torch.Tensor] = None,
-    token_count: int = 0,
-    state_tokens_per_block: int = 0,
-    selection_cache_key: Optional[Any] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Gather CP-sliced fixed-state blocks into a compact full-ring read cache.
-
-    CP prefill stores INDEXER/CSA/HCA state as intra-block slices: each rank
-    owns ``local_eb`` rows of the full ``local_eb * cp_size`` state ring.
-    The fused compressor may still need to read prefix-cache history that
-    spans all state-ring rows. For that read path only, gather the state
-    blocks the current compressor window can touch (``[seq_start -
-    token_count + 1, seq_start)`` per request) and keep the write path
-    local/sliced. When ``seq_start_per_req`` / ``token_count`` are not
-    provided the conservative full-table gather is used.
-
-    ``selection_cache_key`` (typically the per-attention-type
-    ``CompressorMeta``) is used to dedup the ``_select_cp_state_read_blocks``
-    work across the ~40 layers of a prefill: the selection only depends on
-    inputs that are invariant within a forward, so all layers sharing the
-    same key reuse the first layer's selection. Passing ``None`` disables
-    the cache.
-    """
-    if cp_size <= 1:
-        return state_cache, block_table
-    if block_table is None or int(block_table.numel()) == 0:
-        return state_cache, block_table
-    if not state_cache.is_cuda:
-        raise RuntimeError("CP-sliced DSV4 state-cache read requires CUDA state pools")
-
-    local_eb = int(state_cache.shape[1])
-    hidden = int(state_cache.shape[2])
-    selection: Optional[_CPStateReadSelection] = None
-    if selection_cache_key is not None:
-        selection = _CP_STATE_READ_SELECTION_CACHE.get(selection_cache_key)
-    if selection is None:
-        selection = _select_cp_state_read_blocks(
-            state_cache,
-            block_table,
-            seq_start_per_req=seq_start_per_req,
-            token_count=token_count,
-            state_tokens_per_block=state_tokens_per_block,
-        )
-        if selection_cache_key is not None:
-            try:
-                _CP_STATE_READ_SELECTION_CACHE[selection_cache_key] = selection
-            except TypeError:
-                # Some keys (e.g. tuples of tensors) aren't weak-referencable;
-                # gracefully fall back to recomputing on every layer.
-                pass
-    num_blocks = int(selection.block_ids.numel())
-
-    read_cache = torch.empty(
-        (num_blocks + 1, cp_size * local_eb, hidden),
-        dtype=state_cache.dtype,
-        device=state_cache.device,
-    )
-    if num_blocks == 0:
-        read_cache.zero_()
-        return read_cache, selection.read_block_table
-
-    local_blocks = state_cache.index_select(0, selection.block_ids)
-    local_2d = local_blocks.reshape(num_blocks * local_eb, hidden).contiguous()
-    with record_function_range("dsv4.cp.all_gather.state_read_cache.sync.launch"):
-        gathered = all_gather(local_2d, group=Group.TP)
-    _fill_cp_state_read_cache(
-        read_cache, gathered, cp_size, num_blocks, local_eb, hidden
-    )
-    return read_cache, selection.read_block_table
-
-
-def _cp_sliced_state_read_needed(
-    meta: "CompressorMeta", cp_ctx: Optional[CPContext], raw_disabled: bool
-) -> bool:
-    if raw_disabled or cp_ctx is None or cp_ctx.cp_size <= 1:
-        return False
-    if not getattr(cp_ctx, "kv_cache_sharded", False):
-        return False
-    return bool(meta.has_prefix)
+    y = _CUBLAS_GEMM_BF16_BF16_FP32(x.reshape(-1, x.shape[-1]), w)
+    return y.reshape(*x.shape[:-1], w.shape[0])
 
 
 @dataclass(frozen=True)
 class CompressorMeta:
-    """Pre-computed per-token launch metadata.
+    """Pre-computed per-token launch metadata."""
 
-    Built once per (state_block_table, kv_block_table, positions, b_idx)
-    tuple — typically by the attention layer just after ``set_pool_context``,
-    so the math is amortized across both the host compressor and any nested
-    indexer compressor that shares the same positions/b_idx layout.
-
-    Fields are device tensors of length ``N_tok``:
-      * ``positions``    : int64 absolute token positions
-      * ``b_idx``        : int64 request index per token
-      * ``state_slots``  : int64 state-pool slot per token (-1 = skip)
-      * ``kv_slots``     : int64 KV-pool slot per token (-1 if non-boundary
-                           or unallocated)
-      * ``token_to_req`` : int32 alias of ``b_idx`` for the fused KV writer
-      * ``is_batched``   : True when this meta uses the varlen/per-request
-                           raw path. This includes B==1 CP prefill, where
-                           keeping the same path avoids reintroducing a
-                           scalar-B special case.
-    """
-
-    positions: torch.Tensor
-    b_idx: torch.Tensor
-    state_slots: torch.Tensor
-    kv_slots: torch.Tensor
-    token_to_req: torch.Tensor
+    positions: _T
+    b_idx: _T
+    state_slots: _OptT
+    kv_slots: _OptT
+    token_to_req: _T
     has_prefix: bool
     is_batched: bool = False
-    # Phase-3a part 4c — varlen raw path. Populated when is_batched;
-    # otherwise the legacy scalar-seq_start path is used.
-    #   seq_start_per_req[b] = abs position of req b's first new token (sp_b)
-    #   cu_seq_per_req[b+1]  = end offset of req b in flat kv_flat axis
-    # Both are int64 per-request metadata for the fused writer raw path.
-    seq_start_per_req: Optional[torch.Tensor] = None
-    cu_seq_per_req: Optional[torch.Tensor] = None
-    # Decode indexer hot path: per-token compressed length
-    # ``floor((position + 1) / ratio)``. Built once in decode metadata so
-    # CSA indexer layers do not relaunch tiny add/div kernels.
-    compressed_lens_per_token: Optional[torch.Tensor] = None
-
-
-def _cache_cp_state_read_selection(
-    meta: CompressorMeta,
-    state_cache: Optional[torch.Tensor],
-    block_table: Optional[torch.Tensor],
-    *,
-    cp_ctx: Optional[CPContext],
-    token_count: int,
-    state_tokens_per_block: int,
-) -> CompressorMeta:
-    if (
-        state_cache is None
-        or block_table is None
-        or meta.seq_start_per_req is None
-        or not _cp_sliced_state_read_needed(meta, cp_ctx, raw_disabled=False)
-    ):
-        return meta
-    try:
-        with record_function_range("dsv4.fp8.compressor.meta.cp_state_read_selection"):
-            _CP_STATE_READ_SELECTION_CACHE[meta] = _select_cp_state_read_blocks(
-                state_cache,
-                block_table,
-                seq_start_per_req=meta.seq_start_per_req,
-                token_count=token_count,
-                state_tokens_per_block=state_tokens_per_block,
-            )
-    except TypeError:
-        pass
-    return meta
+    seq_start_per_req: _OptT = None
+    cu_seq_per_req: _OptT = None
+    compressed_lens_per_token: _OptT = None
+    active_state_indices: _OptT = None
+    raw_boundary_indices: _OptT = None
+    cached_boundary_indices: _OptT = None
+    active_boundary_indices: _OptT = None
+    can_skip_state_cache_read: bool = False
+    cp_state_tail_rows: int = 0
+    any_cached_boundary_global: bool = True
 
 
 @dataclass
 class _CompressorPending:
-    """In-flight state between :meth:`CompressorFP8.start_prefill` and
-    :meth:`CompressorFP8.finish_prefill`.
+    """In-flight state between start_prefill and finish_prefill."""
 
-    Captured at ``start_prefill`` time so the orchestrator (attention
-    overlap path) can interleave other work on the default stream while
-    the CP all-gather drains on ``cp_gather_stream``. Holds:
-
-    * ``fused_flat`` — rank-local ``[T_local, 2*out_dim]`` fused KV/gate
-      projection. When CP is on, this is the source of the NCCL gather
-      (``fused_gather_handle``) and ``finish_prefill`` overwrites the
-      local reference with the gathered full-seq tensor.
-    * ``fused_gather_handle`` — ``CPCudaAsyncGatherHandle`` (or sync handle)
-      when CP is active; ``None`` when CP is off (single-rank prefill).
-    * ``sp / bsz / seqlen`` — pre-resolved scalars mirroring what
-      ``forward`` derives from ``start_pos`` / input shape, so
-      ``finish_prefill`` does not need to re-inspect ``x``.
-    * ``meta`` — caller-provided ``CompressorMeta`` (CP requires it; non-CP
-      may pass ``None`` and let ``finish_prefill`` rebuild positions/b_idx
-      from ``sp``/``bsz``/``seqlen``, matching ``forward``'s fallback).
-    * ``out_dim`` — ``(1 + overlap) * head_dim``. Captured at start_prefill
-      time so finish_prefill stays pure (no self peek).
-    * ``restored_buf`` — optional full-sequence destination used by the
-      non-prefix CP restore path. It is kept on the pending object so the
-      restored fused tensor's storage stays owned through ``finish_prefill``.
-
-    The overlap orchestrator may call ``wait_prefill_gather`` before
-    ``finish_prefill`` to fence NCCL without making the compressed-pool write
-    visible early. The baseline ``forward`` path is unchanged.
-    """
-
-    fused_flat: torch.Tensor
+    fused_flat: _T
     fused_gather_handle: Optional[Any]
     sp: int
     bsz: int
@@ -425,24 +82,30 @@ class _CompressorPending:
     meta: Optional[CompressorMeta]
     out_dim: int
     profile_label: Optional[str] = None
-    restored_buf: Optional[torch.Tensor] = None
+    unpad_restore: _OptT = None
+    state_read_cache_override: Optional[Tuple[_T, _T]] = None
 
 
 class _CompressorNorm(nn.Module):
-    """RMSNorm weight holder — bf16 (vLLM kernel reads bf16 weight)."""
-
     def __init__(self, dim: int):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
 
 
 class CompressorFP8(PoolBackedModule):
-    """FP8 KV cache compressor — vLLM-aligned per-token state pool path.
+    """FP8 KV cache compressor — vLLM-aligned per-token state pool path."""
 
-    Compress ratio: CSA uses ratio=4 (overlap=True), HCA uses ratio=128
-    (overlap=False). The indexer compressor follows the host attention
-    layer's ratio (typically 4, overlap=True).
-    """
+    overlap: bool = False
+    head_dim: int = _cc.KV_HEAD_DIM
+    _kv_cache_t: int = 0
+    freqs_cis: _OptT = None
+    _cos_sin_cache: _OptT = None
+    _cp_ctx: Optional[_cp.CPContext] = None
+    _kv_cache_sharded: bool = False
+    _profile_label: Optional[str] = None
+    _kv_pool_view = _kv_block_table = _state_pool_3d = _state_block_table = None
+    _kv_eb = _kv_tokens_per_block = _kv_owner_tokens_per_block = 0
+    _state_eb = _state_tokens_per_block = 0
 
     def __init__(
         self,
@@ -455,239 +118,124 @@ class CompressorFP8(PoolBackedModule):
         cp_role: str,
         norm_eps: float = 1e-6,
         rotate: bool = False,
-        compressor_weights: Optional[Dict[str, torch.Tensor]] = None,
+        compressor_weights: Optional[Dict[str, _T]] = None,
     ):
-        """``compressor_weights`` is a 4-key dict ``{"ape", "wkv", "wgate",
-        "norm"}`` extracted by the caller from ``layer_weights[W.v4_*compressor_*]``."""
+        del max_batch_size
         super().__init__()
-        assert head_dim in (KV_HEAD_DIM, INDEXER_HEAD_DIM), (
-            f"CompressorFP8 supports head_dim in {{{KV_HEAD_DIM}, "
-            f"{INDEXER_HEAD_DIM}}}; got {head_dim}"
+        cw = compressor_weights
+        assert head_dim in (_cc.KV_HEAD_DIM, _cc.INDEXER_HEAD_DIM) and cw is not None
+        assert cp_role in (_cp._CP_ROLE_MAIN, _cp._CP_ROLE_INDEXER)
+        self.dim, self.head_dim, self._cp_role = dim, head_dim, cp_role
+        self.rope_head_dim, self.compress_ratio = rope_head_dim, compress_ratio
+        self.overlap, self.rotate, self.norm_eps = compress_ratio == 4, rotate, norm_eps
+        self.coff = coff = 1 + self.overlap
+        eb = (
+            _cc.KV_ENTRY_BYTES
+            if head_dim == _cc.KV_HEAD_DIM
+            else _cc.INDEXER_ENTRY_BYTES
         )
-        assert compressor_weights is not None, (
-            "CompressorFP8 requires compressor_weights — meta-tensor / "
-            "stand-alone construction is not supported (use the BF16 path)."
-        )
-        self.dim = dim
-        self.head_dim = head_dim
-        # Which per-forward workspace CP buffer pair this compressor's gather
-        # draws from — passed EXPLICITLY by the caller (main CSA/HCA vs nested
-        # indexer) rather than inferred from ``head_dim``, so the semantics are
-        # not hidden in a dimension constant. The two roles need distinct buffers
-        # so both can be in flight within one layer under the overlap
-        # orchestrator. Validated, never silently defaulted.
-        assert cp_role in (_CP_ROLE_MAIN, _CP_ROLE_INDEXER), (
-            f"CompressorFP8 cp_role must be one of "
-            f"{{{_CP_ROLE_MAIN!r}, {_CP_ROLE_INDEXER!r}}}; got {cp_role!r}"
-        )
-        self._cp_role = cp_role
-        self.rope_head_dim = rope_head_dim
-        self.compress_ratio = compress_ratio
-        self.overlap = compress_ratio == 4
-        self.rotate = rotate
-        self.norm_eps = norm_eps
-        coff = 1 + self.overlap
-        self.coff = coff
-        # Per-slot bytes of the FP8 KV pool entry (selects layout/kernel).
-        self._pool_entry_bytes = (
-            KV_ENTRY_BYTES if head_dim == KV_HEAD_DIM else INDEXER_ENTRY_BYTES
-        )
-
-        # ape stays FP32. wkv/wgate are stored as BF16, while the fused
-        # projection below uses BF16 operands with FP32 accumulation/output.
-        # Register ape as a non-trainable Parameter so .to(device) follows the
-        # module.
-        self.ape = nn.Parameter(
-            compressor_weights["ape"].float().contiguous(), requires_grad=False
-        )
+        self._pool_entry_bytes = eb
+        self.ape = nn.Parameter(cw["ape"].float().contiguous(), requires_grad=False)
         self.wkv = nn.Linear(dim, coff * head_dim, bias=False)
         self.wgate = nn.Linear(dim, coff * head_dim, bias=False)
+        self.norm, self._wkv_wgate_fused = _CompressorNorm(head_dim), None
+        bf16 = torch.bfloat16
         with torch.no_grad():
-            self.wkv.weight = nn.Parameter(
-                compressor_weights["wkv"].to(torch.bfloat16), requires_grad=False
-            )
-            self.wgate.weight = nn.Parameter(
-                compressor_weights["wgate"].to(torch.bfloat16), requires_grad=False
-            )
-        self.norm = _CompressorNorm(head_dim)
-        self.norm.weight = nn.Parameter(
-            compressor_weights["norm"].to(torch.bfloat16),
-            requires_grad=False,
-        )
-
-        # Fuse wkv + wgate into one bf16 weight matrix; saves one
-        # GEMM launch per compressor decode call (~92/step at bs16).
-        self._wkv_wgate_fused: Optional[torch.Tensor] = None
+            self.wkv.weight = nn.Parameter(cw["wkv"].to(bf16), requires_grad=False)
+            self.wgate.weight = nn.Parameter(cw["wgate"].to(bf16), requires_grad=False)
+            self.norm.weight = nn.Parameter(cw["norm"].to(bf16), requires_grad=False)
         self._fuse_wkv_wgate(coff)
 
-        # Legacy attribute kept for attention.py's cmp_T fallback (line 1583).
-        self._kv_cache_t: int = 0
+    def _fuse_wkv_wgate(self, coff: int) -> None:
+        od = coff * self.head_dim
+        with torch.no_grad():
+            wp = [
+                self.wkv.weight.to(torch.bfloat16),
+                self.wgate.weight.to(torch.bfloat16),
+            ]
+            self._wkv_wgate_fused = f = torch.cat(wp, dim=0).contiguous()
+            self.wkv.weight = nn.Parameter(f[:od], requires_grad=False)
+            self.wgate.weight = nn.Parameter(f[od:], requires_grad=False)
 
-        # Built from freqs_cis during model loading. Runtime only reads it.
-        self.freqs_cis: Optional[torch.Tensor] = None
-        self._cos_sin_cache: Optional[torch.Tensor] = None
-        self._state_tokens_per_block: int = 0
-        self._cp_ctx: Optional[CPContext] = None
-        self._cp_gather_stream: Optional[Any] = None
-        self._kv_cache_sharded: bool = False
-        self._profile_label: Optional[str] = None
+    def _window_size(self) -> int:
+        return (1 + int(self.overlap)) * self.compress_ratio
 
     def _cp_profile_name(self, profile_label: Optional[str]) -> str:
-        label = profile_label or self._profile_label
-        if not label:
-            role = "indexer" if self._cp_role == _CP_ROLE_INDEXER else "attn"
-            label = f"{role}.ratio{self.compress_ratio}.hd{self.head_dim}"
-        return f"dsv4.cp.all_gather.{label}.kv_score"
+        lbl = profile_label or self._profile_label
+        if not lbl:
+            role = "indexer" if self._cp_role == _cp._CP_ROLE_INDEXER else "attn"
+            lbl = f"{role}.ratio{self.compress_ratio}.hd{self.head_dim}"
+        return f"dsv4.cp.all_gather.{lbl}.kv_score"
 
-    def _fuse_wkv_wgate(self, coff: int) -> None:
-        """Concat wkv + wgate along out-dim into one fused bf16 weight,
-        then re-point ``wkv.weight`` / ``wgate.weight`` to views of the
-        fused storage (zero memory overhead)."""
-        with torch.no_grad():
-            fused = torch.cat(
-                [self.wkv.weight.data, self.wgate.weight.data], dim=0
-            ).contiguous()
-            self._wkv_wgate_fused = fused
-            out_dim = coff * self.head_dim
-            self.wkv.weight = nn.Parameter(fused[:out_dim], requires_grad=False)
-            self.wgate.weight = nn.Parameter(fused[out_dim:], requires_grad=False)
-
-    # ----------------------------------------------------------------------
-    # Compatibility shims (kept to match the BF16 ``Compressor`` API surface
-    # so callers don't need to special-case the FP8 class).
-    # ----------------------------------------------------------------------
     def configure_kv_cache_shape(self, kv_cache_t: int) -> None:
-        """Stores ``_kv_cache_t`` only as informational metadata so legacy
-        readers (e.g. ``attention.py:1583`` ``cmp_T`` fallback) keep working.
-        The FP8 path does NOT allocate any per-step bf16 cache from this."""
         self._kv_cache_t = int(kv_cache_t)
 
-    def set_cp_ctx(self, cp_ctx: Optional[CPContext]) -> None:
+    def set_cp_ctx(self, cp_ctx: Optional[_cp.CPContext]) -> None:
         self._cp_ctx = cp_ctx
-        # When ``kv_cache_sharded=True`` flows in via the CPContext, paged KV
-        # pools use page-RR ownership and fixed STATE pools use intra-block
-        # slices. Both writers therefore need CP-aware slot mappings.
         self._kv_cache_sharded = bool(
-            cp_ctx is not None
-            and getattr(cp_ctx, "kv_cache_sharded", False)
-            and cp_ctx.cp_size > 1
+            cp_ctx and cp_ctx.kv_cache_sharded and cp_ctx.cp_size > 1
         )
 
-    # ----------------------------------------------------------------------
-    # Metadata preparation (call once per forward, OFF the hot path)
-    # ----------------------------------------------------------------------
+    def _kv_pool_rows(self) -> int:
+        pv = self._kv_pool_view
+        return 0 if pv is None else int(pv.numel() // pv.shape[-1])
+
+    def _has_pools(self) -> bool:
+        return (
+            self._state_pool_3d is not None
+            and self._kv_pool_view is not None
+            and self._state_block_table is not None
+            and self._kv_block_table is not None
+        )
+
+    def _pools_ready(self) -> bool:
+        return (
+            self._state_pool_3d is not None
+            and self._kv_pool_view is not None
+            and self._kv_eb > 0
+        )
+
     def prepare_metadata(
         self,
-        positions: torch.Tensor,  # [N] int64
-        b_idx: torch.Tensor,  # [N] int64
+        positions: _T,
+        b_idx: _T,
         has_prefix: bool,
         is_batched: bool = False,
-        seq_start_per_req: Optional[torch.Tensor] = None,
-        cu_seq_per_req: Optional[torch.Tensor] = None,
+        seq_start_per_req: _OptT = None,
+        cu_seq_per_req: _OptT = None,
+        prefix_lengths_host: Optional[Tuple[int, ...]] = None,
+        host_input_lengths: Optional[Tuple[int, ...]] = None,
     ) -> CompressorMeta:
-        """Compute slot mappings + token_to_req from current pool context.
-
-        Pure function of ``(positions, b_idx, self._state_block_table,
-        self._kv_block_table, self.compress_ratio, self._state_eb,
-        self._kv_eb)`` — safe to call once per attention forward and reuse
-        across the host compressor and any nested indexer compressor that
-        shares the same positions/b_idx (when their pool context is bound).
-        """
-        assert (
-            positions.dim() == 1
-        ), f"positions must be flat [N], got {positions.shape}"
-        assert b_idx.dim() == 1, f"b_idx must be flat [N], got {b_idx.shape}"
-        assert (
-            positions.numel() == b_idx.numel()
-        ), f"positions/b_idx length mismatch: {positions.numel()} vs {b_idx.numel()}"
-
-        # Warmup: pool context unbound — return None-slotted meta so
-        # callers (compressor.forward, _forward_prefill_compressed) can
-        # short-circuit without crashing.
+        pos, ss, cu = positions, seq_start_per_req, cu_seq_per_req
+        assert pos.dim() == 1 == b_idx.dim() and pos.numel() == b_idx.numel()
         if self._state_block_table is None or self._state_eb <= 0:
+            t2r = b_idx.to(torch.int32)
             return CompressorMeta(
-                positions=positions,
-                b_idx=b_idx,
-                state_slots=None,
-                kv_slots=None,
-                token_to_req=b_idx.to(torch.int32),
-                has_prefix=has_prefix,
-                is_batched=is_batched,
-                seq_start_per_req=seq_start_per_req,
-                cu_seq_per_req=cu_seq_per_req,
+                pos, b_idx, None, None, t2r, has_prefix, is_batched, ss, cu
             )
-
-        assert seq_start_per_req is not None and cu_seq_per_req is not None, (
-            "seq_start_per_req and cu_seq_per_req are required for ring write mask; "
-            "caller must supply per-request metadata"
-        )
-        from rtp_llm.models_py.modules.dsv4.fp8 import _fused_compressor_meta_triton
-
-        if not _fused_compressor_meta_triton._TRITON_AVAILABLE:
-            raise RuntimeError(
-                "DSV4 FP8 compressor requires fused Triton metadata preparation"
-            )
-        pool_rows = 0
-        if self._kv_pool_view is not None:
-            pool_rows = int(self._kv_pool_view.numel() // self._kv_pool_view.shape[-1])
-        cp_ctx = self._cp_ctx if self._kv_cache_sharded else None
-        cp_size = int(cp_ctx.cp_size) if cp_ctx is not None else 1
-        cp_rank = int(cp_ctx.cp_rank) if cp_ctx is not None else 0
-        (
-            state_slots,
-            kv_slots,
-            token_to_req,
-        ) = _fused_compressor_meta_triton.fused_compressor_slot_mapping(
-            positions,
+        assert ss is not None and cu is not None
+        if not fcmt._TRITON_AVAILABLE:
+            raise RuntimeError("DSV4 FP8 compressor requires Triton metadata")
+        return _cs._prepare_compressor_metadata_core(
+            self,
+            pos,
             b_idx,
-            self._state_block_table,
-            self._state_eb,
-            self._kv_block_table,
-            self._kv_eb,
-            self.compress_ratio,
-            seq_start_per_req,
-            cu_seq_per_req,
-            self._state_tokens_per_block,
-            pool_rows=pool_rows,
-            kv_tokens_per_block=self._kv_tokens_per_block,
-            cp_size=cp_size,
-            cp_rank=cp_rank,
-            kv_owner_tokens_per_block=int(
-                getattr(self, "_kv_owner_tokens_per_block", self._kv_tokens_per_block)
-            ),
-        )
-        meta = CompressorMeta(
-            positions=positions,
-            b_idx=b_idx,
-            state_slots=state_slots,
-            kv_slots=kv_slots,
-            token_to_req=token_to_req,
-            has_prefix=has_prefix,
-            is_batched=is_batched,
-            seq_start_per_req=seq_start_per_req,
-            cu_seq_per_req=cu_seq_per_req,
-        )
-        return _cache_cp_state_read_selection(
-            meta,
-            getattr(self, "_state_pool_3d", None),
-            self._state_block_table,
-            cp_ctx=self._cp_ctx,
-            token_count=(1 + int(getattr(self, "overlap", False)))
-            * self.compress_ratio,
-            state_tokens_per_block=self._state_tokens_per_block,
+            has_prefix,
+            is_batched,
+            ss,
+            cu,
+            prefix_lengths_host,
+            host_input_lengths,
+            fcmt.fused_compressor_slot_mapping,
+            CompressorMeta,
         )
 
-    # ----------------------------------------------------------------------
-    # Internal helpers
-    # ----------------------------------------------------------------------
-    def init_rope_cache(self, freqs_cis: torch.Tensor) -> None:
-        """Bind RoPE tables and build the shared kernel cache at model load."""
+    def init_rope_cache(self, freqs_cis: _T) -> None:
         self.freqs_cis = freqs_cis
-        device = freqs_cis.device
         key = (
             id(freqs_cis),
-            device,
-            tuple(int(v) for v in freqs_cis.shape),
+            freqs_cis.device,
+            tuple(map(int, freqs_cis.shape)),
             freqs_cis.dtype,
         )
         shared = _SHARED_COS_SIN_CACHE.get(key)
@@ -696,655 +244,270 @@ class CompressorFP8(PoolBackedModule):
             _SHARED_COS_SIN_CACHE[key] = shared
         self._cos_sin_cache = shared
 
-    def _compute_state_slot_mapping(
-        self,
-        positions: torch.Tensor,  # [N] int64
-        b_idx: torch.Tensor,  # [N] int64
-        seq_end_per_req: torch.Tensor,  # [B] int64
-    ) -> torch.Tensor:
-        """state_slot[t] = state_block_table[b, (pos//tpb)%max_blocks] * eb + pos%eb.
+    def _build_read_cache(self, ss, cp_ctx, **kw):
+        kw.update(seq_start_per_req=ss, token_count=self._window_size())
+        kw["state_tokens_per_block"] = self._state_tokens_per_block
+        sc, bt = self._state_pool_3d, self._state_block_table
+        return _build_cp_full_state_read_cache(sc, bt, int(cp_ctx.cp_size), **kw)
 
-        State pools are SWA-type ring tables. Block-table indexing uses
-        ``_state_tokens_per_block`` (physical block size) with modulo
-        wrapping; in-block ring offset uses ``_state_eb``.
-        Returns -1 where the resolved block_id is negative (unallocated).
-
-        Ring write mask: only the last R positions before each block boundary
-        (or sequence end) actually write. Earlier positions whose ring entries
-        would be overwritten by later tokens in the same block are masked to -1.
-        """
-        bt = self._state_block_table
-        eb = self._state_eb
-        tpb = self._state_tokens_per_block
-        assert bt is not None and eb > 0, "state pool context unbound"
-        if self._kv_cache_sharded and self._cp_ctx is not None:
-            from rtp_llm.models_py.modules.dsv4.fp8._cp_slot_mapping import (
-                cp_state_slot_mapping,
-            )
-
-            return cp_state_slot_mapping(
-                positions,
-                bt,
-                b_idx,
-                eb,
-                tpb,
-                self._cp_ctx.cp_size,
-                self._cp_ctx.cp_rank,
-                seq_end_per_req=seq_end_per_req,
-            )
-        bt_long = bt.to(torch.long)
-        max_blocks = int(bt_long.shape[1])
-        if max_blocks <= 0:
-            return torch.full_like(positions, -1)
-        block_in_seq = (positions // tpb) % max_blocks
-        in_block = positions % eb
-        block_id = bt_long[b_idx, block_in_seq]
-        valid = block_id > 0
-        block_end = (positions // tpb + 1) * tpb
-        seq_end = seq_end_per_req[b_idx]
-        effective_end = torch.minimum(block_end, seq_end)
-        valid = valid & ((positions + eb) >= effective_end)
-        slot = block_id * eb + in_block
-        return torch.where(valid, slot, torch.full_like(slot, -1))
-
-    def _compute_kv_slot_mapping(
-        self,
-        positions: torch.Tensor,  # [N] int64
-        b_idx: torch.Tensor,  # [N] int64
-    ) -> torch.Tensor:
-        """KV-pool slot for each token. -1 unless (pos+1) % ratio == 0
-        (i.e. boundary token that produces a compressed entry).
-
-        Block addressing follows the framework convention for FULL paged
-        pools: the block_table is indexed in raw-token space using
-        ``_kv_tokens_per_block``. The KV pool's per-block entry count is
-        ``kv_eb = kernel_tokens_per_block / ratio``, so the in-block offset
-        is the compressed-entry offset within that raw-token block.
-
-          block_in_seq = pos // TOKENS_PER_BLOCK              # token -> block
-          in_block     = (pos % TOKENS_PER_BLOCK) // ratio    # compressed offset
-          slot         = block_id * kv_eb + in_block
-
-        Also masks out any slot that would land past the pool's row count; a
-        malformed block_table can otherwise produce a slot above
-        ``pool_view.shape[0]`` and silently corrupt an unrelated pool entry.
-        """
-        bt = self._kv_block_table
-        kv_eb = self._kv_eb
-        ratio = self.compress_ratio
-        tokens_per_block = self._kv_tokens_per_block
-        if bt is None or kv_eb <= 0 or tokens_per_block <= 0:
-            return torch.full_like(positions, -1)
-        if self._kv_cache_sharded and self._cp_ctx is not None:
-            from rtp_llm.models_py.modules.dsv4.fp8._cp_slot_mapping import (
-                cp_kv_slot_mapping,
-            )
-
-            slot = cp_kv_slot_mapping(
-                positions,
-                bt,
-                b_idx,
-                tokens_per_block,
-                kv_eb,
-                ratio,
-                self._cp_ctx.cp_size,
-                self._cp_ctx.cp_rank,
-                owner_tokens_per_block=self._kv_owner_tokens_per_block,
-            )
-            if self._kv_pool_view is not None:
-                pool_rows = int(
-                    self._kv_pool_view.numel() // self._kv_pool_view.shape[-1]
-                )
-                slot = torch.where(slot < pool_rows, slot, torch.full_like(slot, -1))
-            return slot
-        bt_long = bt.to(torch.long)
-        max_blocks = int(bt_long.shape[1])
-        if max_blocks <= 0:
-            return torch.full_like(positions, -1)
-
-        boundary = ((positions + 1) % ratio) == 0
-        block_in_seq = positions // tokens_per_block
-        in_block = (positions % tokens_per_block) // ratio
-        in_capacity = block_in_seq < max_blocks
-        safe_block_in_seq = block_in_seq.clamp(min=0, max=max_blocks - 1)
-        block_id = bt_long[b_idx, safe_block_in_seq]
-        slot = block_id * kv_eb + in_block
-        valid = boundary & in_capacity & (block_id >= 0)
-        if self._kv_pool_view is not None:
-            pool_rows = int(self._kv_pool_view.numel() // self._kv_pool_view.shape[-1])
-            valid = valid & (slot < pool_rows)
-        return torch.where(valid, slot, torch.full_like(slot, -1))
-
-    def _launch(
-        self,
-        kv_flat: torch.Tensor,  # [N, coff*head_dim] fp32
-        score_flat: torch.Tensor,  # [N, coff*head_dim] fp32
-        meta: CompressorMeta,
-        seq_start: Optional[int] = None,
-    ) -> None:
-        """Launch the two vLLM kernels (state write + boundary KV write).
-
-        ``seq_start`` is the absolute position of ``kv_flat[0]`` for
-        sequentially-laid-out batches (prefill: ``sp_int``). When provided
-        the fused kernel reads any overlap-window position with
-        ``flat_idx = pos - seq_start in [0, N)`` directly from
-        ``kv_flat / score_flat`` instead of reading back through the state
-        pool, where current-launch writes are still in flight.
-
-        Pass ``None`` to disable the raw path (decode: ``kv_flat`` is
-        indexed by ``req_idx``, not by absolute position offset).
-
-        All slot-mapping math is consumed from ``meta`` — this method only
-        does kernel launches. Designed to stay branch-light so it composes
-        cleanly with CUDA graph capture.
-        """
-        if (
-            self._state_pool_3d is None
-            or self._kv_pool_view is None
-            or self._state_block_table is None
-            or self._kv_block_table is None
-        ):
-            # Warmup / unbound: nothing to write.
-            return
-
-        N = int(meta.positions.shape[0])
-        if N == 0:
-            return
-
-        cos_sin_cache = self._cos_sin_cache
-        assert cos_sin_cache is not None
-
-        with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
-            run_save_partial_states(
-                kv_flat,
-                score_flat,
-                self.ape,
-                meta.positions,
-                self._state_pool_3d,
-                meta.state_slots,
-                compress_ratio=self.compress_ratio,
-            )
-
-        # Decode path passes seq_start=None: disable the raw branch so the
-        # kernel only reads state_cache. seq_start value is then irrelevant.
-        # Phase-3a part 4c: when meta carries per-request raw windows, the
-        # kernel uses native varlen raw path (one address per request) and
-        # the scalar ``seq_start`` is unused.
-        use_varlen_raw = (
-            meta.is_batched
-            and meta.seq_start_per_req is not None
-            and meta.cu_seq_per_req is not None
-        )
-        raw_disabled = (seq_start is None) and not use_varlen_raw
-        state_cache_for_read = self._state_pool_3d
-        state_block_table_for_read = self._state_block_table
+    def _resolve_read_cache(
+        self, meta, eff_ss, *, raw_disabled, state_read_cache_override
+    ):
+        if state_read_cache_override is not None:
+            return state_read_cache_override
         if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
+            assert self._cp_ctx is not None
             with record_function_range(
                 "dsv4.fp8.compressor.launch.cp_gather_state_read_cache"
             ):
-                state_cache_for_read, state_block_table_for_read = (
-                    _build_cp_full_state_read_cache(
-                        self._state_pool_3d,
-                        self._state_block_table,
-                        int(self._cp_ctx.cp_size),
-                        seq_start_per_req=(
-                            meta.seq_start_per_req if use_varlen_raw else None
-                        ),
-                        token_count=(1 + int(self.overlap)) * self.compress_ratio,
-                        state_tokens_per_block=self._state_tokens_per_block,
-                        # All layers of the same attention-type share this
-                        # meta object per forward, so layer 1 builds the
-                        # selection and layers 2..N reuse it.
-                        selection_cache_key=meta,
-                    )
+                tail = 0 if raw_disabled else meta.cp_state_tail_rows
+                return self._build_read_cache(
+                    eff_ss, self._cp_ctx, selection_cache_key=meta, tail_rows=tail
                 )
+        return self._state_pool_3d, self._state_block_table
 
-        with record_function_range("dsv4.fp8.compressor.launch.compress_kv_write"):
-            run_fused_compress_kv_write(
-                state_cache_for_read,
-                meta.token_to_req,
-                meta.positions,
-                meta.state_slots,
-                state_block_table_for_read,
-                self.norm.weight,
-                self.norm_eps,
-                cos_sin_cache,
-                self._kv_pool_view,
-                meta.kv_slots,
-                kv_flat,
-                score_flat,
-                self.ape,
-                0 if (raw_disabled or use_varlen_raw) else seq_start,
-                disable_raw_path=raw_disabled,
-                head_dim=self.head_dim,
-                rope_head_dim=self.rope_head_dim,
-                compress_ratio=self.compress_ratio,
-                overlap=self.overlap,
-                seq_start_per_req=meta.seq_start_per_req if use_varlen_raw else None,
-                cu_seq_per_req=meta.cu_seq_per_req if use_varlen_raw else None,
-                state_tokens_per_block=self._state_tokens_per_block,
-            )
+    def _fused_linear(self, x: _T, w: _T) -> _T:
+        return _linear_bf16_bf16_fp32(x, w)
 
-    # ----------------------------------------------------------------------
-    # Overlap orchestration: split-phase prefill (start / finish).
-    #
-    # The baseline :meth:`forward` below is a strict superset of these two
-    # split-phase methods (start + finish performed sequentially). The
-    # overlap orchestrator in attention.py uses the split-phase variant so
-    # it can interleave the CP all-gather (queued on a side stream by
-    # ``start_prefill``) with default-stream compute (SWA pool write,
-    # indexer compute_q) before waiting on the gather inside
-    # ``finish_prefill``.
-    #
-    # Contract:
-    #   * Every ``start_prefill`` call must be paired with exactly one
-    #     ``finish_prefill`` call on the returned handle.
-    #   * On warmup (no pool bound) ``start_prefill`` returns ``None`` and
-    #     ``finish_prefill(None)`` is a no-op — callers can chain
-    #     unconditionally without warmup branching.
-    #   * ``cp_gather_stream`` is the caller-owned CP gather stream. Sharing
-    #     one stream across multiple compressor calls in the same layer
-    #     (e.g. CSA: nested indexer + main) is required for FIFO ordering
-    #     of NCCL collectives within the ProcessGroup.
-    # ----------------------------------------------------------------------
+    def _launch(
+        self,
+        kv_flat,
+        score_flat,
+        meta,
+        seq_start=None,
+        is_decode: bool = False,
+        *,
+        unpad_restore=None,
+        state_read_cache_override=None,
+    ):
+        del is_decode
+        a = (
+            kv_flat,
+            score_flat,
+            meta,
+            seq_start,
+            unpad_restore,
+            state_read_cache_override,
+        )
+        _cs._run_compressor_launch_core(
+            self, *a, run_save_partial_states, run_fused_compress_kv_write
+        )
+
     def start_prefill(
         self,
-        x: torch.Tensor,
+        x,
         start_pos,
         *,
-        meta: Optional[CompressorMeta] = None,
-        cp_gather_stream: Optional[Any] = None,
-        profile_label: Optional[str] = None,
-        # REQUIRED, never Optional — by design. ``workspace`` is the single
-        # authoritative per-forward prefill scratch (allocated once in
-        # ``prefill/forward.py::forward_layers`` and threaded through the meta
-        # broadcast). It is dereferenced only on the CP gather branch and is
-        # unused on the non-CP path, but it is ALWAYS passed so there is exactly
-        # one buffer-lifecycle contract and no hidden ``None``/fallback-allocate
-        # branch a future edit could trip over. Do NOT relax this to Optional.
-        workspace: "PrefillWorkspace",
+        meta=None,
+        cp_gather_stream=None,
+        profile_label=None,
+        workspace,
     ) -> Optional[_CompressorPending]:
-        """Begin a prefill compressor launch without waiting on the CP gather.
-
-        Steps performed eagerly on the **default** stream:
-          * shape / sp resolve (mirrors ``forward``);
-          * warmup early return → ``None`` (no pool bound by framework);
-          * fused KV/gate projection (``_linear_bf16_bf16_fp32``).
-
-        Steps deferred to :meth:`finish_prefill`:
-          * waiting the CP all-gather (queued here on
-            ``cp_gather_stream`` when CP is active);
-          * splitting fused → kv_flat + score_flat;
-          * the ``_launch`` writer kernel.
-        """
-        if x.dim() == 2:
-            bsz = 1
-            seqlen = int(x.size(0))
-        else:
-            bsz, seqlen, _ = x.size()
-        sp = (
-            int(start_pos.item())
-            if isinstance(start_pos, torch.Tensor)
-            else int(start_pos)
-        )
-        if (
-            self._state_pool_3d is None
-            or self._kv_pool_view is None
-            or self._kv_eb <= 0
-        ):
+        fused = self.compute_prefill_fused(x, start_pos)
+        if fused is None:
             return None
+        fused_flat, sp, bsz, seqlen, out_dim = fused
+        cp_ctx, handle = self._cp_ctx, None
+        if _cp.cp_should_gather(cp_ctx, start_pos):
+            assert (
+                cp_ctx is not None
+                and meta is not None
+                and int(meta.positions.numel()) == int(cp_ctx.seq_len_full)
+            )
+            g_s = (
+                cp_gather_stream
+                if (cp_gather_stream is not None or not fused_flat.is_cuda)
+                else torch.cuda.Stream(device=fused_flat.device)
+            )
+            lbl = f".{profile_label}" if profile_label else ""
+            ckw = {
+                "stream": g_s,
+                "profile_name": self._cp_profile_name(profile_label),
+                "workspace": workspace,
+                "cp_role": self._cp_role,
+            }
+            with record_function_range(
+                f"dsv4.fp8.compressor.prefill{lbl}.cp_gather_kv_score"
+            ):
+                handle = cp_all_gather_full_async(fused_flat, cp_ctx, **ckw)
+        return _CompressorPending(
+            fused_flat, handle, sp, bsz, seqlen, meta, out_dim, profile_label
+        )
 
+    def _wait_cp_gather(self, handle: Any) -> Tuple[_T, _OptT]:
+        if (
+            type(self)._launch is CompressorFP8._launch
+            and type(handle) is _cp.CPCudaAsyncGatherHandle
+        ):
+            if not handle.cp_ctx.unpad_restore_is_prefix:
+                if handle.cp_ctx.unpad_restore.device == handle.gathered.device:
+                    return _cp.cp_wait_gather_raw(handle), handle.cp_ctx.unpad_restore
+        return cp_wait_gather_full(handle), None
+
+    def compute_prefill_fused(self, x: _T, start_pos):
+        bsz, seqlen = (
+            (1, int(x.size(0))) if x.dim() == 2 else (int(x.size(0)), int(x.size(1)))
+        )
+        sp = int(start_pos.item()) if torch.is_tensor(start_pos) else int(start_pos)
+        if not self._pools_ready():
+            return None
         out_dim = (1 + self.overlap) * self.head_dim
         with record_function_range("dsv4.fp8.compressor.prefill.fused_linear"):
-            fused_out = _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
-            N = bsz * seqlen
-            fused_flat = fused_out.reshape(N, -1)
-
-        cp_ctx = self._cp_ctx
-        cp_gather = cp_should_gather(cp_ctx, start_pos)
-        fused_gather_handle = None
-        if cp_gather:
-            assert cp_ctx is not None
-            assert meta is not None, (
-                "CompressorFP8 CP start_prefill requires hoisted "
-                "CompressorMeta; non-CP path may pass meta=None"
+            fused_flat = self._fused_linear(x, self._wkv_wgate_fused).reshape(
+                bsz * seqlen, -1
             )
-            N_full = int(cp_ctx.seq_len_full)
-            assert int(meta.positions.numel()) == N_full, (
-                f"CP compressor meta/token length mismatch: "
-                f"meta={meta.positions.numel()} seq_len_full={N_full}"
-            )
-            # The non-prefix restore destination is the per-forward workspace's
-            # role buffer (``cp_restore_{main,idx}``), selected in the gather
-            # impl by ``cp_role`` — no fresh per-layer alloc here (that churn is
-            # exactly what the workspace buffers eliminate under overlap).
-            gather_stream = cp_gather_stream
-            if gather_stream is None and fused_flat.is_cuda:
-                gather_stream = torch.cuda.Stream(device=fused_flat.device)
-            profile_name = self._cp_profile_name(profile_label)
-            gather_range = "dsv4.fp8.compressor.prefill.cp_gather_kv_score"
-            if profile_label:
-                gather_range = (
-                    f"dsv4.fp8.compressor.prefill.{profile_label}.cp_gather_kv_score"
-                )
-            with record_function_range(gather_range):
-                fused_gather_handle = cp_all_gather_full_async(
-                    fused_flat,
-                    cp_ctx,
-                    stream=gather_stream,
-                    profile_name=profile_name,
-                    workspace=workspace,
-                    cp_role=self._cp_role,
-                )
+        return fused_flat, sp, bsz, seqlen, out_dim
 
-        return _CompressorPending(
-            fused_flat=fused_flat,
-            fused_gather_handle=fused_gather_handle,
-            sp=sp,
-            bsz=bsz,
-            seqlen=seqlen,
-            meta=meta,
-            out_dim=out_dim,
-            profile_label=profile_label,
-            restored_buf=None,
+    def _cp_state_read_eligible(self, meta, cp_ctx) -> bool:
+        bt, sc = self._state_block_table, self._state_pool_3d
+        if not (
+            meta
+            and cp_ctx
+            and sc is not None
+            and bt is not None
+            and int(bt.numel()) > 0
+            and sc.is_cuda
+        ):
+            return False
+        if (
+            not meta.is_batched
+            or meta.seq_start_per_req is None
+            or meta.cu_seq_per_req is None
+        ):
+            return False
+        return _cp_sliced_state_read_needed(meta, cp_ctx, raw_disabled=False)
+
+    def prepare_cp_state_read_payload(
+        self, meta, cp_ctx, *, slot_key="compressor.state_read.payload"
+    ):
+        return _cs._prepare_cp_state_read_payload_core(self, meta, cp_ctx, slot_key)
+
+    def finalize_cp_state_read_cache(
+        self,
+        meta,
+        cp_ctx,
+        prepared,
+        gathered_payload,
+        *,
+        read_cache_slot_key="compressor.state_read_cache",
+    ):
+        return _cs._finalize_cp_state_read_cache_core(
+            self, meta, cp_ctx, prepared, gathered_payload, read_cache_slot_key
         )
 
-    def wait_prefill_gather(self, pending: Optional[_CompressorPending]) -> None:
-        """Fence the split prefill CP gather without writing the FP8 pool.
+    def make_prefill_pending_from_gathered(
+        self,
+        *,
+        fused_flat,
+        sp,
+        bsz,
+        seqlen,
+        out_dim,
+        meta,
+        unpad_restore,
+        state_read_cache_override=None,
+        profile_label=None,
+    ) -> _CompressorPending:
+        p1 = (fused_flat, None, sp, bsz, seqlen, meta, out_dim, profile_label)
+        return _CompressorPending(*p1, unpad_restore, state_read_cache_override)
 
-        CSA overlap uses this to ensure the main compressor's NCCL gather has
-        completed before indexer score/topk, while preserving the baseline
-        order where the main CSA pool write happens after indexer topk.
-        """
+    def wait_prefill_gather(self, pending: Optional[_CompressorPending]) -> None:
         if pending is None or pending.fused_gather_handle is None:
             return
-        wait_range = "dsv4.fp8.compressor.prefill.cp_wait_kv_score"
-        if pending.profile_label:
-            wait_range = (
-                f"dsv4.fp8.compressor.prefill.{pending.profile_label}.cp_wait_kv_score"
-            )
-        with record_function_range(wait_range):
-            pending.fused_flat = cp_wait_gather_full(pending.fused_gather_handle)
+        lbl = f".{pending.profile_label}" if pending.profile_label else ""
+        with record_function_range(
+            f"dsv4.fp8.compressor.prefill{lbl}.cp_wait_kv_score"
+        ):
+            ff, ur = self._wait_cp_gather(pending.fused_gather_handle)
+            pending.fused_flat, pending.unpad_restore = ff, ur
             pending.fused_gather_handle = None
 
     def finish_prefill(self, pending: Optional[_CompressorPending]) -> None:
-        """Drain a :meth:`start_prefill` and write the FP8 KV pool.
-
-        Mirrors the second half of :meth:`forward` (wait → split → launch).
-        ``pending=None`` is a no-op (warmup early-return path from
-        ``start_prefill``).
-        """
         if pending is None:
-            return  # warmup, mirrors forward()'s early return
+            return
         self.wait_prefill_gather(pending)
-        fused_flat = pending.fused_flat
-        out_dim = pending.out_dim
-        meta = pending.meta
-
+        fused_flat, out_dim, meta = pending.fused_flat, pending.out_dim, pending.meta
         with record_function_range("dsv4.fp8.compressor.prefill.split_kv_score"):
-            assert fused_flat.dim() == 2, (
-                f"CompressorFP8 prefill expects flat fused projection, got "
-                f"{tuple(fused_flat.shape)}"
-            )
-            assert fused_flat.size(1) == 2 * out_dim, (
-                f"CompressorFP8 fused hidden mismatch: got {fused_flat.size(1)}, "
-                f"expected {2 * out_dim}"
-            )
-            kv_flat = fused_flat[:, :out_dim]
-            score_flat = fused_flat[:, out_dim:]
-
+            assert fused_flat.dim() == 2 and fused_flat.size(1) == 2 * out_dim
+            kv_flat, score_flat = fused_flat[:, :out_dim], fused_flat[:, out_dim:]
         if meta is None:
-            # Non-CP fallback: rebuild positions/b_idx from sp/bsz/seqlen.
-            device = fused_flat.device
             with record_function_range("dsv4.fp8.compressor.prefill.build_meta"):
-                positions, b_idx = _build_prefill_positions(
-                    pending.sp, pending.bsz, pending.seqlen, device
-                )
-                meta = self.prepare_metadata(
-                    positions, b_idx, has_prefix=pending.sp > 0
-                )
-
-        seq_start = None if meta.is_batched else pending.sp
+                a = (self, pending.sp, pending.bsz, pending.seqlen, fused_flat.device)
+                meta = build_prefill_metadata(*a)
+        kw: Dict[str, Any] = {"seq_start": None if meta.is_batched else pending.sp}
+        src_o = pending.state_read_cache_override
+        if src_o is not None and type(self)._launch is CompressorFP8._launch:
+            kw["state_read_cache_override"] = src_o
+        if pending.unpad_restore is not None:
+            kw["unpad_restore"] = pending.unpad_restore
         with record_function_range("dsv4.fp8.compressor.prefill.launch"):
-            self._launch(kv_flat, score_flat, meta, seq_start=seq_start)
+            self._launch(kv_flat, score_flat, meta, **kw)
 
-    # ----------------------------------------------------------------------
-    # Forward (prefill)
-    # ----------------------------------------------------------------------
     def forward(
-        self,
-        x: torch.Tensor,
-        start_pos,
-        sequence_lengths: Optional[torch.Tensor] = None,
-        meta: Optional[CompressorMeta] = None,
-        *,
-        # REQUIRED, never Optional — see ``start_prefill``: one authoritative
-        # per-forward buffer, always passed (unused on non-CP), no fallback.
-        workspace: "PrefillWorkspace",
-    ) -> Optional[torch.Tensor]:
-        """Prefill entry. ``bsz==1`` (FIFO scheduler).
-
-        Returns ``None`` — downstream readers gather compressed K from the
-        FP8 KV pool directly.
-
-        ``meta`` lets the caller (typically ``attention.py``) hoist the
-        slot-mapping compute out of the per-layer hot path and amortize it
-        across the host compressor and any nested indexer compressor that
-        share the same positions/b_idx. When ``None`` the compressor falls
-        back to the in-body compute path (warmup / standalone / UT).
-        """
-        del sequence_lengths  # not needed: positions derived from start_pos+arange
-        # Phase-3a: accept either flat ``[T_total, dim]`` (vLLM-native /
-        # batched prefill) or legacy ``[B, S, dim]``. The compressor kernels
-        # consume token-major 2D tensors, so the prefill path flattens once
-        # immediately after the fused projection and never reintroduces B.
-        if x.dim() == 2:
-            bsz = 1
-            seqlen = int(x.size(0))
-        else:
-            bsz, seqlen, _ = x.size()
-        sp = (
-            int(start_pos.item())
-            if isinstance(start_pos, torch.Tensor)
-            else int(start_pos)
+        self, x: _T, start_pos, sequence_lengths: _OptT = None, meta=None, *, workspace
+    ) -> _OptT:
+        del sequence_lengths
+        self.finish_prefill(
+            self.start_prefill(x, start_pos, meta=meta, workspace=workspace)
         )
-        # Warmup forward (no pool bound by framework): no-op.
-        if (
-            self._state_pool_3d is None
-            or self._kv_pool_view is None
-            or self._kv_eb <= 0
-        ):
-            return None
-
-        device = x.device
-        out_dim = (1 + self.overlap) * self.head_dim
-        with record_function_range("dsv4.fp8.compressor.prefill.fused_linear"):
-            fused_out = _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
-            N = bsz * seqlen
-            fused_flat = fused_out.reshape(N, -1)
-
-        cp_ctx = self._cp_ctx
-        cp_gather = cp_should_gather(cp_ctx, start_pos)
-        fused_gather_handle = None
-        if cp_gather:
-            assert cp_ctx is not None
-            gather_stream = (
-                torch.cuda.Stream(device=fused_flat.device)
-                if fused_flat.is_cuda
-                else None
-            )
-            # Gather the fused ``[kv | score]`` projection once. This removes
-            # one NCCL launch and keeps the CP path token-major 2D; the split
-            # below is a strided view and the Triton wrappers pass row strides
-            # explicitly.
-            with record_function_range(
-                "dsv4.fp8.compressor.prefill.cp_gather_kv_score"
-            ):
-                fused_gather_handle = cp_all_gather_full_async(
-                    fused_flat,
-                    cp_ctx,
-                    stream=gather_stream,
-                    profile_name=self._cp_profile_name(None),
-                    workspace=workspace,
-                    cp_role=self._cp_role,
-                )
-            assert meta is not None, (
-                "CompressorFP8 CP prefill requires full-sequence metadata from "
-                "rtp_llm.models_py.modules.dsv4.fp8.prefill_meta; rebuilding it "
-                "inside compressor.forward is intentionally disabled."
-            )
-            N = int(cp_ctx.seq_len_full)
-            assert int(meta.positions.numel()) == N, (
-                f"CP compressor meta/token length mismatch: meta={meta.positions.numel()} "
-                f"seq_len_full={N}"
-            )
-            assert fused_gather_handle is not None
-            with record_function_range("dsv4.fp8.compressor.prefill.cp_wait_kv_score"):
-                fused_flat = cp_wait_gather_full(fused_gather_handle)
-
-        with record_function_range("dsv4.fp8.compressor.prefill.split_kv_score"):
-            assert fused_flat.dim() == 2, (
-                f"CompressorFP8 prefill expects flat fused projection, got "
-                f"{tuple(fused_flat.shape)}"
-            )
-            assert fused_flat.size(1) == 2 * out_dim, (
-                f"CompressorFP8 fused hidden mismatch: got {fused_flat.size(1)}, "
-                f"expected {2 * out_dim}"
-            )
-            kv_flat = fused_flat[:, :out_dim]
-            score_flat = fused_flat[:, out_dim:]
-        if meta is None:
-            with record_function_range("dsv4.fp8.compressor.prefill.build_meta"):
-                positions, b_idx = _build_prefill_positions(sp, bsz, seqlen, device)
-                meta = self.prepare_metadata(
-                    positions,
-                    b_idx,
-                    has_prefix=sp > 0,
-                    seq_start_per_req=torch.tensor(
-                        [sp], dtype=torch.long, device=device
-                    ),
-                    cu_seq_per_req=torch.tensor(
-                        [0, seqlen], dtype=torch.long, device=device
-                    ),
-                )
-        # Varlen prefill carries per-request raw arrays, so ``_launch`` routes
-        # through the kernel's BATCHED branch even when CP has only one
-        # request. Legacy scalar metadata keeps the old ``seq_start`` path.
-        seq_start = None if meta.is_batched else sp
-        with record_function_range("dsv4.fp8.compressor.prefill.launch"):
-            self._launch(kv_flat, score_flat, meta, seq_start=seq_start)
         return None
 
-    # ----------------------------------------------------------------------
-    # Forward (decode, vectorized over B)
-    # ----------------------------------------------------------------------
-    def forward_decode_vectorized(
-        self,
-        x: torch.Tensor,
-        start_pos: torch.Tensor,
-        meta: Optional[CompressorMeta] = None,
-        position_ids: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
-        """Batched decode entry. ``position_ids`` enables q_len > 1 verify."""
-        bsz, q_len = int(x.size(0)), int(x.size(1))
-        T = bsz * q_len
+    def _build_decode_meta(self, start_pos, position_ids, bsz: int, q_len: int, dev):
         if position_ids is None:
-            assert q_len == 1, "decode q_len > 1 requires flat position_ids"
-        if (
-            self._state_pool_3d is None
-            or self._kv_pool_view is None
-            or self._kv_eb <= 0
-        ):
+            pos = start_pos.to(device=dev, dtype=torch.long).reshape(bsz)
+            b_idx, ss = torch.arange(bsz, device=dev, dtype=torch.long), pos
+        else:
+            pos = (
+                position_ids.to(device=dev, dtype=torch.long)
+                .reshape(bsz * q_len)
+                .contiguous()
+            )
+            b_idx = (
+                torch.arange(bsz, device=dev, dtype=torch.long)
+                .repeat_interleave(q_len)
+                .contiguous()
+            )
+            ss = pos.view(bsz, q_len)[:, 0].to(torch.long).contiguous()
+        cu = torch.arange(0, (bsz + 1) * q_len, q_len, device=dev, dtype=torch.long)
+        kw = {
+            "has_prefix": True,
+            "is_batched": position_ids is not None and q_len > 1,
+            "seq_start_per_req": ss,
+        }
+        return self.prepare_metadata(pos, b_idx, **kw, cu_seq_per_req=cu)
+
+    def forward_decode_vectorized(self, x, start_pos, meta=None, position_ids=None):
+        bsz, q_len = int(x.size(0)), int(x.size(1))
+        assert position_ids is not None or q_len == 1
+        if not self._pools_ready():
             return None
-
-        device = x.device
-        out_dim = (1 + self.overlap) * self.head_dim
-        fused_out = _linear_bf16_bf16_fp32(x, self._wkv_wgate_fused)
-        kv, score = fused_out[..., :out_dim], fused_out[..., out_dim:]
-
-        # ``kv`` and ``score`` are last-dim slices of ``fused_out``. Keep
-        # them as strided row views instead of materialising two BF16 copy
-        # kernels; the Triton writer consumes row stride explicitly.
-        kv_flat = kv.view(T, -1)
-        score_flat = score.view(T, -1)
+        T, out_dim = bsz * q_len, (1 + self.overlap) * self.head_dim
+        fused = self._fused_linear(x, self._wkv_wgate_fused)
         if meta is None:
-            if position_ids is None:
-                positions = start_pos.to(device=device, dtype=torch.long).reshape(bsz)
-                b_idx = torch.arange(bsz, device=device, dtype=torch.long)
-                cu_seq_per_req = torch.arange(
-                    0, bsz + 1, device=device, dtype=torch.int64
-                )
-                meta = self.prepare_metadata(
-                    positions,
-                    b_idx,
-                    has_prefix=True,
-                    seq_start_per_req=positions,
-                    cu_seq_per_req=cu_seq_per_req,
-                )
-            else:
-                positions = (
-                    position_ids.to(device=device, dtype=torch.long)
-                    .reshape(T)
-                    .contiguous()
-                )
-                b_idx = torch.arange(bsz, device=device, dtype=torch.long)
-                b_idx = b_idx.repeat_interleave(q_len).contiguous()
-                position_ids_2d = positions.view(bsz, q_len)
-                cu_seq_per_req = torch.arange(
-                    0,
-                    (bsz + 1) * q_len,
-                    q_len,
-                    device=device,
-                    dtype=torch.long,
-                )
-                meta = self.prepare_metadata(
-                    positions,
-                    b_idx,
-                    has_prefix=True,
-                    is_batched=q_len > 1,
-                    seq_start_per_req=position_ids_2d[:, 0].to(torch.long).contiguous(),
-                    cu_seq_per_req=cu_seq_per_req,
-                )
-        self._launch(kv_flat, score_flat, meta)
+            meta = self._build_decode_meta(
+                start_pos, position_ids, bsz, q_len, x.device
+            )
+        self._launch(
+            fused[..., :out_dim].view(T, -1),
+            fused[..., out_dim:].view(T, -1),
+            meta,
+            is_decode=True,
+        )
         return None
 
 
-# ---------------------------------------------------------------------------
-# Free helpers — exposed so the attention layer can build positions/b_idx
-# once per forward and feed them through ``prepare_metadata`` / ``forward``.
-# ---------------------------------------------------------------------------
-def _build_prefill_positions(
-    sp: int, bsz: int, seqlen: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``positions = sp + arange(seqlen)`` flat ``[seqlen]``; ``b_idx``
-    all-zeros ``[seqlen]``.
-
-    Single-request helper only — batched prefill feeds
-    ``(position_ids, req_id_per_token)`` straight into
-    ``compressor.prepare_metadata`` so this builder must not be reached
-    from a batched call site.
-    """
-    assert bsz == 1, (
-        f"_build_prefill_positions is the legacy B==1 helper; got bsz={bsz}. "
-        "Varlen callers must use position_ids / req_id_per_token directly."
-    )
-    positions = torch.arange(sp, sp + seqlen, device=device, dtype=torch.long)
-    b_idx = torch.zeros(seqlen, device=device, dtype=torch.long)
-    return positions, b_idx
+def _build_prefill_positions(sp: int, bsz: int, seqlen: int, device):
+    assert bsz == 1, f"_build_prefill_positions is B==1 only; got bsz={bsz}"
+    p = torch.arange(sp, sp + seqlen, device=device, dtype=torch.long)
+    return p, torch.zeros(seqlen, device=device, dtype=torch.long)
 
 
-def build_prefill_metadata(
-    compressor: "CompressorFP8", sp: int, bsz: int, seqlen: int, device: torch.device
-) -> CompressorMeta:
-    """Convenience: build positions/b_idx + ``CompressorMeta`` in one call."""
-    positions, b_idx = _build_prefill_positions(sp, bsz, seqlen, device)
-    return compressor.prepare_metadata(
-        positions,
-        b_idx,
-        has_prefix=sp > 0,
-        seq_start_per_req=torch.tensor([sp], dtype=torch.long, device=device),
-        cu_seq_per_req=torch.tensor([0, seqlen], dtype=torch.long, device=device),
-    )
+def build_prefill_metadata(compressor, sp: int, bsz: int, seqlen: int, device):
+    pos, b_idx = _build_prefill_positions(sp, bsz, seqlen, device)
+    ss = torch.tensor([sp], dtype=torch.long, device=device)
+    cu = torch.tensor([0, seqlen], dtype=torch.long, device=device)
+    kw = {"has_prefix": sp > 0, "seq_start_per_req": ss, "cu_seq_per_req": cu}
+    return compressor.prepare_metadata(pos, b_idx, **kw)
 
 
 def build_prepare_metadata_args(
@@ -1354,74 +517,34 @@ def build_prepare_metadata_args(
     device: torch.device,
     sp_int: int,
     seqlen: int,
-    position_ids: Optional[torch.Tensor] = None,
-    req_id_per_token: Optional[torch.Tensor] = None,
-    seq_start_per_req: Optional[torch.Tensor] = None,
-    cu_seqlens: Optional[torch.Tensor] = None,
+    position_ids: _OptT = None,
+    req_id_per_token: _OptT = None,
+    seq_start_per_req: _OptT = None,
+    cu_seqlens: _OptT = None,
 ) -> Dict[str, Any]:
-    """Return the kwargs dict for ``CompressorFP8.prepare_metadata``,
-    branching on ``use_varlen``. Single source of truth for the three
-    call sites that used to inline this dispatch:
-
-      * ``Attention._build_compressor_meta`` (HCA + standalone CSA path)
-      * ``Attention._build_csa_prefill_meta`` (CSA inline that shares the
-        pool bind with ``IndexerFP8.prepare``)
-      * ``IndexerFP8.prepare`` nested compressor hoist
-
-    Under varlen we pass the upper-layer-derived per-request tensors
-    straight through; the legacy B==1 path collapses to the same
-    ``(arange(sp, sp+T), zeros)`` pair ``_build_prefill_positions`` produces
-    so bisecting between the two stays bit-equal.
-
-    ``seq_start_per_req`` accepts either ``sp_per_req`` (Attention) or
-    ``prefix_lengths`` (Indexer); both are forwarded as int64 per-request
-    metadata for the compressor varlen raw path.
-    """
-    if use_varlen:
-        assert (
-            position_ids is not None
-            and req_id_per_token is not None
-            and seq_start_per_req is not None
-            and cu_seqlens is not None
-        ), "varlen dispatch requires position_ids/req_id_per_token/seq_start_per_req/cu_seqlens"
-        return dict(
-            positions=position_ids.to(device=device, dtype=torch.long)
-            .reshape(-1)
-            .contiguous(),
-            b_idx=req_id_per_token.to(device=device, dtype=torch.long)
-            .reshape(-1)
-            .contiguous(),
-            has_prefix=has_prefix,
-            is_batched=True,
-            seq_start_per_req=seq_start_per_req.to(device=device, dtype=torch.long)
-            .reshape(-1)
-            .contiguous(),
-            cu_seq_per_req=cu_seqlens.to(device=device, dtype=torch.long)
-            .reshape(-1)
-            .contiguous(),
+    if not use_varlen:
+        pos, b_idx = _build_prefill_positions(sp_int, 1, seqlen, device)
+        ss = cu = None
+    else:
+        assert None not in (
+            position_ids,
+            req_id_per_token,
+            seq_start_per_req,
+            cu_seqlens,
         )
-    positions, b_idx = _build_prefill_positions(sp_int, 1, seqlen, device)
+        _to_l = lambda t: t.to(device=device, dtype=torch.long).reshape(-1).contiguous()
+        pos, b_idx, ss, cu = map(
+            _to_l, (position_ids, req_id_per_token, seq_start_per_req, cu_seqlens)
+        )
     return dict(
-        positions=positions,
+        positions=pos,
         b_idx=b_idx,
         has_prefix=has_prefix,
-        is_batched=False,
-        seq_start_per_req=None,
-        cu_seq_per_req=None,
+        is_batched=use_varlen,
+        seq_start_per_req=ss,
+        cu_seq_per_req=cu,
     )
 
 
-def build_decode_metadata(
-    compressor: "CompressorFP8", start_pos: torch.Tensor, bsz: int
-) -> CompressorMeta:
-    device = start_pos.device
-    positions = start_pos.to(device=device, dtype=torch.long).reshape(bsz).contiguous()
-    b_idx = torch.arange(bsz, device=device, dtype=torch.long)
-    cu_seq_per_req = torch.arange(0, bsz + 1, device=device, dtype=torch.long)
-    return compressor.prepare_metadata(
-        positions,
-        b_idx,
-        has_prefix=True,
-        seq_start_per_req=positions,
-        cu_seq_per_req=cu_seq_per_req,
-    )
+def build_decode_metadata(compressor, start_pos: _T, bsz: int):
+    return compressor._build_decode_meta(start_pos, None, bsz, 1, start_pos.device)

@@ -21,15 +21,9 @@ namespace persistent {
 constexpr int kThreadsPerBlock = 1024;
 constexpr int RADIX            = 256;
 
-// Medium path: all shared state in dynamic smem (no static __shared__,
-// which would inflate the kernel's smem footprint and kill occupancy
-// for the decode/trivial paths).
-constexpr size_t   kMediumHistBytes    = 2 * (RADIX + 128) * sizeof(int);                                // 3072
-constexpr size_t   kMediumScalarsBytes = 5 * sizeof(int);                                                // 20
-constexpr size_t   kMediumHeaderSize   = (kMediumHistBytes + kMediumScalarsBytes + 127) & ~size_t(127);  // 3200
-constexpr int      MAX_BUFFERED_ITEMS  = 4096;
-constexpr size_t   kSmemMedium         = kMediumHeaderSize + 2 * MAX_BUFFERED_ITEMS * sizeof(int);  // 35968
-constexpr uint32_t RADIX_THRESHOLD     = 32768;
+// Decode & medium path (histogram_2048_topk): 8192 ints = 32 KiB dynamic smem.
+constexpr size_t   kSmemMedium     = 8192 * sizeof(int);
+constexpr uint32_t RADIX_THRESHOLD = 32768;
 
 // Decode path constants
 constexpr int      kDecodeBins        = 2048;
@@ -45,13 +39,6 @@ constexpr size_t kFixedSmemLarge = ((RADIX + RADIX + 5) * sizeof(uint32_t) + 15)
 __device__ __forceinline__ auto convert_to_uint32_v2(float x) -> uint32_t {
     uint32_t bits = __float_as_uint(x);
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-}
-
-__device__ __forceinline__ auto convert_to_uint8(float x) -> uint8_t {
-    __half   h    = __float2half_rn(x);
-    uint16_t bits = __half_as_ushort(h);
-    uint16_t key  = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
-    return static_cast<uint8_t>(key >> 8);
 }
 
 // ============================================================================
@@ -99,6 +86,15 @@ load_float4_predicated(const float* ptr, int base, int seq_len, float& v0, float
     v3 = __uint_as_float(r3);
 }
 
+__device__ __forceinline__ void load_float4_maybe_pred(
+    const float* logits, int base, int seq_len, bool row_aligned, float& v0, float& v1, float& v2, float& v3) {
+    if (row_aligned && base + 3 < seq_len) {
+        load_float4(logits + base, v0, v1, v2, v3);
+    } else {
+        load_float4_predicated(logits + base, base, seq_len, v0, v1, v2, v3);
+    }
+}
+
 // ============================================================================
 // Large path: inter-CTA coordination state (one per group)
 // ============================================================================
@@ -109,7 +105,10 @@ struct RadixRowState {
     uint32_t prefix;
     int      arrival_counter;
     int      output_counter;
+    int      exit_counter;
 };
+
+static_assert(sizeof(RadixRowState) % sizeof(uint32_t) == 0, "RadixRowState must be 4-byte word aligned");
 
 // ============================================================================
 // Kernel parameters
@@ -129,9 +128,13 @@ struct PersistentTopKParams {
 };
 
 // ============================================================================
-// Decode path: 2048-bin histogram for short sequences (seq_len <= 8192)
+// Decode & Medium path: vectorized 2048-bin histogram (seq_len <= RADIX_THRESHOLD)
 // Uses 11-bit half-precision bins for fine granularity.
-// One histogram pass typically suffices since 8192/2048 = 4 elements/bin avg.
+// For seq_len <= HIST2048_THRESHOLD (8192), caches per-element bins in registers
+// (`UseRegBins=true`). For 8192 < seq_len <= RADIX_THRESHOLD (32768), re-reads
+// logits cleanly from L2 in Phase 2 (`UseRegBins=false`) with zero register bloat
+// and an exact unbuffered 4-pass FP32 radix fallback if the threshold bucket
+// exceeds the shared equality buffer (`DBUF`).
 // ============================================================================
 
 // 11-bit bin from half-precision representation (ascending: high values -> high
@@ -143,12 +146,15 @@ __device__ __forceinline__ uint32_t decode_bin(float x) {
     return key >> 5;
 }
 
-template<int TopK>
+template<int TopK, bool UseRegBins = true>
 __device__ __noinline__ void
 histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ output_indices, int32_t seq_len) {
     extern __shared__ int decode_smem[];
     const int             tx   = threadIdx.x;
     const int             lane = tx & 31;
+
+    // Ensure any prior row on this CTA has finished reading shared memory.
+    __syncthreads();
 
     // ---- Layout constants ----
     constexpr int SBASE                = 8192 - 8;            // 8184
@@ -173,7 +179,7 @@ histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ outp
 
     // ---- Phase 1: Build 2048-bin histogram with float4 vectorized loads ----
     int*     histo = decode_smem;
-    uint16_t reg_bins[MAX_ITEMS_PER_THREAD];
+    uint16_t reg_bins[UseRegBins ? MAX_ITEMS_PER_THREAD : 1];
     int      nitems = 0;
 
     for (int i = tx; i < kDecodeBins; i += kThreadsPerBlock) {
@@ -187,25 +193,33 @@ histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ outp
     for (int i = tx; i < n_vec; i += kThreadsPerBlock) {
         const int base = i << 2;
         float     v0, v1, v2, v3;
+        load_float4_maybe_pred(logits, base, seq_len, row_aligned, v0, v1, v2, v3);
 
-        if (row_aligned && base + 3 < seq_len) {
-            load_float4(logits + base, v0, v1, v2, v3);
-        } else {
-            load_float4_predicated(logits + base, base, seq_len, v0, v1, v2, v3);
+        const uint16_t b0 = static_cast<uint16_t>(decode_bin(v0));
+        const uint16_t b1 = static_cast<uint16_t>(decode_bin(v1));
+        const uint16_t b2 = static_cast<uint16_t>(decode_bin(v2));
+        const uint16_t b3 = static_cast<uint16_t>(decode_bin(v3));
+        if constexpr (UseRegBins) {
+            reg_bins[nitems++] = b0;
+            reg_bins[nitems++] = b1;
+            reg_bins[nitems++] = b2;
+            reg_bins[nitems++] = b3;
         }
-
-        const uint16_t b0  = static_cast<uint16_t>(decode_bin(v0));
-        const uint16_t b1  = static_cast<uint16_t>(decode_bin(v1));
-        const uint16_t b2  = static_cast<uint16_t>(decode_bin(v2));
-        const uint16_t b3  = static_cast<uint16_t>(decode_bin(v3));
-        reg_bins[nitems++] = b0;
-        reg_bins[nitems++] = b1;
-        reg_bins[nitems++] = b2;
-        reg_bins[nitems++] = b3;
-        atomicAdd(&histo[b0], 1);
-        atomicAdd(&histo[b1], 1);
-        atomicAdd(&histo[b2], 1);
-        atomicAdd(&histo[b3], 1);
+        if (base + 3 < seq_len) {
+            atomicAdd(&histo[b0], 1);
+            atomicAdd(&histo[b1], 1);
+            atomicAdd(&histo[b2], 1);
+            atomicAdd(&histo[b3], 1);
+        } else {
+            if (base < seq_len)
+                atomicAdd(&histo[b0], 1);
+            if (base + 1 < seq_len)
+                atomicAdd(&histo[b1], 1);
+            if (base + 2 < seq_len)
+                atomicAdd(&histo[b2], 1);
+            if (base + 3 < seq_len)
+                atomicAdd(&histo[b3], 1);
+        }
     }
     __syncthreads();
 
@@ -237,28 +251,46 @@ histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ outp
     const int threshold = decode_smem[SBASE + sTHR];
 
     // ---- Phase 2: Collection with warp-aggregated atomicAdds ----
-    int*      bufs[2]   = {decode_smem + BOFF, decode_smem + BOFF + DBUF};
-    const int sOUT_abs  = SBASE + sOUT;
-    const int sBUF0_abs = SBASE + sBUF0;
+    int*           bufs[2]     = {decode_smem + BOFF, decode_smem + BOFF + DBUF};
+    const int      sOUT_abs    = SBASE + sOUT;
+    const int      sBUF0_abs   = SBASE + sBUF0;
+    const uint32_t uthr        = static_cast<uint32_t>(threshold);
+    const int      n_vec_iters = (n_vec + kThreadsPerBlock - 1) / kThreadsPerBlock;
 
     {
-        const uint32_t uthr        = static_cast<uint32_t>(threshold);
-        int            item        = 0;
-        const int      n_vec_iters = (n_vec + kThreadsPerBlock - 1) / kThreadsPerBlock;
+        int item = 0;
 
         for (int iter = 0; iter < n_vec_iters; iter++) {
             const int  i         = tx + iter * kThreadsPerBlock;
             const bool vec_valid = (i < n_vec);
             const int  base_idx  = i << 2;
 
+            uint16_t bins4[4] = {0, 0, 0, 0};
+            if constexpr (!UseRegBins) {
+                if (vec_valid) {
+                    float v0, v1, v2, v3;
+                    load_float4_maybe_pred(logits, base_idx, seq_len, row_aligned, v0, v1, v2, v3);
+                    bins4[0] = static_cast<uint16_t>(decode_bin(v0));
+                    bins4[1] = static_cast<uint16_t>(decode_bin(v1));
+                    bins4[2] = static_cast<uint16_t>(decode_bin(v2));
+                    bins4[3] = static_cast<uint16_t>(decode_bin(v3));
+                }
+            }
+
 #pragma unroll 4
             for (int sub = 0; sub < 4; sub++) {
-                const int elem_idx = base_idx + sub;
-                uint32_t  bin      = 0;
-                if (vec_valid)
-                    bin = reg_bins[item++];
-                const bool is_above = vec_valid && (bin > uthr);
-                const bool is_equal = vec_valid && (bin == uthr);
+                const int  elem_idx   = base_idx + sub;
+                const bool elem_valid = vec_valid && (elem_idx < seq_len);
+                uint32_t   bin        = 0;
+                if constexpr (UseRegBins) {
+                    if (vec_valid)
+                        bin = reg_bins[item++];
+                } else {
+                    if (elem_valid)
+                        bin = bins4[sub];
+                }
+                const bool is_above = elem_valid && (bin > uthr);
+                const bool is_equal = elem_valid && (bin == uthr);
 
                 const uint32_t above_mask = __ballot_sync(0xffffffff, is_above);
                 if (above_mask) {
@@ -308,9 +340,118 @@ histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ outp
         return;
     }
 
+    // ---- Rare overflow fallback (> DBUF elements tied in threshold FP16 bin) ----
+    if (raw_buf0 > DBUF) {
+        uint32_t prefix = 0;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int      bit_offset = 24 - pass * 8;
+            const uint32_t match_mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+
+            for (int i = tx; i < RADIX + 1; i += kThreadsPerBlock) {
+                decode_smem[i] = 0;
+            }
+            __syncthreads();
+
+            for (int i = tx; i < n_vec; i += kThreadsPerBlock) {
+                const int base = i << 2;
+                float     vals[4];
+                load_float4_maybe_pred(logits, base, seq_len, row_aligned, vals[0], vals[1], vals[2], vals[3]);
+#pragma unroll 4
+                for (int sub = 0; sub < 4; ++sub) {
+                    if (base + sub < seq_len && decode_bin(vals[sub]) == uthr) {
+                        const uint32_t fp32 = convert_to_uint32_v2(vals[sub]);
+                        if ((fp32 & match_mask) == prefix) {
+                            atomicAdd(&decode_smem[(fp32 >> bit_offset) & 0xFF], 1);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int bin_count  = (tx < RADIX) ? decode_smem[tx] : 0;
+            int       bin_prefix = 0, bin_total = 0;
+            BlockScanT(scan_storage).ExclusiveSum(bin_count, bin_prefix, bin_total);
+            if (tx <= RADIX) {
+                decode_smem[tx] = bin_total - bin_prefix;
+            }
+            __syncthreads();
+
+            if (tx < RADIX) {
+                const int count_ge = decode_smem[tx];
+                const int count_gt = decode_smem[tx + 1];
+                if (count_ge >= remaining_k && count_gt < remaining_k) {
+                    decode_smem[SBASE + sREF] = tx;
+                    decode_smem[SBASE + sFIN] = remaining_k - count_gt;
+                }
+            }
+            __syncthreads();
+
+            const int ref_thr  = decode_smem[SBASE + sREF];
+            const int count_gt = decode_smem[ref_thr + 1];
+            remaining_k -= count_gt;
+
+            for (int iter = 0; iter < n_vec_iters; ++iter) {
+                const int  i         = tx + iter * kThreadsPerBlock;
+                const bool vec_valid = (i < n_vec);
+                const int  base      = i << 2;
+                float      vals[4]   = {
+                    __uint_as_float(0xFF800000u),
+                    __uint_as_float(0xFF800000u),
+                    __uint_as_float(0xFF800000u),
+                    __uint_as_float(0xFF800000u),
+                };
+                if (vec_valid) {
+                    load_float4_maybe_pred(logits, base, seq_len, row_aligned, vals[0], vals[1], vals[2], vals[3]);
+                }
+#pragma unroll 4
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int elem_idx = base + sub;
+                    bool      emit_gt  = false;
+                    bool      emit_eq  = false;
+                    if (vec_valid && elem_idx < seq_len && decode_bin(vals[sub]) == uthr) {
+                        const uint32_t fp32 = convert_to_uint32_v2(vals[sub]);
+                        if ((fp32 & match_mask) == prefix) {
+                            const int bin = static_cast<int>((fp32 >> bit_offset) & 0xFF);
+                            if (bin > ref_thr) {
+                                emit_gt = true;
+                            } else if (pass == 3 && bin == ref_thr) {
+                                emit_eq = true;
+                            }
+                        }
+                    }
+                    const uint32_t gt_mask = __ballot_sync(0xffffffff, emit_gt);
+                    if (gt_mask) {
+                        const int gt_count = __popc(gt_mask);
+                        const int gt_rank  = __popc(gt_mask & ((1u << lane) - 1));
+                        int       gt_base;
+                        if (lane == 0) {
+                            gt_base = atomicAdd(&decode_smem[sOUT_abs], gt_count);
+                        }
+                        gt_base = __shfl_sync(0xffffffff, gt_base, 0);
+                        if (emit_gt) {
+                            output_indices[gt_base + gt_rank] = elem_idx;
+                        }
+                    }
+                    if (pass == 3 && emit_eq) {
+                        const int slot = atomicAdd(&decode_smem[SBASE + sFIN], -1);
+                        if (slot > 0) {
+                            output_indices[TopK - slot] = elem_idx;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (remaining_k <= 0) {
+                break;
+            }
+            prefix |= (static_cast<uint32_t>(ref_thr) << bit_offset);
+        }
+        return;
+    }
+
     // ---- Phase 3: Deferred refinement (rare path) ----
     int*      refine[2] = {decode_smem, decode_smem + RHIST};
-    const int num_buf0  = (raw_buf0 < DBUF) ? raw_buf0 : DBUF;
+    const int num_buf0  = raw_buf0;
 
     for (int i = tx; i < RHIST; i += kThreadsPerBlock) {
         refine[0][i] = 0;
@@ -407,181 +548,6 @@ histogram_2048_topk(const float* __restrict__ logits, int32_t* __restrict__ outp
 }
 
 // ============================================================================
-// Medium path: coarse FP16 histogram + 4-pass FP32 radix refinement
-// For sequences 8K < seq_len <= 64K.
-// ============================================================================
-
-// Adapted from:
-// https://github.com/sgl-project/sglang/blob/v0.5.8/sgl-kernel/csrc/elementwise/topk.cu#L87
-// by: DarkSharpness
-// which at the same time is an optimized topk kernel copied from tilelang
-// kernel
-template<int TopK>
-__device__ __noinline__ void
-histogram_256_topk(const float* __restrict__ logits, int* __restrict__ output_indices, int logits_offset, int seq_len) {
-    // All shared state lives in dynamic shared memory to avoid static
-    extern __shared__ char medium_smem[];
-
-    int(*shared_histogram)[RADIX + 128] = reinterpret_cast<int(*)[RADIX + 128]>(medium_smem);
-    int* medium_scalars                 = reinterpret_cast<int*>(medium_smem + kMediumHistBytes);
-    int& shared_output_count            = medium_scalars[0];
-    int& shared_threshold_bin           = medium_scalars[1];
-    int* shared_buffered_count          = &medium_scalars[2];
-    int& shared_final_k                 = medium_scalars[4];
-    int(*buffered_indices)[MAX_BUFFERED_ITEMS] =
-        reinterpret_cast<int(*)[MAX_BUFFERED_ITEMS]>(medium_smem + kMediumHeaderSize);
-
-    const int thread_id   = threadIdx.x;
-    int       remaining_k = TopK;
-
-    if (thread_id < RADIX + 1) {
-        shared_histogram[0][thread_id] = 0;
-    }
-    __syncthreads();
-
-    for (int idx = thread_id; idx < seq_len; idx += kThreadsPerBlock) {
-        const auto bin = convert_to_uint8(logits[idx + logits_offset]);
-        atomicAdd(&shared_histogram[0][bin], 1);
-    }
-    __syncthreads();
-
-    auto compute_cumulative_sum = [&]() {
-#pragma unroll 8
-        for (int i = 0; i < 8; ++i) {
-            if (__builtin_expect(thread_id < RADIX, 1)) {
-                const int stride     = 1 << i;
-                const int src_buffer = i & 1;
-                const int dst_buffer = src_buffer ^ 1;
-                int       value      = shared_histogram[src_buffer][thread_id];
-                if (thread_id < RADIX - stride) {
-                    value += shared_histogram[src_buffer][thread_id + stride];
-                }
-                shared_histogram[dst_buffer][thread_id] = value;
-            }
-            __syncthreads();
-        }
-    };
-
-    compute_cumulative_sum();
-
-    if (thread_id < RADIX && shared_histogram[0][thread_id] > remaining_k
-        && shared_histogram[0][thread_id + 1] <= remaining_k) {
-        shared_threshold_bin     = thread_id;
-        shared_buffered_count[0] = 0;
-        shared_output_count      = 0;
-    }
-    __syncthreads();
-
-    const int threshold_bin = shared_threshold_bin;
-    remaining_k -= shared_histogram[0][threshold_bin + 1];
-
-    if (remaining_k == 0) {
-        for (int idx = thread_id; idx < seq_len; idx += kThreadsPerBlock) {
-            const int bin = convert_to_uint8(logits[idx + logits_offset]);
-            if (bin > threshold_bin) {
-                const int output_pos       = atomicAdd(&shared_output_count, 1);
-                output_indices[output_pos] = idx;
-            }
-        }
-        __syncthreads();
-        return;
-    }
-
-    __syncthreads();
-    if (thread_id < RADIX + 1) {
-        shared_histogram[0][thread_id] = 0;
-    }
-    __syncthreads();
-
-    for (int idx = thread_id; idx < seq_len; idx += kThreadsPerBlock) {
-        const float logit_value = logits[idx + logits_offset];
-        const int   bin         = convert_to_uint8(logit_value);
-        if (bin > threshold_bin) {
-            const int output_pos       = atomicAdd(&shared_output_count, 1);
-            output_indices[output_pos] = idx;
-        } else if (bin == threshold_bin) {
-            const int buffer_pos = atomicAdd(&shared_buffered_count[0], 1);
-            if (__builtin_expect(buffer_pos < MAX_BUFFERED_ITEMS, 1)) {
-                buffered_indices[0][buffer_pos] = idx;
-                const uint32_t fp32_bits        = convert_to_uint32_v2(logit_value);
-                const int      next_bin         = (fp32_bits >> 24) & 0xFF;
-                atomicAdd(&shared_histogram[0][next_bin], 1);
-            }
-        }
-    }
-    __syncthreads();
-
-#pragma unroll 4
-    for (int pass = 0; pass < 4; ++pass) {
-        const int src_buffer   = pass % 2;
-        const int dst_buffer   = src_buffer ^ 1;
-        const int raw_buffered = shared_buffered_count[src_buffer];
-        const int num_buffered = (raw_buffered < MAX_BUFFERED_ITEMS) ? raw_buffered : MAX_BUFFERED_ITEMS;
-
-        compute_cumulative_sum();
-
-        if (thread_id < RADIX && shared_histogram[0][thread_id] > remaining_k
-            && shared_histogram[0][thread_id + 1] <= remaining_k) {
-            shared_threshold_bin              = thread_id;
-            shared_buffered_count[dst_buffer] = 0;
-            shared_final_k                    = remaining_k - shared_histogram[0][thread_id + 1];
-        }
-        __syncthreads();
-
-        const int threshold_bin = shared_threshold_bin;
-        remaining_k -= shared_histogram[0][threshold_bin + 1];
-        const int bit_offset = 24 - pass * 8;
-
-        if (remaining_k == 0) {
-            for (int i = thread_id; i < num_buffered; i += kThreadsPerBlock) {
-                const int      idx       = buffered_indices[src_buffer][i];
-                const uint32_t fp32_bits = convert_to_uint32_v2(logits[idx + logits_offset]);
-                const int      bin       = (fp32_bits >> bit_offset) & 0xFF;
-                if (bin > threshold_bin) {
-                    const int output_pos       = atomicAdd(&shared_output_count, 1);
-                    output_indices[output_pos] = idx;
-                }
-            }
-            __syncthreads();
-            break;
-        }
-
-        __syncthreads();
-        if (thread_id < RADIX + 1) {
-            shared_histogram[0][thread_id] = 0;
-        }
-        __syncthreads();
-
-        for (int i = thread_id; i < num_buffered; i += kThreadsPerBlock) {
-            const int      idx         = buffered_indices[src_buffer][i];
-            const float    logit_value = logits[idx + logits_offset];
-            const uint32_t fp32_bits   = convert_to_uint32_v2(logit_value);
-            const int      bin         = (fp32_bits >> bit_offset) & 0xFF;
-            if (bin > threshold_bin) {
-                const int output_pos       = atomicAdd(&shared_output_count, 1);
-                output_indices[output_pos] = idx;
-            } else if (bin == threshold_bin) {
-                if (pass == 3) {
-                    const int slot = atomicAdd(&shared_final_k, -1);
-                    if (slot > 0) {
-                        output_indices[TopK - slot] = idx;
-                    }
-                } else {
-                    const int buffer_pos = atomicAdd(&shared_buffered_count[dst_buffer], 1);
-                    if (__builtin_expect(buffer_pos < MAX_BUFFERED_ITEMS, 1)) {
-                        buffered_indices[dst_buffer][buffer_pos] = idx;
-                        const int next_bit_offset                = bit_offset - 8;
-                        const int next_bin                       = (fp32_bits >> next_bit_offset) & 0xFF;
-                        atomicAdd(&shared_histogram[0][next_bin], 1);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// ============================================================================
 // Inter-CTA sync primitives
 // ============================================================================
 
@@ -613,6 +579,18 @@ __device__ __forceinline__ void st_release(int* ptr, int val) {
     __threadfence();
     atomicExch(ptr, val);
 #endif
+}
+
+__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* ptr, int val) {
+    int old = 0;
+#if (__CUDA_ARCH__ >= 700)
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+#else
+    __threadfence();
+    old = atomicAdd(ptr, val);
+    __threadfence();
+#endif
+    return old;
 }
 
 __device__ __forceinline__ void wait_ge(int* ptr, int target_val, int thread_idx) {
@@ -838,6 +816,7 @@ __device__ void radix_topk(const float* __restrict__ row_input,
             }
         }
     }
+    __syncthreads();
 }
 
 // ============================================================================
@@ -875,12 +854,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2) persistent_topk_kernel(Pe
     uint32_t* shared_ordered  = reinterpret_cast<uint32_t*>(smem_raw + kFixedSmemLarge);
 
     // RadixRowState for multi-CTA cooperative radix.
-    // Zero-initialization is done host-side via cudaMemsetAsync before launch,
-    // giving all CTAs a stream-ordered happens-before edge. CTA0-only in-kernel
-    // init cannot synchronize with CTA1+'s first inter-CTA barrier release.
-    RadixRowState* state = &params.row_states[group_id];
+    // Pre-zeroed once on initial/resized allocation and self-reset wait-freely
+    // by the last departing CTA via exit_counter below.
+    RadixRowState* state = (params.row_states != nullptr) ? &params.row_states[group_id] : nullptr;
 
     int            barrier_phase = 0;
+    uint32_t       radix_iter    = 0;
     const uint32_t total_iters   = (params.num_rows + num_groups - 1) / num_groups;
 
     for (uint32_t iter = 0; iter < total_iters; iter++) {
@@ -889,32 +868,58 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2) persistent_topk_kernel(Pe
         if (row_idx >= params.num_rows)
             break;
 
-        const uint32_t seq_len    = params.lengths[row_idx];
-        int32_t*       row_output = params.output + row_idx * params.top_k;
-        const float*   row_input  = params.input + row_idx * params.stride;
+        const int32_t raw_len = params.lengths[row_idx];
+        uint32_t      seq_len = (raw_len > 0) ? static_cast<uint32_t>(raw_len) : 0u;
+        if (seq_len > params.stride) {
+            seq_len = params.stride;
+        }
+        // Non-cooperative launches pass row_states == nullptr and dynamic smem
+        // sized to kSmemMedium; never allow a row exceeding RADIX_THRESHOLD to
+        // fall through into radix_topk (which would dereference nullptr and
+        // overrun shared_ordered).
+        if (state == nullptr && seq_len > RADIX_THRESHOLD) {
+            seq_len = RADIX_THRESHOLD;
+        }
+        int32_t*     row_output = params.output + static_cast<uint64_t>(row_idx) * params.top_k;
+        const float* row_input  = params.input + static_cast<uint64_t>(row_idx) * params.stride;
 
-        if (seq_len <= RADIX_THRESHOLD) {
+        if (seq_len <= static_cast<uint32_t>(TopK)) {
             if (cta_in_group == 0) {
-                if (seq_len <= static_cast<uint32_t>(TopK)) {
-                    // Trivial case: seq_len <= TopK
-                    for (uint32_t i = tx; i < static_cast<uint32_t>(TopK); i += kThreadsPerBlock) {
-                        row_output[i] = (i < seq_len) ? static_cast<int32_t>(i) : -1;
-                    }
-                } else if (seq_len <= static_cast<uint32_t>(HIST2048_THRESHOLD)) {
-                    histogram_2048_topk<TopK>(row_input, row_output, seq_len);
-                } else {
-                    histogram_256_topk<TopK>(row_input, row_output, 0, seq_len);
+                for (uint32_t i = tx; i < static_cast<uint32_t>(TopK); i += kThreadsPerBlock) {
+                    row_output[i] = (i < seq_len) ? static_cast<int32_t>(i) : -1;
                 }
             }
             continue;
         }
+        if (seq_len <= static_cast<uint32_t>(HIST2048_THRESHOLD)) {
+            if (cta_in_group == 0) {
+                histogram_2048_topk<TopK, true>(row_input, row_output, seq_len);
+            }
+            continue;
+        }
+        if (seq_len <= RADIX_THRESHOLD && ctas_per_group == 1) {
+            histogram_2048_topk<TopK, false>(row_input, row_output, seq_len);
+            continue;
+        }
+        if (state == nullptr) {
+            continue;
+        }
 
-        const uint32_t my_chunk_start = cta_in_group * chunk_size;
+        uint32_t row_chunk_size = chunk_size;
+        if (seq_len <= RADIX_THRESHOLD
+            || static_cast<uint64_t>(seq_len) < static_cast<uint64_t>(ctas_per_group) * chunk_size) {
+            const uint32_t per_cta = (seq_len + ctas_per_group - 1) / ctas_per_group;
+            const uint32_t aligned = ((per_cta + VEC_SIZE - 1) / VEC_SIZE) * VEC_SIZE;
+            if (aligned < row_chunk_size) {
+                row_chunk_size = aligned;
+            }
+        }
+        const uint32_t my_chunk_start = cta_in_group * row_chunk_size;
         radix_topk<TopK, VEC_SIZE>(row_input,
                                    row_output,
                                    seq_len,
                                    my_chunk_start,
-                                   chunk_size,
+                                   row_chunk_size,
                                    local_histogram,
                                    suffix_sum,
                                    shared_scalars,
@@ -923,8 +928,29 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2) persistent_topk_kernel(Pe
                                    cta_in_group,
                                    ctas_per_group,
                                    barrier_phase,
-                                   iter,
+                                   radix_iter,
                                    tx);
+        radix_iter++;
+    }
+
+    if (radix_iter > 0 && state != nullptr) {
+        __syncthreads();
+        bool should_reset = true;
+        if (ctas_per_group > 1) {
+            if (tx == 0) {
+                const int prev    = atomic_add_acq_rel_gpu(&state->exit_counter, 1);
+                shared_scalars[0] = (prev == static_cast<int>(ctas_per_group) - 1) ? 1u : 0u;
+            }
+            __syncthreads();
+            should_reset = (shared_scalars[0] != 0u);
+        }
+        if (should_reset) {
+            uint32_t*          state_words = reinterpret_cast<uint32_t*>(state);
+            constexpr uint32_t n_words     = sizeof(RadixRowState) / sizeof(uint32_t);
+            for (uint32_t i = tx; i < n_words; i += kThreadsPerBlock) {
+                state_words[i] = 0;
+            }
+        }
     }
 }
 
@@ -961,13 +987,6 @@ struct vec_t {
 #pragma unroll
         for (size_t i = 0; i < N; ++i) {
             data[i] = ptr[i];
-        }
-    }
-
-    FLASHINFER_INLINE void cast_store(T* ptr) const {
-#pragma unroll
-        for (size_t i = 0; i < N; ++i) {
-            ptr[i] = data[i];
         }
     }
 };
@@ -1028,9 +1047,12 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     if (bid >= num_rows)
         return;
 
-    const int    length = (lengths != nullptr) ? lengths[bid] : static_cast<int>(max_len);
-    const DType* score  = input + bid * max_len;
-    IdType*      dst    = output + bid * top_k;
+    const int32_t  raw_len = (lengths != nullptr) ? static_cast<int32_t>(lengths[bid]) : static_cast<int32_t>(max_len);
+    const uint32_t clamped_len =
+        (raw_len > 0) ? ((static_cast<uint32_t>(raw_len) > max_len) ? max_len : static_cast<uint32_t>(raw_len)) : 0u;
+    const int    length = static_cast<int>(clamped_len);
+    const DType* score  = input + static_cast<uint64_t>(bid) * max_len;
+    IdType*      dst    = output + static_cast<uint64_t>(bid) * top_k;
 
     // Trivial case: length <= top_k
     if (length <= static_cast<int>(top_k)) {
@@ -1052,8 +1074,13 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     // Dynamic shared memory for input double buffer
     extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
 
-    using Traits = FilteredTopKTraits<DType>;
-    int topk     = top_k;
+    using Traits     = FilteredTopKTraits<DType>;
+    int       topk   = top_k;
+    const int topk_i = static_cast<int>(top_k);
+
+    for (int i = tx; i < topk_i; i += BLOCK_SIZE) {
+        s_indices[i] = -1;
+    }
 
     // Stage 1: 8-bit coarse histogram with vectorized loads
     if (tx < RADIX + 1)
@@ -1120,7 +1147,9 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
                 const auto bin = static_cast<int>(Traits::ToCoarseKey(score_vec[j]));
                 if (bin > threshold_bin) {
                     const auto pos = atomicAdd(&s_counter, 1);
-                    s_indices[pos] = base + j;
+                    if (pos < topk_i) {
+                        s_indices[pos] = base + j;
+                    }
                 }
             }
         }
@@ -1129,7 +1158,9 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
             const auto bin = static_cast<int>(Traits::ToCoarseKey(score[i]));
             if (bin > threshold_bin) {
                 const auto pos = atomicAdd(&s_counter, 1);
-                s_indices[pos] = i;
+                if (pos < topk_i) {
+                    s_indices[pos] = i;
+                }
             }
         }
         __syncthreads();
@@ -1144,7 +1175,9 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
             const auto bin = static_cast<int>(Traits::ToCoarseKey(raw_input));
             if (bin > threshold_bin) {
                 const auto pos = atomicAdd(&s_counter, 1);
-                s_indices[pos] = index;
+                if (pos < topk_i) {
+                    s_indices[pos] = index;
+                }
             } else if (bin == threshold_bin) {
                 const auto pos = atomicAdd(&s_num_input[0], 1);
                 if (__builtin_expect(pos < SMEM_INPUT_SIZE, 1)) {
@@ -1169,70 +1202,139 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
         }
         __syncthreads();
 
-        // Stage 2: refine with 8bit radix passes
-#pragma unroll
-        for (int round = 0; round < NUM_ROUNDS; ++round) {
-            __shared__ int s_last_remain;
-            const auto     r_idx = round % 2;
+        if (s_num_input[0] > SMEM_INPUT_SIZE) {
+            // Unbuffered radix refinement fallback if coarse threshold bucket
+            // overflows SMEM_INPUT_SIZE so no tied elements are dropped.
+            __shared__ int               s_last_remain_unbuf;
+            typename Traits::OrderedType prefix = 0;
+            for (int round = 0; round < NUM_ROUNDS; ++round) {
+                const int                          offset        = FIRST_SHIFT - round * 8;
+                const bool                         is_last_round = (round == NUM_ROUNDS - 1);
+                const typename Traits::OrderedType match_mask =
+                    (round == 0) ? 0u : (~typename Traits::OrderedType(0) << (32 - round * 8));
 
-            const auto _raw_num_input = s_num_input[r_idx];
-            const auto num_input      = (_raw_num_input < SMEM_INPUT_SIZE) ? _raw_num_input : SMEM_INPUT_SIZE;
+                if (tx < RADIX + 1) {
+                    s_histogram[tx] = 0;
+                }
+                __syncthreads();
 
-            run_cumsum();
-            if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
-                s_threshold_bin_id     = tx;
-                s_num_input[r_idx ^ 1] = 0;
-                s_last_remain          = topk - s_histogram[tx + 1];
-            }
-            __syncthreads();
-
-            const auto threshold = s_threshold_bin_id;
-            topk -= s_histogram[threshold + 1];
-
-            const int  offset        = FIRST_SHIFT - round * 8;
-            const bool is_last_round = (round == NUM_ROUNDS - 1);
-
-            if (topk == 0) {
-                for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-                    const auto idx = s_input_idx[r_idx][i];
-                    const auto bin = (Traits::ToOrdered(score[idx]) >> offset) & 0xFF;
-                    if (static_cast<int>(bin) > threshold) {
-                        const auto pos = atomicAdd(&s_counter, 1);
-                        s_indices[pos] = idx;
+                for (int i = tx; i < length; i += BLOCK_SIZE) {
+                    const auto raw_input = score[i];
+                    if (static_cast<int>(Traits::ToCoarseKey(raw_input)) == threshold_bin) {
+                        const auto ordered = Traits::ToOrdered(raw_input);
+                        if ((ordered & match_mask) == prefix) {
+                            atomicAdd(&s_histogram[(ordered >> offset) & 0xFF], 1);
+                        }
                     }
                 }
                 __syncthreads();
-                break;
-            } else {
+
+                run_cumsum();
+                if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
+                    s_threshold_bin_id  = tx;
+                    s_last_remain_unbuf = topk - s_histogram[tx + 1];
+                }
                 __syncthreads();
-                if (tx < RADIX + 1)
-                    s_histogram[tx] = 0;
-                __syncthreads();
-                for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-                    const auto idx       = s_input_idx[r_idx][i];
-                    const auto raw_input = score[idx];
-                    const auto bin       = (Traits::ToOrdered(raw_input) >> offset) & 0xFF;
-                    if (static_cast<int>(bin) > threshold) {
-                        const auto pos = atomicAdd(&s_counter, 1);
-                        s_indices[pos] = idx;
-                    } else if (static_cast<int>(bin) == threshold) {
-                        if (is_last_round) {
-                            const auto pos = atomicAdd(&s_last_remain, -1);
-                            if (pos > 0) {
-                                s_indices[top_k - pos] = idx;
-                            }
-                        } else {
-                            const auto pos = atomicAdd(&s_num_input[r_idx ^ 1], 1);
-                            if (__builtin_expect(pos < SMEM_INPUT_SIZE, 1)) {
-                                s_input_idx[r_idx ^ 1][pos] = idx;
-                                const auto bin32            = Traits::ToOrdered(raw_input);
-                                const auto sub_bin          = (bin32 >> (offset - 8)) & 0xFF;
-                                atomicAdd(&s_histogram[sub_bin], 1);
+
+                const auto threshold = s_threshold_bin_id;
+                topk -= s_histogram[threshold + 1];
+
+                for (int i = tx; i < length; i += BLOCK_SIZE) {
+                    const auto raw_input = score[i];
+                    if (static_cast<int>(Traits::ToCoarseKey(raw_input)) == threshold_bin) {
+                        const auto ordered = Traits::ToOrdered(raw_input);
+                        if ((ordered & match_mask) == prefix) {
+                            const int bin = static_cast<int>((ordered >> offset) & 0xFF);
+                            if (bin > threshold) {
+                                const auto pos = atomicAdd(&s_counter, 1);
+                                if (pos < topk_i) {
+                                    s_indices[pos] = i;
+                                }
+                            } else if (is_last_round && bin == threshold) {
+                                const auto pos = atomicAdd(&s_last_remain_unbuf, -1);
+                                if (pos > 0) {
+                                    s_indices[topk_i - pos] = i;
+                                }
                             }
                         }
                     }
                 }
                 __syncthreads();
+                if (topk <= 0) {
+                    break;
+                }
+                prefix |= (static_cast<typename Traits::OrderedType>(threshold) << offset);
+            }
+        } else {
+            // Stage 2: refine with 8bit radix passes
+#pragma unroll
+            for (int round = 0; round < NUM_ROUNDS; ++round) {
+                __shared__ int s_last_remain;
+                const auto     r_idx = round % 2;
+
+                const auto _raw_num_input = s_num_input[r_idx];
+                const auto num_input      = (_raw_num_input < SMEM_INPUT_SIZE) ? _raw_num_input : SMEM_INPUT_SIZE;
+
+                run_cumsum();
+                if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
+                    s_threshold_bin_id     = tx;
+                    s_num_input[r_idx ^ 1] = 0;
+                    s_last_remain          = topk - s_histogram[tx + 1];
+                }
+                __syncthreads();
+
+                const auto threshold = s_threshold_bin_id;
+                topk -= s_histogram[threshold + 1];
+
+                const int  offset        = FIRST_SHIFT - round * 8;
+                const bool is_last_round = (round == NUM_ROUNDS - 1);
+
+                if (topk == 0) {
+                    for (int i = tx; i < num_input; i += BLOCK_SIZE) {
+                        const auto idx = s_input_idx[r_idx][i];
+                        const auto bin = (Traits::ToOrdered(score[idx]) >> offset) & 0xFF;
+                        if (static_cast<int>(bin) > threshold) {
+                            const auto pos = atomicAdd(&s_counter, 1);
+                            if (pos < topk_i) {
+                                s_indices[pos] = idx;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    break;
+                } else {
+                    __syncthreads();
+                    if (tx < RADIX + 1)
+                        s_histogram[tx] = 0;
+                    __syncthreads();
+                    for (int i = tx; i < num_input; i += BLOCK_SIZE) {
+                        const auto idx       = s_input_idx[r_idx][i];
+                        const auto raw_input = score[idx];
+                        const auto bin       = (Traits::ToOrdered(raw_input) >> offset) & 0xFF;
+                        if (static_cast<int>(bin) > threshold) {
+                            const auto pos = atomicAdd(&s_counter, 1);
+                            if (pos < topk_i) {
+                                s_indices[pos] = idx;
+                            }
+                        } else if (static_cast<int>(bin) == threshold) {
+                            if (is_last_round) {
+                                const auto pos = atomicAdd(&s_last_remain, -1);
+                                if (pos > 0) {
+                                    s_indices[topk_i - pos] = idx;
+                                }
+                            } else {
+                                const auto pos = atomicAdd(&s_num_input[r_idx ^ 1], 1);
+                                if (__builtin_expect(pos < SMEM_INPUT_SIZE, 1)) {
+                                    s_input_idx[r_idx ^ 1][pos] = idx;
+                                    const auto bin32            = Traits::ToOrdered(raw_input);
+                                    const auto sub_bin          = (bin32 >> (offset - 8)) & 0xFF;
+                                    atomicAdd(&s_histogram[sub_bin], 1);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
             }
         }
     }
@@ -1274,7 +1376,6 @@ cudaError_t FilteredTopKRaggedTransform(DType*       input,
                                         uint32_t     max_len,
                                         cudaStream_t stream = 0) {
     constexpr size_t smem_size = FILTERED_TOPK_SMEM_DYNAMIC;
-    constexpr int    MAX_VEC   = 16 / sizeof(DType);
 
     dim3  grid(num_rows);
     dim3  block(FILTERED_TOPK_BLOCK_THREADS);
@@ -1293,9 +1394,6 @@ cudaError_t FilteredTopKRaggedTransform(DType*       input,
     DISPATCH_VEC_SIZE(1)
     DISPATCH_VEC_SIZE(2)
     DISPATCH_VEC_SIZE(4)
-    if constexpr (MAX_VEC >= 8) {
-        DISPATCH_VEC_SIZE(8)
-    }
 #undef DISPATCH_VEC_SIZE
 
     return cudaSuccess;

@@ -42,7 +42,10 @@ def make_layer_forward_range() -> LayerForwardRange:
     """Capture profiler state before the fast path suppresses nested ranges."""
     if not record_function_ranges_enabled():
         return _noop_layer_forward_range
-    profiler_enabled = getattr(torch.autograd, "_profiler_enabled", None)
+    try:
+        profiler_enabled = torch.autograd._profiler_enabled
+    except AttributeError:
+        profiler_enabled = None
     if profiler_enabled is not None and not profiler_enabled():
         return _noop_layer_forward_range
     return active_layer_forward_range()

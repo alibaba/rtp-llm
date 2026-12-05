@@ -377,6 +377,54 @@ cc_library(
 )
 
 cc_library(
+    name = "dsv4_vec_utils",
+    hdrs = ["dsv4_vec_utils.cuh"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+cc_library(
+    name = "dsv4_prefill_rope_quant",
+    srcs = ["dsv4_prefill_rope_quant.cu"],
+    hdrs = ["dsv4_prefill_rope_quant.h"],
+    deps = [
+        ":dsv4_vec_utils",
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        ":cuda_utils_common",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "dsv4_mhc_post",
+    srcs = ["dsv4_mhc_post.cu"],
+    hdrs = ["dsv4_mhc_post.h"],
+    deps = [
+        ":dsv4_vec_utils",
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mtp_target_verify_prepare",
     srcs = ["mtp_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],

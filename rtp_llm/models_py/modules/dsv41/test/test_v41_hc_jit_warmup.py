@@ -238,7 +238,7 @@ class V41HCJitWarmupCPU(unittest.TestCase):
             with patch.object(
                 sys.modules[_FUSED_PRE_MODULE],
                 "_compute_num_split",
-                side_effect=lambda block_k, k, grid: grid + 1,
+                side_effect=lambda block_k, k, grid, _device_idx=0: grid + 1,
             ):
                 warmup.warmup_v41_hc_jit(root, max_m=65, device="cpu")
                 self.assertEqual(fused.call_count, count + 2)

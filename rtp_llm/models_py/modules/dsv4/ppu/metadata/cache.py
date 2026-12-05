@@ -5,7 +5,6 @@ from rtp_llm.ops import OpaqueBlockEntryCountMode
 
 
 def configure_indexer_cache(model_config):
-    # Called at load time: ModelFactory has now assigned the final MTP depth.
     gamma = int(model_config.gen_num_per_cycle)
     if gamma < 0:
         raise ValueError("PPU indexer cache requires non-negative MTP depth")
@@ -13,12 +12,12 @@ def configure_indexer_cache(model_config):
     for layer in descs:
         for desc in layer:
             if desc.tag == INDEXER_KV_TAG:
-                # 128 packed E2M1 values and four UE8M0 scales.
                 desc.entry_elems = 68
             elif desc.tag == INDEXER_STATE_TAG:
                 window = (1 + desc.state_ring_overlap) * desc.compression_ratio
-                raw = window + (gamma if desc.state_ring_include_gen_num_per_cycle else 0)
+                raw = window + (
+                    gamma if desc.state_ring_include_gen_num_per_cycle else 0
+                )
                 desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
                 desc.explicit_entry_count = (raw + 3) // 4 * 4
-    # Pybind returns a copy of the descriptor list.
     model_config.kv_cache_spec_descs = descs

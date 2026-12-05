@@ -20,30 +20,38 @@ class PpuMegaCommunicator:
         paths = list(Path("/usr/local/PPU_SDK/pccl").glob("lib*/libpccl.so"))
         if len(paths) != 1:
             raise RuntimeError(f"Expected one installed PCCL library: {paths}")
-        self._lib = ctypes.CDLL(str(paths[0]))
-        pointer, integer, count = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
-        signatures = {
-            "pcclGetUniqueId": [ctypes.POINTER(_UniqueId)],
-            "pcclCommInitRank": [ctypes.POINTER(pointer), integer, _UniqueId, integer],
-            "pcclGetErrorString": [integer],
-            "pcclCommDestroy": [pointer],
-        }
-        for name, arguments in signatures.items():
-            function = getattr(self._lib, name)
-            function.argtypes, function.restype = arguments, integer
-        self._lib.pcclGetErrorString.restype = ctypes.c_char_p
+        lib = self._lib = ctypes.CDLL(str(paths[0]))
+        vp, ci, cp, uid_p = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.POINTER(_UniqueId),
+        )
+        for fn, args, res in (
+            (lib.pcclGetUniqueId, [uid_p], ci),
+            (lib.pcclCommInitRank, [ctypes.POINTER(vp), ci, _UniqueId, ci], ci),
+            (lib.pcclGetErrorString, [ci], cp),
+            (lib.pcclCommDestroy, [vp], ci),
+        ):
+            fn.argtypes, fn.restype = args, res
         self.rank, self.size = dist.get_rank(group), dist.get_world_size(group)
         self.device = torch.cuda.current_device()
         uid = _UniqueId()
         if self.rank == 0:
-            self._check(self._lib.pcclGetUniqueId(ctypes.byref(uid)))
-        objects = [bytes(uid)]
-        dist.broadcast_object_list(objects, src=dist.get_global_rank(group, 0), group=group)
-        self._comm = pointer()
-        self._check(self._lib.pcclCommInitRank(
-            ctypes.byref(self._comm), self.size,
-            _UniqueId.from_buffer_copy(objects[0]), self.rank,
-        ))
+            self._check(lib.pcclGetUniqueId(ctypes.byref(uid)))
+        objs = [bytes(uid)]
+        dist.broadcast_object_list(
+            objs, src=dist.get_global_rank(group, 0), group=group
+        )
+        self._comm = vp()
+        self._check(
+            lib.pcclCommInitRank(
+                ctypes.byref(self._comm),
+                self.size,
+                _UniqueId.from_buffer_copy(objs[0]),
+                self.rank,
+            )
+        )
 
     def _check(self, result):
         if result:

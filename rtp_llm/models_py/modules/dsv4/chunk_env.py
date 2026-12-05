@@ -9,21 +9,30 @@ DSV4_CHUNK_TOKENS_ENV = "DSV4_CHUNK_TOKENS"
 DEFAULT_DSV4_CHUNK_TOKENS = 16384
 
 
-def chunked_moe_enabled() -> bool:
-    if dsv4_global_chunk_tokens_configured():
-        return moe_chunk_tokens_from_env() > 0
-    return os.environ.get("DSV4_MOE_CHUNK_PREFILL", "1") != "0"
+def _env(options):
+    return os.environ if options is None else options
 
 
-def moe_chunk_tokens_from_env(default: int = DEFAULT_DSV4_CHUNK_TOKENS) -> int:
-    min_value = 0 if dsv4_global_chunk_tokens_configured() else 1
+def chunked_moe_enabled(options=None) -> bool:
+    if dsv4_global_chunk_tokens_configured(options):
+        return moe_chunk_tokens_from_env(options=options) > 0
+    src = _env(options)
+    return (
+        src["DSV4_MOE_CHUNK_PREFILL"] if "DSV4_MOE_CHUNK_PREFILL" in src else "1"
+    ) != "0"
+
+
+def moe_chunk_tokens_from_env(
+    default: int = DEFAULT_DSV4_CHUNK_TOKENS, *, options=None
+) -> int:
+    min_value = 0 if dsv4_global_chunk_tokens_configured(options) else 1
     return dsv4_chunk_tokens_from_env(
-        "DSV4_MOE_CHUNK_TOKENS", default, min_value=min_value
+        "DSV4_MOE_CHUNK_TOKENS", default, min_value=min_value, options=options
     )
 
 
-def dsv4_global_chunk_tokens_configured() -> bool:
-    return DSV4_CHUNK_TOKENS_ENV in os.environ
+def dsv4_global_chunk_tokens_configured(options=None) -> bool:
+    return DSV4_CHUNK_TOKENS_ENV in _env(options)
 
 
 def dsv4_chunk_tokens_from_env(
@@ -31,6 +40,7 @@ def dsv4_chunk_tokens_from_env(
     default: int = DEFAULT_DSV4_CHUNK_TOKENS,
     *,
     min_value: int = 0,
+    options=None,
 ) -> int:
     """Read a DSV4 chunk size with ``DSV4_CHUNK_TOKENS`` as override.
 
@@ -38,11 +48,12 @@ def dsv4_chunk_tokens_from_env(
     env.  Otherwise the historical per-path env is used so existing scripts
     keep their behavior.
     """
+    src = _env(options)
     env_name = DSV4_CHUNK_TOKENS_ENV
-    raw_value = os.environ.get(env_name)
+    raw_value = src[env_name] if env_name in src else None
     if raw_value is None:
         env_name = specific_env
-        raw_value = os.environ.get(specific_env, str(default))
+        raw_value = src[specific_env] if specific_env in src else str(default)
 
     try:
         value = int(raw_value)

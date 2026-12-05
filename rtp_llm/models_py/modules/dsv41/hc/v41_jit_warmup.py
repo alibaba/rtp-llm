@@ -137,7 +137,9 @@ def _small_prenorm_ms(max_m):
     )
 
 
-def _fused_pre_warmup_specs(max_m: int, k_value: int) -> tuple[tuple[int, int], ...]:
+def _fused_pre_warmup_specs(
+    max_m: int, k_value: int, device_idx: int = 0
+) -> tuple[tuple[int, int], ...]:
     """Reuse runtime split selection; DG's configured SM budget is unrelated."""
     if max_m <= 0:
         return ()
@@ -147,7 +149,9 @@ def _fused_pre_warmup_specs(max_m: int, k_value: int) -> tuple[tuple[int, int], 
     )
     seen, specs = set(), []
     for tokens in range(1, int(max_m) + 1, 64):
-        splits = fused_pre._compute_num_split(64, k_value, (tokens + 63) // 64)
+        splits = fused_pre._compute_num_split(
+            64, k_value, (tokens + 63) // 64, device_idx
+        )
         if splits not in seen:
             seen.add(splits)
             specs.append((splits, tokens))
@@ -292,8 +296,15 @@ def warmup_v41_hc_jit(v4, *, max_m, device):
     mega_num_sms = common._get_deep_gemm_num_sms(device) if mega_enabled else 0
     small_ms = _small_prenorm_ms(max_m) if small_enabled else ()
     mega_ms = _mega_representative_ms(int(max_m), mega_num_sms) if mega_enabled else ()
+    device_idx = (
+        device.index
+        if device.index is not None
+        else (torch.cuda.current_device() if device.type == "cuda" else 0)
+    )
     fused_specs = {
-        config: _fused_pre_warmup_specs(int(max_m), source.dim * source.hc_mult)
+        config: _fused_pre_warmup_specs(
+            int(max_m), source.dim * source.hc_mult, device_idx
+        )
         for config, source in units.items()
         if fused_deepgemm and source.dim == 5120
     }
