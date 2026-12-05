@@ -50,7 +50,7 @@ class _AsyncDiagnosticEmitter:
         )
         self.thread.start()
 
-    def submit(self, logger, message, args):
+    def submit(self, logger, message, args, *, level="info"):
         import os
 
         # The already serialized strings cannot retain request/tensor objects.
@@ -58,6 +58,7 @@ class _AsyncDiagnosticEmitter:
             os.getpid() != self.pid
             or self.closed
             or type(message) is not str
+            or level not in ("info", "warning")
             or type(args) is not tuple
             or not all(type(arg) is str for arg in args)
             or len(message) + sum(len(arg) for arg in args) > 65536
@@ -71,7 +72,7 @@ class _AsyncDiagnosticEmitter:
             return False
         try:
             next(self.sequence)
-            self.queue.put((logger, message, args))
+            self.queue.put((logger, message, args, level))
             return True
         except Exception:
             self.slots.append(None)
@@ -136,7 +137,7 @@ class _AsyncDiagnosticEmitter:
             if item is None:
                 self._save_state()
                 return
-            logger, message, args = item
+            logger, message, args, level = item
             self.writer_started_perf_ns = time.perf_counter_ns()
             self._save_state()
             succeeded = False
@@ -146,7 +147,7 @@ class _AsyncDiagnosticEmitter:
                         raise ValueError("Invalid owned TPU snapshot job")
                     _deliver_tpu_compile_snapshot(logger, args[0])
                 else:
-                    logger.info(message, *args)
+                    getattr(logger, level)(message, *args)
                 succeeded = True
             except Exception:
                 self._lost()
@@ -206,6 +207,21 @@ def _diagnostic_info(logger, message, *args):
         return False
     try:
         return emitter.submit(logger, message, args)
+    except Exception:
+        _diagnostic_unprepared_loss = True
+        return False
+
+
+def _diagnostic_warning(logger, message, *args):
+    """Deliver a warning through the bounded writer without waiting for its sink."""
+    global _diagnostic_unprepared_loss
+    emitter = _diagnostic_emitter
+    if emitter is None:
+        _diagnostic_unprepared_loss = True
+        return False
+    try:
+        serialized = message % args if args else message
+        return emitter.submit(logger, serialized, (), level="warning")
     except Exception:
         _diagnostic_unprepared_loss = True
         return False

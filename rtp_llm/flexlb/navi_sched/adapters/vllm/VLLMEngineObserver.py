@@ -4281,7 +4281,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         ):
             return
         self._slow_engine_stage_last_log_ns[stage] = finished_ns
-        logger.warning(
+        _execution_timing_probe._diagnostic_warning(
+            logger,
             "[navi-vllm-slow-engine-stage] stage=%s elapsed_ms=%.3f %s",
             stage,
             elapsed_ns / 1_000_000,

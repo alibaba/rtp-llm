@@ -1768,6 +1768,7 @@ py_test(
     data = [
         "testdata/vllm/observer_hot_paths_original_sync.py",
         "testdata/vllm/observer_hot_paths_merged_sync.py",
+        "testdata/vllm/v6d_object_connector_r64.py",
         "packaging/dashllm_r50/runtime_overlay/vllm/v1/engine/core.py",
         "packaging/dashllm_r50/runtime_overlay/vllm_torchtpu/core/pp_chunk_scheduler.py",
         "packaging/dashllm_r50/runtime_overlay/kvs_connector/v6d_object_connector.py",
