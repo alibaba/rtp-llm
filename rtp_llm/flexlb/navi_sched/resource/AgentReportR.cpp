@@ -323,7 +323,6 @@ void AgentReportR::finishWorkloadPublish(const QueuedPublishPtr &task) const
     if (!task) return;
     const auto beginUs =
         _workloadPublishTimingEnabled ? autil::TimeUtility::currentTime() : 0;
-    drainPublishQueue();
     waitPublish(task);
     if (_workloadPublishTimingEnabled) {
         _workloadPublishTimeQueue.Push(autil::TimeUtility::currentTime() - beginUs);
@@ -823,7 +822,6 @@ size_t AgentReportR::reportCacheUpdated(const NaviSchedCacheUpdate &update) cons
             }
         }
     }
-    drainPublishQueue();
     const auto cachePublishCount = waitPublish(cachePublish);
     if (lastPublish != cachePublish) waitPublish(lastPublish);
     return cachePublishCount;
@@ -853,7 +851,6 @@ bool AgentReportR::reportPendingCacheReady(
             std::make_shared<AgentPendingCacheToMasterData>(std::move(pendingUpdate));
         publishTask = enqueuePublish(report);
     }
-    drainPublishQueue();
     waitPublish(publishTask);
     return true;
 }
@@ -873,7 +870,6 @@ bool AgentReportR::reportPendingCacheCompleted(int64_t localBatchId,
         if (!retirePendingCacheLocked(localBatchId, &publishTask, cacheKeyType))
             return false;
     }
-    drainPublishQueue();
     waitPublish(publishTask);
     return true;
 }
@@ -891,7 +887,6 @@ bool AgentReportR::reportPendingCacheAborted(int64_t localBatchId,
             return false;
         }
     }
-    drainPublishQueue();
     waitPublish(publishTask);
     return true;
 }
@@ -923,7 +918,6 @@ bool AgentReportR::removePendingCachePublications(int64_t batchId,
             std::make_shared<AgentPendingCacheToMasterData>(std::move(update));
         task = enqueuePublish(report);
     }
-    drainPublishQueue();
     waitPublish(task);
     return true;
 }
@@ -961,7 +955,6 @@ bool AgentReportR::replacePendingCache(
             std::make_shared<AgentPendingCacheToMasterData>(std::move(pendingUpdate));
         publishTask = enqueuePublish(report);
     }
-    drainPublishQueue();
     waitPublish(publishTask);
     return true;
 }
@@ -1036,7 +1029,6 @@ bool AgentReportR::reportPendingCacheSnapshot(const std::string &collectorId,
             _agentPendingCacheR->forKeyType(cacheKeyType).makeSnapshot());
         publishTask = enqueuePublishLocked({std::move(report)}, {it->second}, true);
     }
-    drainPublishQueue();
     return 1 == waitPublish(publishTask);
 }
 
@@ -1104,7 +1096,6 @@ size_t AgentReportR::beginStop(int64_t eventTimeUs)
         publishTask =
             enqueuePublishLocked({std::move(update)}, std::move(subscribers), true, true);
     }
-    drainPublishQueue();
     auto count = waitPublish(publishTask);
     if (0 == count) {
         autil::ScopedLock lock(_mutex);
@@ -1245,7 +1236,6 @@ bool AgentReportR::subscribe(const std::string &collectorId,
             enqueuePublishLocked(std::move(initialUpdates), {subscriber}, false);
         _subscribers[collectorId] = subscriber;
     }
-    drainPublishQueue();
     if (1 == waitPublish(publishTask)) {
         return true;
     }
@@ -1287,7 +1277,6 @@ size_t AgentReportR::publish(const AgentUpdateToMasterDataPtr &update) const
     }
     const auto subscribersReadyTimeUs =
         trackRequestTiming ? autil::TimeUtility::currentTime() : 0;
-    drainPublishQueue();
     const auto publishCount = waitPublish(publishTask);
     const auto &subscribers = publishTask->subscribers;
     if (trackPublishTiming) {
@@ -1647,40 +1636,49 @@ AgentReportR::QueuedPublishPtr AgentReportR::enqueuePublishLocked(
     return publishTask;
 }
 
-void AgentReportR::drainPublishQueue() const
+void AgentReportR::publishNextQueuedTask() const
 {
     bool expected = false;
     if (!_publishDraining.compare_exchange_strong(
             expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
         return;
     }
-    while (true) {
-        QueuedPublishPtr publishTask;
-        while (_publishQueue.Pop(&publishTask)) {
-            deliverPublish(publishTask);
-        }
-        _publishDraining.store(false, std::memory_order_release);
-        if (_publishQueue.Empty()) {
-            return;
-        }
-        expected = false;
-        if (!_publishDraining.compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return;
-        }
+    // Bound caller work: a completed request must not drain future producers.
+    QueuedPublishPtr task;
+    if (_publishQueue.Pop(&task)) {
+        deliverPublish(task);
     }
+    autil::ScopedLock lock(_mutex);
+    _publishDraining.store(false, std::memory_order_release);
+    _mutex.broadcast();
 }
 
-size_t AgentReportR::waitPublish(const QueuedPublishPtr &publishTask) const
+size_t AgentReportR::waitPublish(const QueuedPublishPtr &task) const
 {
-    if (!publishTask) {
+    if (!task) {
         return 0;
     }
-    autil::ScopedLock lock(publishTask->completionCond);
-    while (!publishTask->completed) {
-        publishTask->completionCond.wait();
+    while (true) {
+        {
+            autil::ScopedLock lock(task->completionCond);
+            if (task->completed) {
+                return task->publishCount;
+            }
+        }
+        publishNextQueuedTask();
+        autil::ScopedLock lock(_mutex);
+        {
+            autil::ScopedLock completionLock(task->completionCond);
+            if (task->completed) {
+                return task->publishCount;
+            }
+        }
+        // Queue handoff and this wait share _mutex, so releasing a drainer
+        // cannot leave another caller asleep with its report still queued.
+        if (_publishDraining.load(std::memory_order_acquire) || _publishQueue.Empty()) {
+            _mutex.wait();
+        }
     }
-    return publishTask->publishCount;
 }
 
 void AgentReportR::deliverPublish(const QueuedPublishPtr &publishTask) const

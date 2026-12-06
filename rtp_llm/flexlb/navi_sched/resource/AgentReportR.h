@@ -262,7 +262,7 @@ private:
                                           std::vector<SubscriberPtr> subscribers,
                                           bool trackStats,
                                           bool allowStopping = false) const;
-    void drainPublishQueue() const;
+    void publishNextQueuedTask() const;
     size_t waitPublish(const QueuedPublishPtr &publishTask) const;
     void deliverPublish(const QueuedPublishPtr &publishTask) const;
     void recordPublishedEvent(const AgentUpdateToMasterDataPtr &update,
