@@ -248,6 +248,38 @@ class TestIndexerDecodeOp(unittest.TestCase):
         self.assertEqual(ret.shape, (B, Q, K))
         self.assertEqual(ret.dtype, torch.int32)
 
+    def test_restored_wheel_marks_fast_path_unavailable_and_raises(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        import rtp_llm.models_py.modules.dsv4.decode.indexer_decode_op as decode_mod
+
+        restored_wheel = SimpleNamespace(
+            fp8_paged_mqa_logits=Mock(),
+            get_paged_mqa_logits_metadata=Mock(),
+            get_legacy_paged_mqa_logits_metadata=Mock(),
+        )
+        device = torch.device("cuda:0")
+        B, Q, H, D = 2, 1, 4, 128
+        T, K = 16, 8
+        q = torch.randn(B, Q, H, D, device=device, dtype=torch.bfloat16)
+        kv = torch.randn(B, T, D, device=device, dtype=torch.bfloat16)
+        weights = torch.randn(B, Q, H, device=device, dtype=torch.bfloat16)
+        cmp_lens = torch.full((B,), T, dtype=torch.int32, device=device)
+        out_buffer = torch.full((B, Q, K), -1, dtype=torch.int32, device=device)
+        op = IndexerDecodeV4Op(
+            index_n_heads=H,
+            index_head_dim=D,
+            index_topk=K,
+            softmax_scale=1.0,
+        )
+        with patch.object(decode_mod, "deep_gemm", restored_wheel), patch.object(
+            decode_mod, "_USE_DEEP_GEMM_FAST_PATH", True
+        ):
+            self.assertFalse(_fast_path_available(device, 64))
+            with self.assertRaisesRegex(RuntimeError, "separate scale plane per page"):
+                op.forward(q, kv, weights, cmp_lens, out_buffer, force_reference=False)
+
 
 if __name__ == "__main__":
     unittest.main()

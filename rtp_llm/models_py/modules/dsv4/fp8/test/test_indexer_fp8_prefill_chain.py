@@ -39,6 +39,9 @@ from __future__ import annotations
 
 import contextlib
 import unittest
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -58,6 +61,192 @@ from rtp_llm.models_py.triton_kernels import (
     legacy_fp8_indexer_score as _legacy_fallback_mod,
 )
 from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+
+class LegacyMQADispatchTest(unittest.TestCase):
+    def test_restored_wheel_is_enabled_only_for_sm100(self):
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        score = _indexer_score_mod
+        wheel = SimpleNamespace(get_paged_mqa_logits_metadata=Mock())
+        restored = Mock()
+        for cc, has_restored, old_ok, native in (
+            ((10, 0), True, False, True),
+            ((10, 0), False, False, False),
+            ((10, 3), True, False, False),
+            ((9, 0), True, False, False),
+            ((12, 0), True, False, False),
+            ((10, 3), False, True, True),
+        ):
+            wheel.get_legacy_paged_mqa_logits_metadata = (
+                restored if has_restored else None
+            )
+            with self.subTest(cc=cc, has_restored=has_restored), patch.object(
+                torch.cuda, "get_device_capability", return_value=cc
+            ), patch.multiple(
+                score,
+                _deep_gemm=wheel,
+                _HAS_DEEP_GEMM=True,
+                _HAS_DEEP_GEMM_MQA=True,
+                _DEEP_GEMM_SM100_LEGACY_OK=old_ok,
+            ):
+                self.assertEqual(score.supports_mqa_logits("cuda", 64), native)
+                self.assertEqual(
+                    score.supports_paged_mqa_logits("cuda", 64, 64), native
+                )
+                getter = legacy_mqa.group128_metadata(wheel, "cuda", 64)
+                if cc == (10, 0) and has_restored:
+                    self.assertIs(getter, restored)
+                    self.assertFalse(score.supports_mqa_logits("cuda", 6))
+                    self.assertFalse(score.supports_paged_mqa_logits("cuda", 16, 64))
+                elif has_restored:
+                    self.assertIsNone(getter)
+                    self.assertIs(legacy_mqa.restored_support(wheel, "cuda", 64), False)
+                else:
+                    self.assertIs(getter, wheel.get_paged_mqa_logits_metadata)
+                    if old_ok:
+                        self.assertTrue(score.supports_mqa_logits("cuda", 6))
+
+    def test_shared_indexer_keeps_triton_on_other_gpus(self):
+        from rtp_llm.models_py.modules.base.cuda import indexer_op
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        wheel = SimpleNamespace(
+            get_legacy_paged_mqa_logits_metadata=Mock(),
+            fp8_mqa_logits=Mock(),
+            fp8_paged_mqa_logits=Mock(),
+        )
+        q = Mock(device=torch.device("cuda"))
+        q.size.return_value = 64
+        for cc in ((10, 3), (12, 0)):
+            with self.subTest(cc=cc), patch.object(
+                torch.cuda, "get_device_capability", return_value=cc
+            ), patch.object(indexer_op, "deep_gemm", wheel), patch.object(
+                indexer_op, "legacy_fp8_mqa_logits"
+            ) as prefill, patch.object(
+                indexer_op, "legacy_fp8_paged_mqa_logits"
+            ) as paged:
+                self.assertIs(
+                    indexer_op._fp8_mqa_logits_compat(q), prefill.return_value
+                )
+                self.assertIs(
+                    indexer_op._fp8_paged_mqa_logits_compat(
+                        q, None, None, None, None, 64, 128
+                    ),
+                    paged.return_value,
+                )
+                self.assertIsNone(
+                    indexer_op._get_paged_mqa_logits_metadata_compat(q, 64, 128)
+                )
+                wheel.fp8_mqa_logits.assert_not_called()
+                wheel.fp8_paged_mqa_logits.assert_not_called()
+                wheel.get_legacy_paged_mqa_logits_metadata.assert_not_called()
+
+    def test_shared_indexer_accepts_rank_one_placeholder_q_and_none_deepgemm(self):
+        from rtp_llm.models_py.modules.base.cuda import indexer_op
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        self.assertIsNone(legacy_mqa.group128_metadata(None, "cuda", 64))
+        restored_wheel = SimpleNamespace(
+            get_legacy_paged_mqa_logits_metadata=Mock(),
+        )
+        with patch.object(
+            torch.cuda,
+            "get_device_capability",
+            side_effect=RuntimeError("no CUDA device"),
+        ):
+            self.assertIs(
+                legacy_mqa.restored_support(restored_wheel, "cuda", 64, 64), False
+            )
+            self.assertIs(
+                legacy_mqa.restored_support(restored_wheel, "cpu", 64, 64), False
+            )
+
+        placeholder_q = torch.empty(0)
+        metadata = torch.tensor([2, 64, 80], dtype=torch.int32)
+        expected_logits = torch.zeros(2, 64)
+        vendor = SimpleNamespace(
+            get_num_sms=lambda: 80,
+            get_paged_mqa_logits_metadata=Mock(return_value=metadata),
+            fp8_paged_mqa_logits=Mock(return_value=expected_logits),
+            fp8_mqa_logits=Mock(return_value=expected_logits),
+        )
+        with patch.object(indexer_op, "deep_gemm", vendor), patch.object(
+            indexer_op, "_paged_mqa_context_lens_dim", None
+        ):
+            self.assertIs(
+                indexer_op._fp8_mqa_logits_compat(placeholder_q),
+                expected_logits,
+            )
+            self.assertIs(
+                indexer_op._fp8_paged_mqa_logits_compat(
+                    q=placeholder_q,
+                    kv_cache=torch.empty(0),
+                    weights=torch.empty(0),
+                    context_lens=torch.tensor([7, 11], dtype=torch.int32),
+                    block_table=torch.empty(0),
+                    block_kv=64,
+                    max_context_len=64,
+                ),
+                expected_logits,
+            )
+
+    def test_sparse_mla_schedule_refresh_supports_restored_wheel_and_sm103_skip(self):
+        from rtp_llm.models_py.modules.base.cuda import indexer_op
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+            flashmla_sparse_impl as sparse,
+        )
+
+        schedule = torch.tensor([[0, 0], [2, 0]], dtype=torch.int32)
+        restored_only = SimpleNamespace(
+            get_num_sms=lambda: 148,
+            get_legacy_paged_mqa_logits_metadata=Mock(return_value=schedule),
+        )
+        lengths = Mock(spec=torch.Tensor)
+        lengths.device = torch.device("cuda")
+        lengths.ndim = 1
+        lengths.numel.return_value = 2
+        lengths.reshape.return_value.contiguous.return_value.view.return_value = (
+            torch.tensor([[8], [16]], dtype=torch.int32)
+        )
+        inputs = SimpleNamespace(
+            input_lengths=torch.empty(0, dtype=torch.int32),
+            is_prefill=False,
+            is_target_verify=False,
+            is_draft_extend=False,
+        )
+
+        impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+        impl.seq_size_per_block = 64
+        impl.fmha_params = SimpleNamespace(
+            kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
+        )
+        with patch.dict("sys.modules", {"deep_gemm": restored_only}), patch.object(
+            indexer_op, "deep_gemm", restored_only
+        ), patch.object(indexer_op, "_paged_mqa_context_lens_dim", None), patch.object(
+            sparse, "is_sm10x", return_value=True
+        ), patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 0)
+        ):
+            impl._refresh_paged_mqa_schedule_metadata(inputs, False)
+            self.assertIs(impl.fmha_params.schedule_metadata, schedule)
+
+        impl_sm103 = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+        impl_sm103.seq_size_per_block = 64
+        impl_sm103.fmha_params = SimpleNamespace(
+            kvlen_d=lengths,
+            expanded_seq_lens=lengths,
+            schedule_metadata=None,
+            schedule_next_n=1,
+        )
+        with patch.dict("sys.modules", {"deep_gemm": restored_only}), patch.object(
+            indexer_op, "deep_gemm", restored_only
+        ), patch.object(sparse, "is_sm10x", return_value=True), patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 3)
+        ):
+            # Must skip cleanly on SM103 even during graph replay (forbid_realloc=True).
+            impl_sm103._refresh_paged_mqa_schedule_metadata(inputs, True)
+            self.assertIsNone(impl_sm103.fmha_params.schedule_metadata)
 
 
 class _CountingDeepGemm:
@@ -96,9 +285,9 @@ def _count_mqa_dispatch():
         _legacy_fallback_mod.legacy_fp8_mqa_logits = original_fallback
 
 
-def _assert_mqa_path(counted, fallback) -> None:
+def _assert_mqa_path(counted, fallback, num_heads: Optional[int] = None) -> None:
     """The chain's score stage must run on exactly the path the predicate picks."""
-    expects_deepgemm = supports_mqa_logits(torch.device("cuda"))
+    expects_deepgemm = supports_mqa_logits(torch.device("cuda"), num_heads)
     expected_deepgemm = 1 if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else 1
     assert counted.mqa == expected_deepgemm, (
@@ -231,7 +420,7 @@ class IndexerFP8PrefillChainTest(unittest.TestCase):
                 ke,
                 clean_logits=False,
             )
-        _assert_mqa_path(counted, fallback)
+        _assert_mqa_path(counted, fallback, H)
         self.assertEqual(logits.shape, (N, num_kv_tokens))
         self.assertEqual(logits.dtype, torch.float32)
 

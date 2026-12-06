@@ -92,11 +92,19 @@ def _build_variant(source_path):
     return None
 
 
-def _python_source_digest(source_path):
-    """Identify patched Python sources independently of action paths and mtimes."""
+_PATCHED_SOURCE_SUFFIXES = {
+    "flashinfer": (".py",),
+    "deep_gemm": (".py", ".cuh", ".hpp", ".h"),
+}
+
+
+def _python_source_digest(source_path, suffixes=(".py",)):
+    """Identify patched package sources independently of action paths and mtimes."""
     root = Path(source_path)
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*.py")):
+    for path in sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix in suffixes
+    ):
         relative = path.relative_to(root).as_posix().encode()
         content = path.read_bytes()
         digest.update(len(relative).to_bytes(8, "big"))
@@ -121,10 +129,12 @@ def _cache_key(package_name, version, source_path, record_hash):
     # Wheel patches change RECORD while keeping the version and repo name.
     if record_hash is not None:
         key += f"__{record_hash}"
-    if package_name == "flashinfer":
-        # Wheel patches retain the upstream version. Reusing an older stable
-        # copy would hide the patched CuTe kernels from the very tests using it.
-        key += "__" + _python_source_digest(source_path)
+    suffixes = _PATCHED_SOURCE_SUFFIXES.get(package_name)
+    if suffixes is not None:
+        # Wheel patches retain the upstream version and may patch JIT headers
+        # without updating RECORD. Reusing an older stable copy would hide
+        # patched kernels from the very tests using it.
+        key += "__" + _python_source_digest(source_path, suffixes)
     return key
 
 
@@ -414,9 +424,7 @@ def setup_jit_cache(cache_dir=None, packages=None):
     # scope 的 flashinfer 工作区。树是跨 UID 共享的：邻居 scope 可能不可读或
     # 整树在扫描中被删，glob 有守卫。
     try:
-        v2_scopes = sorted(
-            Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer")
-        )
+        v2_scopes = sorted(Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer"))
     except OSError:
         v2_scopes = []
     for scope_workspace in v2_scopes:

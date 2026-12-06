@@ -42,6 +42,7 @@ from rtp_llm.models_py.modules.dsv41.indexer_topk import (
     TorchIndexerTopKBackend,
     select_indexer_topk,
 )
+from rtp_llm.models_py.utils import legacy_mqa
 
 try:
     import deep_gemm
@@ -55,6 +56,7 @@ def _fast_path_available() -> bool:
         and deep_gemm is not None
         and hasattr(deep_gemm, "fp8_paged_mqa_logits")
         and hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
+        and not legacy_mqa.has_restored_api(deep_gemm)
     )
 
 
@@ -124,6 +126,13 @@ class IndexerDecodeV4Op:
             ``out_buffer`` (same tensor; in-place fill).
         """
         if (not force_reference) and _USE_DEEP_GEMM_FAST_PATH:
+            if legacy_mqa.has_restored_api(deep_gemm):
+                raise RuntimeError(
+                    "This decode op packs KV scales inline. The restored paged MQA "
+                    "kernel requires a separate scale plane per page. "
+                    "Set RTP_LLM_DSV4_INDEXER_DECODE_FAST_PATH=0 or pass "
+                    "force_reference=True."
+                )
             return self._forward_fast(
                 q_indexer,
                 kv_indexer,

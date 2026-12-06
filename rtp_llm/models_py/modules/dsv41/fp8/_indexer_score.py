@@ -36,6 +36,7 @@ from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
     INDEXER_ENTRY_BYTES,
     INDEXER_HEAD_DIM,
 )
+from rtp_llm.models_py.utils import legacy_mqa
 
 # JIT paths are configured centrally by jit_cache_env before loading DeepGEMM.
 
@@ -43,8 +44,9 @@ from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
 try:
     import deep_gemm as _deep_gemm
 
-    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and hasattr(
-        _deep_gemm, "get_paged_mqa_logits_metadata"
+    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and (
+        hasattr(_deep_gemm, "get_paged_mqa_logits_metadata")
+        or legacy_mqa.has_restored_api(_deep_gemm)
     )
     _HAS_DEEP_GEMM_MQA = hasattr(_deep_gemm, "fp8_mqa_logits")
     _HAS_DEEP_GEMM_FP4_MQA = hasattr(_deep_gemm, "fp8_fp4_mqa_logits")
@@ -326,9 +328,8 @@ def fp8_paged_indexer_score(
     kv_4d = kv_pool_uint8.view(num_blocks, block_size, 1, INDEXER_ENTRY_BYTES)
 
     num_sms = _get_num_sms(q_fp8.device)
-    schedule = _deep_gemm.get_paged_mqa_logits_metadata(
-        context_lens, block_size, num_sms
-    )
+    get_metadata = legacy_mqa.group128_metadata(_deep_gemm, q_fp8.device, block_size)
+    schedule = get_metadata(context_lens, block_size, num_sms)
     return _deep_gemm.fp8_paged_mqa_logits(
         q_fp8.contiguous(),
         kv_4d,
