@@ -1876,20 +1876,6 @@ int64_t CostSchedulerKernelInternal::discreteRefinementBudgetUs(
     return std::max<int64_t>(0, optimizationTimeBudgetUs - elapsedUs);
 }
 
-bool CostSchedulerKernelInternal::canFinishGreedyConstruction(
-    size_t requestCount, size_t completedRequests, int64_t elapsedUs, int64_t budgetUs)
-{
-    // Keep exact/unbudgeted replay and tiny builds unchanged. After a few rows,
-    // stop spending the refinement budget on a candidate that cannot finish at
-    // the measured construction rate; a partial candidate is never adopted.
-    if (budgetUs < 0 || completedRequests >= requestCount || completedRequests < 8 ||
-        elapsedUs <= 0) {
-        return true;
-    }
-    return static_cast<long double>(elapsedUs) * requestCount <=
-           static_cast<long double>(budgetUs) * completedRequests;
-}
-
 bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
@@ -1897,123 +1883,22 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     double &value, int64_t timeBudgetUs, size_t maxEvaluations,
     DiscreteRefinementStats &stats, DiscreteStart start)
 {
-    const bool greedyOnly =
-        start == DiscreteStart::Greedy || start == DiscreteStart::LegacyGreedy;
-    const bool compareStarts =
-        start == DiscreteStart::Compare || start == DiscreteStart::LegacyCompare;
+    // Older replay modes keep their search order, but never construct a second assignment.
     const bool groupBeforeSingleSearch =
+        start == DiscreteStart::GroupFirstOriginal ||
         start == DiscreteStart::Compare || start == DiscreteStart::Greedy;
-    if (start == DiscreteStart::Original || start == DiscreteStart::GroupedOriginal ||
-        start == DiscreteStart::GroupFirstOriginal || context.nodeCount() < 2 ||
-        timeBudgetUs == 0) {
-        const auto beginUs = autil::TimeUtility::monotonicTimeUs();
-        const auto ok = improveDiscreteAssignmentImpl(
-            context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
-            tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
-            timeBudgetUs, maxEvaluations, stats, start != DiscreteStart::Original,
-            start == DiscreteStart::GroupFirstOriginal);
-        if (ok && stats.evaluations > 0) {
-            context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
-                                         stats.evaluations, stats.moves);
-        }
-        return ok;
-    }
     const auto beginUs = autil::TimeUtility::monotonicTimeUs();
-    const auto requestCount = context.requestCount();
-    const auto nodeCount = context.nodeCount();
-    const auto remainingBudget = [&]() -> int64_t {
-        if (timeBudgetUs < 0) return -1;
-        return std::max<int64_t>(0, timeBudgetUs -
-            (autil::TimeUtility::monotonicTimeUs() - beginUs));
-    };
-    // Reserve time for the original search when building a candidate is expensive.
-    const auto constructionBudget = timeBudgetUs < 0 ? -1 : timeBudgetUs / 2;
-    // Build an alternative using only round-local queues. Score each addition
-    // with the same node objective used for discrete moves and final selection.
-    DiscreteForwardWorkspace trial;
-    std::vector<std::vector<size_t>> queues(nodeCount);
-    std::vector<size_t>              capacities(nodeCount);
-    for (size_t node = 0; node < nodeCount; ++node)
-        capacities[node] = remainingAdmissionSlots(context.getNode(node));
-    std::vector<double> committedValues(nodeCount, 0.0);
-    std::vector<uint32_t> candidate;
-    candidate.reserve(requestCount);
-    const auto expired = [&]() {
-        return timeBudgetUs >= 0 &&
-               autil::TimeUtility::monotonicTimeUs() - beginUs >= constructionBudget;
-    };
-    for (size_t request = 0; request < requestCount; ++request) {
-        size_t winner = nodeCount;
-        double bestDelta = std::numeric_limits<double>::infinity();
-        double winnerValue = 0.0;
-        for (size_t node = 0; node < nodeCount; ++node) {
-            if (expired()) break;
-            if (queues[node].size() >= capacities[node])
-                continue;
-            const auto score = forwardDiscreteImpl(
-                context, costs, nodeIndexes, requestTokenCounts,
-                inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
-                latencyWeightConcavity, trial, node, node, &queues, request);
-            const auto delta = score - committedValues[node];
-            if (std::isfinite(delta) && delta < bestDelta) {
-                winner = node;
-                winnerValue = score;
-                bestDelta = delta;
-            }
-        }
-        if (winner == nodeCount || expired()) break;
-        queues[winner].push_back(request);
-        committedValues[winner] = winnerValue;
-        candidate.push_back(static_cast<uint32_t>(winner));
-        if (!canFinishGreedyConstruction(requestCount, candidate.size(),
-                                         autil::TimeUtility::monotonicTimeUs() - beginUs,
-                                         constructionBudget)) {
-            break;
-        }
+    stats = {};
+    const auto ok = improveDiscreteAssignmentImpl(
+        context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
+        tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
+        timeBudgetUs, maxEvaluations, stats, start != DiscreteStart::Original,
+        groupBeforeSingleSearch);
+    if (ok && stats.evaluations > 0) {
+        context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                     stats.evaluations, stats.moves);
     }
-    const bool complete = candidate.size() == requestCount && !expired();
-    const auto improve = [&](uint32_t *assignment, double &loss, int64_t budget,
-                             DiscreteRefinementStats &work) {
-        return improveDiscreteAssignmentImpl(
-            context, costs, assignment, requestTokenCounts, inverseRequestTokenCounts,
-            tokenNormalizationDenominator, lambda, latencyWeightConcavity, loss, budget,
-            maxEvaluations, work, true, groupBeforeSingleSearch);
-    };
-    if (greedyOnly && !complete) {
-        // Total capacity can be insufficient. Preserve ordinary result-stage
-        // rejection instead of turning a partial greedy build into an error.
-        return improve(nodeIndexes, value, remainingBudget(), stats);
-    }
-    // Replay executes only the winning start with its recorded evaluation count.
-    // Live searches compare both refined assignments against the same full objective.
-    size_t totalEvaluations = 0;
-    if (compareStarts) {
-        auto budget = remainingBudget();
-        if (complete && budget >= 0) budget /= 2;
-        if (!improve(nodeIndexes, value, budget, stats)) return false;
-        totalEvaluations = stats.evaluations;
-    }
-    if (complete) {
-        double candidateValue = 0.0;
-        DiscreteRefinementStats candidateStats;
-        if (improve(candidate.data(), candidateValue, remainingBudget(), candidateStats)) {
-            totalEvaluations += candidateStats.evaluations;
-            // A complete greedy candidate remains feasible after refinement.
-            if (greedyOnly || countRejectedRequests(context, nodeIndexes) > 0 ||
-                candidateValue < value) {
-                std::copy(candidate.begin(), candidate.end(), nodeIndexes);
-                stats = candidateStats;
-                stats.adoptedGreedy = true;
-                value = candidateValue;
-            }
-        } else if (greedyOnly) {
-            return false;
-        }
-    }
-    if (timeBudgetUs >= 0) stats.budgetExhausted = remainingBudget() == 0;
-    context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
-                                 totalEvaluations, stats.moves);
-    return true;
+    return ok;
 }
 
 bool CostSchedulerKernelInternal::improveGroupedAssignment(

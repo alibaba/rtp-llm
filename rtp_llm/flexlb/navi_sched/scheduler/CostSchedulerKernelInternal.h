@@ -356,8 +356,6 @@ public:
                                   double tokenNormalizationDenominator, double lambda,
                                   double latencyWeightConcavity,
                                   DiscreteForwardWorkspace &workspace);
-    static bool canFinishGreedyConstruction(size_t requestCount, size_t completedRequests,
-                                            int64_t elapsedUs, int64_t budgetUs);
     static bool refineDiscreteAssignment(
         const NaviSchedScheduleContext &context, const float *costs,
         uint32_t *nodeIndexes, const int64_t *requestTokenCounts,

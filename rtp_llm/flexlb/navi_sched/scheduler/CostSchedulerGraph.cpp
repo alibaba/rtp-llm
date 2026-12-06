@@ -1107,8 +1107,8 @@ bool CostSchedulerGraphState::finalizeWithGroupVersion(
     using DiscreteStart = CostSchedulerKernelInternal::DiscreteStart;
     const auto start =
         replayRefinementEvaluations < 0
-            ? (groupRefinementVersion == 1 ? DiscreteStart::Compare
-                                           : DiscreteStart::LegacyCompare)
+            ? (groupRefinementVersion == 1 ? DiscreteStart::GroupFirstOriginal
+                                           : DiscreteStart::GroupedOriginal)
             : (replayAdoptedGreedy
                    ? (groupRefinementVersion == 1 ? DiscreteStart::Greedy
                                                   : DiscreteStart::LegacyGreedy)
