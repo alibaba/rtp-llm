@@ -374,6 +374,7 @@ class CustomChatRenderer:
     tokenizer: Optional[BaseTokenizer] = None
     think_mode: Union[bool, int] = False
     default_thinking_mode: ThinkingMode = ThinkingMode.DISABLED
+    _media_pad_id: Optional[int] = None
 
     def __init__(
         self,

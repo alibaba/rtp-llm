@@ -383,10 +383,11 @@ class DirectedRowExchange:
                 self._store.wait(keys, timedelta(seconds=_TIMEOUT_SECONDS))
             except Exception:
                 try:
-                    self._store.compare_set(decision_key, "", "abort")
+                    decision = self._store.compare_set(decision_key, "", "abort")
                 except Exception:
-                    pass
-                raise
+                    decision = b"abort"
+                if decision != b"ok":
+                    raise
             if self._store.compare_set(decision_key, "", "ok") == b"abort":
                 raise RuntimeError(
                     f"directed exchange {phase} aborted by peer timeout or failure"

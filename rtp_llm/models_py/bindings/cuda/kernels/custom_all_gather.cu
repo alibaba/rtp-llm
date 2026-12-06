@@ -93,7 +93,8 @@ __device__ __forceinline__ void load_vector(Vector& v, const void* base, uint32_
     if constexpr (Peer) {
         asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                      : "=r"(v.words[0]), "=r"(v.words[1]), "=r"(v.words[2]), "=r"(v.words[3])
-                     : "l"(ptr));
+                     : "l"(ptr)
+                     : "memory");
     } else {
         asm volatile("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                      : "=r"(v.words[0]), "=r"(v.words[1]), "=r"(v.words[2]), "=r"(v.words[3])

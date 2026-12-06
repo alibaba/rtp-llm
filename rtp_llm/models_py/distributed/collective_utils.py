@@ -31,10 +31,11 @@ def exchange_group_state(group, state, tag):
         store.wait(keys, timedelta(seconds=120))
     except Exception:
         try:
-            store.compare_set(decision_key, "", "abort")
+            decision = store.compare_set(decision_key, "", "abort")
         except Exception:
-            pass
-        raise
+            decision = b"abort"
+        if decision != b"ok":
+            raise
     if store.compare_set(decision_key, "", "ok") == b"abort":
         raise RuntimeError(f"Collective {tag} aborted by peer timeout or failure")
     return [json.loads(store.get(key)) for key in keys]

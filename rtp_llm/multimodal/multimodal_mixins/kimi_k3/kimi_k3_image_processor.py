@@ -15,6 +15,7 @@ from transformers.utils import TensorType
 # Explicit upper bound on decoded pixel count (matches Pillow's default limit)
 # so K3 rejects decompression bombs even if global Image.MAX_IMAGE_PIXELS is unset.
 MAX_KIMI_K3_IMAGE_PIXELS = 89_478_485
+EXIF_TRANSPOSE_ORIENTATIONS = (2, 3, 4, 5, 6, 7, 8)
 
 
 def _check_image_pixel_limit(width: int, height: int) -> None:
@@ -26,15 +27,15 @@ def _check_image_pixel_limit(width: int, height: int) -> None:
         )
 
 
-def _normalize_exif_and_16bit(image: Image.Image) -> Image.Image:
-    """Apply EXIF orientation and safely downscale 16-bit grayscale images."""
+def normalize_kimi_k3_image(image: Image.Image) -> Image.Image:
+    """Apply valid EXIF orientation and safely downscale 16-bit grayscale images."""
     width, height = image.size
     _check_image_pixel_limit(width, height)
     transparency = image.info.get("transparency")
-    # Apply EXIF orientation only when an orientation tag is present to avoid
-    # unnecessary copies on already-canonical images.
-    exif = image.getexif() if hasattr(image, "getexif") else None
-    if exif and exif.get(274, 1) != 1:
+    # Apply EXIF orientation only for defined non-identity tags (2..8) so
+    # orientation=0/1 or already-normalized images avoid unnecessary copies.
+    exif = image.getexif()
+    if exif and exif.get(274) in EXIF_TRANSPOSE_ORIENTATIONS:
         image = ImageOps.exif_transpose(image)
         if transparency is not None and "transparency" not in image.info:
             image.info["transparency"] = transparency
@@ -44,13 +45,17 @@ def _normalize_exif_and_16bit(image: Image.Image) -> Image.Image:
         if image.mode.startswith("I;16"):
             luma = np.clip(arr >> 8, 0, 255).astype(np.uint8)
         else:
-            luma = np.clip(arr, 0, 255).astype(np.uint8)
-        if isinstance(transparency, int):
+            scaled = arr >> 8 if arr.size > 0 and int(arr.max()) > 255 else arr
+            luma = np.clip(scaled, 0, 255).astype(np.uint8)
+        if type(transparency) is int:
             alpha = np.where(arr == transparency, 0, 255).astype(np.uint8)
             image = Image.fromarray(np.stack([luma, alpha], axis=-1), mode="LA")
         else:
             image = Image.fromarray(luma, mode="L")
     return image
+
+
+_normalize_exif_and_16bit = normalize_kimi_k3_image
 
 
 def load_kimi_k3_media_config(checkpoint_path: str) -> Dict[str, Any]:

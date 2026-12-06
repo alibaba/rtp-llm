@@ -223,7 +223,7 @@ class _K3XtmlSpan:
     now_in_reasoning: bool
     was_response_closed: bool
     now_response_closed: bool
-    prefix_in_text: int
+    marker_tail_len: int
     content_text: str
     pending_text: str
 
@@ -333,16 +333,29 @@ class KimiK3Renderer(CustomChatRenderer):
             self.tokenizer.encode(self._THINK_TO_RESPONSE)
         )
         self._think_transition_start_id = self._think_transition_ids[0]
-        media_pad_id = (
-            self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
-            if hasattr(self.tokenizer, "convert_tokens_to_ids")
-            else None
-        )
-        self._media_pad_id = (
-            media_pad_id
-            if isinstance(media_pad_id, int) and media_pad_id >= 0
-            else None
-        )
+        self._media_pad_id = self._resolve_media_pad_id(self.tokenizer)
+
+    @staticmethod
+    def _resolve_media_pad_id(tokenizer: Any) -> Optional[int]:
+        try:
+            media_pad_id = tokenizer.convert_tokens_to_ids("<|media_pad|>")
+        except AttributeError:
+            return None
+        if type(media_pad_id) is not int or media_pad_id < 0:
+            return None
+        try:
+            unk_id = tokenizer.unk_token_id
+        except AttributeError:
+            unk_id = None
+        if unk_id is not None and media_pad_id == unk_id:
+            return None
+        try:
+            decoded = tokenizer.decode([media_pad_id], skip_special_tokens=False)
+        except TypeError:
+            decoded = tokenizer.decode([media_pad_id])
+        except AttributeError:
+            return media_pad_id
+        return media_pad_id if decoded == "<|media_pad|>" else None
 
     _TOOLS_OPEN = "<|open|>tools<|sep|>"
     _TOOLS_CLOSE = "<|close|>tools<|sep|>"
@@ -442,44 +455,81 @@ class KimiK3Renderer(CustomChatRenderer):
         flush: bool = False,
         compact_logprobs: bool = False,
     ) -> List[ChatCompletionTokenLogprob]:
-        """Emit logprobs atomically with the visible response text."""
-        incoming = [
-            item for item in (logprobs or []) if item.token != "<|end_of_msg|>"
-        ]
+        """Emit logprobs atomically with the visible response text.
+
+        Aligns strictly on pure-ASCII XTML markers rather than counting decoded
+        character lengths so multi-token UTF-8 sequences (multiple ``\\ufffd``
+        token pieces for one decoded character) and BPE tokens straddling ``<``
+        never drop content logprobs or leak closing XTML markers.
+        """
+        del text
+        incoming = [item for item in (logprobs or []) if item.token != "<|end_of_msg|>"]
         if span.was_response_closed or span.now_in_reasoning:
             decoder._logprobs_pending.clear()
             return []
 
-        if span.was_in_reasoning and not compact_logprobs and span.prefix_in_text > 0:
-            prefix = text[: span.prefix_in_text]
+        if (
+            span.was_in_reasoning
+            and not compact_logprobs
+            and span.marker_tail_len > 0
+            and incoming
+        ):
+            marker_in_chunk = cls._THINK_TO_RESPONSE[
+                len(cls._THINK_TO_RESPONSE) - span.marker_tail_len :
+            ]
             joined = "".join(item.token for item in incoming)
-            if joined.startswith(prefix):
-                skipped = 0
+            pos = (
+                0
+                if span.marker_tail_len < len(cls._THINK_TO_RESPONSE)
+                and joined.startswith(marker_in_chunk)
+                else (
+                    joined.find(marker_in_chunk)
+                    if span.marker_tail_len == len(cls._THINK_TO_RESPONSE)
+                    else -1
+                )
+            )
+            if pos >= 0:
+                end = pos + len(marker_in_chunk)
+                offset = 0
                 idx = 0
-                while idx < len(incoming) and skipped < span.prefix_in_text:
+                while idx < len(incoming) and offset < end:
                     token_len = len(incoming[idx].token)
-                    if skipped + token_len > span.prefix_in_text:
+                    if offset + token_len > end:
                         break
-                    skipped += token_len
+                    offset += token_len
                     idx += 1
                 incoming = incoming[idx:]
 
         pool = decoder._logprobs_pending + incoming
         decoder._logprobs_pending = []
-        target_len = len(span.content_text)
-        emitted: List[ChatCompletionTokenLogprob] = []
-        consumed = 0
-        idx = 0
-        while idx < len(pool) and consumed < target_len:
-            item = pool[idx]
-            emitted.append(item)
-            consumed += len(item.token)
-            idx += 1
+        if not pool:
+            return []
 
-        remaining = pool[idx:]
-        if not span.now_response_closed and not flush and span.pending_text:
-            decoder._logprobs_pending = remaining
-        return emitted
+        if span.now_response_closed:
+            joined_pool = "".join(item.token for item in pool)
+            close_pos = joined_pool.find(cls._RESPONSE_CLOSE)
+            if close_pos >= 0:
+                emitted: List[ChatCompletionTokenLogprob] = []
+                offset = 0
+                for item in pool:
+                    if offset >= close_pos:
+                        break
+                    emitted.append(item)
+                    offset += len(item.token)
+                return emitted
+            return pool if span.content_text else []
+
+        if not flush and span.pending_text:
+            pending_target = span.pending_text
+            tail = ""
+            split_idx = len(pool)
+            while split_idx > 0 and len(tail) < len(pending_target):
+                split_idx -= 1
+                tail = pool[split_idx].token + tail
+            if tail.endswith(pending_target):
+                decoder._logprobs_pending = pool[split_idx:]
+                return pool[:split_idx]
+        return pool
 
     @override
     async def render_response_stream(
@@ -545,7 +595,7 @@ class KimiK3Renderer(CustomChatRenderer):
                 now_in_reasoning=False,
                 was_response_closed=True,
                 now_response_closed=True,
-                prefix_in_text=0,
+                marker_tail_len=0,
                 content_text="",
                 pending_text="",
             )
@@ -558,7 +608,7 @@ class KimiK3Renderer(CustomChatRenderer):
         reasoning = ""
         content = ""
         tool_calls: Optional[List[ToolCall]] = None
-        prefix_in_text = 0
+        marker_tail_len = 0
 
         if decoder.in_reasoning:
             transition_at = combined.find(think_to_response)
@@ -574,13 +624,15 @@ class KimiK3Renderer(CustomChatRenderer):
                     now_in_reasoning=True,
                     was_response_closed=False,
                     now_response_closed=False,
-                    prefix_in_text=0,
+                    marker_tail_len=0,
                     content_text="",
                     pending_text=decoder.xtml_pending,
                 )
             reasoning = combined[:transition_at]
             marker_end = transition_at + len(think_to_response)
-            prefix_in_text = max(0, marker_end - prev_pending_len)
+            marker_tail_len = min(
+                len(think_to_response), max(0, marker_end - prev_pending_len)
+            )
             combined = combined[marker_end:]
             decoder.in_reasoning = False
 
@@ -606,7 +658,7 @@ class KimiK3Renderer(CustomChatRenderer):
             now_in_reasoning=False,
             was_response_closed=was_response_closed,
             now_response_closed=decoder.response_closed,
-            prefix_in_text=prefix_in_text,
+            marker_tail_len=marker_tail_len,
             content_text=content,
             pending_text=decoder.xtml_pending,
         )
@@ -821,9 +873,8 @@ class KimiK3Renderer(CustomChatRenderer):
                 raise ValueError("K3 flush requires a final model output")
             aux = buffer.output.aux_info
             pending_text = buffer.delta_output_string
-            if (
-                not pending_text
-                and len(buffer.output_ids) > len(buffer.last_output_ids)
+            if not pending_text and len(buffer.output_ids) > len(
+                buffer.last_output_ids
             ):
                 decoded_string, _ = self._prepare_decoded_string_for_emit(
                     buffer,

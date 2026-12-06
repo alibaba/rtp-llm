@@ -63,7 +63,8 @@ __device__ __forceinline__ void load(Vector& v, const uint8_t* base, uint32_t in
     if constexpr (Peer) {
         asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                      : "=r"(v.words[0]), "=r"(v.words[1]), "=r"(v.words[2]), "=r"(v.words[3])
-                     : "l"(ptr));
+                     : "l"(ptr)
+                     : "memory");
     } else {
         asm volatile("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                      : "=r"(v.words[0]), "=r"(v.words[1]), "=r"(v.words[2]), "=r"(v.words[3])
@@ -77,7 +78,8 @@ __device__ __forceinline__ void store(uint8_t* base, uint32_t index, const Vecto
     if constexpr (Peer) {
         asm volatile("st.relaxed.sys.global.v4.b32 [%4], {%0, %1, %2, %3};"
                      :
-                     : "r"(v.words[0]), "r"(v.words[1]), "r"(v.words[2]), "r"(v.words[3]), "l"(ptr));
+                     : "r"(v.words[0]), "r"(v.words[1]), "r"(v.words[2]), "r"(v.words[3]), "l"(ptr)
+                     : "memory");
     } else {
         asm volatile("st.global.v4.b32 [%4], {%0, %1, %2, %3};"
                      :
@@ -129,9 +131,9 @@ __global__ void push_reduce_scatter_kernel(const __grid_constant__ Params params
     auto*        poll_base = params.peers[params.rank] + phase_offset;
     const Vector zero      = {};
     for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
-        Vector values[WorldSize];
+        Vector   values[WorldSize];
         uint64_t poll_start = 0;
-        uint32_t polls = 0;
+        uint32_t polls      = 0;
         while (true) {
             bool empty = false;
 #pragma unroll

@@ -110,24 +110,37 @@ class PageRRSparseMlaOp(SparseMlaOp):
 
     def _validate_fp8_decode_symbols(self) -> None:
         """Fail fast at startup if the configured FP8 sparse decode kernel is missing."""
-        if (
-            self.workspace_owner is None
-            or not getattr(self.workspace_owner, "sfa_use_fp8", False)
-            or not torch.cuda.is_available()
-        ):
+        if self.workspace_owner is None or not torch.cuda.is_available():
             return
-        from rtp_llm.models_py.utils import flash_mla_legacy
+        try:
+            use_fp8 = bool(self.workspace_owner.sfa_use_fp8)
+        except AttributeError:
+            return
+        if not use_fp8:
+            return
+        try:
+            if self.sfa_decode_backend == "metadata_free":
+                from rtp_llm.models_py.utils.flash_mla_legacy import (
+                    flash_mla_sparse_decode_fp8_kv,
+                )
 
-        required = (
-            ("flash_mla_sparse_decode_fp8_kv",)
-            if self.sfa_decode_backend == "metadata_free"
-            else ("get_mla_metadata", "flash_mla_with_kvcache")
-        )
-        missing = [name for name in required if not hasattr(flash_mla_legacy, name)]
-        if missing:
+                required_symbols = (flash_mla_sparse_decode_fp8_kv,)
+            else:
+                from rtp_llm.models_py.utils.flash_mla_legacy import (
+                    flash_mla_with_kvcache,
+                    get_mla_metadata,
+                )
+
+                required_symbols = (get_mla_metadata, flash_mla_with_kvcache)
+        except (ImportError, AttributeError) as exc:
             raise ImportError(
                 f"flash_mla_legacy is missing required FP8 sparse decode symbol(s) "
-                f"for backend={self.sfa_decode_backend!r}: {', '.join(missing)}"
+                f"for backend={self.sfa_decode_backend!r}: {exc}"
+            ) from exc
+        if any(sym is None for sym in required_symbols):
+            raise ImportError(
+                f"flash_mla_legacy exported None for FP8 sparse decode "
+                f"backend={self.sfa_decode_backend!r}"
             )
 
     def _decode_fp8_backend(self):

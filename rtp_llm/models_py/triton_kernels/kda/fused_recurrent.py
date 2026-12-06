@@ -96,6 +96,8 @@ def fused_recurrent_kda_fwd_kernel(
 
     if IS_CONTINUOUS_BATCHING:
         sequence_length = tl.load(sequence_lengths + i_n).to(tl.int64)
+        if sequence_length <= 1:
+            return
     else:
         sequence_length = 0
 
@@ -138,10 +140,8 @@ def fused_recurrent_kda_fwd_kernel(
     state_offset = state_v * K + state_k if STATE_V_FIRST else state_k * V + state_v
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
-            if sequence_length <= 1:
-                return
             load_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
-            if (load_block_offset < 0) or (load_block_offset >= max_block_size):
+            if (load_block_offset < 0) | (load_block_offset >= max_block_size):
                 return
             read_block_id = tl.load(
                 block_map + i_n * max_block_size + load_block_offset

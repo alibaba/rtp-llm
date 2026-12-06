@@ -1025,7 +1025,7 @@ class KimiK3ReviewFixRegressionTest(unittest.TestCase):
             enable_thinking=True,
             response_format={"type": "json_object"},
         )
-        gen_cfg = endpoint._extract_generation_config(req_json, renderer)
+        gen_cfg = endpoint._extract_generation_config(req_json, renderer=renderer)
         self.assertEqual(
             gen_cfg.end_think_token_ids, tokenizer.encode(THINK_TO_RESPONSE)
         )
@@ -1109,6 +1109,78 @@ class KimiK3ReviewFixRegressionTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(FtRuntimeException, "media placeholder"):
             endpoint.render_chat(req_partial)
+
+    def test_logprobs_utf8_multitoken_and_bpe_straddling_alignment(self) -> None:
+        from rtp_llm.openai.api_datatype import ChatCompletionTokenLogprob
+        from rtp_llm.openai.renderers.kimi_k3_renderer import K3XtmlDecoder
+
+        req = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            enable_thinking=True,
+        )
+        tok = lambda s: ChatCompletionTokenLogprob(
+            token=s, logprob=-0.1, top_logprobs=[]
+        )
+        # Multi-token UTF-8: one decoded char "中" maps to 3 "\ufffd" token pieces
+        # in both reasoning and content; all 3 content logprobs must survive while
+        # reasoning and closing XTML markers are excluded.
+        decoder = K3XtmlDecoder(True, req)
+        parsed = decoder.decode(
+            f"中{THINK_TO_RESPONSE}中{RESPONSE_CLOSE}",
+            [
+                tok("\ufffd"),
+                tok("\ufffd"),
+                tok("\ufffd"),
+                tok("<|close|>"),
+                tok("think"),
+                tok("<|sep|>"),
+                tok("<|open|>"),
+                tok("response"),
+                tok("<|sep|>"),
+                tok("\ufffd"),
+                tok("\ufffd"),
+                tok("\ufffd"),
+                tok("<|close|>"),
+                tok("response"),
+                tok("<|sep|>"),
+            ],
+            flush=False,
+        )
+        self.assertEqual(parsed.delta.reasoning_content, "中")
+        self.assertEqual(parsed.delta.content, "中")
+        self.assertEqual(
+            [t.token for t in parsed.content_logprobs],
+            ["\ufffd", "\ufffd", "\ufffd"],
+        )
+
+        # Single BPE token straddling "<" before closing XTML marker must not leak
+        # closing marker tokens when response closes on the next chunk.
+        decoder_bpe = K3XtmlDecoder(False, req)
+        p1 = decoder_bpe.decode("hi<", [tok("hi<")], flush=False)
+        self.assertEqual(p1.delta.content, "hi")
+        self.assertEqual(p1.content_logprobs, [])
+        p2 = decoder_bpe.decode(
+            "|close|>response<|sep|>",
+            [tok("|close|>"), tok("response"), tok("<|sep|>")],
+            flush=False,
+        )
+        self.assertIsNone(p2.delta.content)
+        self.assertEqual([t.token for t in p2.content_logprobs], ["hi<"])
+
+    def test_resolve_media_pad_id_rejects_unk_token_alias(self) -> None:
+        fake_unk_tok = SimpleNamespace(
+            unk_token_id=0,
+            convert_tokens_to_ids=lambda _token: 0,
+            decode=lambda _ids: "<unk>",
+        )
+        self.assertIsNone(KimiK3Renderer._resolve_media_pad_id(fake_unk_tok))
+
+        fake_valid_tok = SimpleNamespace(
+            unk_token_id=0,
+            convert_tokens_to_ids=lambda _token: 42,
+            decode=lambda _ids: "<|media_pad|>",
+        )
+        self.assertEqual(KimiK3Renderer._resolve_media_pad_id(fake_valid_tok), 42)
 
 
 if __name__ == "__main__":

@@ -560,19 +560,34 @@ class KimiK3RopeCpuTest(unittest.TestCase):
 
         processor = KimiK3VisionProcessor(_media_config())
 
-        # 16-bit grayscale (I;16) downscales cleanly instead of clamping to 255
+        # 16-bit grayscale (I;16 and 32-bit mode "I" > 255) downscale cleanly
         arr16 = np.full((28, 28), 32768, dtype=np.uint16)
         img16 = Image.fromarray(arr16, mode="I;16")
         out16 = processor.preprocess({"type": "image", "image": img16})
         self.assertEqual(out16["pixel_values"].shape[1:], (3, 14, 14))
 
-        # EXIF orientation=6 rotates 28x56 image into 56x28 before resize
+        arr32 = np.full((28, 28), 32768, dtype=np.int32)
+        img32 = Image.fromarray(arr32, mode="I")
+        coerced32 = processor._coerce_image({"type": "image", "image": img32})["image"]
+        self.assertEqual(coerced32.mode, "L")
+        self.assertEqual(int(np.asarray(coerced32)[0, 0]), 128)
+
+        # EXIF orientation=6 rotates 28x56 image into 56x28; orientation=0 is a no-op
         exif = Image.Exif()
         exif[274] = 6
         img_exif = Image.new("RGB", (28, 56), color=(10, 20, 30))
         img_exif.info["exif"] = exif.tobytes()
         coerced = processor._coerce_image({"type": "image", "image": img_exif})["image"]
         self.assertEqual(coerced.size, (56, 28))
+
+        exif_zero = Image.Exif()
+        exif_zero[274] = 0
+        img_zero = Image.new("RGB", (28, 56), color=(10, 20, 30))
+        img_zero.info["exif"] = exif_zero.tobytes()
+        coerced_zero = processor._coerce_image({"type": "image", "image": img_zero})[
+            "image"
+        ]
+        self.assertEqual(coerced_zero.size, (28, 56))
 
         # Pixel cap enforced explicitly even if Pillow's global limit is disabled
         with mock.patch(

@@ -16,8 +16,10 @@ from transformers.configuration_utils import PretrainedConfig
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.multimodal.mm_error_messages import raise_mm
 from rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_image_processor import (
+    EXIF_TRANSPOSE_ORIENTATIONS,
     MAX_KIMI_K3_IMAGE_PIXELS,
     KimiK3VisionProcessor,
+    normalize_kimi_k3_image,
 )
 from rtp_llm.multimodal.multimodal_mixins.kimi_k3.kimi_k3_moonvit import (
     MoonViT3dPretrainedModel,
@@ -287,15 +289,24 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
                         f"exceeds limit {MAX_KIMI_K3_IMAGE_PIXELS}"
                     )
                 transparency = image.info.get("transparency")
-                exif = image.getexif() if hasattr(image, "getexif") else None
-                if exif and exif.get(274, 1) != 1:
+                exif = image.getexif()
+                is_heif = image.format in ("HEIF", "HEIC")
+                if is_heif:
+                    detached = Image.frombytes(image.mode, image.size, image.tobytes())
+                    if transparency is not None:
+                        detached.info["transparency"] = transparency
+                    if exif:
+                        detached.info["exif"] = exif.tobytes()
+                    image = detached
+                if exif and exif.get(274) in EXIF_TRANSPOSE_ORIENTATIONS:
                     transposed = ImageOps.exif_transpose(image)
-                    if transparency is not None and "transparency" not in transposed.info:
+                    if (
+                        transparency is not None
+                        and "transparency" not in transposed.info
+                    ):
                         transposed.info["transparency"] = transparency
                     return transposed
-                if image.format in ("HEIF", "HEIC"):
-                    return Image.frombytes(image.mode, image.size, image.tobytes())
-                return image.copy()
+                return image if is_heif else image.copy()
         except Exception as exc:
             raise FtRuntimeException(
                 ExceptionType.MM_WRONG_FORMAT_ERROR,
@@ -327,19 +338,21 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
     def image_embedding(self, images: List[Image.Image]) -> List[torch.Tensor]:
         if not images:
             return []
-        if len(images) == 1 or not hasattr(
-            self.image_processor, "max_padded_patch_count"
-        ):
-            return self._image_embedding_microbatch(images)
+        normalized = [normalize_kimi_k3_image(image) for image in images]
+        if len(normalized) == 1:
+            return self._image_embedding_microbatch(normalized)
+        try:
+            patch_budget = self.image_processor.max_padded_patch_count()
+        except AttributeError:
+            return self._image_embedding_microbatch(normalized)
 
         # Cap per-forward ViT memory by splitting large multi-image batches
         # into patch-budgeted micro-batches (always admitting >= 1 image).
-        patch_budget = self.image_processor.max_padded_patch_count()
         patch_size = int(self.image_processor.media_proc_cfg["patch_size"])
         results: List[torch.Tensor] = []
         batch: List[Image.Image] = []
         batch_patches = 0
-        for image in images:
+        for image in normalized:
             resize_cfg = self.image_processor._resize_config(image)
             img_patches = (
                 (resize_cfg["new_height"] + resize_cfg["pad_height"]) // patch_size
@@ -462,6 +475,7 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
     ) -> torch.Tensor:
         """Reproduce the original full K3 image prompt in embedding space."""
         self._ensure_text_embeddings()
+        image = normalize_kimi_k3_image(image)
         prompt = self.image_processor.make_image_prompt(*image.size)
         token_ids = list(self._tokenizer.encode(prompt))
         pad_ids = list(self._tokenizer.encode("<|media_pad|>"))
@@ -490,8 +504,9 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
         """Single-image entry used by the multimodal processing engine."""
         with mm_lock:
             self._ensure_text_embeddings()
-            vision_features = self.image_embedding([data])[0].to(self._data_type)
-            features = self._assemble_image(data, vision_features)
+            normalized = normalize_kimi_k3_image(data)
+            vision_features = self.image_embedding([normalized])[0].to(self._data_type)
+            features = self._assemble_image(normalized, vision_features)
         return features, None
 
     @torch.inference_mode()
@@ -500,8 +515,9 @@ class KimiK3ImageEmbedding(ImageEmbeddingInterface):
         del mm_types  # K3 only supports images; type is validated in preprocess.
         with mm_lock:
             self._ensure_text_embeddings()
+            normalized = [normalize_kimi_k3_image(image) for image in data_list]
             embeddings = [
                 self._assemble_image(image, features.to(self._data_type))
-                for image, features in zip(data_list, self.image_embedding(data_list))
+                for image, features in zip(normalized, self.image_embedding(normalized))
             ]
         return [(embedding, None) for embedding in embeddings]

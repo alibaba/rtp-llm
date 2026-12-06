@@ -29,6 +29,18 @@ from rtp_llm.models_py.modules.dsv4.decode.fp8_kv_quant_decode_op import (
     dequantize_v4_kv_slot,
 )
 
+
+def _is_missing_libcuda_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if "libcuda.so" in str(cur):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
 _FLASH_MLA_AVAILABLE = False
 try:
     if torch.version.cuda:
@@ -49,7 +61,7 @@ except (ImportError, AttributeError, ValueError) as e:
         e,
     )
 except OSError as e:
-    if "libcuda.so" not in str(e) and "libcuda.so" not in str(e.__cause__ or ""):
+    if not _is_missing_libcuda_error(e):
         raise
     logging.warning(
         "[dsv4-fp8] flash_mla unavailable without CUDA driver (%s); FP8 sparse attn "

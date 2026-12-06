@@ -731,7 +731,7 @@ class OpenaiEndpoint(object):
         if prepopulate_str != "":
             rendered_input.rendered_prompt += prepopulate_str
             added_ids = self.tokenizer.encode(prepopulate_str)
-            media_pad_id = getattr(renderer, "_media_pad_id", None)
+            media_pad_id = renderer._media_pad_id
             if media_pad_id is not None and media_pad_id in added_ids:
                 raise FtRuntimeException(
                     ExceptionType.INVALID_PARAMS,

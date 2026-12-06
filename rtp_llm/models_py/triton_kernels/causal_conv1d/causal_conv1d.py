@@ -380,7 +380,11 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 + dest_idx // SEQ_SIZE_PER_BLOCK
             ).to(tl.int64)
 
-        if write_to_block and write_page_idx >= 0 and write_page_idx != RESERVED_CACHE_BLOCK_ID:
+        if (
+            write_to_block
+            and write_page_idx >= 0
+            and write_page_idx != RESERVED_CACHE_BLOCK_ID
+        ):
             # tl.device_print("idx_seq:", idx_seq)
             # tl.device_print("stride_block_map:", stride_block_map)
             # tl.device_print("dest_idx:", dest_idx)
@@ -677,6 +681,7 @@ def _causal_conv1d_update_kernel(
     cache_seqlens_ptr,  # circular buffer
     block_map_ptr,
     stride_block_map: tl.int64,
+    max_block_size: int,
     sequence_lengths_ptr,
     query_start_loc_ptr,  # (batch + 1)
     o_ptr,  # (batch, dim, seqlen)
@@ -733,18 +738,33 @@ def _causal_conv1d_update_kernel(
     # if query_start_index >= query_end_index:
     #     return
 
+    mask_w = idx_feats < dim
     sequence_length = tl.load(sequence_lengths_ptr + idx_seq).to(tl.int32)
     # CUDA graph replay rounds a live batch up to the next captured bucket and
-    # marks the extra rows with sequence_length <= 1.  Do not derive a page
-    # offset for those rows: cal_block_idx(sequence_length - 1, ...) would be
-    # negative and read before the row's block-map storage.
-    if sequence_length <= 1:
-        return
+    # marks the extra rows with sequence_length <= 1.  Do not read from
+    # block_map for those rows: cal_block_idx(sequence_length - 1, ...) would be
+    # negative.  Zero-fill `out` before returning because `out` uses torch.empty.
     read_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
+    valid_read = (
+        (sequence_length > 1)
+        & (read_block_offset >= 0)
+        & (read_block_offset < max_block_size)
+    )
     read_block_id = tl.load(
-        block_map_ptr + idx_seq * stride_block_map + read_block_offset
+        block_map_ptr + idx_seq * stride_block_map + read_block_offset,
+        mask=valid_read,
+        other=-1,
     ).to(tl.int64)
     if read_block_id < 0:
+        zero_out = tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty)
+        for idx_token in range(seqlen):
+            o_ptrs = (
+                o_ptr
+                + o_offset
+                + idx_token * stride_o_token
+                + (idx_feats * stride_o_dim)
+            )
+            tl.store(o_ptrs, zero_out, mask=mask_w)
         return
     # STEP 1: READ init_state data
     conv_states_base = (
@@ -752,7 +772,6 @@ def _causal_conv1d_update_kernel(
         + (read_block_id * stride_conv_state_seq)
         + (idx_feats * stride_conv_state_dim)
     )
-    mask_w = idx_feats < dim
 
     prior_tokens = conv_states_base
     if KERNEL_WIDTH >= 2:
@@ -807,29 +826,30 @@ def _causal_conv1d_update_kernel(
     # for seqLen = n, we need to write n block in sequential manner
     for idx in tl.range(seqlen):
         write_block_offset = (cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK)) + idx
-        write_block_id = tl.load(
-            block_map_ptr + idx_seq * stride_block_map + write_block_offset
-        ).to(tl.int64)
+        if (write_block_offset >= 0) & (write_block_offset < max_block_size):
+            write_block_id = tl.load(
+                block_map_ptr + idx_seq * stride_block_map + write_block_offset
+            ).to(tl.int64)
+            if write_block_id >= 0:
+                conv_state_base = (
+                    conv_state_ptr
+                    + (write_block_id * stride_conv_state_seq)
+                    + (idx_feats * stride_conv_state_dim)
+                )  # [BLOCK_N,]
 
-        if write_block_id >= 0:
-            conv_state_base = (
-                conv_state_ptr
-                + (write_block_id * stride_conv_state_seq)
-                + (idx_feats * stride_conv_state_dim)
-            )  # [BLOCK_N,]
+                # base offset
+                idx_tokens_offset = idx_tokens - idx
 
-            # base offset
-            idx_tokens_offset = idx_tokens - idx
-
-            conv_state_ptrs_target = (
-                conv_state_base + (idx_tokens_offset * stride_conv_state_tok)[:, None]
-            )  # [BLOCK_M, BLOCK_N]
-            mask = (
-                (idx_tokens_offset >= 0)[:, None]
-                & (idx_tokens_offset < state_len)[:, None]
-                & (idx_feats < dim)[None, :]
-            )
-            tl.store(conv_state_ptrs_target, new_conv_state, mask)
+                conv_state_ptrs_target = (
+                    conv_state_base
+                    + (idx_tokens_offset * stride_conv_state_tok)[:, None]
+                )  # [BLOCK_M, BLOCK_N]
+                mask = (
+                    (idx_tokens_offset >= 0)[:, None]
+                    & (idx_tokens_offset < state_len)[:, None]
+                    & (idx_feats < dim)[None, :]
+                )
+                tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1080,6 +1100,7 @@ def causal_conv1d_update(
     np2_statelen_total = triton.next_power_of_2(state_len - 1 + seqlen)
 
     stride_block_map = block_map.stride(0) if block_map is not None else 0
+    max_block_size = block_map.shape[1] if block_map is not None else 0
 
     def grid(META):
         return (
@@ -1096,6 +1117,7 @@ def causal_conv1d_update(
         cache_seqlens,
         block_map,
         stride_block_map,
+        max_block_size,
         sequence_lengths,
         query_start_loc,
         out,
