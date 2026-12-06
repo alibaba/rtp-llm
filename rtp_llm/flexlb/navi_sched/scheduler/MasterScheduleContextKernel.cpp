@@ -800,6 +800,11 @@ MasterScheduleResultKernel::getAdmissionPredictionAudit(
 void MasterScheduleResultKernel::logAdmissionPredictions(
     const NaviSchedScheduleContext &context, const char *admissionPhase) const
 {
+    // Frozen-input diagnostics scan all decisions per batch. Keep this work out
+    // of ordinary admission; reuse the existing opt-in performance sampling.
+    if (!shouldTraceSchedulePerformance(context._scheduleId)) {
+        return;
+    }
     std::unordered_set<int64_t> loggedBatchIds;
     for (size_t requestIndex = 0; requestIndex < context._decisions.size();
          ++requestIndex) {
