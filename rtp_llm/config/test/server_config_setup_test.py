@@ -24,7 +24,13 @@ from rtp_llm.config.server_config_setup import (
     set_parallelism_config,
     setup_and_configure_server,
 )
-from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod, KvCacheDataType, NcclCommConfig, RoleType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    CPRotateMethod,
+    KvCacheDataType,
+    NcclCommConfig,
+    RoleType,
+)
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.start_backend_server import start_backend_server
 
@@ -482,6 +488,69 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(config.block_tree_disk_evict_low_watermark_ratio, 0.73)
         self.assertEqual(config.block_tree_disk_evict_high_watermark_ratio, 0.83)
 
+    def test_sparse_offload_hot_rows_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hot_rows, 2048
+            )
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_HOT_ROWS="4096"), clear=True
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hot_rows, 4096
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_hot_rows", "8192"]
+                ).kv_cache_config.sparse_kv_offload_hot_rows,
+                8192,
+            )
+
+    def test_sparse_offload_host_mb_per_rank_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_host_mb_per_rank, 0
+            )
+        with patch.dict(
+            "os.environ",
+            _jit_env(SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK="2048"),
+            clear=True,
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_host_mb_per_rank, 2048
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_host_mb_per_rank", "4096"]
+                ).kv_cache_config.sparse_kv_offload_host_mb_per_rank,
+                4096,
+            )
+
+    def test_sparse_offload_policy_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "rr"
+            )
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_POLICY="lru"), clear=True
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "lru"
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_policy", "rr"]
+                ).kv_cache_config.sparse_kv_offload_policy,
+                "rr",
+            )
+            with self.assertRaises(SystemExit):
+                setup_args(["--sparse_kv_offload_policy", "invalid"])
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_POLICY="invalid"), clear=True
+        ):
+            with self.assertRaises((SystemExit, ValueError)):
+                setup_args([])
+
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config
 
@@ -755,8 +824,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 86)
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 90)
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)
@@ -824,7 +893,9 @@ class GenerateConfigTest(TestCase):
         restored_source = restore(source_state)
         self.assertEqual(restored_source.dsv4_fixed_pool_blocks, 512)
         self.assertEqual(restored_source.dsv4_hca_state_pool_blocks, 256)
-        self.assertEqual(restored_source.memory_cache_max_descriptors_per_transfer_batch, 17)
+        self.assertEqual(
+            restored_source.memory_cache_max_descriptors_per_transfer_batch, 17
+        )
         self.assertFalse(hasattr(restored_source, "write_cache_sync"))
 
         write_sync_state = (state[0], 2, *legacy_state[2:57], True)

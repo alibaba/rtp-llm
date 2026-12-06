@@ -99,7 +99,10 @@ def detect_fp4_expert_storage(weight_keys) -> "str | None":
     does not declare ``expert_dtype``.
     """
     for key in weight_keys:
-        if key.endswith((".w1.scale", ".w2.scale", ".w3.scale")) and ".ffn.experts." in key:
+        if (
+            key.endswith((".w1.scale", ".w2.scale", ".w3.scale"))
+            and ".ffn.experts." in key
+        ):
             return "fp4"
     return None
 
@@ -619,6 +622,41 @@ class DeepSeekV4(DeepSeekV2):
     `_create_python_model` until M2 lands the HCA-only forward path.
     """
 
+    def _configure_sparse_kv_offload(self) -> None:
+        from rtp_llm.ops import CacheOffloadPolicy
+
+        if self.model_config.model_type not in {"deepseek_v4", "deepseek_v4_dspark"}:
+            raise ValueError(
+                "V4 sparse KV offload requires the V4 target/DSpark adapter"
+            )
+        if self.model_config.attn_config.kv_cache_dtype != KvCacheDataType.FP8:
+            raise ValueError("V4 sparse KV offload requires FP8 KV cache")
+        selected = DeepSeekV2._sparse_kv_offload_max_selected_rows(
+            int(self.kv_cache_config.sparse_kv_offload_hot_rows),
+            int(self.model_config.attn_config.indexer_topk),
+            self.max_generate_batch_size,
+            int(self.model_config.gen_num_per_cycle),
+        )
+        descs = self.model_config.kv_cache_spec_descs
+        for layer in descs:
+            for desc in layer:
+                # HCA is dense over its 128x-compressed history; SWA and
+                # compressor state are bounded rings. Only CSA is sparse.
+                if desc.tag == "csa_kv":
+                    if desc.entry_elems != 584 or desc.compression_ratio != 4:
+                        raise ValueError(
+                            "V4 offload requires native 4x-compressed FP8 CSA pages"
+                        )
+                    policy = CacheOffloadPolicy()
+                    policy.enabled = True
+                    policy.max_selected_rows = selected
+                    policy.max_requests = self.max_generate_batch_size
+                    policy.eviction_policy = (
+                        self.kv_cache_config.sparse_kv_offload_policy
+                    )
+                    desc.offload = policy
+        self.model_config.kv_cache_spec_descs = descs
+
     @classmethod
     def _create_config(cls, ckpt_path: str):
         config = ModelConfig()
@@ -718,10 +756,12 @@ class DeepSeekV4(DeepSeekV2):
 
     def create_model_loader(self):
         if _is_ppu_flash(self.model_config):
+            from rtp_llm.models_py.modules.dsv4.ppu.manifest import (
+                validate_cache_config,
+            )
             from rtp_llm.models_py.modules.dsv4.ppu.metadata.cache import (
                 configure_indexer_cache,
             )
-            from rtp_llm.models_py.modules.dsv4.ppu.manifest import validate_cache_config
 
             validate_cache_config(self.kv_cache_config)
             configure_indexer_cache(self.model_config)
@@ -1051,7 +1091,8 @@ class DeepSeekV4MtpWeight(DeepSeekV4Weight, DeepSeekV3MtpWeight):
         if _is_ppu_flash(self.model_config):
             # Quantized projections already own these scale bytes.
             weights = [
-                w for w in weights
+                w
+                for w in weights
                 if w.name not in (W.v4_mtp_e_proj_s, W.v4_mtp_h_proj_s)
             ]
         return ModelWeightInfo(layer_weights=layer_weights, weights=weights)
@@ -1074,7 +1115,9 @@ class DeepSeekV4Mtp(DeepSeekV4, DeepSeekV3Mtp):
                 PpuDeepSeekV4MtpModel as DeepSeekV4MtpModel,
             )
         else:
-            from rtp_llm.models_py.model_desc.deepseek_v4_mtp_model import DeepSeekV4MtpModel
+            from rtp_llm.models_py.model_desc.deepseek_v4_mtp_model import (
+                DeepSeekV4MtpModel,
+            )
 
         self.py_model = DeepSeekV4MtpModel(
             self.model_config,

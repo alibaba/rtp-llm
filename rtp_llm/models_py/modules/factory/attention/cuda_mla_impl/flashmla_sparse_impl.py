@@ -35,6 +35,8 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_writ
     MlaKVCacheWriteOp,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import MlaImplBase
+from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
+from rtp_llm.models_py.modules.offload.runtime import KVReadView
 from rtp_llm.models_py.triton_kernels.common.strided_slice_copy import (
     strided_slice_copy_,
 )
@@ -155,6 +157,17 @@ class SparseMlaOp(object):
             HAS_PREFILL_WORKSPACE=False,
         )
         return global_2d.unsqueeze(1)
+
+    def translate_selection(self, topk_indices: torch.Tensor) -> torch.Tensor:
+        return self._convert_topk_indices_to_global(topk_indices).contiguous()
+
+    def forward_resident(
+        self, q: torch.Tensor, view: KVReadView, layer_id: int = 0
+    ) -> torch.Tensor:
+        kv = view.planes[0].view(-1, 1, view.planes[0].shape[-1])
+        return flash_mla_sparse_fwd(
+            q, kv, view.indices, self.scale, d_v=self.kv_lora_rank
+        )[0]
 
     def forward(
         self,
@@ -379,6 +392,18 @@ class SparseMlaFp8Op(SparseMlaOp):
         layer_id: int = 0,
     ) -> torch.Tensor:
         """flash_mla_with_kvcache directly on FP8 paged cache."""
+        return self._forward_global(
+            q, kv, self.translate_selection(topk_indices), layer_id
+        )
+
+    def forward_resident(
+        self, q: torch.Tensor, view: KVReadView, layer_id: int = 0
+    ) -> torch.Tensor:
+        return self._forward_global(q, view.planes[0], view.indices, layer_id)
+
+    def _forward_global(
+        self, q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, layer_id: int
+    ) -> torch.Tensor:
         assert self._sched_meta is not None
         if layer_id == 0:
             self._sched_meta.tile_scheduler_metadata = None
@@ -392,9 +417,7 @@ class SparseMlaFp8Op(SparseMlaOp):
             kv_cache = kv_cache.unsqueeze(-2)
 
         # Indices: [T, 1, topk] → [1, T, topk] (kernel expects batched layout)
-        global_indices = (
-            self._convert_topk_indices_to_global(topk_indices).squeeze(1).unsqueeze(0)
-        )
+        global_indices = indices.squeeze(1).unsqueeze(0)
 
         if q.shape[0] == 0:
             return q.new_empty((0, q.shape[1], self.kv_lora_rank))
@@ -438,6 +461,7 @@ class SparseMlaImpl(MlaImplBase):
     """Wraps a SparseMlaOp / SparseMlaFp8Op with rope, KV write, and absorbed BMMs."""
 
     _indexer_native_mtp = True
+    _offload_write_ids: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -470,8 +494,19 @@ class SparseMlaImpl(MlaImplBase):
         self.kv_lora_rank = attn_configs.kv_lora_rank
         self.rope_head_dim = attn_configs.rope_head_dim
         self.nope_head_dim = attn_configs.nope_head_dim
-        self.is_prefill = attn_inputs.is_prefill
+        try:
+            is_target_verify = bool(attn_inputs.is_target_verify)
+        except AttributeError:
+            is_target_verify = False
+        try:
+            is_draft_extend = bool(attn_inputs.is_draft_extend)
+        except AttributeError:
+            is_draft_extend = False
+        self.is_prefill = attn_inputs.is_prefill and not (
+            is_target_verify or is_draft_extend
+        )
         self.parallelism_config = parallelism_config
+        self._offload_write_ids = None
 
         # Pick the right op class
         if fmha_impl is not None:
@@ -666,6 +701,7 @@ class SparseMlaImpl(MlaImplBase):
         self, attn_inputs: PyAttentionInputs, forbid_realloc: bool = False
     ) -> None:
         """Refresh per-forward params + plan. forbid_realloc=True under cuda graph replay."""
+        self._offload_write_ids = None
         self.fmha_params.fill_params(
             attn_inputs, self.seq_size_per_block, forbid_realloc
         )
@@ -680,6 +716,7 @@ class SparseMlaImpl(MlaImplBase):
         )
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
+        self._offload_write_ids = None
         if (
             _is_multi_token_decode(attn_inputs)
             and isinstance(self.fmha_impl, SparseMlaFp8Op)
@@ -810,7 +847,48 @@ class SparseMlaImpl(MlaImplBase):
         torch.bmm(attn_output.transpose(0, 1), v_weight, out=output.transpose(0, 1))
         return output
 
+    def supports_sparse_kv_offload(self) -> bool:
+        return not self.is_prefill
+
     # -- Main forward --------------------------------------------------------
+
+    def _forward_offload(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        layer_id: int,
+        topk_indices: Optional[torch.Tensor],
+        plan: LayerOffloadPlan,
+        offload_writer: Optional[MlaKVCacheWriteOp],
+    ) -> torch.Tensor:
+        assert self.rope_impl is not None and self.rope_params is not None
+        assert topk_indices is not None and offload_writer is not None
+        assert self.fmha_impl is not None, "fmha_impl is not initialized"
+        q_pe = q[:, :, self.nope_head_dim :]
+        self.rope_impl.forward(q_pe, k_pe, self.rope_params)
+        n = compressed_kv.shape[0]
+        write_ids = self._offload_write_ids
+        if layer_id == 0 or write_ids is None or write_ids.shape != (n,):
+            write_ids = offload_writer.pack_write_ids(self.rope_params, n)
+            self._offload_write_ids = write_ids
+        data = offload_writer.pack(
+            compressed_kv, k_pe, self.rope_params, backing_ids=write_ids
+        )
+        # Query transformation does not read KV. Enqueue it before write's
+        # fetch wait so it can overlap Host reads on the transfer stream.
+        q_transformed = self._apply_input_bmm(q, layer_id)
+        plan.runtime.write(plan.storage_index, data)
+        view = plan.runtime.acquire(plan.storage_index)
+        if plan.begin:
+            plan.runtime.prefetch(plan.storage_index + 1)
+        attn_output = self.fmha_impl.forward_resident(
+            q_transformed, view, layer_id=layer_id
+        )
+        output = self._apply_output_bmm(attn_output, layer_id)
+        if plan.drain:
+            plan.runtime.drain()
+        return output
 
     def forward(
         self,
@@ -820,9 +898,22 @@ class SparseMlaImpl(MlaImplBase):
         kv_cache: Optional[KVCache],
         layer_id: int,
         topk_indices: Optional[torch.Tensor] = None,
+        *,
+        offload_plan: Optional[LayerOffloadPlan] = None,
+        offload_writer: Optional[MlaKVCacheWriteOp] = None,
     ) -> torch.Tensor:
         """Sparse MLA forward. q: [T, H, qk_head_dim], topk: [T, (H,) topk] (req-local).
         Returns [T, H, nope_head_dim]."""
+        if offload_plan is not None:
+            return self._forward_offload(
+                q,
+                compressed_kv,
+                k_pe,
+                layer_id,
+                topk_indices,
+                offload_plan,
+                offload_writer,
+            )
         assert topk_indices is not None and kv_cache is not None
 
         # 1. RoPE on q_pe and k_pe; write KV to cache + optional store

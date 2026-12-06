@@ -141,6 +141,28 @@ torch::Tensor reorderCacheCopyRows(const torch::Tensor& mapping, const std::vect
     return result;
 }
 
+torch::Tensor reorderCacheGenerationRows(const torch::Tensor& updates, const std::vector<int64_t>& rows) {
+    if (!updates.defined()) {
+        return updates;
+    }
+    RTP_LLM_CHECK_WITH_INFO(updates.device().is_cpu() && updates.scalar_type() == torch::kInt64
+                                && updates.is_contiguous() && updates.dim() == 2 && updates.size(1) == 3,
+                            "cache generation updates must be contiguous CPU int64 [M,3]");
+    if (updates.size(0) == 0) {
+        return updates;
+    }
+    auto result = torch::empty(updates.sizes(), torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+    std::memcpy(result.data_ptr(), updates.data_ptr(), updates.nbytes());
+    auto* values = result.data_ptr<int64_t>();
+    for (int64_t i = 0; i < result.size(0); ++i) {
+        auto& row = values[i * 3];
+        RTP_LLM_CHECK_WITH_INFO(row >= 0 && static_cast<size_t>(row) < rows.size(),
+                                "cache generation payload row is out of range");
+        row = rows[row];
+    }
+    return result;
+}
+
 }  // namespace
 
 PPIntermediateTensors ModelBase::makePPWarmUpInputTensors(const GptModelInputs&, bool) {
@@ -180,6 +202,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
         inputs.kv_cache_group_types.defined() ? inputs.kv_cache_group_types.numel() : 0;
     shape_hints[GptModelInputIndex::kvCacheUpdateCopyNum] =
         inputs.kv_cache_update_mapping.defined() ? inputs.kv_cache_update_mapping.size(0) : 0;
+    shape_hints[GptModelInputIndex::kvCacheGenerationUpdateNum] =
+        inputs.kv_cache_generation_updates.defined() ? inputs.kv_cache_generation_updates.size(0) : 0;
     RTP_LLM_CHECK_WITH_INFO(
         !inputs.kv_cache_copy_token_lengths.defined()
             || (inputs.kv_cache_copy_token_lengths.device().is_cpu()
@@ -260,6 +284,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
+    encode_flag(inputs.kv_cache_generation_updates.defined(), GptModelInputControlFlag::kControlHasKvGenerations);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
     shape_hints[GptModelInputIndex::kvBlockStrideBytes]    = static_cast<int64_t>(inputs.kv_block_stride_bytes);
     shape_hints[GptModelInputIndex::kvScaleStrideBytes]    = static_cast<int64_t>(inputs.kv_scale_stride_bytes);
@@ -287,6 +312,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_device(inputs.kv_cache_group_types, GptModelInputDeviceBit::kDeviceBitCacheGroupTypes);
     encode_device(inputs.cache_keys, GptModelInputDeviceBit::kDeviceBitCacheKeys);
     encode_device(inputs.kv_cache_update_mapping, GptModelInputDeviceBit::kDeviceBitCacheUpdateMapping);
+    encode_device(inputs.kv_cache_generation_updates, GptModelInputDeviceBit::kDeviceBitCacheGenerations);
     encode_device(inputs.request_id, GptModelInputDeviceBit::kDeviceBitRequestId);
     encode_device(inputs.request_deadline_ms, GptModelInputDeviceBit::kDeviceBitRequestDeadlineMs);
     encode_device(inputs.request_pd_separation, GptModelInputDeviceBit::kDeviceBitRequestPdSeparation);
@@ -343,6 +369,44 @@ std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, in
     return {group_num, batch_size, max_blocks};
 }
 
+void tpSyncKvCacheGenerationUpdates(torch::Tensor&                  updates,
+                                    const std::vector<std::string>& group_tags,
+                                    const ParallelismConfig&        parallelism_config) {
+    if (parallelism_config.tp_size <= 1) {
+        return;
+    }
+
+    const bool is_root = parallelism_config.tp_rank == 0;
+    torch::Tensor wire_updates;
+    if (is_root && updates.defined() && updates.numel() != 0) {
+        // The first column carries rank-local group indices. Send canonical
+        // tag indices on the wire, just as the full model-input sync does.
+        const auto           sorted_rows = sortedCacheGroupRows(group_tags);
+        std::vector<int64_t> local_rows(sorted_rows.size());
+        for (size_t i = 0; i < sorted_rows.size(); ++i) {
+            local_rows[sorted_rows[i]] = static_cast<int64_t>(i);
+        }
+        wire_updates = reorderCacheGenerationRows(updates, local_rows);
+    }
+    auto count = torch::tensor({wire_updates.defined() ? wire_updates.size(0) : 0}, torch::kInt64);
+    execBroadcastCpu({{count}, 0});
+    const auto        rows      = count.item<int64_t>();
+    constexpr int64_t row_bytes = 3 * sizeof(int64_t);
+    RTP_LLM_CHECK_WITH_INFO(rows >= 0 && rows <= std::numeric_limits<int64_t>::max() / row_bytes,
+                            "invalid TP cache generation update count");
+    if (rows == 0) {
+        updates = torch::Tensor();
+        return;
+    }
+    if (!is_root) {
+        wire_updates = torch::empty({rows, 3}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+    }
+    execBroadcastCpu({{wire_updates}, 0});
+    if (!is_root) {
+        updates = reorderCacheGenerationRows(wire_updates, sortedCacheGroupRows(group_tags));
+    }
+}
+
 void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config) {
     if (parallelism_config.tp_size <= 1) {
         return;
@@ -357,7 +421,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     for (size_t i = 0; i < sorted_rows.size(); ++i) {
         local_rows[sorted_rows[i]] = static_cast<int64_t>(i);
     }
-    torch::Tensor wire_blocks, wire_kernel_blocks, wire_group_types, wire_copy_mapping;
+    torch::Tensor wire_blocks, wire_kernel_blocks, wire_group_types, wire_copy_mapping, wire_generations;
     if (parallelism_config.tp_rank == 0 && !inputs.skip_run) {
         if (legacy_untagged_cache) {
             RTP_LLM_CHECK_WITH_INFO(
@@ -367,6 +431,9 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
             RTP_LLM_CHECK_WITH_INFO(!inputs.kv_cache_update_mapping.defined()
                                         || inputs.kv_cache_update_mapping.numel() == 0,
                                     "cache update mapping requires cache group tags");
+            RTP_LLM_CHECK_WITH_INFO(!inputs.kv_cache_generation_updates.defined()
+                                        || inputs.kv_cache_generation_updates.numel() == 0,
+                                    "cache generation updates require cache group tags");
         }
         wire_blocks        = reorderCacheRows(inputs.kv_cache_block_id, sorted_rows, true);
         wire_kernel_blocks = reorderCacheRows(inputs.kv_cache_kernel_block_id, sorted_rows, true);
@@ -375,6 +442,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
                                     && inputs.kv_cache_update_mapping.numel() == 0 ?
                                  inputs.kv_cache_update_mapping :
                                  reorderCacheCopyRows(inputs.kv_cache_update_mapping, local_rows);
+        wire_generations   = reorderCacheGenerationRows(inputs.kv_cache_generation_updates, local_rows);
     }
 
     // The UDS-backed CPU broadcaster (used by execBroadcastCpu below) is
@@ -442,6 +510,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.kv_cache_kernel_block_id    = torch::Tensor();
         inputs.kv_cache_group_types        = torch::Tensor();
         inputs.kv_cache_update_mapping     = torch::Tensor();
+        inputs.kv_cache_generation_updates = torch::Tensor();
         inputs.kv_cache_copy_token_lengths = torch::Tensor();
         return;
     }
@@ -606,6 +675,18 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
                                                       {copy_count, 3},
                                                       pickAlloc(GptModelInputDeviceBit::kDeviceBitCacheUpdateMapping)) :
                                              torch::Tensor();
+        const auto generation_count =
+            checkedHint(GptModelInputIndex::kvCacheGenerationUpdateNum, "kvCacheGenerationUpdateNum");
+        if (has_flag(GptModelInputControlFlag::kControlHasKvGenerations)) {
+            RTP_LLM_CHECK_WITH_INFO(pickAlloc(GptModelInputDeviceBit::kDeviceBitCacheGenerations)
+                                        == AllocationType::HOST,
+                                    "cache generation snapshots must remain on CPU for tag translation");
+            inputs.kv_cache_generation_updates =
+                allocBuf(DataType::TYPE_INT64, {std::max<int64_t>(generation_count, 1), 3})
+                    .narrow(0, 0, generation_count);
+        } else {
+            inputs.kv_cache_generation_updates = torch::Tensor();
+        }
         if (max_blocks != 0) {
             inputs.kv_cache_block_id =
                 allocBuf(rtp_llm::DataType::TYPE_INT32,
@@ -703,6 +784,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         wire_kernel_blocks = inputs.kv_cache_kernel_block_id;
         wire_group_types   = inputs.kv_cache_group_types;
         wire_copy_mapping  = inputs.kv_cache_update_mapping;
+        wire_generations   = inputs.kv_cache_generation_updates;
     }
 
     // Collect all tensors that participate in broadcast.
@@ -742,6 +824,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         collect(wire_group_types);
     }
     collect(wire_copy_mapping);
+    collect(wire_generations);
     collect(inputs.kv_cache_copy_token_lengths);
     collect(inputs.request_id);
     collect(inputs.request_pd_separation);
@@ -906,14 +989,16 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     }
 
     // Receiver checks happen only after all agreed collectives have finished.
-    const bool has_cache_payload =
-        max_blocks || max_kernel_blocks || group_types_len || shape_hints_ptr[GptModelInputIndex::kvCacheUpdateCopyNum];
+    const bool has_cache_payload = max_blocks || max_kernel_blocks || group_types_len
+                                   || shape_hints_ptr[GptModelInputIndex::kvCacheUpdateCopyNum]
+                                   || has_flag(GptModelInputControlFlag::kControlHasKvGenerations);
     if (!has_cache_payload) {
         inputs.kv_cache_group_tags.clear();
         inputs.kv_cache_block_id           = torch::Tensor();
         inputs.kv_cache_kernel_block_id    = torch::Tensor();
         inputs.kv_cache_group_types        = torch::Tensor();
         inputs.kv_cache_update_mapping     = torch::Tensor();
+        inputs.kv_cache_generation_updates = torch::Tensor();
         inputs.kv_cache_copy_token_lengths = torch::Tensor();
     } else {
         RTP_LLM_CHECK_WITH_INFO(legacy_untagged_cache || kv_cache_group_num == static_cast<int64_t>(sorted_rows.size()),
@@ -923,6 +1008,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
             inputs.kv_cache_kernel_block_id = reorderCacheRows(wire_kernel_blocks, local_rows, true);
             inputs.kv_cache_group_types     = reorderCacheRows(wire_group_types, local_rows, false);
             inputs.kv_cache_update_mapping  = reorderCacheCopyRows(wire_copy_mapping, sorted_rows);
+            inputs.kv_cache_generation_updates = reorderCacheGenerationRows(wire_generations, sorted_rows);
         }
     }
 }

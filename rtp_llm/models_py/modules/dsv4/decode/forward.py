@@ -159,6 +159,12 @@ def build_paged_pool_specs(
                         cache.tag
                         for cache in kv_cache.get_layer_cache_groups(attn.layer_id)
                     }
+                    try:
+                        has_offload = attn.offload_plan is not None
+                    except AttributeError:
+                        has_offload = False
+                    if has_offload:
+                        layer_tags[attn.layer_id].add("csa_kv")
                 if tag not in layer_tags[attn.layer_id]:
                     continue
                 if id(attn) not in saved_kv:

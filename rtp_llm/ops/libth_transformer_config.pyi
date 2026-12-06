@@ -848,6 +848,10 @@ class KVCacheConfig:
     kv_cache_event_snapshot_interval_ms: int
     ssm_state_dtype: str
     test_block_num: int
+    enable_sparse_kv_offload: bool
+    sparse_kv_offload_host_mb_per_rank: int
+    sparse_kv_offload_hot_rows: int
+    sparse_kv_offload_policy: str
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -1062,6 +1066,14 @@ class CacheCpPolicyDesc:
     prefill_slice_layout: typing.Any
     def __init__(self) -> None: ...
 
+class CacheOffloadPolicy:
+    enabled: bool
+    max_selected_rows: int
+    max_requests: int
+    eviction_policy: str
+    runtime_group: typing.Optional[int]
+    def __init__(self) -> None: ...
+
 class KVCacheSpecDesc:
     tp_transfer_mode: TpCacheTransferMode
     tag: str
@@ -1084,6 +1096,7 @@ class KVCacheSpecDesc:
     memory: typing.Any
     tail: typing.Any
     cp: typing.Any
+    offload: typing.Optional[CacheOffloadPolicy]
     def __init__(self) -> None: ...
 
 
