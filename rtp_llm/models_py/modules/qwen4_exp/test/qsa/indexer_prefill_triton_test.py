@@ -1,4 +1,5 @@
 import itertools
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,6 +30,8 @@ from rtp_llm.ops import RopeStyle
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class IndexerPrefillTritonTest(unittest.TestCase):
+    page_size = 128
+
     def runtime_inputs(self, lengths):
         args = self.inputs(lengths)
         raw, cu, _, _, _, gamma, kv, table, state, state_table = args
@@ -54,7 +57,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             indexer_kv_cache=SimpleNamespace(
                 tag=INDEXER_KV_TAG,
                 kv_cache_base=kv.view(torch.uint8).reshape(kv.shape[0], -1),
-                seq_size_per_block=128,
+                seq_size_per_block=self.page_size,
             ),
             indexer_kv_inputs=SimpleNamespace(
                 **metadata, kv_cache_kernel_block_id_device=table
@@ -62,7 +65,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             indexer_state_cache=SimpleNamespace(
                 tag=INDEXER_STATE_TAG,
                 kv_cache_base=state.reshape(state.shape[0], -1),
-                seq_size_per_block=128,
+                seq_size_per_block=self.page_size,
             ),
             indexer_state_inputs=SimpleNamespace(
                 **metadata, kv_cache_block_id_device=state_table
@@ -179,6 +182,9 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         self.assertIs(check.call_args.args[1], context.main_inputs.cu_seqlens)
 
     def test_runtime_metadata_fusion_keeps_all_write_preflights(self):
+        # The device-only preflight demoted its invalid verdict to an async
+        # device assert in production; strict validation restores the
+        # synchronous per-check raises this contract test pins down.
         for case in (
             "cu",
             "prefix",
@@ -187,7 +193,9 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             "kv_oob",
             "alias_bad_cu",
         ):
-            with self.subTest(case=case):
+            with self.subTest(case=case), patch.dict(
+                os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}
+            ):
                 context, raw, indexer, rope, kv, state = self.runtime_inputs([129, 7])
                 before = kv.clone(), state.clone()
                 if case in ("cu", "alias_bad_cu"):
@@ -233,7 +241,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
     def inputs(self, lengths):
         torch.manual_seed(412)
         b, maximum = len(lengths), max(lengths)
-        pages = (maximum + 127) // 128
+        pages = (maximum + self.page_size - 1) // self.page_size
         blocks = b * pages + 1
         raw = torch.randn(sum(lengths), 128, device="cuda", dtype=torch.bfloat16)
         cu = torch.tensor(
@@ -262,7 +270,9 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             .contiguous()
         )
         gamma = torch.randn(128, device="cuda", dtype=torch.bfloat16) * 0.1
-        kv = torch.randn(blocks, 32, 128, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(
+            blocks, self.page_size // 4, 128, device="cuda", dtype=torch.bfloat16
+        )
         state = torch.randn(blocks, 8, 128, device="cuda")
         return raw, cu, lengths, cos, sin, gamma, kv, table, state, state_table
 
@@ -280,12 +290,12 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             state,
             state_table,
             ratio=4,
-            kv_tokens_per_block=128,
-            state_tokens_per_block=128,
+            kv_tokens_per_block=self.page_size,
+            state_tokens_per_block=self.page_size,
         )
 
     def fused(self, args):
-        return write_zero_prefix_prefill(*args, page_size=128, norm_eps=1e-6)
+        return write_zero_prefix_prefill(*args, page_size=self.page_size, norm_eps=1e-6)
 
     def test_packed_suffix_matches_runtime_cache_bytes_and_rollback(self):
         if torch.cuda.get_device_capability() != (12, 0):
@@ -368,17 +378,21 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             torch.Tensor, "item", side_effect=AssertionError("GPU readback")
         ):
             result = write_zero_prefix_prefill(
-                *args, page_size=128, norm_eps=1e-6, **host
+                *args, page_size=self.page_size, norm_eps=1e-6, **host
             )
         self.assertIsNotNone(result)
         restore_indexer_cache(result["undo"])
 
         host["host_state_table"][0, 0] = 0
         with self.assertRaises(ValueError):
-            write_zero_prefix_prefill(*args, page_size=128, norm_eps=1e-6, **host)
+            write_zero_prefix_prefill(
+                *args, page_size=self.page_size, norm_eps=1e-6, **host
+            )
         host["host_state_table"][0, 0] = host["host_state_table"][1, 0]
         self.assertIsNone(
-            write_zero_prefix_prefill(*args, page_size=128, norm_eps=1e-6, **host)
+            write_zero_prefix_prefill(
+                *args, page_size=self.page_size, norm_eps=1e-6, **host
+            )
         )
 
     def test_host_staging_with_cuda_as_default_device(self):
@@ -395,6 +409,24 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         torch.testing.assert_close(args[8], expected_state, rtol=0, atol=0)
         restore_indexer_cache(actual["undo"])
 
+    def test_host_mirrors_validate_every_required_page_before_writing(self):
+        for table_idx in (7, 9):
+            args = self.inputs([2 * self.page_size + 4])
+            before_kv, before_state = args[6].clone(), args[8].clone()
+            host_tables = {7: args[7].cpu(), 9: args[9].cpu()}
+            host_tables[table_idx][0, -1] = 0
+            with self.assertRaises(ValueError):
+                write_zero_prefix_prefill(
+                    *args,
+                    page_size=self.page_size,
+                    norm_eps=1e-6,
+                    host_cu_seqlens=args[1].cpu(),
+                    host_kv_table=host_tables[7],
+                    host_state_table=host_tables[9],
+                )
+            torch.testing.assert_close(args[6], before_kv, atol=0, rtol=0)
+            torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
+
     def test_emitted_selection_keys_match_old_preparation_and_preserve_cache(self):
         for lengths in ([1, 3], [4, 7, 129, 257], [4096, 131], [12288]):
             args = self.inputs(lengths)
@@ -402,7 +434,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             legacy_kv, legacy_state = args[6].clone(), args[8].clone()
             restore_indexer_cache(old["undo"])
             result = write_zero_prefix_prefill(
-                *args, page_size=128, norm_eps=1e-6, emit_dense_keys=True
+                *args, page_size=self.page_size, norm_eps=1e-6, emit_dense_keys=True
             )
             torch.testing.assert_close(args[6], legacy_kv, rtol=0, atol=0)
             torch.testing.assert_close(args[8], legacy_state, rtol=0, atol=0)
@@ -433,7 +465,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             restore_indexer_cache(result["undo"])
 
     def test_ragged_long_prefill_cache_metadata_and_rollback(self):
-        for lengths in ([1, 3], [4, 7, 127, 128, 129, 257], [4096, 131]):
+        for lengths in ([1, 3], [4, 7, 63, 64, 65, 127, 128, 129, 257], [4096, 131]):
             with self.subTest(lengths=lengths):
                 args = self.inputs(lengths)
                 before_kv, before_state = args[6].clone(), args[8].clone()
@@ -457,8 +489,13 @@ class IndexerPrefillTritonTest(unittest.TestCase):
                 torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
 
     def test_invalid_cu_or_required_page_fails_before_either_pool_mutates(self):
+        # Strict validation keeps the synchronous raises: without it the
+        # invalid verdict is an async device assert enqueued before any
+        # mutation (fail-stop at the next host synchronization).
         for case in ("cu", "state_missing", "state_oob", "kv_missing", "kv_oob"):
-            with self.subTest(case=case):
+            with self.subTest(case=case), patch.dict(
+                os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}
+            ):
                 args = list(self.inputs([129, 7]))
                 before_kv, before_state = args[6].clone(), args[8].clone()
                 if case == "cu":
@@ -492,7 +529,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             partner.float() * sin[0, 262140].float()
         ).bfloat16()
         torch.testing.assert_close(
-            kv[table[0, -1], 31], expected, atol=0.015625, rtol=0.008
+            kv[table[0, -1], self.page_size // 4 - 1], expected, atol=0.015625, rtol=0.008
         )
         torch.testing.assert_close(
             state[state_table[0, -1]], raw[262136:262144].float(), atol=0, rtol=0
@@ -524,13 +561,20 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         args[7][1, 1:] = -1
         args[9][1, 1:] = args[8].shape[0] + 123
         self.assertIsNotNone(self.fused(args))
-        for table_idx in (7, 9):
-            args = list(self.inputs([128, 128]))
-            args[table_idx][1, 0] = args[table_idx][0, 0]
-            before_kv, before_state = args[6].clone(), args[8].clone()
-            self.assertIsNone(self.fused(args))
-            torch.testing.assert_close(args[6], before_kv, atol=0, rtol=0)
-            torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
+        # Shared pages keep the vectorized-writer fallback in both production
+        # (non-strict) and strict validation modes without trapping CUDA assert.
+        for strict_flag in ("0", "1"):
+            for table_idx in (7, 9):
+                with patch.dict(
+                    os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": strict_flag}
+                ):
+                    args = list(self.inputs([128, 128]))
+                    args[table_idx][1, 0] = args[table_idx][0, 0]
+                    before_kv, before_state = args[6].clone(), args[8].clone()
+                    self.assertIsNone(self.fused(args))
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(args[6], before_kv, atol=0, rtol=0)
+                    torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
 
     def test_write_failure_restores_both_snapshots(self):
         args = self.inputs([129, 7])
@@ -570,11 +614,15 @@ class IndexerPrefillTritonTest(unittest.TestCase):
                 x[8],
                 x[9],
                 ratio=4,
-                kv_tokens_per_block=128,
-                state_tokens_per_block=128,
+                kv_tokens_per_block=self.page_size,
+                state_tokens_per_block=self.page_size,
             )
         torch.testing.assert_close(args[8], ref_args[8], atol=0, rtol=0)
         torch.testing.assert_close(args[6], ref_args[6], atol=0.015625, rtol=0.008)
+
+
+class IndexerPrefill64TritonTest(IndexerPrefillTritonTest):
+    page_size = 64
 
 
 if __name__ == "__main__":

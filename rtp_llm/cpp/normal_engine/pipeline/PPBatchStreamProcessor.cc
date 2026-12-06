@@ -867,7 +867,9 @@ PPPendingResult PPBatchStreamProcessor::submitExecutionResult(const PPExecutionP
     if (draft_output.proposals.token_ids.defined()) {
         result.propose_token_ids = copyToPinnedCpuAsync(draft_output.proposals.token_ids);
         if (model_input_gatherer_config_.role_type == RoleType::PREFILL && !is_dspark_) {
-            result.propose_all_probs     = copyToPinnedCpuAsync(draft_output.proposals.all_probs);
+            if (draft_output.proposals.all_probs.defined()) {
+                result.propose_all_probs = copyToPinnedCpuAsync(draft_output.proposals.all_probs);
+            }
             result.propose_hidden_states = copyToPinnedCpuAsync(draft_output.hidden_states);
         }
     }

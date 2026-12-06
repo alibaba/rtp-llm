@@ -8,6 +8,7 @@ from unittest import mock
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.quant_config import (
     QWEN4_FP8_NVFP4_RECIPE,
+    QWEN4_NVFP4_RECIPE,
     Fp8BlockWiseQuantConfig,
     ModelOptFp4Config,
     init_quant_config,
@@ -238,12 +239,13 @@ class Qwen4ExpTest(unittest.TestCase):
 
     def test_full_checkpoint_owns_all_side_regions(self):
         self.assertEqual(len(self.config.kv_cache_spec_descs), self.config.num_layers)
+        self.assertTrue(self.config.attn_config.enable_engram_token_windows)
         for idx, regions in enumerate(self.config.kv_cache_spec_descs):
             tags = {r.tag for r in regions}
             self.assertEqual("indexer_kv" in tags, (idx + 1) % 4 == 0)
             self.assertEqual("indexer_state" in tags, (idx + 1) % 4 == 0)
             self.assertEqual("ple_conv_state" in tags, idx == 1)
-            self.assertEqual("ple_ngram_ctx" in tags, idx == 1)
+            self.assertNotIn("ple_ngram_ctx", tags)
 
     def test_cpu_ple_residency_and_gpu_vocab_are_fixed(self):
         info = self._weight()._get_weight_info()
@@ -277,6 +279,11 @@ class Qwen4ExpTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "gen_num_per_cycle"):
                 model.load()
         parent.assert_not_called()
+        model = self._loaded_model(gen_num_per_cycle=8)
+        with mock.patch.object(Qwen35Moe, "load") as parent:
+            with self.assertRaisesRegex(RuntimeError, "ring capacity|gen_num_per_cycle"):
+                model.load()
+        parent.assert_not_called()
         model = self._loaded_model()
         model.parallelism_config.prefill_cp_config.is_enabled = lambda: True
         with mock.patch.object(Qwen35Moe, "load") as parent:
@@ -301,13 +308,133 @@ class Qwen4ExpTest(unittest.TestCase):
         self.assertEqual(self.config.qwen4_ple_prefetch_mb, 64)
 
     def test_bf16_checkpoint_rejects_partial_quantization_recipes(self):
-        for choice in ("MODELOPT_FP4", "FP8_PER_BLOCK", "QWEN4_FP8_NVFP4"):
+        for choice in (
+            "MODELOPT_FP4",
+            "FP8_PER_BLOCK",
+            "QWEN4_FP8_NVFP4",
+            "QWEN4_NVFP4",
+        ):
             self.config.quantization = choice
             with (
                 self.subTest(choice=choice),
                 self.assertRaisesRegex(ValueError, "recipe"),
             ):
                 Qwen4Exp._post_build_model_config(self.config)
+
+    def test_offline_nvfp4_dispatch_survives_common_precision_initialization(self):
+        data = self._config()
+        data["quantization_config"] = {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {
+                    "quant_algo": "FP8",
+                },
+            },
+            "config_groups": {
+                "routed_experts": {
+                    "weights": {"type": "float", "num_bits": 4, "group_size": 16},
+                    "input_activations": {"num_bits": 4},
+                }
+            },
+        }
+        root = Path(self._temp_dir.name)
+        (root / "config.json").write_text(json.dumps(data))
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {}})
+        )
+        with (
+            mock.patch(
+                "rtp_llm.models.qwen4_exp.moe_nvfp4.validate_moe_nvfp4_checkpoint"
+            ) as offline,
+            mock.patch(
+                "rtp_llm.models.qwen4_exp.moe_fp8.validate_moe_fp8_checkpoint"
+            ) as fp8,
+        ):
+            cfg = Qwen4Exp.create_config(self._temp_dir.name)
+            Qwen4Exp._validate_checkpoint(cfg)
+        offline.assert_called_once()
+        fp8.assert_not_called()
+        for choice in ("", "QWEN4_NVFP4"):
+            cfg.quantization = choice
+            cfg.init_precision_config(KVCacheConfig(), "BF16")
+            Qwen4Exp._post_build_model_config(cfg)
+            self.assertTrue(cfg._qwen4_nvfp4_source)
+            self.assertTrue(cfg._qwen4_ple_fp8)
+            self.assertFalse(cfg._qwen4_fp8_source)
+            self.assertFalse(cfg._qwen4_full_fp8)
+            self.assertFalse(cfg._qwen4_full_fp8_nvfp4)
+            self.assertTrue(cfg.quant_config.is_quanted())
+            self.assertEqual(cfg.quant_config.model_recipe, QWEN4_NVFP4_RECIPE)
+            self.assertIsNone(cfg.quant_config.source_fp8_block_size)
+            self.assertIsNone(cfg.quant_config.activation_amax)
+            self.assertEqual(cfg.data_type, DataType.TYPE_BF16)
+        for choice in ("FP8_PER_BLOCK", "MODELOPT_FP4", "QWEN4_FP8_NVFP4"):
+            cfg.quantization = choice
+            with self.assertRaisesRegex(ValueError, "offline NVFP4"):
+                Qwen4Exp._post_build_model_config(cfg)
+
+    def test_offline_nvfp4_refuses_mtp_before_loading_target_weights(self):
+        for overrides in (dict(is_mtp=True), dict(gen_num_per_cycle=1)):
+            model = self._loaded_model(
+                _qwen4_nvfp4_source=True,
+                _qwen4_nvfp4_mixed_source=True,
+                quant_config=init_quant_config("QWEN4_NVFP4"),
+                **overrides,
+            )
+            with (
+                mock.patch.object(Qwen35Moe, "load") as parent,
+                mock.patch(
+                    "rtp_llm.models.qwen4_exp.qwen4_exp.resolve_qwen4_parallelism",
+                    return_value=model.parallelism_config,
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "MTP disabled"):
+                    model.load()
+            parent.assert_not_called()
+
+    def test_offline_nvfp4_rejects_unsupported_topology_before_loading(self):
+        model = self._loaded_model(
+            _qwen4_nvfp4_source=True,
+            _qwen4_nvfp4_mixed_source=True,
+            quant_config=init_quant_config("QWEN4_NVFP4"),
+            moe_inter_size=640,
+            eplb_config=SimpleNamespace(enable_eplb=lambda: False),
+        )
+        def make_pc(
+            *,
+            tp_size=2,
+            world_size=2,
+            dp_size=1,
+            ep_size=1,
+            pp_size=1,
+            ffn_tp_size=2,
+        ):
+            cfg = ParallelismConfig()
+            cfg.tp_size = tp_size
+            cfg.world_size = world_size
+            cfg.dp_size = dp_size
+            cfg.ep_size = ep_size
+            cfg.pp_size = pp_size
+            cfg.ffn_tp_size = ffn_tp_size
+            return cfg
+
+        from rtp_llm.config.qwen4_exp_config import validate_qwen4_runtime
+
+        pc = make_pc()
+        validate_qwen4_runtime(model.model_config, pc)
+        for bad_pc in (
+            make_pc(tp_size=4),
+            make_pc(ep_size=2),
+            make_pc(dp_size=2),
+            make_pc(pp_size=2),
+            make_pc(ffn_tp_size=1),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "TP1/TP2"):
+                validate_qwen4_runtime(model.model_config, bad_pc)
+        model.model_config.moe_inter_size = 16
+        with self.assertRaisesRegex(RuntimeError, "16-element blocks"):
+            validate_qwen4_runtime(model.model_config, pc)
 
     def test_official_recipe_survives_source_precision_initialization_and_cache_override(
         self,
@@ -369,6 +496,35 @@ class Qwen4ExpTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly the split MoE experts"):
                 model.load()
         parent.assert_not_called()
+
+    def test_official_fp8_defaults_to_native_block_recipe(self):
+        from rtp_llm.models.qwen4_exp.native_fp8 import Qwen4NativeFp8WeightInfo
+
+        self.config._qwen4_fp8_source = True
+        for choice in ("", "FP8_PER_BLOCK"):
+            with self.subTest(choice=choice):
+                self.config.quantization = choice
+                Qwen4Exp._post_build_model_config(self.config)
+                self.assertTrue(self.config._qwen4_full_fp8)
+                self.assertFalse(self.config._qwen4_full_fp8_nvfp4)
+                self.assertIsInstance(self.config.quant_config, Fp8BlockWiseQuantConfig)
+                self.assertTrue(self.config.quant_config.is_quanted())
+                self.assertEqual(self.config.quant_config.group_size(), 128)
+                self.assertTrue(self.config.enable_qwen4_ple)
+                self.assertTrue(self.config.enable_qwen4_qsa)
+                weight = Qwen4ExpWeight(
+                    self.config, ParallelismConfig(), HWKernelConfig(), KVCacheConfig()
+                )
+                weight._process_meta({}, _CKPT_KEYS)
+                self.assertIsInstance(
+                    weight._get_weight_info(), Qwen4NativeFp8WeightInfo
+                )
+                # Exercise model-level transformation, including the composite
+                # quant weight constructor used by the actual loader.
+                info = weight._get_weight_info().to_quant_weight_info(
+                    self.config.quant_config
+                )
+                self.assertEqual(len(info.layer_weights), self.config.num_layers)
 
     def test_quantization_preset_carries_the_complete_recipe(self):
         cfg = init_quant_config("QWEN4_FP8_NVFP4")

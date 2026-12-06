@@ -39,6 +39,7 @@ struct P2PSideChannelPayload {
     TensorPB             propose_probs;
     TensorPB             propose_hidden;
     std::vector<int32_t> position_ids;
+    std::vector<int32_t> engram_prompt_tail;
     std::map<std::string, TensorPB> first_token_tensors;
     std::optional<PromptLogitsOutputPB> prompt_logits;
     int64_t                             frontend_context_token_num                  = 0;

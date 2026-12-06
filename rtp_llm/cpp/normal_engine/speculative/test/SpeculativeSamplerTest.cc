@@ -36,7 +36,7 @@ TEST(FastTopKSamplerTest, TopKOneReturnsArgmaxWithPointMassProbability) {
     ASSERT_EQ(out.token_ids.size(1), 1);
     EXPECT_EQ(out.token_ids.scalar_type(), torch::kInt32);
     EXPECT_EQ(out.token_ids[0][0].item<int64_t>(), 2);
-    EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
+    EXPECT_FALSE(out.all_probs.defined());
 }
 
 TEST(FastTopKSamplerTest, TopKGreaterThanOneReturnsTopKIndices) {
@@ -354,7 +354,13 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
 
     EXPECT_EQ(out.token_ids.scalar_type(), torch::kInt32);
     EXPECT_EQ(out.token_ids[0][0].item<int32_t>(), 163837);
-    EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
+    // top_k == 1 uses the point-mass optimization and omits dense one-hot all_probs.
+    EXPECT_FALSE(out.all_probs.defined());
+
+    auto out_k2 = sampler.forward(logits, 2);
+    EXPECT_EQ(out_k2.token_ids.scalar_type(), torch::kInt32);
+    EXPECT_EQ(out_k2.token_ids[0][0].item<int32_t>(), 163837);
+    EXPECT_TRUE(torch::allclose(out_k2.all_probs, torch::softmax(logits, -1)));
 }
 
 }  // namespace

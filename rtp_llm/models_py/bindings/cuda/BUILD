@@ -180,6 +180,7 @@ cc_library(
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3",
             "//rtp_llm/models_py/bindings/cuda/kernels:dsv41_grouped_score_bounds",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_tie_break",
+            "//rtp_llm/models_py/bindings/cuda/kernels:contiguous_silu_fp8",
         ],
     }) + select({
         "@//:using_cuda12_9": [
@@ -238,7 +239,13 @@ cc_library(
         "//rtp_llm/models_py/bindings/common:common",
         ":cuda_bindings_base",
         ":cuda_attn_bindings_base",
-    ],
+    ] + select({
+        "@//:using_ppu": [],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/kernels:head_ipc_gather",
+            "//rtp_llm/models_py/bindings/cuda/kernels:tp2_p2p_all_gather",
+        ],
+    }),
     visibility = ["//visibility:public"],
     alwayslink = 1,
 )

@@ -148,7 +148,8 @@ public:
                      int64_t                  num_tokens_per_bs,
                      int64_t                  position_id_len_factor,
                      int64_t                  max_context_batch_size,
-                     int64_t                  linear_replay_group_count) {
+                     int64_t                  linear_replay_group_count,
+                     int64_t                  draft_decode_steps) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph            = true;
@@ -168,7 +169,13 @@ public:
         params.linear_replay_group_count  = static_cast<int>(linear_replay_group_count);
         params.kernel_block_table_width   = kernel_block_table_width;
 
-        runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
+        auto runner = std::make_unique<CudaGraphRunner>(params, std::move(py_instance));
+        if (draft_decode_steps > 0) {
+            runner->configureDraftLoop(draft_decode_steps, [](const auto&, const auto& outputs) {
+                return outputs.hidden_states.select(1, 0).to(torch::kInt32);
+            });
+        }
+        runner_ = CudaGraphRunner::initializeCapture(std::move(runner));
     }
 
     void init_dspark_budgets(py::object                   py_instance,
@@ -265,7 +272,11 @@ public:
         prepare_inputs.attention_inputs.prefix_lengths_device = prepare_inputs.attention_inputs.prefix_lengths.cuda();
         prepare_inputs.attention_inputs.combo_position_ids    = prepare_inputs.combo_position_ids;
         refreshTaggedAttentionInputs(prepare_inputs);
-        runner_->prepareAttentionInputs(prepare_inputs, activeState(), skip_forward_event_sync);
+        {
+            // Match the native engine/AsyncRunner entry, including host planners.
+            py::gil_scoped_release release;
+            runner_->prepareAttentionInputs(prepare_inputs, activeState(), skip_forward_event_sync);
+        }
         return true;
     }
 
@@ -284,20 +295,27 @@ public:
         // read-only, so reproduce that input-building step in the test wrapper.
         prepareDeviceMirrors(inputs);
         RTP_LLM_CHECK_WITH_INFO(selectRunner(inputs), "test graph budget unavailable");
+        py::gil_scoped_release release;
         return runner_->forward(inputs, activeState());
+    }
+
+    torch::Tensor forwardDraft(torch_ext::PyModelInputs& inputs) {
+        return forward(inputs).draft_token_ids.clone();
     }
 
     void prepareAttentionInputs(torch_ext::PyModelInputs& inputs) {
         c10::InferenceMode inference_guard(true);
         prepareDeviceMirrors(inputs);
         RTP_LLM_CHECK_WITH_INFO(selectRunner(inputs), "test graph budget unavailable");
+        py::gil_scoped_release release;
         runner_->prepareAttentionInputs(inputs, activeState());
     }
 
     void updateBlockTables(torch_ext::PyModelInputs& inputs) {
         c10::InferenceMode inference_guard(true);
         prepareDeviceMirrors(inputs);
-        runner_->updateKVCacheKernelBlockId(inputs, state_);
+        RTP_LLM_CHECK_WITH_INFO(selectRunner(inputs), "test graph budget unavailable");
+        runner_->updateKVCacheKernelBlockId(inputs, activeState());
     }
 
     int getCurrentRealGraphSize() {
@@ -433,8 +451,9 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("is_target_verify")       = false,
              py::arg("num_tokens_per_bs")      = 1,
              py::arg("position_id_len_factor") = 0,
-             py::arg("max_context_batch_size") = 128,
-             py::arg("linear_replay_group_count") = 0)
+             py::arg("max_context_batch_size")    = 128,
+             py::arg("linear_replay_group_count") = 0,
+             py::arg("draft_decode_steps")        = 0)
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),
@@ -456,6 +475,7 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
         .def("make_input_ids_scalar", &CudaGraphTestRunner::makeInputIdsScalar)
         .def("prepare", &CudaGraphTestRunner::prepare, py::arg("inputs"), py::arg("skip_forward_event_sync") = false)
         .def("forward", &CudaGraphTestRunner::forward)
+        .def("forwardDraft", &CudaGraphTestRunner::forwardDraft)
         .def("prepareAttentionInputs", &CudaGraphTestRunner::prepareAttentionInputs)
         .def("updateBlockTables", &CudaGraphTestRunner::updateBlockTables)
         .def("getGenerationPrefillStatus", &CudaGraphTestRunner::getGenerationPrefillStatus)

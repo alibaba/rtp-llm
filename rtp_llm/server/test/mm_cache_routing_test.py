@@ -397,9 +397,20 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 1)
 
     async def test_vit_proxy_embedding_survives_missing_hashes_but_pd_rejects(self):
+        await self._frontend_through_proxy(hashes_supported=False)
+
+    async def test_frontend_expands_hashes_through_vit_proxy_to_worker(self):
+        await self._frontend_through_proxy(hashes_supported=True)
+
+    async def _frontend_through_proxy(self, hashes_supported):
         received = []
 
         class Worker(MultimodalRpcServiceServicer):
+            def GetMultimodalHashes(self, request, context):
+                if not hashes_supported:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "legacy worker")
+                return hash_response(request.keys, [[-10, 11]])
+
             def RemoteMultimodalEmbedding(self, request, context):
                 received.append(request)
                 return MultimodalOutputPB(split_size=[1])
@@ -438,20 +449,28 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
             route_calls = client.get_backend_role_addrs.call_args_list
             self.assertEqual(len(route_calls), 2)
             self.assertTrue(route_calls[0].kwargs["vit_only"])
-            self.assertNotIn("selected_vit", route_calls[1].kwargs)
-            self.assertNotIn("seq_len", route_calls[1].kwargs)
-            self.assertEqual(
-                list(route_calls[1].kwargs["input_pb"].token_ids), [1, 99, 2]
-            )
-            self.assertIsNone(self.request.mm_token_expansion)
-            with self.assertRaisesRegex(
-                FtRuntimeException, "Prefill local decode fallback is unsupported"
-            ) as raised:
-                await self.visitor._expand_pd_multimodal_tokens(self.request)
-            self.assertEqual(
-                raised.exception.exception_type, ExceptionType.MM_PROCESS_ERROR
-            )
-            self.assertTrue(self.request.generate_config.can_use_pd_separation)
+            if hashes_supported:
+                self.assertEqual(route_calls[1].kwargs["selected_vit"], status)
+                self.assertEqual(route_calls[1].kwargs["seq_len"], 4)
+                self.assertEqual(
+                    list(route_calls[1].kwargs["input_pb"].token_ids), [1, -10, 11, 2]
+                )
+                self.assertIsNotNone(self.request.mm_token_expansion)
+            else:
+                self.assertNotIn("selected_vit", route_calls[1].kwargs)
+                self.assertNotIn("seq_len", route_calls[1].kwargs)
+                self.assertEqual(
+                    list(route_calls[1].kwargs["input_pb"].token_ids), [1, 99, 2]
+                )
+                self.assertIsNone(self.request.mm_token_expansion)
+                with self.assertRaisesRegex(
+                    FtRuntimeException, "Prefill local decode fallback is unsupported"
+                ) as raised:
+                    await self.visitor._expand_pd_multimodal_tokens(self.request)
+                self.assertEqual(
+                    raised.exception.exception_type, ExceptionType.MM_PROCESS_ERROR
+                )
+                self.assertTrue(self.request.generate_config.can_use_pd_separation)
 
             wire = MultimodalInputsPB(request_id=self.request.request_id)
             wire.multimodal_inputs.add().CopyFrom(
@@ -502,7 +521,7 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(calls[0].args[1].keys), keys[:2])
         self.assertFalse(calls[0].args[1].HasField("inputs"))
         payload = calls[1].args[1]
-        self.assertEqual(list(payload.keys), keys[1:2])
+        self.assertEqual(list(payload.keys), keys[:2])
         self.assertEqual(payload.inputs.request_id, self.request.request_id)
         self.assertEqual(len(payload.inputs.multimodal_inputs), 1)
         resolved = trans_mm_input(payload.inputs)
@@ -822,6 +841,87 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 await client.get_vit_cache_metadata(vit, keys, input=self.request)
             self.assertEqual(
                 malformed.exception.exception_type, ExceptionType.MM_PROCESS_ERROR
+            )
+        finally:
+            await client.close()
+            await server.stop(0)
+
+    async def test_grpc_partial_backfill_retries_full_inputs_on_worker_instance_drift(
+        self,
+    ):
+        item_a = MultimodalInput(
+            "https://example/image-a",
+            1,
+            torch.empty(0),
+            MMPreprocessConfig(-1, -1, -1, -1, -1, -1, -1, [], -1),
+        )
+        item_b = MultimodalInput(
+            "https://example/image-b",
+            1,
+            torch.empty(0),
+            MMPreprocessConfig(-1, -1, -1, -1, -1, -1, -1, [], -1),
+        )
+        req = GenerateInput(
+            456,
+            torch.tensor([1, 99, 2, 99, 3], dtype=torch.int32),
+            [item_a, item_b],
+            GenerateConfig(mm_timeout_ms=2000),
+        )
+        keys = multimodal_cache_keys(req)
+        self.assertEqual(len(keys), 2)
+        payloads, seen_headers = [], []
+
+        class DriftService(MultimodalRpcServiceServicer):
+            async def GetMultimodalHashes(self, request, context):
+                payloads.append(request)
+                seen_headers.append(dict(context.invocation_metadata()))
+                if not request.HasField("inputs"):
+                    # Phase 1 probe on w1: key[0] hits, key[1] misses.
+                    res = MultimodalHashResponsePB(worker_instance="w1")
+                    res.entries.add(
+                        key=keys[0],
+                        hash_hit=True,
+                        split_size=[2],
+                        feature_hashes=struct.pack("<2i", -10, 11),
+                    )
+                    res.entries.add(key=keys[1], hash_hit=False)
+                    return res
+                if len(request.inputs.multimodal_inputs) == 1:
+                    # Phase 2 partial backfill drifted to w2, which only knows key[1].
+                    res = MultimodalHashResponsePB(worker_instance="w2")
+                    res.entries.add(key=keys[0], hash_hit=False)
+                    res.entries.add(
+                        key=keys[1],
+                        hash_hit=True,
+                        split_size=[2],
+                        feature_hashes=struct.pack("<2i", -20, 21),
+                    )
+                    return res
+                # Phase 3 full-media retry on w2 computes both keys cleanly.
+                res = hash_response(keys, [[-10, 11], [-20, 21]])
+                res.worker_instance = "w2"
+                return res
+
+        server = grpc.aio.server()
+        add_MultimodalRpcServiceServicer_to_server(DriftService(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        vit = self.vit.model_copy(update={"grpc_port": port, "http_port": 1})
+        client = MasterClient()
+        try:
+            data = await client.get_vit_cache_metadata(vit, keys, input=req)
+            self.assertIsNotNone(data)
+            self.assertEqual(data["worker_instance"], "w2")
+            self.assertEqual(len(payloads), 3)
+            self.assertFalse(payloads[0].HasField("inputs"))
+            self.assertEqual(len(payloads[1].inputs.multimodal_inputs), 1)
+            self.assertEqual(seen_headers[1]["x-rtp-vit-worker-instance"], "w1")
+            self.assertEqual(len(payloads[2].inputs.multimodal_inputs), 2)
+            self.assertNotIn("x-rtp-vit-worker-instance", seen_headers[2])
+            self.assertTrue(all(e["hit"] for e in data["entries"]))
+            self.assertEqual(
+                [list(e["feature_hashes"]) for e in data["entries"]],
+                [[-10, 11], [-20, 21]],
             )
         finally:
             await client.close()

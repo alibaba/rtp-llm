@@ -230,14 +230,18 @@ void PyWrappedModel::cleanupAfterConstructionFailure() noexcept {
     }
 }
 
-void PyWrappedModel::releaseBuffers() {
+void PyWrappedModel::releaseBuffers(std::optional<torch::Stream> consumer_stream) {
     if (held_attn_pyobj_.ptr()) {
         py::gil_scoped_acquire gil;
         held_attn_pyobj_ = py::object();
     }
     // TensorHolder release point (PyWrappedModel): advances model-internal
     // host staging buffers from tensorHoldHostAndToCuda()/holdInputsHostBuffers().
-    buffer_holder_.release();
+    if (consumer_stream) {
+        buffer_holder_.release(*consumer_stream);
+    } else {
+        buffer_holder_.release();
+    }
 }
 
 torch::Tensor PyWrappedModel::getMtpTargetHiddenStates(int64_t num_tokens) {
@@ -276,6 +280,99 @@ bool PyWrappedModel::hasMtpTargetHiddenBuffer() const {
     return has_mtp_hidden_buffer_;
 }
 
+bool PyWrappedModel::hasSpeculativeTargetCommitHooks() const {
+    return has_speculative_target_commit_hooks_;
+}
+
+bool PyWrappedModel::supportsDeviceSpeculativeHandoff() const {
+    return supports_device_speculative_handoff_;
+}
+
+bool PyWrappedModel::supportsAsyncSpeculativeTargetVerdict() const {
+    return supports_async_speculative_target_verdict_;
+}
+
+bool PyWrappedModel::supportsFastGreedyMtpSampling() const {
+    return supports_fast_greedy_mtp_sampling_;
+}
+
+std::optional<bool> PyWrappedModel::reduceSpeculativeTargetPrepareStatus(bool local_ok) {
+    if (!has_speculative_target_status_reducer_) {
+        return std::nullopt;
+    }
+    py::gil_scoped_acquire gil;
+    // Native waiting releases the GIL. Do not catch errors and switch transports:
+    // the published generation may already have been consumed by the peer.
+    return py_model_.attr("reduce_speculative_target_prepare_status")(local_ok).cast<bool>();
+}
+
+std::optional<bool> PyWrappedModel::reduceSpeculativeTargetVerdictStatus(bool local_ok) {
+    if (!has_speculative_target_verdict_status_reducer_) {
+        return std::nullopt;
+    }
+    py::gil_scoped_acquire gil;
+    // Dedicated shm verdict channel; native waiting releases the GIL.
+    return py_model_.attr("reduce_speculative_target_verdict_status")(local_ok).cast<bool>();
+}
+
+std::string PyWrappedModel::prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) {
+    return prepareSpeculativeTargetCommit(accept_len, false);
+}
+
+std::string PyWrappedModel::prepareSpeculativeTargetCommit(const torch::Tensor& accept_len, bool defer_verdict) {
+    if (!has_speculative_target_commit_hooks_) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    try {
+        if (defer_verdict && supports_async_speculative_target_verdict_) {
+            py_model_.attr("prepare_speculative_target_commit")(accept_len, py::arg("defer_verdict") = true);
+        } else {
+            py_model_.attr("prepare_speculative_target_commit")(accept_len);
+        }
+        return {};
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("Speculative target commit prepare failed: %s", e.what());
+        return e.what();
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("Speculative target commit prepare failed with an unknown exception");
+        return "unknown speculative target commit prepare failure";
+    }
+}
+
+std::string PyWrappedModel::finishSpeculativeTargetCommit(bool commit) {
+    if (!has_speculative_target_commit_hooks_) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    try {
+        py_model_.attr("finish_speculative_target_commit")(commit);
+        return {};
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("Speculative target commit finish failed (commit=%d): %s", commit, e.what());
+        return e.what();
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("Speculative target commit finish failed with an unknown exception (commit=%d)", commit);
+        return "unknown speculative target commit finish failure";
+    }
+}
+
+std::string PyWrappedModel::finalizeSpeculativeTargetCommit() {
+    if (!has_speculative_target_commit_hooks_) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    try {
+        py_model_.attr("finalize_speculative_target_commit")();
+        return {};
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("Speculative target commit finalize failed: %s", e.what());
+        return e.what();
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("Speculative target commit finalize failed with an unknown exception");
+        return "unknown speculative target commit finalize failure";
+    }
+}
 void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
     py::gil_scoped_acquire gil;
     py_model_.attr("load_mtp_indexer_topk")(topk);
@@ -284,6 +381,26 @@ void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
 torch::Tensor PyWrappedModel::snapshotMtpIndexerTopk(int64_t batch_size) {
     py::gil_scoped_acquire gil;
     return py_model_.attr("snapshot_mtp_indexer_topk")(batch_size).cast<torch::Tensor>();
+}
+
+std::string PyWrappedModel::settleSpeculativeTargetVerdict() {
+    if (!supports_async_speculative_target_verdict_) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    try {
+        py_model_.attr("settle_speculative_target_verdict")();
+        return {};
+    } catch (const py::error_already_set& e) {
+        RTP_LLM_LOG_ERROR("Python speculative target verdict failed: %s", e.what());
+        return e.what();
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("Speculative target verdict failed: %s", e.what());
+        return e.what();
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("Speculative target verdict failed with an unknown exception");
+        return "unknown speculative target verdict failure";
+    }
 }
 
 PyWrappedModel::~PyWrappedModel() {
@@ -1143,6 +1260,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
 #endif
         attention_inputs = buildPyAttentionInputs(
             inputs, enable_cuda_graph_ && (inputs.is_target_verify || dspark_model_role_ != DSparkModelRole::NONE));
+        // Fake/warmup streams alias reserved block zero and have no live cache rows.
         attention_inputs.is_s_padded = inputs.warmup || inputs.is_fake_stream;
     }
     if (!inputs.warmup && inputs.pd_separation) {
@@ -1483,7 +1601,6 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                     graph_state.generation_prefill_status;
         }
         if (can_run_graph) {
-            py::gil_scoped_acquire gil;
             RTP_LLM_PROFILE_SCOPE("py_model.forward(cuda_graph)");
             RTP_LLM_LOG_DEBUG(
                 "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
@@ -1506,8 +1623,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 }
                 deferred_context_total_kv_length_ = false;
             }
+            // Native preparation/replay may wait in CUDA. Leave the GIL to
+            // async prepare/commit workers; the runner guards its Python callbacks.
             PrefillProgressScope::mark(PrefillPhase::GRAPH);
-            auto forward_graph                           = [&]() {
+            auto forward_graph = [&]() {
 #if USING_CUDA
                 if (auto* cuda_runner = dynamic_cast<CudaGraphRunner*>(graph_runner)) {
                     return cuda_runner->forward(py_model_inputs,
@@ -1536,6 +1655,11 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
 #if USING_CUDA
             pending_attention_metadata_ = {};
 #endif
+            if (has_activate_draft_lm_head_graph_ && !py_model_outputs.draft_token_ids.defined()
+                && !py_model_inputs.attention_inputs.is_prefill) {
+                py::gil_scoped_acquire gil;
+                py_model_.attr("activate_draft_lm_head_graph")(graph_state.current_real_graph_bs);
+            }
             PrefillProgressScope::mark(PrefillPhase::TAIL);
             if (is_generation_prefill_runner) {
                 generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
@@ -1588,6 +1712,13 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             auto outputs = py_forward_method_(py_model_inputs, held_attn_pyobj_);
             PrefillProgressScope::mark(PrefillPhase::TAIL);
             py_model_outputs = outputs.cast<PyModelOutputs>();
+        }
+
+        if (py_model_outputs.draft_token_ids.defined()) {
+            cache_store_write_cycle.finish();
+            GptModelOutputs outputs;
+            outputs.draft_token_ids = py_model_outputs.draft_token_ids.clone();
+            return finalize_outputs(std::move(outputs));
         }
 
         cache_store_write_cycle.finish();
@@ -1824,12 +1955,40 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     }
 }
 
+torch::Tensor PyWrappedModel::sampleDraftGraphTokens(const PyModelInputs& inputs, const PyModelOutputs& outputs) {
+    // Share the ordinary head, TP gather and vocabulary mapping with eager
+    // MTP. The sampler is deterministic and needs no dense proposal distribution.
+    if (has_activate_draft_lm_head_graph_) {
+        py::gil_scoped_acquire gil;
+        py_model_.attr("activate_draft_lm_head_graph")(outputs.hidden_states.size(0));
+    }
+    GptModelInputs draft_inputs;
+    draft_inputs.combo_tokens      = inputs.input_ids;
+    draft_inputs.input_lengths     = inputs.attention_inputs.input_lengths;
+    draft_inputs.sequence_lengths  = inputs.attention_inputs.sequence_lengths;
+    draft_inputs.lm_output_indexes = inputs.input_ids;
+    draft_inputs.need_all_logits   = false;
+    auto logits                    = callForwardPostLayers(outputs.hidden_states, draft_inputs, true).logits;
+    auto tokens = (logits.scalar_type() == torch::kInt64 && logits.dim() == 2 && logits.size(1) == 1) ?
+                      (weights_.d2t_map.defined() ? logits.clone() : logits) :
+                      torch::argmax(logits, -1, true);
+    execMappingDraft2Target({tokens, weights_.d2t_map, static_cast<int>(tokens.size(0)), 0, 1});
+    return tokens.to(torch::kInt32);
+}
+
 // --- Methods absorbed from GptModel ---
 
 torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden, const torch::Tensor& output) {
     RTP_LLM_PROFILE_SCOPE("py_model.computeLogits");
     const auto&   head   = *weights_.lm_head;
     const auto&   kernel = head.kernel;
+#if USING_CUDA && defined(ENABLE_FP8)
+    if (has_fp8_lm_head_ && kernel.scalar_type() == torch::kFloat8_e4m3fn && py_model_) {
+        py::gil_scoped_acquire gil;
+        const char* method = device_props_.tp_size > 1 ? "compute_fp8_lm_head_for_tp" : "compute_fp8_lm_head";
+        return py_model_.attr(method)(hidden).cast<torch::Tensor>();
+    }
+#endif
     torch::Tensor logits;
     {
         RTP_LLM_PROFILE_SCOPE("py_model.computeLogits(lm_head_mm)");
@@ -1875,12 +2034,38 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden, const t
     return logits;
 }
 
-torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input) {
+torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input, bool fp32_logits) {
     RTP_LLM_PROFILE_SCOPE("py_model.tpSyncEmbeddingOrLogits");
     const auto tp_size     = device_props_.tp_size;
     const auto tp_rank     = device_props_.tp_rank;
     const auto rows        = input.size(0);
     const auto cols        = input.size(1);
+    if (fp32_logits) {
+        TORCH_CHECK(input.scalar_type() == torch::kBFloat16, "FP8 TP head gather requires BF16 local logits");
+        if (has_try_gather_fp8_lm_head_for_tp_) {
+            py::gil_scoped_acquire gil;
+            auto result = py_model_.attr("try_gather_fp8_lm_head_for_tp")(input);
+            if (!result.is_none()) {
+                auto logits = result.cast<torch::Tensor>();
+                TORCH_CHECK(logits.is_cuda() && logits.device() == input.device()
+                                && logits.scalar_type() == torch::kFloat32 && logits.dim() == 2
+                                && logits.size(0) == rows && logits.size(1) == cols * static_cast<int64_t>(tp_size)
+                                && logits.is_contiguous(),
+                            "Head IPC returned an invalid gathered tensor");
+                return logits;
+            }
+        }
+        // Send local logits directly. A single strided copy both orders rank
+        // shards by row and widens BF16 to FP32 for the sampler.
+        const auto ranks = static_cast<int64_t>(tp_size);
+        auto send = input.contiguous();
+        auto gathered = torch::empty({rows * ranks, cols}, input.options());
+        execAllGather({{gathered}, ParallelMode::TP, {send}, false});
+        auto logits = torch::empty({rows, ranks, cols}, input.options().dtype(torch::kFloat32));
+        logits.copy_(gathered.reshape({ranks, rows, cols}).permute({1, 0, 2}));
+        cudaCheckLastError();
+        return logits.reshape({rows, cols * ranks});
+    }
     const auto local_numel = input.numel();
     auto       all_data    = torch::empty({rows, cols * (int64_t)tp_size}, input.options());
     // Copy local data into the correct rank position
@@ -1970,7 +2155,8 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             && last_hidden.size(0) <= proposal_logits_buffer_.size(0)) {
             proposal_output = proposal_logits_buffer_.narrow(0, 0, last_hidden.size(0));
         }
-        auto logits = computeLogits(last_hidden, proposal_output);
+        auto       logits           = computeLogits(last_hidden, proposal_output);
+        const bool use_bf16_tp_head = logits.scalar_type() == torch::kBFloat16;
 
         GptModelOutputs outputs;
         // Internal warmup/system-prefix requests have no selected token and do not score.
@@ -1987,11 +2173,35 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             }
         }
         printTorchTensorData(logits, "logits");
+        bool tp_argmax_done = false;
         if (device_props_.tp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(tp_sync_logits)");
-            logits = tpSyncEmbeddingOrLogits(logits);
+            const char* argmax_method =
+                has_try_argmax_fp8_lm_head_for_tp_ ? "try_argmax_fp8_lm_head_for_tp" :
+                (inputs.lm_head_argmax_only && has_try_target_argmax_fp8_lm_head_for_tp_) ?
+                    "try_target_argmax_fp8_lm_head_for_tp" :
+                    nullptr;
+            if (use_bf16_tp_head && !need_all_logits && dspark_model_role_ == DSparkModelRole::NONE
+                && argmax_method != nullptr) {
+                py::gil_scoped_acquire gil;
+                auto argmax_res = py_model_.attr(argmax_method)(
+                    logits, static_cast<int64_t>(description_.output_vocab_size));
+                if (!argmax_res.is_none()) {
+                    auto token_ids = argmax_res.cast<torch::Tensor>();
+                    TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
+                                    && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
+                                    && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
+                                    && token_ids.is_contiguous(),
+                                "Head IPC argmax returned an invalid tensor");
+                    logits         = std::move(token_ids);
+                    tp_argmax_done = true;
+                }
+            }
+            if (!tp_argmax_done) {
+                logits = tpSyncEmbeddingOrLogits(logits, use_bf16_tp_head);
+            }
         }
-        if (description_.output_vocab_size > 0) {
+        if (description_.output_vocab_size > 0 && !tp_argmax_done) {
             RTP_LLM_CHECK_WITH_INFO(logits.dim() == 2
                                         && static_cast<size_t>(logits.size(1)) == description_.output_vocab_padded_size,
                                     "output vocabulary gathered width mismatch: expected %zu, got %ld",
@@ -2001,7 +2211,9 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
         }
         if (check_nan_) {
             RTP_LLM_CHECK_WITH_INFO(!torch::isnan(last_hidden).any().item<bool>(), "NAN detected in last_hidden");
-            RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
+            if (!tp_argmax_done) {
+                RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
+            }
         }
         outputs.logits            = logits;
         outputs.hidden_states     = last_hidden;
@@ -2040,14 +2252,35 @@ GptModelOutputs PyWrappedModel::forwardPostLayersLastHidden(torch::Tensor hidden
 
     torch::Tensor last_hidden = hidden;
     auto          logits      = computeLogits(last_hidden);
+    const bool use_bf16_tp_head = logits.scalar_type() == torch::kBFloat16;
     printTorchTensorData(logits, "logits");
+    bool tp_argmax_done = false;
     if (device_props_.tp_size > 1) {
         RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayersLastHidden(tp_sync_logits)");
-        logits = tpSyncEmbeddingOrLogits(logits);
+        if (has_try_argmax_fp8_lm_head_for_tp_ && use_bf16_tp_head && dspark_model_role_ == DSparkModelRole::NONE) {
+            py::gil_scoped_acquire gil;
+            auto argmax_res = py_model_.attr("try_argmax_fp8_lm_head_for_tp")(
+                logits, static_cast<int64_t>(description_.output_vocab_size));
+            if (!argmax_res.is_none()) {
+                auto token_ids = argmax_res.cast<torch::Tensor>();
+                TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
+                                && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
+                                && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
+                                && token_ids.is_contiguous(),
+                            "Head IPC argmax returned an invalid tensor");
+                logits         = std::move(token_ids);
+                tp_argmax_done = true;
+            }
+        }
+        if (!tp_argmax_done) {
+            logits = tpSyncEmbeddingOrLogits(logits, use_bf16_tp_head);
+        }
     }
     if (check_nan_) {
         RTP_LLM_CHECK_WITH_INFO(!torch::isnan(last_hidden).any().item<bool>(), "NAN detected in last_hidden");
-        RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
+        if (!tp_argmax_done) {
+            RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
+        }
     }
     // 3rd field (all_hidden_states) is the small [num_lm, hidden_size] — the whole
     // point of this path is to never materialize the full [seq, hidden] sequence.

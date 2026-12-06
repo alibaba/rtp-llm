@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.qsa.contracts import (
+    qsa_strict_validation_enabled as qsa_strict_validation_enabled,
+)
 from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
 from rtp_llm.models_py.utils.cache_payload_view import (
     CachePayloadGeometry,
@@ -15,12 +18,31 @@ from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 _same_tensor_metadata = same_tensor_metadata
 
 
+def qsa_assert_valid(verdict: torch.Tensor, message: str) -> None:
+    """Enqueue an async device assert for a CUDA verdict; host-check CPU ones.
+
+    ``verdict`` is a 0-dim boolean that is True when the invariant holds.
+    CUDA verdicts never synchronize the host: an invalid verdict traps the
+    device assert and the process fails at the next host synchronization,
+    which is the intended fail-stop contract for engine/allocator bugs.
+    CPU verdicts are checked on the host because no synchronization cost
+    exists there, preserving the legacy fail-fast behavior for CPU fixtures.
+    """
+    if verdict.is_cuda:
+        torch._assert_async(verdict, message)
+    elif not bool(verdict):
+        raise RuntimeError(message)
+
+
 def _validate_state_pairs(table, pairs, pool_blocks, label, checks=None):
     if not pairs:
         return
     # Resolve the small tail of the whole batch in one device operation.
-    indices = torch.tensor(pairs, device="cpu", dtype=torch.long, pin_memory=True)
-    indices = indices.to(device=table.device, non_blocking=True)
+    indices = torch.tensor(
+        pairs, device="cpu", dtype=torch.long, pin_memory=table.is_cuda
+    )
+    if table.is_cuda:
+        indices = indices.to(device=table.device, non_blocking=True)
     blocks = table[indices[:, 0], indices[:, 1]]
     own_checks = checks is None
     checks = DeviceChecks() if checks is None else checks
@@ -124,3 +146,31 @@ def _validate_required_blocks(
             checks.add(condition, message)
     if own_checks:
         checks.verify()
+
+
+def _required_blocks_verdict(
+    table: torch.Tensor,
+    required_columns: torch.Tensor,
+    *,
+    pool_blocks: int,
+) -> torch.Tensor:
+    """0-dim boolean verdict for the required-block invariants (True=valid)."""
+    if required_columns.dim() != 1 or int(required_columns.numel()) != int(
+        table.shape[0]
+    ):
+        raise RuntimeError("QSA block table has invalid required-column geometry")
+    required_columns = required_columns.to(device=table.device)
+    if table.is_cuda and torch.version.hip is None:
+        from rtp_llm.models_py.kernels.cuda.qsa.qsa_validation_triton import (
+            is_supported,
+            required_block_flags,
+        )
+
+        if is_supported(table, required_columns):
+            return required_block_flags(table, required_columns, pool_blocks) == 0
+    columns = torch.arange(int(table.shape[1]), device=table.device).unsqueeze(0)
+    required = columns < required_columns.unsqueeze(1)
+    negative_columns = torch.any(required_columns < 0)
+    uncovered_columns = torch.any(required_columns > int(table.shape[1]))
+    invalid_required = torch.any(required & ((table <= 0) | (table >= pool_blocks)))
+    return ~(negative_columns | uncovered_columns | invalid_required)

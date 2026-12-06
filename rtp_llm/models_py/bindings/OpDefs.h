@@ -430,6 +430,8 @@ struct PyModelInputs {
 struct PyModelOutputs {
     // Canonical final hidden states consumed by LM head/sampler/response.
     torch::Tensor hidden_states;
+    // Native graph-owned ordinary MTP proposal, [batch, remaining draft steps].
+    torch::Tensor draft_token_ids;
     // Optional packed auxiliary payload consumed only by the capture side path.
     std::optional<torch::Tensor> captured_hidden_states;
     // Recoverable capture-only diagnostic. Canonical serving output remains valid.

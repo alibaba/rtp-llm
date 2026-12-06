@@ -7,6 +7,7 @@ from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import quant_weight_ue8m0_packed
 from rtp_llm.models_py.kernels.cuda.gdn_sm120.norm_quant_gluon import (
     _gdn_norm_quant,
+    _launch_norm_quant,
     norm_quant,
 )
 from rtp_llm.models_py.modules.factory.linear.factory import LinearFactory
@@ -104,7 +105,7 @@ class GdnNormQuantTest(unittest.TestCase):
             field.copy_(saved)
 
     def test_decode_small_and_hooks_preserve_original_path(self):
-        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.norm_quant"
+        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.launch_norm_quant"
         for role, width, rows in (
             ("DECODE", 3072, 2048),
             ("PREFILL", 3072, 16),
@@ -131,7 +132,7 @@ class GdnNormQuantTest(unittest.TestCase):
         self.assertEqual(calls, ["norm"])
 
     def test_production_factory_dispatcher_enters_fusion_with_exact_output(self):
-        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.norm_quant"
+        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.launch_norm_quant"
         for width, rows in (
             (1536, 2731),
             (1536, 4093),
@@ -145,7 +146,7 @@ class GdnNormQuantTest(unittest.TestCase):
                 rows, width * 8 // 3, device="cuda", dtype=torch.bfloat16
             )[:, -width:]
             expected = projection(norm(x, gate))
-            with patch(module, wraps=norm_quant) as fused:
+            with patch(module, wraps=_launch_norm_quant) as fused:
                 actual = norm.forward_project(x, gate, projection)
             self.assertEqual(fused.call_count, 1)
             self.assertTrue(torch.equal(actual, expected))
@@ -171,7 +172,7 @@ class GdnNormQuantTest(unittest.TestCase):
         norm, projection = self.build(factory=True)
         x = torch.randn(2048, 3072, device="cuda", dtype=torch.bfloat16)
         gate = torch.randn_like(x)
-        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.norm_quant"
+        module = "rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm.launch_norm_quant"
         for owner in (projection, projection._deepgemm_linear):
             calls = []
             hook = owner.register_forward_hook(lambda *args: calls.append(1))

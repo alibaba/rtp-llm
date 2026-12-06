@@ -49,28 +49,34 @@ void checkSameDevice(const torch::Tensor& tensor, const char* name, const c10::D
 }
 
 RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSamplingParams& params) {
-    // An in-model proposer (DSpARK) emits draft tokens, not per-vocab draft
-    // probabilities. In that case draft_probs_d is intentionally undefined and
-    // the kernel treats q(draft_token) == 1, so all shapes must be derived from
-    // draft_token_ids_d / target_probs_d instead of draft_probs_d.
-    const bool point_mass = params.draft_probs_point_mass;
+    /**
+     * Point-mass proposals and point-mass targets may leave draft_probs_d or
+     * target_probs_d undefined because the kernel reconstructs the one-hot
+     * distribution from draft_token_ids_d / target_token_ids_d. Derive launch
+     * dimensions from draft_token_ids_d and any defined dense probability
+     * tensor; validate dense probability tensors only when needed.
+     */
+    const bool draft_point_mass  = params.draft_probs_point_mass;
+    const bool target_point_mass = params.target_probs_point_mass;
 
     checkRejectionSamplingTensor(params.draft_token_ids_d, "draft_token_ids_d", torch::kInt32, 2);
     const auto device = params.draft_token_ids_d.device();
 
-    if (!point_mass) {
+    if (!draft_point_mass) {
         checkRejectionSamplingTensor(params.draft_probs_d, "draft_probs_d", torch::kFloat32, 3);
         checkSameDevice(params.draft_probs_d, "draft_probs_d", device);
     }
     checkRejectionSamplingTensor(params.uniform_samples_d, "uniform_samples_d", torch::kFloat32, 2);
-    checkRejectionSamplingTensor(params.target_probs_d, "target_probs_d", torch::kFloat32, 3);
+    if (!target_point_mass) {
+        checkRejectionSamplingTensor(params.target_probs_d, "target_probs_d", torch::kFloat32, 3);
+        checkSameDevice(params.target_probs_d, "target_probs_d", device);
+    }
     checkRejectionSamplingTensor(params.target_token_ids_d, "target_token_ids_d", torch::kInt32, 2);
     checkRejectionSamplingTensor(params.output_token_ids_d, "output_token_ids_d", torch::kInt32, 2);
     checkRejectionSamplingTensor(params.output_accepted_token_num_d, "output_accepted_token_num_d", torch::kInt32, 1);
     checkRejectionSamplingTensor(params.do_sample_d, "do_sample_d", torch::kBool, 1);
 
     checkSameDevice(params.uniform_samples_d, "uniform_samples_d", device);
-    checkSameDevice(params.target_probs_d, "target_probs_d", device);
     checkSameDevice(params.target_token_ids_d, "target_token_ids_d", device);
     checkSameDevice(params.output_token_ids_d, "output_token_ids_d", device);
     checkSameDevice(params.output_accepted_token_num_d, "output_accepted_token_num_d", device);
@@ -78,10 +84,16 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
 
     const int64_t batch_size             = params.draft_token_ids_d.size(0);
     const int64_t num_speculative_tokens = params.draft_token_ids_d.size(1);
-    const int64_t target_vocab_size      = params.target_probs_d.size(2);
+    const int64_t target_vocab_size =
+        !target_point_mass                                                   ? params.target_probs_d.size(2) :
+        !draft_point_mass                                                    ? params.draft_probs_d.size(2) :
+        (params.target_probs_d.defined() && params.target_probs_d.dim() == 3) ? params.target_probs_d.size(2) :
+                                                                               0;
     const int64_t target_token_stride    = params.target_token_ids_d.size(1);
 
-    RTP_LLM_CHECK_WITH_INFO(target_vocab_size > 0, "target_vocab_size must be positive");
+    if (!target_point_mass || !draft_point_mass) {
+        RTP_LLM_CHECK_WITH_INFO(target_vocab_size > 0, "target_vocab_size must be positive");
+    }
     RTP_LLM_CHECK_WITH_INFO(target_token_stride > 0, "target_token_ids_d stride dimension must be positive");
     RTP_LLM_CHECK_WITH_INFO(batch_size <= std::numeric_limits<int>::max(), "batch_size too large");
     RTP_LLM_CHECK_WITH_INFO(num_speculative_tokens <= std::numeric_limits<int>::max(),
@@ -91,7 +103,7 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
 
     const int64_t target_token_rows = batch_size * (num_speculative_tokens + 1);
 
-    if (!point_mass) {
+    if (!draft_point_mass) {
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(0) == batch_size, "draft_probs_d shape[0] mismatch");
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(1) == num_speculative_tokens,
                                 "draft_probs_d shape[1] mismatch");
@@ -102,10 +114,12 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
     RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(0) == batch_size, "uniform_samples_d shape[0] mismatch");
     RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(1) == num_speculative_tokens + 1,
                             "uniform_samples_d shape[1] mismatch");
-    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(0) == batch_size, "target_probs_d shape[0] mismatch");
-    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(1) == num_speculative_tokens + 1,
-                            "target_probs_d shape[1] mismatch");
-    RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(2) == target_vocab_size, "target_probs_d shape[2] mismatch");
+    if (!target_point_mass) {
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(0) == batch_size, "target_probs_d shape[0] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(1) == num_speculative_tokens + 1,
+                                "target_probs_d shape[1] mismatch");
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_d.size(2) == target_vocab_size, "target_probs_d shape[2] mismatch");
+    }
     RTP_LLM_CHECK_WITH_INFO(params.target_token_ids_d.size(0) == target_token_rows,
                             "target_token_ids_d shape[0] mismatch");
     RTP_LLM_CHECK_WITH_INFO(params.output_token_ids_d.size(0) == batch_size, "output_token_ids_d shape[0] mismatch");
@@ -115,7 +129,7 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
                             "output_accepted_token_num_d shape[0] mismatch");
     RTP_LLM_CHECK_WITH_INFO(params.do_sample_d.size(0) == batch_size, "do_sample_d shape[0] mismatch");
     if (params.target_probs_indices_d.defined()) {
-        RTP_LLM_CHECK_WITH_INFO(!point_mass && !params.target_probs_point_mass,
+        RTP_LLM_CHECK_WITH_INFO(!draft_point_mass && !target_point_mass,
                                 "compact rejection requires stochastic draft and target probabilities");
         checkRejectionSamplingTensor(params.target_probs_indices_d, "target_probs_indices_d", torch::kInt32, 3);
         checkSameDevice(params.target_probs_indices_d, "target_probs_indices_d", device);
@@ -646,29 +660,42 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     // The gatherer owns device placement for every input tensor.
     const auto& device_tokens = params.token_ids;
 
-    const auto  batch_size        = params.logits.size(0);
-    const auto& mode              = params.mode;
-    const bool  has_not_do_sample = mode.has_not_do_sample;
-    const bool  need_do_sample    = mode.need_do_sample;
-    const bool  topk1_fast_path   = mode.all_top_k_one && !params.output_all_probs.has_value()
+    const auto  batch_size         = params.logits.size(0);
+    const auto& mode               = params.mode;
+    const bool  precomputed_argmax = params.logits.scalar_type() == torch::kInt64 && params.logits.dim() == 2
+                                     && params.logits.size(1) == 1;
+    if (precomputed_argmax) {
+        RTP_LLM_CHECK_WITH_INFO(
+            mode.all_top_k_one && !params.cum_log_probs.has_value() && !params.return_original_all_probs
+                && !params.return_sampling_probs && !mode.repetition_active && !mode.ngram_active
+                && (!params.output_all_probs.has_value() || params.all_probs_point_mass),
+            "precomputed argmax logits require top_k == 1 without penalties, cum_log_probs, or dense all_probs");
+        const auto selected_tokens = params.logits.squeeze(1);
+        params.token_ids.select(1, params.token_ids.size(1) - 1).copy_(selected_tokens, true);
+        check_cuda_error();
+        return GreedyOutput{torch::Tensor(), params.all_probs_point_mass, torch::Tensor()};
+    }
+
+    const bool has_not_do_sample = mode.has_not_do_sample;
+    const bool need_do_sample    = mode.need_do_sample;
+    const bool topk1_fast_path   = mode.all_top_k_one && !params.output_all_probs.has_value()
                                  && !params.cum_log_probs.has_value() && !params.return_sampling_probs;
 
     // [step + 1, batch_size] transposed history clone. Exactly two consumers:
     // the repetition/presence/frequency penalty kernel (step-major layout) and
     // the legacy whole-matrix sample write-back. When neither applies — no
-    // active repetition penalty, history already device-resident (device_tokens
-    // then aliases params.token_ids, so the transpose-out + copy-back round
-    // trip is provably identity on every column except the last), and not the
-    // topk1 fast path — skip both O(batch * step) transpose clones and the
-    // O(batch * step) copy per decode step: sampling writes a flat [batch]
-    // buffer that flashinferSampleGreedy scatters into the last column of
-    // token_ids, bit-identical to the round trip's final state. Precedent:
-    // TRT-LLM writes the sampled token in place at outputIds[slot][curSeqLen]
+    // active repetition penalty and history already device-resident
+    // (device_tokens aliases params.token_ids, so the transpose-out + copy-back
+    // round trip is provably identity on every column except the last) — skip
+    // both O(batch * step) transpose clones and the O(batch * step) copy per
+    // decode step: write directly into the last column of token_ids,
+    // bit-identical to the round trip's final state. Precedent: TRT-LLM writes
+    // the sampled token in place at outputIds[slot][curSeqLen]
     // (topKStage2Sampling) and scatters a flat [num_rows] tensor
     // (scatter_new_tokens); vLLM scatters prev_sampled_token_ids into input_ids
     // and gates every history-derived tensor on no_penalties; SGLang feeds its
     // penalizers only the latest [bs] token, gated on is_required.
-    const bool    direct_token_scatter = !topk1_fast_path && params.token_ids.is_cuda() && !mode.repetition_active;
+    const bool    direct_token_scatter = params.token_ids.is_cuda() && !mode.repetition_active;
     torch::Tensor transposed_tokens;
     if (!direct_token_scatter) {
         transposed_tokens = device_tokens.transpose(0, 1).contiguous();
@@ -701,16 +728,18 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     }
 
     if (topk1_fast_path) {
-        torch::Tensor samples_t =
-            transposed_tokens.slice(0, transposed_tokens.size(0) - 1, transposed_tokens.size(0)).squeeze(0);
-        torch::Tensor probs_t         = params.logits;
-        torch::Tensor selected_tokens = torch::argmax(probs_t, -1, /*keepdim=*/false);
-        samples_t.copy_(selected_tokens, true);
-
-        auto output_tokens = transposed_tokens.transpose(0, 1).contiguous();
-        params.token_ids.copy_(output_tokens, true);
-
-        return GreedyOutput{};
+        torch::Tensor selected_tokens = torch::argmax(params.logits, -1, /*keepdim=*/false);
+        if (transposed_tokens.defined()) {
+            torch::Tensor samples_t =
+                transposed_tokens.slice(0, transposed_tokens.size(0) - 1, transposed_tokens.size(0)).squeeze(0);
+            samples_t.copy_(selected_tokens, true);
+            auto output_tokens = transposed_tokens.transpose(0, 1).contiguous();
+            params.token_ids.copy_(output_tokens, true);
+        } else {
+            params.token_ids.select(1, params.token_ids.size(1) - 1).copy_(selected_tokens, true);
+        }
+        check_cuda_error();
+        return GreedyOutput{torch::Tensor(), params.all_probs_point_mass, torch::Tensor()};
     }
 
     RTP_LLM_PROFILE_SCOPE("sampler.greedy(flashinfer)");
@@ -782,11 +811,12 @@ void rejectionSampling(const RejectionSamplingParams& params) {
             stream));
         draft_probs = aligned_draft_probs.data_ptr<float>();
     }
+    float* target_probs = params.target_probs_point_mass ? nullptr : params.target_probs_d.data_ptr<float>();
     check_cuda_value(invokeRejectionSampling(
         draft_probs,
         params.draft_token_ids_d.data_ptr<int32_t>(),
         params.uniform_samples_d.data_ptr<float>(),
-        params.target_probs_d.data_ptr<float>(),
+        target_probs,
         params.target_token_ids_d.data_ptr<int32_t>(),
         config.target_token_stride,
         params.output_token_ids_d.data_ptr<int32_t>(),
@@ -805,7 +835,8 @@ void rejectionSampling(const RejectionSamplingParams& params) {
         compact ? accept_target_probs.data_ptr<float>() : nullptr,
         compact ? accept_draft_probs.data_ptr<float>() : nullptr,
         params.output_verified_draft_lengths_d.defined() ? params.output_verified_draft_lengths_d.data_ptr<int32_t>() :
-                                                           nullptr));
+                                                           nullptr,
+        params.rejected_pad_token_id));
 }
 
 bool rejectionSamplingSupportsFinalize() {
@@ -1337,6 +1368,8 @@ hipError_t invokeRejectionSampling(DType*      draft_probs,
 namespace rtp_llm {
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(!params.target_probs_point_mass,
+                            "ROCm rejectionSampling does not support point-mass target_probs");
     RTP_LLM_CHECK_WITH_INFO(!params.valid_draft_lengths_d.defined(),
                             "bounded rejection sampling (valid_draft_lengths_d) is CUDA-only");
     RTP_LLM_CHECK_WITH_INFO(!params.output_verified_draft_lengths_d.defined(),
@@ -1369,6 +1402,9 @@ void rejectionSampling(const RejectionSamplingParams& params) {
                                                stream,
                                                params.draft_probs_point_mass);
     RTP_LLM_CHECK_WITH_INFO(err == hipSuccess, "invokeRejectionSampling failed: %s", hipGetErrorString(err));
+    if (params.rejected_pad_token_id != -1) {
+        params.output_token_ids_d.masked_fill_(params.output_token_ids_d == -1, params.rejected_pad_token_id);
+    }
 }
 
 bool rejectionSamplingSupportsFinalize() {

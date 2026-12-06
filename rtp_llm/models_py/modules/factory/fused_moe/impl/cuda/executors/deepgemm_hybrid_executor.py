@@ -6,6 +6,7 @@ import math
 import os
 from contextlib import nullcontext
 from functools import cache
+from threading import Lock
 from typing import Any, Dict, Optional
 
 import torch
@@ -29,11 +30,18 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     CombineForwardPayload,
     ExpertForwardPayload,
     FusedMoeExpertExecutor,
+    GlobalExpertIdsContext,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
     FusedMoEQuantConfig,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.type import ExecutorType
+from rtp_llm.models_py.modules.qwen4_exp.moe.compact_fp8_decode import (
+    _H20_COMPACT_EAGER_MAX_ROWS,
+    _STABLE_ALIGNMENT_MAX_ROUTES,
+    compact_fp8_decode,
+    h20_compact_moe_phase,
+)
 from rtp_llm.models_py.triton_kernels.common.activation import (
     MaskedSiluInputLayout,
     create_packed_scale_tensor,
@@ -56,12 +64,21 @@ from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
 from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
     moe_align_block_size_compiled,
 )
+from rtp_llm.models_py.triton_kernels.moe.sm90_prefill_silu_fp8 import (
+    silu_mul_native_fp8,
+)
 from rtp_llm.models_py.utils.arch import get_num_device_sms, get_sm
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 from rtp_llm.models_py.utils.math import align, ceil_div
 from rtp_llm.models_py.utils.memory import dispose_tensor
+from rtp_llm.ops import compute_ops
 from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
 from rtp_llm.utils.model_weight import W
+
+try:
+    _native_contiguous_silu_fp8 = compute_ops.sm90_contiguous_silu_fp8
+except AttributeError:
+    _native_contiguous_silu_fp8 = None
 
 _SM120_TRITON_MIN_TOKENS = 1
 _SM120_TRITON_MAX_TOKENS = 32
@@ -179,7 +196,58 @@ def get_sm120_triton_fp8_config(
     return config
 
 
+def _empty_fp32_moe_scale(shape, device, *, mn_major=False):
+    if not mn_major:
+        return torch.empty(shape, device=device, dtype=torch.float32)
+    # Expert rows are padded to 128, satisfying the 16-byte TMA alignment.
+    # DeepGEMM accepts these strides directly without its transpose kernel.
+    m, groups = shape[-2:]
+    assert m % 4 == 0
+    strides = (1, m) if len(shape) == 2 else (m * groups, 1, m)
+    return torch.empty_strided(shape, strides, device=device, dtype=torch.float32)
+
+
+_CONTIGUOUS_MOE_BUCKET_ROWS = 73728
+
+
+def _acquire_contiguous_moe_workspace(
+    device: torch.device,
+    all_tokens: int,
+    K: int,
+    N: int,
+    in_dtype: torch.dtype,
+    *,
+    graph_layout: bool,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    if (
+        graph_layout
+        or all_tokens <= 4096
+        or torch.is_grad_enabled()
+        or _is_cuda_graph_warmup_or_capture()
+    ):
+        return None
+    alloc_tokens = (
+        _CONTIGUOUS_MOE_BUCKET_ROWS
+        if all_tokens <= _CONTIGUOUS_MOE_BUCKET_ROWS
+        else align_up_math(all_tokens, 8192)
+    )
+    in_bytes = align_up_math(alloc_tokens * K * in_dtype.itemsize, 256)
+    gateup_bytes = align_up_math(alloc_tokens * N * 2, 256)
+    down_bytes = align_up_math(alloc_tokens * K * 2, 256)
+    needed_bytes = max(in_bytes + gateup_bytes, down_bytes)
+    buf = torch.empty(needed_bytes, device=device, dtype=torch.uint8)
+    in_end = all_tokens * K * in_dtype.itemsize
+    gateup_off = align_up_math(in_end, 256)
+    gateup_end = gateup_off + all_tokens * N * 2
+    down_end = all_tokens * K * 2
+    recv_x = buf[:in_end].view(in_dtype).view(all_tokens, K)
+    gateup_out = buf[gateup_off:gateup_end].view(torch.bfloat16).view(all_tokens, N)
+    down_out = buf[:down_end].view(torch.bfloat16).view(all_tokens, K)
+    return recv_x, gateup_out, down_out
+
+
 class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
+    _qwen4_sm90_mixed_graph: bool = False
     BLOCK_SIZE = 128
     EXPERT_ALIGNMENT = 128
     DEEPGEMM_BLOCK_SHAPE: list[int] = [128, 128]
@@ -226,6 +294,9 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         self.renormalize = True
         self.use_fp8_w8a8 = True
         self.use_block_quant = True
+        self._expert_counts_pinned = None
+        self._padded_counts_pinned = None
+        self._expert_counts_lock = Lock()
 
         self.masked_max_token_num = config.masked_max_token_num
         self.enable_cuda_graph = config.enable_cuda_graph
@@ -276,6 +347,110 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         )
 
         self.num_gemm_sms = get_num_device_sms()
+        self._sm90_mn_major_scales = (
+            torch.cuda.get_device_capability(self.w13_weight.device) == (9, 0)
+            and (self.E, self.N, self.K) == (256, 1280, 2560)
+            and self.top_k == 10
+            and self.ep_size == 2
+            and not is_deep_gemm_e8m0_used()
+        )
+        self._sm90_prefill_silu_fp8 = self._sm90_mn_major_scales
+        self._sm90_cuda_contiguous_silu = (
+            self._sm90_mn_major_scales
+            and _native_contiguous_silu_fp8 is not None
+        )
+        try:
+            dp_size = config.dp_size
+        except AttributeError:
+            dp_size = 0
+        try:
+            model_config = config.model_config
+        except AttributeError:
+            model_config = None
+        try:
+            qwen4_full_fp8 = model_config._qwen4_full_fp8
+        except AttributeError:
+            qwen4_full_fp8 = False
+        try:
+            qwen4_full_fp8_nvfp4 = model_config._qwen4_full_fp8_nvfp4
+        except AttributeError:
+            qwen4_full_fp8_nvfp4 = False
+        self._h20_compact_fp8 = (
+            self._sm90_mn_major_scales
+            and config.tp_size == config.ep_size == 2
+            and dp_size == 1
+            and bool(qwen4_full_fp8)
+            and not qwen4_full_fp8_nvfp4
+            and self.w13_weight.dtype == self.w2_weight.dtype == torch.float8_e4m3fn
+            and self.w13_weight_scale_inv.dtype
+            == self.w2_weight_scale_inv.dtype
+            == torch.float32
+        )
+
+    def _can_consume_h20_compact_global_ids(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: str,
+        expert_map: Optional[torch.Tensor],
+        a1_scale: Optional[torch.Tensor],
+        a2_scale: Optional[torch.Tensor],
+        apply_router_weight_on_input: bool,
+        extra_expert_args: Optional[dict[str, Any]],
+    ) -> bool:
+        if not self._h20_compact_fp8:
+            return False
+        phase = h20_compact_moe_phase.get()
+        if _is_cuda_graph_warmup_or_capture():
+            use_compact = self._qwen4_sm90_mixed_graph and phase in (
+                "decode",
+                "target_verify",
+            )
+        else:
+            use_compact = not self.enable_cuda_graph or phase == "eager"
+        if not use_compact or hidden_states.ndim != 2 or not hidden_states.is_cuda:
+            return False
+        rows = hidden_states.shape[0]
+        max_rows = min(
+            self.masked_max_token_num, _STABLE_ALIGNMENT_MAX_ROUTES // self.top_k
+        )
+        return (
+            0 < rows <= max_rows
+            and hidden_states.shape[1] == self.K
+            and hidden_states.is_contiguous()
+            and topk_ids.is_cuda
+            and topk_ids.device == hidden_states.device
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_ids.shape == (rows, self.top_k)
+            and activation == "SiGLU"
+            and expert_map is None
+            and a1_scale is None
+            and a2_scale is None
+            and not apply_router_weight_on_input
+            and not extra_expert_args
+        )
+
+    def can_consume_global_expert_ids(
+        self,
+        hidden_states,
+        topk_ids,
+        activation,
+        expert_map,
+        a1_scale,
+        a2_scale,
+        apply_router_weight_on_input,
+        extra_expert_args,
+    ) -> bool:
+        return not self.enable_cuda_graph and self._can_consume_h20_compact_global_ids(
+            hidden_states,
+            topk_ids,
+            activation,
+            expert_map,
+            a1_scale,
+            a2_scale,
+            apply_router_weight_on_input,
+            extra_expert_args,
+        )
 
     def get_eplb_weights(self) -> tuple[torch.Tensor, ...]:
         return (
@@ -346,7 +521,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         payload: ExpertForwardPayload,
         activation: str,
         apply_router_weight_on_input: bool,
-        expert_load: Optional[ExpertLoadContext],
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> CombineForwardPayload:
         """Run small SM120 decode batches without per-expert 64-row padding."""
         if not self.is_sm120:
@@ -472,7 +647,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         a2_scale: Optional[torch.Tensor],
         apply_router_weight_on_input: bool,
         extra_expert_args: Optional[dict[str, Any]],
-        expert_load: Optional[ExpertLoadContext],
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> CombineForwardPayload:
         assert payload.expert_x is not None, "hidden_states_fp8 is not initialized"
         assert (
@@ -485,16 +660,127 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         assert (
             payload.expert_tokens_meta is not None
         ), "expert_tokens_meta is not initialized"
+
+        hidden_states_fp8 = payload.expert_x
+        hidden_states_scale = payload.expert_x_scale
+        topk_idx = payload.expert_topk_ids
+        topk_weights = payload.expert_topk_weights
+        try:
+            global_context = payload.router_context
+        except AttributeError:
+            global_context = None
+        if type(global_context) is GlobalExpertIdsContext:
+            phase = h20_compact_moe_phase.get()
+            if _is_cuda_graph_warmup_or_capture():
+                use_compact = self._qwen4_sm90_mixed_graph and phase in (
+                    "decode",
+                    "target_verify",
+                )
+            else:
+                use_compact = not self.enable_cuda_graph or phase == "eager"
+            rows = hidden_states_fp8.shape[0] if hidden_states_fp8.ndim == 2 else 0
+            max_rows = min(
+                self.masked_max_token_num, _STABLE_ALIGNMENT_MAX_ROUTES // self.top_k
+            )
+            if not (
+                self._h20_compact_fp8
+                and use_compact
+                and 0 < rows <= max_rows
+                and hidden_states_fp8.shape[1] == self.K
+                and hidden_states_fp8.is_contiguous()
+                and hidden_states_fp8.dtype == torch.float8_e4m3fn
+                and hidden_states_scale.dtype == torch.float32
+                and hidden_states_scale.shape == (rows, self.K // self.BLOCK_SIZE)
+                and topk_idx.dtype in (torch.int32, torch.int64)
+                and topk_idx.shape == (rows, self.top_k)
+                and topk_weights.dtype == torch.float32
+                and topk_weights.shape == topk_idx.shape
+                and global_context.num_local == self.E
+                and global_context.start == self.start_expert_id
+                and activation == "SiGLU"
+                and expert_map is None
+                and a2_scale is None
+                and not apply_router_weight_on_input
+                and not extra_expert_args
+            ):
+                raise RuntimeError(
+                    "Global expert ID payload cannot fall through to a legacy consumer"
+                )
+            output = compact_fp8_decode(
+                hidden_states_fp8,
+                hidden_states_scale,
+                topk_idx,
+                topk_weights,
+                None,
+                self.w13_weight_fp8,
+                self.w2_weight_fp8,
+                global_start=global_context.start,
+            )
+            if not self.enable_cuda_graph:
+                dispose_tensor(hidden_states_fp8)
+            return CombineForwardPayload(fused_expert_output=output)
+
         assert payload.expert_tokens_meta.expert_num_tokens is not None
+        num_recv_tokens_per_expert = payload.expert_tokens_meta.expert_num_tokens
+
+        if self._h20_compact_fp8 and expert_load is None:
+            phase = h20_compact_moe_phase.get()
+            if _is_cuda_graph_warmup_or_capture():
+                use_compact = self._qwen4_sm90_mixed_graph and phase in (
+                    "decode",
+                    "target_verify",
+                )
+            else:
+                use_compact = payload.expert_ids_are_local and (
+                    not self.enable_cuda_graph or phase == "eager"
+                )
+            # Verify can pack several rows per request. Routed offsets are int32.
+            max_rows = (
+                _H20_COMPACT_EAGER_MAX_ROWS if phase == "eager" else 2048
+            )
+            if phase == "target_verify":
+                max_rows = (2**31 - 1) // (self.top_k * max(self.K, self.N))
+            if use_compact and hidden_states_fp8.ndim == 2:
+                rows = hidden_states_fp8.shape[0]
+            else:
+                rows = 0
+            if (
+                0 < rows <= max_rows
+                and hidden_states_fp8.shape[1] == self.K
+                and hidden_states_fp8.is_contiguous()
+                and hidden_states_fp8.dtype == torch.float8_e4m3fn
+                and hidden_states_scale.dtype == torch.float32
+                and hidden_states_scale.shape == (rows, self.K // self.BLOCK_SIZE)
+                and topk_idx.dtype in (torch.int32, torch.int64)
+                and topk_idx.shape == (rows, self.top_k)
+                and topk_weights.dtype == torch.float32
+                and topk_weights.shape == topk_idx.shape
+                and num_recv_tokens_per_expert.shape == (self.E,)
+                and num_recv_tokens_per_expert.device == hidden_states_fp8.device
+                and num_recv_tokens_per_expert.dtype == torch.int32
+                and num_recv_tokens_per_expert.is_contiguous()
+                and activation == "SiGLU"
+                and expert_map is None
+                and a2_scale is None
+                and not apply_router_weight_on_input
+                and not extra_expert_args
+            ):
+                output = compact_fp8_decode(
+                    hidden_states_fp8,
+                    hidden_states_scale,
+                    topk_idx,
+                    topk_weights,
+                    num_recv_tokens_per_expert,
+                    self.w13_weight_fp8,
+                    self.w2_weight_fp8,
+                )
+                if not self.enable_cuda_graph:
+                    dispose_tensor(hidden_states_fp8)
+                return CombineForwardPayload(fused_expert_output=output)
 
         with configure_deep_gemm_num_sms(self.num_gemm_sms):
-            hidden_states_fp8 = payload.expert_x
-            hidden_states_scale = payload.expert_x_scale
-            topk_idx = payload.expert_topk_ids
-            topk_weights = payload.expert_topk_weights
-            num_recv_tokens_per_expert = payload.expert_tokens_meta.expert_num_tokens
-
             token_num = hidden_states_fp8.shape[0]
+            mn_major_scales = self._sm90_mn_major_scales and token_num in (16, 32, 64)
             num_experts = num_recv_tokens_per_expert.shape[0]
             max_token_num = token_num * self.top_k
             token_num_mean_per_expert = ceil_div(max_token_num, num_experts)
@@ -522,14 +808,14 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                         dtype=torch.int,
                     ).transpose(1, 2)
                     if is_deep_gemm_e8m0_used()
-                    else torch.empty(
+                    else _empty_fp32_moe_scale(
                         (
                             self.num_experts_per_partition,
                             alignment,
                             self.K // self.BLOCK_SIZE,
                         ),
                         device=hidden_states_fp8_device,
-                        dtype=torch.float32,
+                        mn_major=mn_major_scales,
                     )
                 ),
             ]
@@ -606,16 +892,15 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 )
             else:
                 # Standard path for other SM versions
-                down_input_scale = torch.empty(
+                down_input_scale = _empty_fp32_moe_scale(
                     (
                         self.num_experts_per_partition,
                         alignment,
                         self.N // 2 // self.DEEPGEMM_BLOCK_SHAPE[0],
                     ),
                     device=hidden_states_fp8_device,
-                    dtype=torch.float32,
+                    mn_major=mn_major_scales,
                 )
-                # SiLU Activation
                 silu_mul_masked_fp8_post_quant_fwd(
                     input=upgate_output,
                     output=down_input,
@@ -666,6 +951,26 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             )
             return CombineForwardPayload(fused_expert_output=gather_out)
 
+    def _read_expert_counts_host(
+        self, num_recv_tokens_per_expert: torch.Tensor
+    ) -> list:
+        """Serialize reads through the executor's pinned host buffer."""
+        with self._expert_counts_lock:
+            if (
+                self._expert_counts_pinned is None
+                or self._expert_counts_pinned.shape != num_recv_tokens_per_expert.shape
+                or self._expert_counts_pinned.dtype != num_recv_tokens_per_expert.dtype
+            ):
+                self._expert_counts_pinned = torch.empty(
+                    num_recv_tokens_per_expert.shape,
+                    dtype=num_recv_tokens_per_expert.dtype,
+                    pin_memory=True,
+                    device="cpu",
+                )
+            self._expert_counts_pinned.copy_(num_recv_tokens_per_expert, non_blocking=True)
+            torch.cuda.current_stream(num_recv_tokens_per_expert.device).synchronize()
+            return self._expert_counts_pinned.tolist()
+
     def execute_contiguous(
         self,
         payload: ExpertForwardPayload,
@@ -674,8 +979,17 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         a2_scale: Optional[torch.Tensor],
         apply_router_weight_on_input: bool,
         extra_expert_args: Optional[dict[str, Any]],
-        expert_load: Optional[ExpertLoadContext],
+        expert_load: Optional[ExpertLoadContext] = None,
+        *,
+        use_eager_layout: bool = False,
     ) -> CombineForwardPayload:
+        # An engine with decode graphs can still run an ordinary eager
+        # prefill. Use compact host-padded metadata without mutating its mode.
+        if use_eager_layout and _is_cuda_graph_warmup_or_capture():
+            raise ValueError(
+                "eager grouped layout is not valid during graph capture/warmup"
+            )
+        graph_layout = self.enable_cuda_graph and not use_eager_layout
         assert payload.expert_x is not None, "hidden_states_fp8 is not initialized"
         assert (
             payload.expert_x_scale is not None
@@ -696,7 +1010,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             num_recv_tokens_per_expert_cpu = (
                 payload.expert_tokens_meta.expert_num_tokens_cpu
             )
-            if self.enable_cuda_graph:
+            if graph_layout:
                 raise ValueError(
                     "expert_num_tokens GPU tensor is required for CUDA graph"
                 )
@@ -711,7 +1025,17 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             )
 
         num_experts_local = num_recv_tokens_per_expert.shape[0]
-        routed_tokens = hidden_states_fp8.shape[0] * topk_idx.shape[1]
+        token_num = hidden_states_fp8.shape[0]
+        use_cuda_silu = (
+            self._sm90_cuda_contiguous_silu
+            and self._sm90_mn_major_scales
+            and self._sm90_prefill_silu_fp8
+            and not graph_layout
+        )
+        mn_major_scales = self._sm90_mn_major_scales and (
+            use_cuda_silu or token_num in (8192, 32768)
+        )
+        routed_tokens = token_num * topk_idx.shape[1]
         if routed_tokens == 0:
             return CombineForwardPayload(
                 fused_expert_output=torch.zeros(
@@ -742,22 +1066,29 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 expert_alignment,
             )
 
-        if not self.enable_cuda_graph:
+        async_device_counts = (
+            not graph_layout
+            and use_cuda_silu
+            and payload.expert_tokens_meta.expert_num_tokens_cpu is None
+            and token_num <= 2048
+        )
+        actual_tokens = all_tokens
+        if not graph_layout and not async_device_counts:
             num_recv_tokens_per_expert_cpu = (
                 payload.expert_tokens_meta.expert_num_tokens_cpu
             )
             if num_recv_tokens_per_expert_cpu is None:
-                num_recv_tokens_per_expert_cpu = (
-                    num_recv_tokens_per_expert.cpu().tolist()
+                num_recv_tokens_per_expert_cpu = self._read_expert_counts_host(
+                    num_recv_tokens_per_expert
                 )
             elif isinstance(num_recv_tokens_per_expert_cpu, torch.Tensor):
                 num_recv_tokens_per_expert_cpu = num_recv_tokens_per_expert_cpu.tolist()
-            actual_aligned = sum(
+            padded_num_tokens_per_expert = [
                 align_up_math(int(x), expert_alignment)
                 for x in num_recv_tokens_per_expert_cpu
-            )
-            all_tokens = actual_aligned
-            if all_tokens == 0:
+            ]
+            actual_tokens = sum(padded_num_tokens_per_expert)
+            if actual_tokens == 0:
                 return CombineForwardPayload(
                     fused_expert_output=torch.zeros(
                         hidden_states_fp8.shape,
@@ -765,15 +1096,41 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                         dtype=torch.bfloat16,
                     )
                 )
+            if (
+                h20_compact_moe_phase.get() == "eager"
+                and use_cuda_silu
+                and not self.is_sm120
+                and actual_tokens > 4096
+            ):
+                all_tokens = align_up_math(actual_tokens, 4096)
+            else:
+                all_tokens = actual_tokens
+        extra_bucket_padding = (
+            not graph_layout
+            and not async_device_counts
+            and all_tokens > actual_tokens
+        )
         _, K = hidden_states_fp8.size()
         N = self.w13_weight.size(1)
         hidden_states_fp8_shape = hidden_states_fp8.shape
         hidden_states_fp8_device = hidden_states_fp8.device
+        ws_views = _acquire_contiguous_moe_workspace(
+            hidden_states_fp8_device,
+            all_tokens,
+            K,
+            N,
+            hidden_states_fp8.dtype,
+            graph_layout=graph_layout,
+        )
         input_tensor = [
-            torch.empty(
-                (all_tokens, K),
-                device=hidden_states_fp8.device,
-                dtype=hidden_states_fp8.dtype,
+            (
+                ws_views[0]
+                if ws_views is not None
+                else torch.empty(
+                    (all_tokens, K),
+                    device=hidden_states_fp8.device,
+                    dtype=hidden_states_fp8.dtype,
+                )
             ),
             (
                 torch.zeros(
@@ -782,10 +1139,10 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                     dtype=torch.int,
                 ).transpose(0, 1)
                 if is_deep_gemm_e8m0_used()
-                else torch.empty(
+                else _empty_fp32_moe_scale(
                     (all_tokens, K // self.BLOCK_SIZE),
                     device=hidden_states_fp8.device,
-                    dtype=torch.float32,
+                    mn_major=mn_major_scales,
                 )
             ),
         ]
@@ -793,24 +1150,55 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         # keep unused graph workspace tiles inactive instead of routing to 0.
         # This relies on the pinned SM120 wheel (8bcfcab); non-SM120 scatter
         # below fills all padded rows with valid expert IDs for older wheels.
-        m_indices = torch.full(
-            (all_tokens,), -1, device=hidden_states_fp8.device, dtype=torch.int32
+        m_indices = (
+            torch.zeros(
+                (all_tokens,), device=hidden_states_fp8.device, dtype=torch.int32
+            )
+            if (async_device_counts or extra_bucket_padding)
+            else torch.full(
+                (all_tokens,), -1, device=hidden_states_fp8.device, dtype=torch.int32
+            )
         )
         output_index = torch.full_like(topk_idx, -1)
         scatter_num_tokens_per_expert = num_recv_tokens_per_expert
         scatter_alignment = expert_alignment
-        if not self.is_sm120 and not self.enable_cuda_graph:
+        if not self.is_sm120 and not graph_layout and not async_device_counts:
             padded_num_tokens_per_expert = [
                 align_up_math(int(x), expert_alignment)
                 for x in num_recv_tokens_per_expert_cpu
             ]
-            scatter_num_tokens_per_expert = torch.tensor(
-                padded_num_tokens_per_expert,
-                dtype=torch.int32,
-                pin_memory=True,
-                device="cpu",
-            ).cuda(non_blocking=True)
+            with self._expert_counts_lock:
+                if (
+                    self._padded_counts_pinned is None
+                    or self._padded_counts_pinned.numel()
+                    != len(padded_num_tokens_per_expert)
+                ):
+                    self._padded_counts_pinned = torch.empty(
+                        len(padded_num_tokens_per_expert),
+                        dtype=torch.int32,
+                        pin_memory=True,
+                        device="cpu",
+                    )
+                self._padded_counts_pinned.copy_(
+                    torch.tensor(
+                        padded_num_tokens_per_expert,
+                        dtype=torch.int32,
+                    ),
+                    non_blocking=False,
+                )
+                scatter_num_tokens_per_expert = self._padded_counts_pinned.to(
+                    device=hidden_states_fp8_device, non_blocking=True
+                )
             scatter_alignment = 1
+        # DeepGEMM on SM90 skips WGMMA when a 64-row group's first index is
+        # negative. The activation needs the expert owner of padded rows.
+        gemm_m_indices = (
+            torch.full(
+                (all_tokens,), -1, device=hidden_states_fp8.device, dtype=torch.int32
+            )
+            if (async_device_counts or extra_bucket_padding)
+            else (torch.empty_like(m_indices) if use_cuda_silu else m_indices)
+        )
         expert_start_loc = torch.empty_like(scatter_num_tokens_per_expert)
         counts = expert_load.expert_token_counts if expert_load is not None else None
         ep_scatter(
@@ -825,18 +1213,27 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             output_index,
             scale_ue8m0=is_deep_gemm_e8m0_used(),
             align_m=scatter_alignment,
-            derive_counts_from_topk=self.is_sm120 and self.enable_cuda_graph,
+            derive_counts_from_topk=self.is_sm120 and graph_layout,
             expert_token_counts=counts,
+            gemm_padding_indices=(
+                (gemm_m_indices, num_recv_tokens_per_expert)
+                if use_cuda_silu
+                else None
+            ),
         )
         # Preserve the eager input lifetime without invalidating graph buffers.
-        if not self.enable_cuda_graph:
+        if not graph_layout:
             dispose_tensor(hidden_states_fp8)
-        gateup_output = torch.empty(
-            (all_tokens, N),
-            device=hidden_states_fp8_device,
-            dtype=torch.bfloat16,
+        gateup_output = (
+            ws_views[1]
+            if ws_views is not None
+            else torch.empty(
+                (all_tokens, N),
+                device=hidden_states_fp8_device,
+                dtype=torch.bfloat16,
+            )
         )
-        if not is_deep_gemm_e8m0_used():
+        if not is_deep_gemm_e8m0_used() and not mn_major_scales:
             input_tensor[1] = tma_align_input_scale(input_tensor[1])
         if self.is_sm120:
             configure_deep_gemm_mk_alignment_context = configure_deep_gemm_mk_alignment(
@@ -849,38 +1246,95 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 (input_tensor[0], input_tensor[1]),
                 self.w13_weight_fp8,
                 gateup_output,
-                m_indices,
+                gemm_m_indices,
                 disable_ue8m0_cast=not is_deep_gemm_e8m0_used(),
             )
         del input_tensor
-        down_input = torch.empty(
-            (
-                all_tokens,
-                N // 2,
-            ),
-            device=gateup_output.device,
-            dtype=torch.bfloat16,
-        )
-        gateup_output = gateup_output.view(-1, N)
-        silu_and_mul(down_input, gateup_output)
-        del gateup_output
-        down_output = torch.empty(
-            (all_tokens, K),
-            device=hidden_states_fp8_device,
-            dtype=torch.bfloat16,
-        )
-        if is_deep_gemm_e8m0_used():
-            down_input_fp8, down_input_scale = sgl_per_token_group_quant_fp8(
-                down_input,
-                group_size=self.BLOCK_SIZE,
-                column_major_scales=True,
-                scale_tma_aligned=True,
-                scale_ue8m0=is_deep_gemm_e8m0_used(),
+        if mn_major_scales and self._sm90_prefill_silu_fp8:
+            if use_cuda_silu:
+                if async_device_counts:
+                    start, end = 0, all_tokens
+                else:
+                    counts = num_recv_tokens_per_expert_cpu
+                    padded = padded_num_tokens_per_expert
+                    start, end = 0, actual_tokens
+                    first = 0
+                    while first < len(padded) and counts[first] == padded[first]:
+                        start += padded[first]
+                        first += 1
+                    if first == len(padded):
+                        if extra_bucket_padding:
+                            start, end = actual_tokens, all_tokens
+                        else:
+                            start = end = 0
+                    else:
+                        if extra_bucket_padding:
+                            end = all_tokens
+                        else:
+                            last = len(padded) - 1
+                            while counts[last] == padded[last]:
+                                end -= padded[last]
+                                last -= 1
+                        start += counts[first]
+                down_input_fp8, down_input_scale = _native_contiguous_silu_fp8(
+                    gateup_output,
+                    m_indices if start < end else None,
+                    expert_start_loc if start < end else None,
+                    start,
+                    end,
+                )
+            else:
+                down_input_fp8, down_input_scale = silu_mul_native_fp8(gateup_output)
+            del gateup_output
+            down_output = (
+                ws_views[2]
+                if ws_views is not None
+                else torch.empty(
+                    (all_tokens, K),
+                    device=hidden_states_fp8_device,
+                    dtype=torch.bfloat16,
+                )
             )
+            del ws_views
         else:
-            down_input_fp8, down_input_scale = trt_fp8_quantize_128(down_input, False)
-        del down_input
-        if not is_deep_gemm_e8m0_used():
+            down_input = torch.empty(
+                (
+                    all_tokens,
+                    N // 2,
+                ),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            gateup_output = gateup_output.view(-1, N)
+            silu_and_mul(down_input, gateup_output)
+            del gateup_output
+            down_output = (
+                ws_views[2]
+                if ws_views is not None
+                else torch.empty(
+                    (all_tokens, K),
+                    device=hidden_states_fp8_device,
+                    dtype=torch.bfloat16,
+                )
+            )
+            del ws_views
+            if is_deep_gemm_e8m0_used():
+                down_input_fp8, down_input_scale = sgl_per_token_group_quant_fp8(
+                    down_input,
+                    group_size=self.BLOCK_SIZE,
+                    column_major_scales=True,
+                    scale_tma_aligned=True,
+                    scale_ue8m0=is_deep_gemm_e8m0_used(),
+                )
+            else:
+                down_input_fp8, down_input_scale = trt_fp8_quantize_128(
+                    down_input, mn_major_scales
+                )
+                if mn_major_scales:
+                    # Native col_major_scale returns [groups, padded_rows].
+                    down_input_scale = down_input_scale.t()
+            del down_input
+        if not is_deep_gemm_e8m0_used() and not mn_major_scales:
             down_input_scale = tma_align_input_scale(down_input_scale)
         if self.is_sm120:
             configure_deep_gemm_mk_alignment_context = configure_deep_gemm_mk_alignment(
@@ -893,7 +1347,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 (down_input_fp8, down_input_scale),
                 self.w2_weight_fp8,
                 down_output,
-                m_indices,
+                gemm_m_indices,
                 disable_ue8m0_cast=not is_deep_gemm_e8m0_used(),
             )
         del down_input_fp8, down_input_scale

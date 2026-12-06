@@ -75,7 +75,8 @@ py_library(
 py_library(
     name = "common",
     srcs = glob(["common/*.py"]),
-    visibility = ["//visibility:public"]
+    deps = ["//rtp_llm/models_py:utils"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -107,6 +108,7 @@ py_library(
         ":common",
         ":gated_residual",
         ":sparse_mla",
+        "//rtp_llm/models_py:utils",
     ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"]
 )

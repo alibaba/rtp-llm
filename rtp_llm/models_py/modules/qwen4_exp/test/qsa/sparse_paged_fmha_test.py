@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 
@@ -44,11 +45,18 @@ class SparsePagedIndexValidationTest(unittest.TestCase):
                 reads.append(1)
             return original_item(tensor, *args, **kwargs)
 
-        with patch.object(torch.Tensor, "item", count_gpu_item):
+        with (
+            patch.dict(os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "0"}),
+            patch.object(torch.Tensor, "item", count_gpu_item),
+            patch.object(
+                torch, "_assert_async", wraps=torch._assert_async
+            ) as assert_async,
+        ):
             plan = _prepare_paged_inputs(
                 owner, qkv, SimpleNamespace(kv_cache_base=cache), selected
             )
-        self.assertEqual(len(reads), 1)
+        self.assertEqual(len(reads), 0)
+        self.assertEqual(assert_async.call_count, 1)
         q = torch.zeros((1, 1, 1, 8), device="cuda", dtype=torch.bfloat16)
         expected = sparse_paged_gqa_attn(
             q, cache, table, plan.kv_lens, plan.selected_indices, page_size=4
@@ -77,11 +85,22 @@ class SparsePagedIndexValidationTest(unittest.TestCase):
                 page_size=4,
                 _validated_plan=plan,
             )
-        table[0, 1] = 0
-        with self.assertRaisesRegex(RuntimeError, "unallocated"):
+
+        reads.clear()
+        with (
+            patch.dict(os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}),
+            patch.object(torch.Tensor, "item", count_gpu_item),
+        ):
             _prepare_paged_inputs(
                 owner, qkv, SimpleNamespace(kv_cache_base=cache), selected
             )
+        self.assertEqual(len(reads), 1)
+        table[0, 1] = 0
+        with patch.dict(os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "unallocated"):
+                _prepare_paged_inputs(
+                    owner, qkv, SimpleNamespace(kv_cache_base=cache), selected
+                )
 
 
 if __name__ == "__main__":

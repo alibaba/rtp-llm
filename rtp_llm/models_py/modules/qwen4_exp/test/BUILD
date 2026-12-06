@@ -1,10 +1,169 @@
+load("//:def.bzl", "copts")
+load("@arch_config//:arch_select.bzl", "torch_deps")
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
 models_py_test(
+    name = "hc_defer_policy_test",
+    src = "hc_defer_policy_test.py",
+)
+
+py_test(
+    name = "fp8_sm90_shared_b64_test",
+    srcs = ["fp8_sm90_shared_b64_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_library(
+    name = "indexer_prefix_reuse_triton_test_lib",
+    srcs = ["indexer_prefix_reuse_triton_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+models_py_test(
+    name = "indexer_prefix_reuse_snapshot_fusion_test",
+    src = "indexer_prefix_reuse_snapshot_fusion_test.py",
+    gpu = "H20_CU13",
+    deps = [":indexer_prefix_reuse_triton_test_lib"],
+)
+
+models_py_test(
+    name = "qsa_indexer_buffer_sm90_test",
+    src = "qsa_indexer_buffer_sm90_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_mrope_fused_sm90_test",
+    src = "qsa_mrope_fused_sm90_test.py",
+    gpu = "H20_CU13",
+)
+
+py_test(
+    name = "qsa_writer_geometry_test",
+    srcs = [
+        "qsa_writer_geometry_test.py",
+        "qsa_draft_tail_vector_test.py",
+        "qsa/indexer_prefill_triton_test.py",
+        "indexer_prefix_reuse_triton_test.py",
+    ],
+    deps = ["//rtp_llm:testlib", ":math_references"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+models_py_test(
+    name = "qsa_cu_seqlens_host_test",
+    src = "qsa_cu_seqlens_host_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_draft_tail_vector_test",
+    src = "qsa_draft_tail_vector_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_grid_prep_fusion_test",
+    src = "qsa_grid_prep_fusion_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_qk_projection_fusion_test",
+    src = "qsa_qk_projection_fusion_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_rope_fused_sm90_test",
+    src = "qsa_rope_fused_sm90_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "ple_bf16_prefill_test",
+    src = "ple_bf16_prefill_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "ple_decode_fusion_test",
+    src = "ple_decode_fusion_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "ple_decode_expansion_test",
+    src = "ple_decode_expansion_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "ple_metadata_sync_test",
+    src = "ple_metadata_sync_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "ple_page_projection_jit_test",
+    src = "ple_page_projection_jit_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "hc_norm_fp8_scale_jit_test",
+    src = "hc_norm_fp8_scale_jit_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "hc_gdn_moe_prepare_once_test",
+    src = "hc_gdn_moe_prepare_once_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qsa_prepare_once_validation_test",
+    src = "qsa_prepare_once_validation_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "sparse_paged_slim_test",
+    src = "sparse_paged_slim_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "sparse_paged_trust_test",
+    src = "sparse_paged_trust_test.py",
+    deps = ["//rtp_llm/models_py/kernels/cuda/qsa/test/reference:sparse_paged_reference"],
+    gpu = "H20_CU13",
+)
+
+models_py_test(
     name = "target_reduce_test",
     src = "target_reduce_test.py",
+)
+
+py_test(
+    name = "qsa_triton_recompile_regression_test",
+    srcs = [
+        "qsa_triton_recompile_regression_test.py",
+        "indexer_prefix_reuse_triton_test.py",
+        "ple_sm90_test_utils.py",
+    ],
+    deps = ["//rtp_llm:testlib", ":math_references"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
 
 _REFERENCE_DEPS = [
@@ -38,6 +197,23 @@ py_library(
         ":math_references",
         "//rtp_llm:testlib",
     ],
+)
+
+models_py_test(
+    name = "qsa_step_plan_test",
+    src = "qsa_step_plan_test.py",
+)
+
+models_py_test(
+    name = "indexer_prefix_reuse_triton_test",
+    src = "indexer_prefix_reuse_triton_test.py",
+    gpu = "H20_CU13",
+)
+
+models_py_test(
+    name = "qwen4_profiler_ranges_test",
+    src = "qwen4_profiler_ranges_test.py",
+    gpus = 0,
 )
 
 py_library(
@@ -110,6 +286,15 @@ models_py_test(
     src = "qsa/indexer_decode_triton_test.py",
     gpu = "L20_CU13",
     deps = _REFERENCE_DEPS,
+)
+
+py_test(
+    name = "indexer_decode_triton_rocm_test",
+    srcs = ["qsa/indexer_decode_triton_test.py"],
+    main = "qsa/indexer_decode_triton_test.py",
+    deps = ["//rtp_llm:testlib"] + _REFERENCE_DEPS,
+    tags = ["rocm"],
+    exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
 models_py_test(
@@ -218,6 +403,15 @@ models_py_test(
     src = "qsa/prefill_silu_quant_test.py",
     gpu = "RTX_5000_PRO_CU13",
     deps = _REFERENCE_DEPS,
+)
+
+py_test(
+    name = "fp8_sm90_quant_test",
+    srcs = ["fp8_sm90_quant_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
 )
 
 models_py_test(
@@ -349,6 +543,25 @@ models_py_test(
     deps = _REFERENCE_DEPS,
 )
 
+py_test(
+    name = "qsa_fused_decode_test",
+    srcs = ["qsa_fused_decode_test.py", "qsa/target_writer_fusion_test.py"],
+    deps = _REFERENCE_DEPS,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "decode_snapshot_sm90_test",
+    srcs = ["qsa/decode_snapshot_test.py", "qsa/target_writer_fusion_test.py"],
+    main = "qsa/decode_snapshot_test.py",
+    deps = _REFERENCE_DEPS,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
 models_py_test(
     name = "main_qk_cache_test",
     src = "qsa/main_qk_cache_test.py",
@@ -368,6 +581,21 @@ models_py_test(
     src = "qsa/decode_rope_stride_test.py",
     gpu = "RTX_5000_PRO_CU13",
     deps = _REFERENCE_DEPS,
+)
+
+py_test(
+    name = "decode_rope_block64_repro_test",
+    srcs = ["decode_rope_block64_repro_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+models_py_test(
+    name = "prefill_rope_padding_tail_replay_repro_test",
+    src = "prefill_rope_padding_tail_replay_repro_test.py",
+    gpu = "H20_CU13",
 )
 
 models_py_test(
@@ -445,7 +673,6 @@ test_suite(
         ":ple_inline_uva_graph_test",
         "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_outer_residual_test",
         ":ple_prefetch_test",
-        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_read_blocks_test",
         ":ple_test",
     ],
 )
@@ -578,4 +805,156 @@ models_py_test(
     src = "qsa/main_qk_norm_rope_test.py",
     gpu = "RTX_5000_PRO_CU13",
     deps = [":test_support"],
+)
+py_test(
+    name = "rocm_qsa_rope_cache_test",
+    srcs = ["rocm_qsa_rope_cache_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["rocm"],
+    exec_properties = {"gpu": "MI308X-ROCM7"},
+)
+
+# Kernel-only prefill-score targets: deps pull the real production scorer
+# through //rtp_llm/models_py:qsa_prefill_score_testlib (torch+triton only),
+# not the //rtp_llm:testlib engine closure or :math_references.
+py_test(
+    name = "indexer_prefill_score_integration_test",
+    srcs = [
+        "indexer_prefill_score_integration_test.py",
+        "indexer_prefill_score_preintegration.py",
+        "indexer_prefill_score_test_utils.py",
+    ],
+    main = "indexer_prefill_score_integration_test.py",
+    deps = ["//rtp_llm/models_py:qsa_prefill_score_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+models_py_test(
+    name = "sm90_prefill_indexer_test",
+    src = "sm90_prefill_indexer_test.py",
+    gpu = "H20_CU13",
+)
+
+py_test(
+    name = "ple_sm90_components_test",
+    srcs = ["ple_sm90_components_test.py", "ple_sm90_test_utils.py"],
+    main = "ple_sm90_components_test.py",
+    deps = ["//rtp_llm/models_py:ple_component_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+
+cc_binary(
+    name = "ple_native_quant_test_ops.so",
+    testonly = True,
+    srcs = ["ple_native_quant_test_ops.cc"],
+    defines = ["ENABLE_FP8"],
+    copts = copts(),
+    linkshared = True,
+    deps = ["//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp8_quant"] + torch_deps(),
+)
+
+py_test(
+    name = "ple_sm90_pages_test",
+    srcs = ["ple_sm90_pages_test.py", "ple_sm90_test_utils.py", "ple_native_quant_adapter.py"],
+    main = "ple_sm90_pages_test.py",
+    data = [":ple_native_quant_test_ops.so"],
+    deps = ["//rtp_llm/models_py:ple_component_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "ple_sm90_pages_benchmark",
+    srcs = ["ple_sm90_pages_benchmark.py", "ple_sm90_pages_test.py", "ple_sm90_test_utils.py", "ple_native_quant_adapter.py"],
+    main = "ple_sm90_pages_benchmark.py",
+    data = [":ple_native_quant_test_ops.so"],
+    deps = ["//rtp_llm/models_py:ple_component_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13", "manual"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "sparse_prefill_sm90_test",
+    srcs = ["sparse_prefill_sm90_test.py", "sparse_prefill_sm90_test_utils.py"],
+    main = "sparse_prefill_sm90_test.py",
+    deps = ["//rtp_llm/models_py:qsa_sparse_prefill_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "qsa_packed_prefill_test",
+    srcs = ["qsa_packed_prefill_test.py"],
+    deps = ["//rtp_llm/models_py:qsa_packed_prefill_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "gdn_sm90_preparation_test",
+    srcs = ["gdn_sm90_preparation_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "gdn_sm90_candidates_test",
+    srcs = ["gdn_sm90_candidates_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "gdn_projection_test",
+    srcs = ["gdn_projection_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "qsa_paged_packing_test",
+    srcs = ["qsa_paged_packing_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "qsa_sm90_capacity_test",
+    srcs = ["qsa_sm90_capacity_test.py"],
+    deps = _REFERENCE_DEPS,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "tp2_ar_hc_policy_test",
+    srcs = ["tp2_ar_hc_policy_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+py_test(
+    name = "tp_ar_hc_cute_test",
+    srcs = ["tp_ar_hc_cute_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    env = {"GPU_COUNT": "4"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "4"},
 )

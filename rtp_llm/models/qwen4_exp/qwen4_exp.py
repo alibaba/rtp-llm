@@ -62,15 +62,24 @@ class Qwen4Exp(Qwen35Moe):
     @staticmethod
     def _validate_checkpoint(config: ModelConfig) -> None:
         if getattr(config, "_qwen4_nvfp4_source", False):
-            from rtp_llm.models.qwen4_exp.moe_nvfp4 import validate_nvfp4_manifest
+            from rtp_llm.models.qwen4_exp.moe_nvfp4 import (
+                validate_moe_nvfp4_checkpoint,
+                validate_nvfp4_manifest,
+            )
 
             root = Path(config.ckpt_path)
-            validate_nvfp4_manifest(
-                json.loads((root / "config.json").read_text()),
-                json.loads((root / "model.safetensors.index.json").read_text())[
-                    "weight_map"
-                ],
-            )
+            config_json = json.loads((root / "config.json").read_text())
+            weight_map = json.loads(
+                (root / "model.safetensors.index.json").read_text()
+            )["weight_map"]
+            try:
+                nvfp4_mixed_source = config._qwen4_nvfp4_mixed_source
+            except AttributeError:
+                nvfp4_mixed_source = False
+            if nvfp4_mixed_source:
+                validate_moe_nvfp4_checkpoint(config_json, weight_map, root)
+            else:
+                validate_nvfp4_manifest(config_json, weight_map)
             return
         if not getattr(config, "_qwen4_fp8_source", False):
             return
@@ -103,18 +112,51 @@ class Qwen4Exp(Qwen35Moe):
         config.config_dtype = text_config.get("dtype") or text_config.get(
             "torch_dtype", ""
         )
-        config._qwen4_nvfp4_source = bool(
+        if not source_quant and config.config_dtype == "bfloat16":
+            # Keep BF16 head weights and continue to produce FP32 logits.
+            config.enable_fp32_lm_head = False
+        from rtp_llm.models.qwen4_exp.moe_nvfp4 import is_qwen4_nvfp4_checkpoint
+
+        config._qwen4_nvfp4_mixed_source = is_qwen4_nvfp4_checkpoint(config_json)
+        config._qwen4_nvfp4_source = config._qwen4_nvfp4_mixed_source or bool(
             source_quant
             and source_quant.get("quant_method") == "modelopt"
             and str(source_quant.get("quant_algo", "")).upper() == "NVFP4"
         )
         config._qwen4_fp8_source = bool(source_quant) and not config._qwen4_nvfp4_source
+        quantized_layers = (
+            source_quant["quantized_layers"]
+            if config._qwen4_nvfp4_mixed_source and "quantized_layers" in source_quant
+            else {}
+        )
+        config._qwen4_ple_fp8 = config._qwen4_fp8_source or (
+            config._qwen4_nvfp4_mixed_source
+            and any(
+                name.endswith(".ple_embedding.ngram_embedding")
+                and "quant_algo" in spec
+                and spec["quant_algo"] == "FP8"
+                for name, spec in quantized_layers.items()
+            )
+        )
         cls._configure_precision_recipe(config)
         return config
 
     @staticmethod
     def _configure_precision_recipe(config: ModelConfig) -> None:
-        if getattr(config, "_qwen4_nvfp4_source", False):
+        try:
+            fp8_source = config._qwen4_fp8_source
+        except AttributeError:
+            fp8_source = False
+        config._qwen4_full_fp8 = bool(fp8_source)
+        try:
+            mixed_nvfp4 = config._qwen4_nvfp4_mixed_source
+        except AttributeError:
+            mixed_nvfp4 = False
+        try:
+            nvfp4_source = config._qwen4_nvfp4_source
+        except AttributeError:
+            nvfp4_source = False
+        if nvfp4_source and not mixed_nvfp4:
             from rtp_llm.config.quant_config import ModelOptFp4Config
 
             if config.quantization:
@@ -137,9 +179,15 @@ class Qwen4Exp(Qwen35Moe):
             config.dense_weight_dtype = "bf16"
             config.expert_weight_dtype = "fp4"
             return
-        config._qwen4_full_fp8_nvfp4 = bool(getattr(config, "_qwen4_fp8_source", False))
         config.quant_config = build_qwen4_quant_config(
-            config.quantization, config._qwen4_full_fp8_nvfp4
+            config.quantization,
+            config._qwen4_full_fp8,
+            source_nvfp4=mixed_nvfp4,
+        )
+        config._qwen4_full_fp8_nvfp4 = bool(
+            config._qwen4_full_fp8
+            and config.quant_config is not None
+            and config.quant_config.get_method() == "modelopt_fp4"
         )
         config._qwen4_dense_storage = getattr(
             config.quant_config, "dense_storage", "fp8"
@@ -149,12 +197,15 @@ class Qwen4Exp(Qwen35Moe):
                 import logging
 
                 logging.warning(
-                    "QWEN4_FP8_NVFP4 uses its configured vocabulary storage; "
+                    "Qwen4 FP8 uses its configured vocabulary storage; "
                     "disabling enable_fp32_lm_head"
                 )
                 config.enable_fp32_lm_head = False
-            config.quant_algo.setQuantAlgo("modelopt_fp4", 4, 16)
-            apply_quant_scope_to_pricing(config, config.quant_config)
+            quant = config.quant_config
+            config.quant_algo.setQuantAlgo(
+                quant.get_algo(), quant.bits, quant.group_size()
+            )
+            apply_quant_scope_to_pricing(config, quant)
             config.dense_weight_dtype = (
                 "bf16" if config._qwen4_dense_storage == "source_bf16" else "fp8"
             )
@@ -175,6 +226,17 @@ class Qwen4Exp(Qwen35Moe):
         if config.linear_attn_norm_activation not in ("silu", "sigmoid"):
             raise ValueError("qwen4_exp output gate activation must be silu or sigmoid")
         config._qwen4_ple_layer_ids = list(config_json.get("ple_layer_ids", []))
+        try:
+            enable_qwen4_ple = config.enable_qwen4_ple
+        except AttributeError:
+            enable_qwen4_ple = False
+        try:
+            is_mtp = config.is_mtp
+        except AttributeError:
+            is_mtp = False
+        config.attn_config.enable_engram_token_windows = bool(
+            config._qwen4_ple_layer_ids and enable_qwen4_ple and not is_mtp
+        )
         config._qwen4_ngram_size = int(config_json.get("ngram_size", 0))
         config._qwen4_ple_conv_kernel_size = int(
             config_json.get("ple_conv_kernel_size", 0)
@@ -245,9 +307,15 @@ class Qwen4Exp(Qwen35Moe):
         config._extra_weight_param_count = (
             table_params + auxiliary_bf16_params + metadata_params
         )
-        table_bytes = float(
-            table_params * (1 if getattr(config, "_qwen4_full_fp8_nvfp4", False) else 2)
-        )
+        try:
+            ple_fp8 = config._qwen4_ple_fp8
+        except AttributeError:
+            ple_fp8 = False
+        try:
+            full_fp8 = config._qwen4_full_fp8
+        except AttributeError:
+            full_fp8 = False
+        table_bytes = float(table_params * (1 if (ple_fp8 or full_fp8) else 2))
         replicated_bytes = float(auxiliary_bf16_params * 2 + metadata_params * 8)
         config._extra_weight_bytes = table_bytes + replicated_bytes
         # Size/parameter APIs describe the full checkpoint independently of
@@ -330,3 +398,4 @@ class Qwen4Exp(Qwen35Moe):
 
 
 register_model("qwen4_exp", Qwen4Exp, ["Qwen4ExpForConditionalGeneration"])
+register_model("qwen_exp", Qwen4Exp)

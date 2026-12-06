@@ -49,13 +49,14 @@ from rtp_llm.server.vit_rpc_server import MultimodalRpcServer
 
 
 class FakeContext:
-    def __init__(self, time_remaining_values=None):
+    def __init__(self, time_remaining_values=None, metadata=()):
         self.code = None
         self.details = None
         self.time_remaining_values = list(time_remaining_values or [])
+        self._metadata = tuple(metadata)
 
     def invocation_metadata(self):
-        return ()
+        return self._metadata
 
     def add_callback(self, callback):
         return True
@@ -391,6 +392,8 @@ class WorkerConnectionPoolTest(TestCase):
         self.assertIs(stub_a_1, stub_a_2)
         self.assertIsNot(stub_a_1, stub_b)
         self.assertEqual(mock_channel.call_count, 2)
+        options = dict(mock_channel.call_args_list[0].kwargs["options"])
+        self.assertEqual(options["grpc.max_reconnect_backoff_ms"], 1000)
 
     @patch("rtp_llm.server.vit_proxy_server.grpc.insecure_channel")
     @patch("rtp_llm.server.vit_proxy_server.MultimodalRpcServiceStub")
@@ -1248,68 +1251,6 @@ class VitProxyRpcServerForwardingTest(TestCase):
             load_balancer, connection_pool, min_healthy_workers=min_healthy_workers
         )
 
-    def test_hash_forwarding_failover_preserves_response_and_deadline(self):
-        dead, live = MagicMock(), MagicMock()
-        dead.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
-            error=RpcUnavailable()
-        )
-        response = MultimodalHashResponsePB(worker_instance="child-2")
-        response.entries.add(
-            key="image", hash_hit=True, feature_hashes=b"1234", split_size=[1]
-        )
-        live.GetMultimodalHashes.future.return_value = FakeGrpcFuture(response=response)
-        server = self._make_server({"dead": dead, "live": live})
-        request = MultimodalHashRequestPB(keys=["image"], timeout_ms=5000)
-        actual = server.GetMultimodalHashes(request, FakeContext([0.5]))
-        self.assertIs(actual, response)
-        for stub in (dead, live):
-            args, kwargs = stub.GetMultimodalHashes.future.call_args
-            self.assertIs(args[0], request)
-            self.assertGreater(kwargs["timeout"], 0)
-            self.assertLessEqual(kwargs["timeout"], 0.5)
-        self.assertEqual(server.load_balancer.connection_counts, {"dead": 0, "live": 0})
-        self.assertEqual(server.load_balancer.get_alive_worker_addresses(), ["live"])
-
-    def test_hash_forwarding_keeps_overload_status_without_failover(self):
-        first, second = MagicMock(), MagicMock()
-        first.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
-            error=RpcResourceExhausted()
-        )
-        server = self._make_server({"first": first, "second": second})
-        context = FakeContext()
-        with self.assertRaises(RpcResourceExhausted):
-            server.GetMultimodalHashes(MultimodalHashRequestPB(keys=["image"]), context)
-        self.assertEqual(context.code, grpc.StatusCode.RESOURCE_EXHAUSTED)
-        second.GetMultimodalHashes.future.assert_not_called()
-        self.assertEqual(server.load_balancer.connection_counts["first"], 0)
-        self.assertEqual(
-            server.load_balancer.get_alive_worker_addresses(), ["first", "second"]
-        )
-
-    def test_hash_probe_and_fill_share_proxy_identity_across_workers(self):
-        first, second = MagicMock(), MagicMock()
-        probe = MultimodalHashResponsePB(worker_instance="child-1")
-        probe.entries.add(key="image", hash_hit=False)
-        filled = MultimodalHashResponsePB(worker_instance="child-2")
-        filled.entries.add(
-            key="image", hash_hit=True, feature_hashes=b"1234", split_size=[1]
-        )
-        first.GetMultimodalHashes.future.return_value = FakeGrpcFuture(response=probe)
-        second.GetMultimodalHashes.future.return_value = FakeGrpcFuture(response=filled)
-        server = self._make_server({"first": first, "second": second})
-        request = MultimodalHashRequestPB(keys=["image"], timeout_ms=5000)
-        actual_probe = server.GetMultimodalHashes(request, FakeContext())
-        actual_fill = server.GetMultimodalHashes(request, FakeContext())
-        first.GetMultimodalHashes.future.assert_called_once()
-        second.GetMultimodalHashes.future.assert_called_once()
-        self.assertEqual(actual_probe.worker_instance, actual_fill.worker_instance)
-        self.assertNotIn(actual_fill.worker_instance, ("child-1", "child-2", ""))
-        self.assertEqual(actual_fill.entries[0].feature_hashes, b"1234")
-        restarted = self._make_server({"first": first})
-        self.assertNotEqual(
-            server._hash_worker_instance, restarted._hash_worker_instance
-        )
-
     def test_hash_forwarding_cancels_worker_when_caller_has_finished(self):
         stub = MagicMock()
         call = FakeGrpcFuture(response=MultimodalHashResponsePB())
@@ -1841,6 +1782,159 @@ class VitBindFailureTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Failed to bind VIT worker"):
             worker.start(31000)
         worker.rpc_server.start.assert_not_called()
+
+
+class VitProxyHashForwardingTest(TestCase):
+    def _server(self, calls):
+        addresses = [f"localhost:{9000 + i}" for i in range(len(calls))]
+        stubs = []
+        for future in calls:
+            stub = MagicMock()
+            stub.GetMultimodalHashes.future.return_value = future
+            stubs.append(stub)
+        pool = MagicMock()
+        pool.get_stub.side_effect = stubs
+        return VitProxyRpcServer(LoadBalancer(addresses), pool), stubs
+
+    def test_unavailable_worker_fails_over_without_changing_response_identity(self):
+        response = MultimodalHashResponsePB(worker_instance="worker-1")
+        server, stubs = self._server(
+            [FakeGrpcFuture(error=RpcUnavailable()), FakeGrpcFuture(response=response)]
+        )
+        result = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["image"], timeout_ms=2000), FakeContext()
+        )
+        self.assertIs(result, response)
+        selected = server.connection_pool.get_stub.call_args_list
+        self.assertEqual(
+            server.load_balancer.get_alive_worker_addresses(), [selected[1].args[0]]
+        )
+        self.assertNotEqual(selected[0].args[0], selected[1].args[0])
+        self.assertEqual(
+            dict(server.load_balancer.connection_counts),
+            {"localhost:9000": 0, "localhost:9001": 0},
+        )
+        first = stubs[0].GetMultimodalHashes.future.call_args.kwargs["timeout"]
+        second = stubs[1].GetMultimodalHashes.future.call_args.kwargs["timeout"]
+        self.assertLessEqual(second, first)
+        self.assertLessEqual(first, 2)
+
+    def test_hash_owner_is_stable_for_key_order_and_unrelated_embedding_routing(self):
+        addresses = ["localhost:9000", "localhost:9001"]
+        pool = MagicMock()
+        pool.get_stub.return_value.GetMultimodalHashes.future.return_value = (
+            FakeGrpcFuture(response=MultimodalHashResponsePB(worker_instance="stable"))
+        )
+        server = VitProxyRpcServer(LoadBalancer(addresses), pool)
+        for keys in (["a", "b"], ["b", "a"], ["a", "b", "a"]):
+            server.GetMultimodalHashes(
+                MultimodalHashRequestPB(keys=keys), FakeContext()
+            )
+            server.load_balancer.get_worker()
+        self.assertEqual(
+            len({call.args[0] for call in pool.get_stub.call_args_list}), 1
+        )
+
+    def test_hash_owner_stays_pinned_after_dead_worker_recovers(self):
+        addresses = ["localhost:9000", "localhost:9001"]
+        stubs = {}
+        for idx, addr in enumerate(addresses):
+            stub = MagicMock()
+            stub.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
+                response=MultimodalHashResponsePB(worker_instance=f"worker-{idx}")
+            )
+            stubs[addr] = stub
+        pool = MagicMock()
+        pool.get_stub.side_effect = lambda addr: stubs[addr]
+        lb = LoadBalancer(addresses)
+        server = VitProxyRpcServer(lb, pool)
+
+        # Determine which worker rendezvous naturally picks for ["a", "b"] on a fresh proxy.
+        probe_pool = MagicMock()
+        probe_pool.get_stub.side_effect = lambda addr: stubs[addr]
+        VitProxyRpcServer(LoadBalancer(addresses), probe_pool).GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        natural = probe_pool.get_stub.call_args_list[-1].args[0]
+        fallback = [addr for addr in addresses if addr != natural][0]
+        lb.set_worker_alive(natural, False)
+
+        probe_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
+
+        # Natural owner recovers before backfill arrives.
+        lb.set_worker_alive(natural, True)
+
+        # Backfill pinned by x-rtp-vit-worker-instance header stays on fallback worker.
+        server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["b"]),
+            FakeContext(
+                metadata=(("x-rtp-vit-worker-instance", probe_resp.worker_instance),)
+            ),
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
+
+        # Same routing key without header also honors sticky alive owner.
+        server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
+
+    def test_dead_pinned_worker_instance_fails_over_without_extra_rpc(self):
+        addresses = ["localhost:9000", "localhost:9001"]
+        stubs = {}
+        for idx, addr in enumerate(addresses):
+            stub = MagicMock()
+            stub.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
+                response=MultimodalHashResponsePB(worker_instance=f"worker-{idx}")
+            )
+            stubs[addr] = stub
+        pool = MagicMock()
+        pool.get_stub.side_effect = lambda addr: stubs[addr]
+        lb = LoadBalancer(addresses)
+        server = VitProxyRpcServer(lb, pool)
+
+        probe_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        pinned_addr = pool.get_stub.call_args_list[-1].args[0]
+        other_addr = [addr for addr in addresses if addr != pinned_addr][0]
+
+        # Pinned worker dies before backfill arrives; proxy should route straight
+        # to the alive worker without incurring a doomed RPC on the dead worker.
+        lb.set_worker_alive(pinned_addr, False)
+        stubs[pinned_addr].GetMultimodalHashes.future.reset_mock()
+        stubs[other_addr].GetMultimodalHashes.future.reset_mock()
+
+        backfill_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["b"]),
+            FakeContext(
+                metadata=(("x-rtp-vit-worker-instance", probe_resp.worker_instance),)
+            ),
+        )
+        stubs[pinned_addr].GetMultimodalHashes.future.assert_not_called()
+        stubs[other_addr].GetMultimodalHashes.future.assert_called_once()
+        self.assertNotEqual(backfill_resp.worker_instance, probe_resp.worker_instance)
+
+    def test_overload_does_not_fail_over_or_mark_worker_dead(self):
+        server, stubs = self._server([FakeGrpcFuture(error=RpcResourceExhausted())])
+        context = FakeContext()
+        with self.assertRaises(RpcResourceExhausted):
+            server.GetMultimodalHashes(MultimodalHashRequestPB(), context)
+        self.assertEqual(context.code, grpc.StatusCode.RESOURCE_EXHAUSTED)
+        self.assertEqual(
+            server.load_balancer.get_alive_worker_addresses(), ["localhost:9000"]
+        )
+
+    def test_expired_caller_does_not_issue_worker_call(self):
+        server, stubs = self._server([FakeGrpcFuture()])
+        context = FakeContext(time_remaining_values=[0])
+        with self.assertRaises(RuntimeError):
+            server.GetMultimodalHashes(MultimodalHashRequestPB(), context)
+        self.assertEqual(context.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+        stubs[0].GetMultimodalHashes.future.assert_not_called()
 
 
 if __name__ == "__main__":

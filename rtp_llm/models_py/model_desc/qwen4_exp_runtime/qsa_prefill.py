@@ -14,13 +14,17 @@ from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
     _MAX_SCORE_WORKSPACE_BYTES,
     apply_partial_rope,
-    build_qsa_rope,
     build_qsa_rope_from_logical_positions,
-    is_qsa_rope_style,
 )
 
-from .qsa_cache_views import _block_table, _same_tensor_metadata, _typed_2d_pool
+from .qsa_cache_views import (
+    _block_table,
+    _same_tensor_metadata,
+    _typed_2d_pool,
+    qsa_strict_validation_enabled,
+)
 from .qsa_selection import select_qsa_paged_tokens
+from .qsa_step_plan import get_cold_step_plan
 from .step_metadata import cached_step_value, tensor_signature
 
 
@@ -36,43 +40,34 @@ def write_prefill_indexer_cache(
     This path requires zero prefixes. Page-aligned prefix reuse uses
     select_prefix_reuse_prefill_tokens and its paged writer instead.
     """
-    lengths = self._validate_mode_and_metadata(expect_prefill=True)
     token_count = int(raw_keys.shape[0]) if raw_keys.dim() == 2 else -1
-    if token_count < 0 or sum(lengths) != token_count:
+    if token_count < 0:
         raise RuntimeError(
-            f"qwen4_exp QSA input_lengths={lengths} do not partition "
-            f"the {token_count} packed raw keys"
+            f"qwen4_exp QSA raw keys must be rank-2, got {tuple(raw_keys.shape)}"
         )
-    head_dim = int(indexer.head_dim)
-    ratio = int(indexer.compress_ratio)
+    step = get_cold_step_plan(
+        self,
+        indexer=indexer,
+        token_count=token_count,
+        device=raw_keys.device,
+        rope_config=rope_config,
+        rope_dtype=raw_keys.dtype,
+    )
+    lengths = step.lengths
+    head_dim = step.head_dim
+    ratio = step.ratio
     if int(raw_keys.shape[1]) != head_dim:
         raise RuntimeError(
             f"qwen4_exp QSA raw key width is {raw_keys.shape[1]}, expected {head_dim}"
         )
 
-    kv_tokens_per_block = int(self.indexer_kv_cache.seq_size_per_block)
-    if kv_tokens_per_block <= 0 or kv_tokens_per_block % ratio:
-        raise RuntimeError(
-            "qwen4_exp QSA indexer KV page size must be positive and divisible "
-            f"by ratio={ratio}, got {kv_tokens_per_block}"
-        )
-    prefix_tensor = self.main_inputs.prefix_lengths
-    if (
-        prefix_tensor is None
-        or prefix_tensor.dim() != 1
-        or int(prefix_tensor.numel()) != len(lengths)
-        or prefix_tensor.dtype != torch.int32
-    ):
-        raise RuntimeError("qwen4_exp QSA prefill requires int32 prefix_lengths [B]")
-    start_positions = prefix_tensor.to(
-        device=raw_keys.device, dtype=torch.int64, non_blocking=True
-    ).contiguous()
+    kv_tokens_per_block = step.kv_tokens_per_block
     kv_pool = _typed_2d_pool(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
         payload_dtype=torch.bfloat16,
-        entries=kv_tokens_per_block // ratio,
+        entries=step.kv_entries_per_block,
         width=head_dim,
     )
     state_pool = _typed_2d_pool(
@@ -86,7 +81,7 @@ def write_prefill_indexer_cache(
     if kv_pool.device != raw_keys.device or state_pool.device != raw_keys.device:
         raise RuntimeError("qwen4_exp QSA side pools and raw keys must share a device")
 
-    batch_size = len(lengths)
+    batch_size = step.batch_size
     kv_table = _block_table(
         self.indexer_kv_inputs,
         "kv_cache_kernel_block_id_device",
@@ -111,6 +106,8 @@ def write_prefill_indexer_cache(
         raise RuntimeError("qwen4_exp QSA requires device int32 cu_seqlens [B + 1]")
 
     def check_cu_partition():
+        if step.cu_checked:
+            return
         expected_cu = torch.tensor(
             [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
             dtype=torch.int32,
@@ -128,60 +125,9 @@ def write_prefill_indexer_cache(
     if not defer_cu:
         check_cu_partition()
 
-    position_ids = self.main_inputs.combo_position_ids
-    index_factor = int(rope_config.index_factor)
-    if position_ids is None or int(position_ids.numel()) != token_count * index_factor:
-        actual = 0 if position_ids is None else int(position_ids.numel())
-        raise RuntimeError(
-            "qwen4_exp QSA position ids do not match the configured "
-            f"index_factor={index_factor}: got {actual} values for "
-            f"{token_count} tokens"
-        )
-    positions = position_ids.reshape(token_count, index_factor)
+    rope_cos, rope_sin = step.rope_table_cos, step.rope_table_sin
+    start_positions = step.prefixes_i64
     position_state = self.positions(ratio)
-    max_len = max(lengths)
-    rotary_dim = int(rope_config.dim)
-    rope_cos = torch.zeros(
-        (batch_size, max_len, rotary_dim),
-        dtype=raw_keys.dtype,
-        device=raw_keys.device,
-    )
-    rope_sin = torch.zeros_like(rope_cos)
-    offset = 0
-    for request_idx, seq_len in enumerate(lengths):
-        end = offset + seq_len
-        # The MTP draft prefill carries the engine's shifted positions
-        # (prompt positions moved one row left plus a tail anchor), so its
-        # RoPE positions intentionally differ from the logical cache rows.
-        # TODO(qwen4-bringup): revisit once backbone numerics are aligned;
-        # see docs/design/qwen3.8_flash_next_tp8_bringup_handoff.md §2.
-        logical_positions = None
-        if is_qsa_rope_style(rope_config, "Base") and not self.is_mtp_draft:
-            prefix_len = 0
-            logical_positions = prefix_len + torch.arange(
-                seq_len, dtype=torch.int64, device=raw_keys.device
-            )
-        try:
-            cos, sin = build_qsa_rope(
-                positions[offset:end].reshape(-1),
-                rope_config,
-                token_count=seq_len,
-                dtype=raw_keys.dtype,
-                device=raw_keys.device,
-                logical_positions=logical_positions,
-            )
-        except ValueError as error:
-            prefixes = self.main_inputs.prefix_lengths
-            prefix_head = prefixes[:6].tolist() if prefixes is not None else None
-            raise RuntimeError(
-                f"qwen4_exp QSA prefill {error} "
-                f"[request={request_idx} seq_len={seq_len} "
-                f"lengths[:6]={lengths[:6]} prefix_lengths[:6]={prefix_head} "
-                f"is_mtp_draft={self.is_mtp_draft}]"
-            ) from error
-        rope_cos[request_idx, :seq_len].copy_(cos)
-        rope_sin[request_idx, :seq_len].copy_(sin)
-        offset = end
 
     if position_state is not None:
         from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
@@ -196,12 +142,31 @@ def write_prefill_indexer_cache(
     # The fused prefill writer requires allocated pages for every request.
     # Fake/warmup batches use the transactional writer's row-level padding mask.
     if defer_cu:
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+            _writer_geometry_fingerprint,
+        )
         from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
             write_zero_prefix_prefill,
         )
 
         if self._side_cache_undo is not None:
             raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
+        try:
+            preflight_set = step.zero_prefix_preflight_keys
+        except AttributeError:
+            preflight_set = None
+        preflight_key = (
+            (
+                _writer_geometry_fingerprint(cu_seqlens),
+                _writer_geometry_fingerprint(state_table),
+                _writer_geometry_fingerprint(kv_table),
+                int(state_pool.shape[0]),
+                int(kv_pool.shape[0]),
+                int(kv_tokens_per_block),
+            )
+            if type(preflight_set) is set
+            else None
+        )
         try:
             fused_result = write_zero_prefix_prefill(
                 raw_keys,
@@ -232,6 +197,11 @@ def write_prefill_indexer_cache(
                     if not self.main_inputs.is_cuda_graph
                     else None
                 ),
+                **(
+                    {"skip_preflight": True}
+                    if preflight_key is not None and preflight_key in preflight_set
+                    else {}
+                ),
             )
         except ValueError:
             # Preserve the runtime's CU diagnostic; error-only checking
@@ -240,6 +210,8 @@ def write_prefill_indexer_cache(
                 check_cu_partition()
             raise
         if fused_result is not None:
+            if preflight_key is not None:
+                preflight_set.add(preflight_key)
             object.__setattr__(self, "_side_cache_undo", fused_result.pop("undo"))
             return lengths, rope_cos, rope_sin, fused_result
 
@@ -262,6 +234,7 @@ def write_prefill_indexer_cache(
         kv_tokens_per_block=kv_tokens_per_block,
         state_tokens_per_block=int(self.indexer_state_cache.seq_size_per_block),
         norm_eps=float(indexer.norm_eps),
+        geometry=step.writer_geometry,
     )
     return lengths, rope_cos, rope_sin, result
 
@@ -331,17 +304,19 @@ def select_draft_graph_tokens(
         ):
             if not _same_tensor_metadata(getattr(inputs, name), getattr(tagged, name)):
                 raise RuntimeError("QSA draft graph cache-region metadata disagree")
+    page_size = int(self.indexer_kv_cache.seq_size_per_block)
     if (
-        self.indexer_kv_cache.seq_size_per_block != 128
-        or self.indexer_state_cache.seq_size_per_block != 128
+        page_size not in (64, 128)
+        or self.indexer_state_cache.seq_size_per_block != page_size
     ):
-        raise RuntimeError("QSA draft graph requires 128-token side pages")
+        raise RuntimeError("QSA draft graph requires matching 64/128-token side pages")
+    entries_per_page = page_size // 4
     kv_pool = _typed_2d_pool(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
         payload_dtype=torch.bfloat16,
-        entries=32,
+        entries=entries_per_page,
         width=128,
     )
     state_pool = _typed_2d_pool(
@@ -451,8 +426,8 @@ def select_draft_graph_tokens(
         kv_pool.flatten(0, 1),
         kv_table,
         compressed_lengths,
-        block_size=32,
-        max_ctx_len=int(kv_table.shape[1]) * 32,
+        block_size=entries_per_page,
+        max_ctx_len=int(kv_table.shape[1]) * entries_per_page,
         validate_block_table=False,
     )
     from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import try_cub_draft_qsa_tokens
@@ -473,6 +448,7 @@ def select_draft_graph_tokens(
         token_budget=int(indexer.token_budget),
         validate_lengths=False,
         scores_are_masked=True,
+        compressed_lengths=compressed_lengths,
     )
     from rtp_llm.models_py.kernels.cuda.qsa.draft_layout_triton import (
         try_restore_selection,
@@ -507,10 +483,21 @@ def select_prefix_reuse_prefill_tokens(
     *,
     indexer: Any,
     rope_config: Any,
+    raw_query: bool = False,
 ) -> torch.Tensor:
-    """Selection for a page-aligned prefix-reuse target prefill."""
+    """Selection for a page-aligned prefix-reuse target prefill.
+
+    ``raw_query=True`` hands over an un-normed projection; the fused
+    preparation writer then owns the gemma norm, and this path applies the
+    exact model-level norm inline whenever that writer declines.
+    """
     return self._incremental_prefill_selection(
-        q, raw_keys, indexer=indexer, rope_config=rope_config, draft=False
+        q,
+        raw_keys,
+        indexer=indexer,
+        rope_config=rope_config,
+        draft=False,
+        raw_query=raw_query,
     )
 
 
@@ -548,6 +535,7 @@ def _incremental_prefill_selection(
     rope_config: Any,
     draft: bool,
     draft_prefix_reuse: bool = False,
+    raw_query: bool = False,
 ) -> torch.Tensor:
     """Shared paged selection for incremental prefill builds.
 
@@ -557,6 +545,16 @@ def _incremental_prefill_selection(
     request's completed blocks into both side pools first, so one paged
     score covers the reused prefix blocks and the new blocks uniformly and
     the emitted token ids are absolute KV positions.
+
+    The per-step constants (selection padding map, packed valid rows, score
+    weights and the int32 length/prefix mirrors) come from the frozen step
+    plan inside ``plan``; the legacy inline rebuilds remain as the fallback
+    for plans assembled without one.
+
+    ``raw_query=True`` (target prefix reuse only) hands over an un-normed
+    ``q``: the fused preparation writer then owns the gemma norm, and a
+    decline falls back to the exact model-level norm plus the legacy
+    staged-vectorized path.
     """
     label = "draft incremental prefill" if draft else "prefix-reuse prefill"
 
@@ -569,6 +567,7 @@ def _incremental_prefill_selection(
         draft=draft,
         draft_prefix_reuse=draft_prefix_reuse,
     )
+    step = plan.step
     head_num = int(plan.head_num)
     head_dim = int(plan.head_dim)
     if q.dim() != 3 or tuple(q.shape) != (token_count, head_num, head_dim):
@@ -594,94 +593,179 @@ def _incremental_prefill_selection(
     position_state = self.positions(int(plan.ratio))
     if position_state is not None:
         position_state.stage()
-    triton_draft_window = (
-        draft
-        and max(plan.lengths) <= 4
-        and int(plan.ratio) == 4
-        and int(plan.head_dim) == 128
-        and int(plan.kv_tokens_per_block) == 128
-        and int(plan.state_tokens_per_block) == 128
-    )
-    if triton_draft_window:
-        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (
-            write_draft_window_with_undo_,
+    fused = None
+    if (
+        raw_query
+        and not draft
+        and not draft_prefix_reuse
+        and step is not None
+        and step.prefix_reuse_fused_supported
+        and step.selection_valid_rows is not None
+        and step.padded_score_weights is not None
+        and plan.batch_size * max(plan.lengths) * int(plan.max_ctx_len) * 4
+        <= _MAX_SCORE_WORKSPACE_BYTES
+        and not qsa_strict_validation_enabled()
+    ):
+        # The frozen step plan carries every table the fused preparation
+        # writer consumes. Strict validation keeps the legacy staged writer
+        # with its per-check host diagnostics.
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
+            write_prefix_reuse_prefill,
         )
 
         if self._side_cache_undo is not None:
             raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
-        undo = write_draft_window_with_undo_(
+        fused = write_prefix_reuse_prefill(
+            q,
             raw_keys,
             plan.cu_seqlens,
-            plan.prefixes.to(torch.int32).contiguous(),
-            self.main_inputs.input_lengths.to(
-                device=raw_keys.device, dtype=torch.int32
-            ).contiguous(),
+            step.prefixes_i32,
+            plan.lengths,
+            step.prefix_values,
+            plan.current_cos,
+            plan.current_sin,
             plan.rope_cos,
             plan.rope_sin,
+            indexer.q_norm_gamma,
             indexer.k_norm_gamma,
             plan.kv_pool,
             plan.kv_table,
             plan.state_pool,
             plan.state_table,
-            norm_eps=float(indexer.norm_eps),
-        )
-        object.__setattr__(self, "_side_cache_undo", undo)
-    elif draft or not _try_prefix_prefill_write(self, plan, raw_keys, indexer):
-        self._write_indexer_cache_transactional(
-            raw_keys,
-            plan.cu_seqlens,
-            plan.prefixes,
-            plan.rope_cos,
-            plan.rope_sin,
-            indexer.k_norm_gamma,
-            plan.kv_pool,
-            plan.kv_table,
-            plan.state_pool,
-            plan.state_table,
-            ratio=int(plan.ratio),
             kv_tokens_per_block=int(plan.kv_tokens_per_block),
             state_tokens_per_block=int(plan.state_tokens_per_block),
             norm_eps=float(indexer.norm_eps),
-            rope_is_token_aligned=True,
+            trusted_geometry=True,
+        )
+    if fused is None and raw_query:
+        # The fused writer declined this geometry: apply the model-level norm
+        # here so the staged writer sees exactly the query it would have.
+        from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
+            exact_head_rms_norm,
         )
 
-    rotated_q = apply_partial_rope(
-        q,
-        plan.current_cos.unsqueeze(1),
-        plan.current_sin.unsqueeze(1),
-    )
-    score_weights = torch.full(
-        (token_count, head_num),
-        1.0 / math.sqrt(head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
+        q = exact_head_rms_norm(q, indexer.q_norm_gamma, indexer.norm_eps)
+
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
 
-    if not draft:
-        return _select_prefix_prefill_chunks(rotated_q, score_weights, plan)
+    if fused is not None:
+        object.__setattr__(self, "_side_cache_undo", fused["undo"])
+        # The fused kernel already emitted the padded, rotated, normed query.
+        padded_q = fused["padded_q"]
+        valid_rows_map = step.selection_valid_rows
+        padded_weights = step.padded_score_weights
+    else:
+        triton_draft_window = (
+            draft
+            and max(plan.lengths) <= 4
+            and int(plan.ratio) == 4
+            and int(plan.head_dim) == 128
+            and int(plan.kv_tokens_per_block) in (64, 128)
+            and int(plan.state_tokens_per_block) == int(plan.kv_tokens_per_block)
+        )
+        if triton_draft_window:
+            from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (
+                write_draft_window_with_undo_,
+            )
 
-    # The draft has at most one compression group's worth of rows per
-    # request. Pad only that short dimension so all requests share one
-    # paged-score launch and one top-k selection. Invalid rows have zero
-    # visible context and are removed before returning packed token IDs.
-    lengths = plan.lengths
-    batch_size = len(lengths)
-    max_rows = max(lengths)
-    offsets = []
-    valid_rows = []
-    offset = 0
-    for request_idx, length in enumerate(lengths):
-        offsets.extend(offset + min(row, length - 1) for row in range(max_rows))
-        valid_rows.extend(request_idx * max_rows + row for row in range(length))
-        offset += length
-    row_map = torch.tensor(offsets, dtype=torch.int64, device=q.device)
-    padded_q = rotated_q.index_select(0, row_map).reshape(
-        batch_size, max_rows, head_num, head_dim
-    )
-    padded_weights = score_weights.index_select(0, row_map)
+            if self._side_cache_undo is not None:
+                raise RuntimeError(
+                    "qwen4_exp QSA side-cache transaction is already active"
+                )
+            undo = write_draft_window_with_undo_(
+                raw_keys,
+                plan.cu_seqlens,
+                (
+                    step.prefixes_i32
+                    if step is not None
+                    else plan.prefixes.to(torch.int32).contiguous()
+                ),
+                (
+                    step.input_lengths_i32
+                    if step is not None
+                    else self.main_inputs.input_lengths.to(
+                        device=raw_keys.device, dtype=torch.int32
+                    ).contiguous()
+                ),
+                plan.rope_cos,
+                plan.rope_sin,
+                indexer.k_norm_gamma,
+                plan.kv_pool,
+                plan.kv_table,
+                plan.state_pool,
+                plan.state_table,
+                norm_eps=float(indexer.norm_eps),
+            )
+            object.__setattr__(self, "_side_cache_undo", undo)
+        elif draft or not _try_prefix_prefill_write(self, plan, raw_keys, indexer):
+            self._write_indexer_cache_transactional(
+                raw_keys,
+                plan.cu_seqlens,
+                plan.prefixes,
+                plan.rope_cos,
+                plan.rope_sin,
+                indexer.k_norm_gamma,
+                plan.kv_pool,
+                plan.kv_table,
+                plan.state_pool,
+                plan.state_table,
+                ratio=int(plan.ratio),
+                kv_tokens_per_block=int(plan.kv_tokens_per_block),
+                state_tokens_per_block=int(plan.state_tokens_per_block),
+                norm_eps=float(indexer.norm_eps),
+                rope_is_token_aligned=True,
+                geometry=None if plan.step is None else plan.step.writer_geometry,
+            )
+
+        rotated_q = apply_partial_rope(
+            q,
+            plan.current_cos.unsqueeze(1),
+            plan.current_sin.unsqueeze(1),
+        )
+
+        # The draft has at most one compression group's worth of rows per
+        # request. Pad only that short dimension so all requests share one
+        # paged-score launch and one top-k selection. Invalid rows have zero
+        # visible context and are removed before returning packed token IDs.
+        if not draft:
+            score_weights = torch.full(
+                (token_count, head_num),
+                1.0 / math.sqrt(head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            return _select_prefix_prefill_chunks(rotated_q, score_weights, plan)
+        lengths = plan.lengths
+        batch_size = len(lengths)
+        max_rows = max(lengths)
+        if step is not None and step.selection_row_map is not None:
+            # Frozen per-step constants: the row map, the packed valid rows
+            # and the padded score weights were built once for the whole step.
+            row_map = step.selection_row_map
+            valid_rows_map = step.selection_valid_rows
+            padded_weights = step.padded_score_weights
+        else:
+            offsets = []
+            valid_rows = []
+            offset = 0
+            for request_idx, length in enumerate(lengths):
+                offsets.extend(offset + min(row, length - 1) for row in range(max_rows))
+                valid_rows.extend(request_idx * max_rows + row for row in range(length))
+                offset += length
+            row_map = torch.tensor(offsets, dtype=torch.int64, device=q.device)
+            valid_rows_map = torch.tensor(valid_rows, dtype=torch.int64, device=q.device)
+            score_weights = torch.full(
+                (token_count, head_num),
+                1.0 / math.sqrt(head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            padded_weights = score_weights.index_select(0, row_map)
+        padded_q = rotated_q.index_select(0, row_map).reshape(
+            batch_size, max_rows, head_num, head_dim
+        )
     compressed_lengths = plan.compressed_lengths
     block_logits = qsa_paged_indexer_score(
         padded_q,
@@ -695,14 +779,21 @@ def _incremental_prefill_selection(
     )
     selected = select_qsa_paged_tokens(
         block_logits,
-        plan.visible_lengths.reshape(-1).to(torch.int32),
+        (
+            step.visible_lengths_i32
+            if step is not None
+            else plan.visible_lengths.reshape(-1).to(torch.int32)
+        ),
         compress_ratio=int(plan.ratio),
         token_budget=int(plan.token_budget),
         validate_lengths=False,
+        compressed_lengths=compressed_lengths,
     )
-    return selected.index_select(
-        0, torch.tensor(valid_rows, dtype=torch.int64, device=q.device)
-    )
+    # Uniform requests have no padding: their packed row map is the identity.
+    # Reuse TopK output instead of copying the full selection matrix per layer.
+    if selected.shape[0] == token_count:
+        return selected
+    return selected.index_select(0, valid_rows_map)
 
 
 def _try_prefix_prefill_write(context, plan, raw_keys, indexer):

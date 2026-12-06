@@ -112,7 +112,10 @@ public:
     const torch::Tensor& proposalLogitsBuffer() const {
         return proposal_logits_buffer_;
     }
-    void                                  releaseBuffers() override;
+    void releaseBuffers() override {
+        releaseBuffers(std::nullopt);
+    }
+    void                                  releaseBuffers(std::optional<torch::Stream> consumer_stream) override;
     std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t batch) const override;
     torch::Tensor                         getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor                         getMtpLastHiddenStates(int64_t num_tokens) override;
@@ -122,16 +125,34 @@ public:
                                                                  bool                  skip_forward_event_sync,
                                                                  const GptModelInputs* cache_store_host_inputs = nullptr,
                                                                  bool                  defer_graph_prepare = false);
-    void                                  updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
-    std::string                           waitCacheStorePublication() override;
+    void                                  discardPreparedAttentionInputs() noexcept override {
+        prepared_attention_inputs_.store(false, std::memory_order_release);
+    }
+    void                  updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
+    std::string           waitCacheStorePublication() override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
-    py::object& getPyModel() { return py_model_; }
-    void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
-    torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
+    py::object&           getPyModel() {
+        return py_model_;
+    }
+    bool                              hasSpeculativeTargetCommitHooks() const override;
+    bool                              supportsDeviceSpeculativeHandoff() const override;
+    bool                              supportsAsyncSpeculativeTargetVerdict() const override;
+    bool                              supportsFastGreedyMtpSampling() const override;
+    std::string                       prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override;
+    std::string                       prepareSpeculativeTargetCommit(const torch::Tensor& accept_len,
+                                                                     bool                 defer_verdict) override;
+    std::string                       finishSpeculativeTargetCommit(bool commit) override;
+    std::string                       finalizeSpeculativeTargetCommit() override;
+    std::string                       settleSpeculativeTargetVerdict() override;
+    std::optional<bool>               reduceSpeculativeTargetPrepareStatus(bool local_ok) override;
+    std::optional<bool>               reduceSpeculativeTargetVerdictStatus(bool local_ok) override;
+    void                              loadMtpIndexerTopk(const torch::Tensor& topk) override;
+    torch::Tensor                     snapshotMtpIndexerTopk(int64_t batch_size) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
-    ServingDeviceHealthPtr servingDeviceHealth() const override;
+    ServingDeviceHealthPtr            servingDeviceHealth() const override;
 
 private:
+    torch::Tensor sampleDraftGraphTokens(const PyModelInputs& inputs, const PyModelOutputs& outputs);
     friend struct test::PyWrappedModelTestPeer;
 
     std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs);
@@ -162,7 +183,7 @@ private:
 
     // Methods absorbed from GptModel
     torch::Tensor   computeLogits(const torch::Tensor& hidden, const torch::Tensor& output = {});
-    torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
+    torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input, bool fp32_logits = false);
     GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
                                       const bool            has_context_request,
                                       const bool            need_all_logits,
@@ -239,6 +260,17 @@ private:
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
+    bool has_speculative_target_commit_hooks_{false};
+    bool has_speculative_target_status_reducer_{false};
+    bool supports_device_speculative_handoff_{false};
+    bool has_speculative_target_verdict_status_reducer_{false};
+    bool supports_async_speculative_target_verdict_{false};
+    bool supports_fast_greedy_mtp_sampling_{false};
+    bool has_activate_draft_lm_head_graph_{false};
+    bool has_fp8_lm_head_{false};
+    bool has_try_gather_fp8_lm_head_for_tp_{false};
+    bool has_try_argmax_fp8_lm_head_for_tp_{false};
+    bool has_try_target_argmax_fp8_lm_head_for_tp_{false};
     bool check_nan_{false};
 
     kmonitor::MetricsReporterPtr hidden_state_capture_metrics_reporter_;
@@ -424,7 +456,71 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
+    // MtpExecutor passes use_spec_decoding only to its target wrapper. The
+    // normal and draft wrappers may share the same Python class, but must not
+    // activate target transactions.
+    if (use_spec_decoding_) {
+        const bool has_prepare_speculative_target_commit = py::hasattr(py_model_, "prepare_speculative_target_commit");
+        const bool has_finish_speculative_target_commit  = py::hasattr(py_model_, "finish_speculative_target_commit");
+        const bool has_finalize_speculative_target_commit =
+            py::hasattr(py_model_, "finalize_speculative_target_commit");
+        RTP_LLM_CHECK_WITH_INFO(has_prepare_speculative_target_commit == has_finish_speculative_target_commit
+                                    && has_prepare_speculative_target_commit == has_finalize_speculative_target_commit,
+                                "Python speculative target model must implement prepare_speculative_target_commit and "
+                                "finish_speculative_target_commit as a pair, together with "
+                                "finalize_speculative_target_commit");
+        has_speculative_target_commit_hooks_ =
+            has_prepare_speculative_target_commit
+            && (!py::hasattr(py_model_, "requires_speculative_target_commit")
+                || py_model_.attr("requires_speculative_target_commit")().cast<bool>());
+        if (has_speculative_target_commit_hooks_ && py::hasattr(py_model_, "has_speculative_target_status_reducer")) {
+            has_speculative_target_status_reducer_ =
+                py_model_.attr("has_speculative_target_status_reducer")().cast<bool>();
+            RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_status_reducer_
+                                        || py::hasattr(py_model_, "reduce_speculative_target_prepare_status"),
+                                    "Python target status reducer capability requires its reduce hook");
+        }
+        if (has_speculative_target_commit_hooks_
+            && py::hasattr(py_model_, "has_speculative_target_verdict_status_reducer")) {
+            has_speculative_target_verdict_status_reducer_ =
+                py_model_.attr("has_speculative_target_verdict_status_reducer")().cast<bool>();
+            RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_verdict_status_reducer_
+                                        || py::hasattr(py_model_, "reduce_speculative_target_verdict_status"),
+                                    "Python target verdict status reducer capability requires its reduce hook");
+        }
+        if ((!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size == 1
+             || has_speculative_target_status_reducer_)
+            && py::hasattr(py_model_, "supports_device_speculative_handoff")) {
+            supports_device_speculative_handoff_ = py_model_.attr("supports_device_speculative_handoff")().cast<bool>();
+        }
+        if (has_speculative_target_commit_hooks_ && supports_device_speculative_handoff_
+            && (params.parallelism_config.tp_size == 1 || has_speculative_target_verdict_status_reducer_)
+            && py::hasattr(py_model_, "supports_async_speculative_target_verdict")
+            && py::hasattr(py_model_, "settle_speculative_target_verdict")) {
+            supports_async_speculative_target_verdict_ =
+                py_model_.attr("supports_async_speculative_target_verdict")().cast<bool>();
+        }
+        if (has_speculative_target_commit_hooks_ && enable_cuda_graph_) {
+            RTP_LLM_CHECK_WITH_INFO(py::hasattr(py_model_, "on_cuda_graph_warmup")
+                                        && py::hasattr(py_model_, "on_cuda_graph_capture")
+                                        && py::hasattr(py_model_, "on_cuda_graph_replay"),
+                                    "speculative target CUDA Graph requires capture, save and replay transaction "
+                                    "hooks to preserve side-state across graph instances");
+        }
+        RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size <= 1
+                                    || has_speculative_target_status_reducer_,
+                                "speculative target transactions require a CPU TP status reducer");
+        if (py::hasattr(py_model_, "supports_fast_greedy_mtp_sampling")) {
+            supports_fast_greedy_mtp_sampling_ =
+                py_model_.attr("supports_fast_greedy_mtp_sampling")().cast<bool>();
+        }
+    }
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
+    has_activate_draft_lm_head_graph_         = py::hasattr(py_model_, "activate_draft_lm_head_graph");
+    has_fp8_lm_head_                          = py::hasattr(py_model_, "_fp8_lm_head");
+    has_try_gather_fp8_lm_head_for_tp_        = py::hasattr(py_model_, "try_gather_fp8_lm_head_for_tp");
+    has_try_argmax_fp8_lm_head_for_tp_        = py::hasattr(py_model_, "try_argmax_fp8_lm_head_for_tp");
+    has_try_target_argmax_fp8_lm_head_for_tp_ = py::hasattr(py_model_, "try_target_argmax_fp8_lm_head_for_tp");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
         && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
@@ -670,8 +766,21 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 }
                 syncCudaGraphCaptureRanks(params.parallelism_config, "after_dspark_budget_capture");
             } else {
-                graph_runner_.reset(CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(
-                    graph_params, py_instance, forward_method, params.metrics_reporter)));
+                auto graph_runner = std::make_unique<CudaGraphRunner>(
+                    graph_params, py_instance, forward_method, params.metrics_reporter);
+#if USING_CUDA && ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 8))
+                if (params.mtp_cache_config_index.has_value() && graph_params.role == CudaGraphRole::DECODE
+                    && params.sp_config.gen_num_per_cycle > 1 && !check_nan_
+                    && py::hasattr(py_instance, "supports_cuda_graph_draft_loop")
+                    && py_instance.attr("supports_cuda_graph_draft_loop")().cast<bool>()) {
+                    graph_runner->configureDraftLoop(
+                        params.sp_config.gen_num_per_cycle - 1,
+                        [this](const PyModelInputs& inputs, const PyModelOutputs& outputs) {
+                            return sampleDraftGraphTokens(inputs, outputs);
+                        });
+                }
+#endif
+                graph_runner_.reset(CudaGraphRunner::initializeCapture(std::move(graph_runner)));
             }
         } catch (const DirtyCudaGraphCaptureError& e) {
             // initializeCapture retains the failed runner. Other candidates

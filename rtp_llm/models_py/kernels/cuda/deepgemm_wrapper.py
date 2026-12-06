@@ -180,6 +180,18 @@ def _lazy_init_deep_gemm(symbols: List[str]) -> None:
 
     import deep_gemm
 
+    try:
+        set_pdl = deep_gemm.set_pdl
+    except AttributeError:
+        set_pdl = None
+    if (
+        set_pdl is not None
+        and torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 9
+    ):
+        set_pdl(True)
+
     # resolve symbols
     for i, symbol in enumerate(symbols):
         symbol_impl = symbol_impls[i]

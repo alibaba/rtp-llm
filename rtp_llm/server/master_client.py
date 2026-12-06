@@ -614,48 +614,108 @@ class MasterClient:
 
         # The cache-hit probe carries no URLs. On a miss serialize each distinct
         # missing input once, without copying image/video data into embeddings.
-        inputs = MultimodalInputsPB(request_id=input.request_id)
-        submitted = set()
-        for key, item in zip(
-            keys, iter_multimodal_inputs(input, input.generate_config)
-        ):
-            if key in missing and key not in submitted:
-                inputs.multimodal_inputs.add().CopyFrom(item)
-                submitted.add(key)
-        if submitted != missing:
-            raise FtRuntimeException(
-                ExceptionType.MM_PROCESS_ERROR, "Missing ViT submission inputs"
+        def _build_submission_inputs(target_keys):
+            payload = MultimodalInputsPB(request_id=input.request_id)
+            submitted = set()
+            for key, item in zip(
+                keys, iter_multimodal_inputs(input, input.generate_config)
+            ):
+                if key in target_keys and key not in submitted:
+                    payload.multimodal_inputs.add().CopyFrom(item)
+                    submitted.add(key)
+            if submitted != target_keys:
+                raise FtRuntimeException(
+                    ExceptionType.MM_PROCESS_ERROR, "Missing ViT submission inputs"
+                )
+            return payload
+
+        def _entry_is_hit(entry):
+            if "hash_hit" in entry:
+                return bool(entry["hash_hit"])
+            if "hit" in entry:
+                return bool(entry["hit"])
+            return False
+
+        def _filled_entries_map(resp):
+            raw_entries = resp["entries"] if "entries" in resp else []
+            return {e["key"]: e for e in raw_entries}
+
+        def _worker_instance(resp):
+            if resp and "worker_instance" in resp:
+                return resp["worker_instance"]
+            return None
+
+        async def _submit_backfill(target_keys, pinned_instance):
+            rem = min(limits) / 1000.0 - (time.monotonic() - started)
+            if rem <= 0:
+                raise FtRuntimeException(
+                    ExceptionType.GENERATE_TIMEOUT, "ViT hash acquisition timed out"
+                )
+            kwargs = {
+                "required": True,
+                "headers": input.headers,
+                "fallback_on_unimplemented": True,
+            }
+            if pinned_instance:
+                kwargs["worker_instance"] = pinned_instance
+            return await self._get_vit_metadata(
+                address,
+                MultimodalHashRequestPB(
+                    # Keep the probe's complete key set so a multi-worker proxy
+                    # can route both phases to the same concrete cache owner. Only
+                    # missing media are transmitted and computed.
+                    keys=unique_keys,
+                    inputs=_build_submission_inputs(target_keys),
+                    timeout_ms=max(1, int(rem * 1000)),
+                ),
+                rem,
+                **kwargs,
             )
-        remaining = min(limits) / 1000.0 - (time.monotonic() - started)
-        if remaining <= 0:
-            raise FtRuntimeException(
-                ExceptionType.GENERATE_TIMEOUT, "ViT hash acquisition timed out"
-            )
-        filled = await self._get_vit_metadata(
-            address,
-            MultimodalHashRequestPB(
-                keys=[key for key in unique_keys if key in missing],
-                inputs=inputs,
-                timeout_ms=max(1, int(remaining * 1000)),
-            ),
-            remaining,
-            required=True,
-            headers=input.headers,
-            fallback_on_unimplemented=True,
-        )
+
+        probe_instance = _worker_instance(metadata)
+        partial_submission = len(missing) < len(unique_keys)
+        filled = None
+        needs_full_retry = False
+        try:
+            filled = await _submit_backfill(missing, probe_instance)
+        except FtRuntimeException as error:
+            if (
+                partial_submission
+                and error.exception_type == ExceptionType.MM_PROCESS_ERROR
+                and "do not match requested cache keys" in str(error)
+            ):
+                needs_full_retry = True
+            else:
+                raise
         if filled is _HASH_RPC_UNSUPPORTED:
             return None
-        if metadata and filled.get("worker_instance") != metadata.get(
-            "worker_instance"
-        ):
-            raise FtRuntimeException(
-                ExceptionType.ROUTE_ERROR, "ViT restarted during hash acquisition"
+        if not needs_full_retry:
+            filled_entries = _filled_entries_map(filled)
+            instance_changed = bool(metadata) and (
+                _worker_instance(filled) != probe_instance
             )
-        entries.update({e["key"]: e for e in filled.get("entries", [])})
+            if instance_changed or not partial_submission:
+                if all(
+                    key in filled_entries and _entry_is_hit(filled_entries[key])
+                    for key in unique_keys
+                ):
+                    entries = filled_entries
+                elif partial_submission:
+                    needs_full_retry = True
+                else:
+                    raise FtRuntimeException(
+                        ExceptionType.MM_PROCESS_ERROR,
+                        "ViT returned incomplete feature hashes",
+                    )
+            else:
+                entries.update(filled_entries)
+        if needs_full_retry:
+            filled = await _submit_backfill(set(unique_keys), None)
+            if filled is _HASH_RPC_UNSUPPORTED:
+                return None
+            entries = _filled_entries_map(filled)
         if any(
-            not entries.get(key, {}).get(
-                "hash_hit", entries.get(key, {}).get("hit", False)
-            )
+            key not in entries or not _entry_is_hit(entries[key])
             for key in unique_keys
         ):
             raise FtRuntimeException(
@@ -683,14 +743,21 @@ class MasterClient:
         required=False,
         headers=None,
         fallback_on_unimplemented=False,
+        worker_instance=None,
     ):
         started = time.monotonic()
         try:
             channel = await self._vit_channels.get(f"{address.ip}:{address.grpc_port}")
+            rpc_metadata = dashscope_greennet_metadata(headers)
+            if type(worker_instance) is str and worker_instance:
+                rpc_metadata = (
+                    *rpc_metadata,
+                    ("x-rtp-vit-worker-instance", worker_instance),
+                )
             response = await MultimodalRpcServiceStub(channel).GetMultimodalHashes(
                 request,
                 timeout=timeout_sec,
-                metadata=dashscope_greennet_metadata(headers),
+                metadata=rpc_metadata,
             )
             return metadata_from_proto(response)
         except grpc.RpcError as error:

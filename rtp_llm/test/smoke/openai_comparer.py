@@ -82,9 +82,13 @@ class OpenaiComparer(BaseComparer):
             choices = []
             usage = None
             for response in responses:
-                response_json = json.loads(
-                    response.decode("utf-8")[6:]
-                )  # remove `data: `
+                line = response.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:") :].strip()
+                if payload == "[DONE]":
+                    break
+                response_json = json.loads(payload)
                 res_choices = response_json.get("choices")
                 if choices == []:
                     choices = res_choices
@@ -722,6 +726,44 @@ class OpenaiComparer(BaseComparer):
                     )
                 )
 
+    @staticmethod
+    def _read_aux_info_field(aux_info: Any, field: str) -> Any:
+        aux_type = type(aux_info)
+        class_attr = None
+        has_class_attr = False
+        is_descriptor = False
+        for cls in aux_type.__mro__:
+            if field in cls.__dict__:
+                class_attr = cls.__dict__[field]
+                has_class_attr = True
+                break
+        if has_class_attr:
+            desc_mro = type(class_attr).__mro__
+            is_descriptor = any("__get__" in c.__dict__ for c in desc_mro)
+            is_data_descriptor = is_descriptor and any(
+                "__set__" in c.__dict__ or "__delete__" in c.__dict__
+                for c in desc_mro
+            )
+            if is_data_descriptor:
+                try:
+                    return class_attr.__get__(aux_info, aux_type)
+                except AttributeError:
+                    return None
+        try:
+            instance_fields = vars(aux_info)
+        except TypeError:
+            instance_fields = None
+        if instance_fields is not None and field in instance_fields:
+            return instance_fields[field]
+        if has_class_attr:
+            if is_descriptor:
+                try:
+                    return class_attr.__get__(aux_info, aux_type)
+                except AttributeError:
+                    return None
+            return class_attr
+        return None
+
     def compare_result(
         self,
         expect_result: Union[ChatCompletionResponse, ChatCompletionStreamResponse],
@@ -729,6 +771,35 @@ class OpenaiComparer(BaseComparer):
     ) -> None:
         if self.qr_info.get("grammar_constraint_only"):
             self._validate_grammar_constraint(actual_result)
+            compare_config = (
+                self.qr_info["compare_config"]
+                if "compare_config" in self.qr_info
+                else {}
+            )
+            minimum_aux_info = (
+                compare_config["minimum_aux_info"]
+                if "minimum_aux_info" in compare_config
+                else {}
+            )
+            if minimum_aux_info:
+                if actual_result.aux_info is None:
+                    raise SmokeException(
+                        QueryStatus.COMPARE_FAILED,
+                        "[grammar_constraint_only] minimum aux_info missing: "
+                        f"{minimum_aux_info}",
+                    )
+                for field, minimum in minimum_aux_info.items():
+                    actual = self._read_aux_info_field(actual_result.aux_info, field)
+                    if (
+                        type(minimum) not in (int, float)
+                        or type(actual) not in (int, float)
+                        or actual < minimum
+                    ):
+                        raise SmokeException(
+                            QueryStatus.COMPARE_FAILED,
+                            "[grammar_constraint_only] minimum "
+                            f"aux_info.{field}: expected >= {minimum!r}, got {actual!r}",
+                        )
             return
 
         diffs: List[str] = []
@@ -787,6 +858,36 @@ class OpenaiComparer(BaseComparer):
                             actual_required_aux,
                         )
                     )
+
+        minimum_aux_info = (
+            compare_config["minimum_aux_info"]
+            if "minimum_aux_info" in compare_config
+            else {}
+        )
+        if minimum_aux_info:
+            if actual_result.aux_info is None:
+                diffs.append(
+                    self._format_expect_actual(
+                        "minimum aux_info missing",
+                        minimum_aux_info,
+                        None,
+                    )
+                )
+            else:
+                for field, minimum in minimum_aux_info.items():
+                    actual = self._read_aux_info_field(actual_result.aux_info, field)
+                    if (
+                        type(minimum) not in (int, float)
+                        or type(actual) not in (int, float)
+                        or actual < minimum
+                    ):
+                        diffs.append(
+                            self._format_expect_actual(
+                                f"minimum aux_info.{field}",
+                                f">= {minimum!r}",
+                                actual,
+                            )
+                        )
 
         expect_extra_outputs = copy.copy(expect_result.extra_outputs)
         actual_extra_outputs = copy.copy(actual_result.extra_outputs)

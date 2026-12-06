@@ -232,11 +232,54 @@ class TpRegisteredInputTest(unittest.TestCase):
         tp_reduce.install_target_graph_all_reduce(attention, mlp)
         self.assertIs(attention.tp_all_reduce, tp_reduce.all_reduce_target_graph)
         self.assertIs(mlp.tp_all_reduce, tp_reduce.all_reduce_target_graph)
-        self.assertIs(router.tp_all_reduce, tp_reduce.all_reduce_target_graph)
+        self.assertIs(router.tp_all_reduce, tp_reduce.all_reduce_standalone)
         other = SimpleNamespace()
         mlp.fused_moe.router = other
         tp_reduce.install_target_graph_all_reduce(attention, mlp)
         self.assertFalse(hasattr(other, "tp_all_reduce"))
+
+    def test_nvfp4_cutlass_router_reducer_never_defers_under_active_slot(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+            PureTpRouterNvfp4Cutlass,
+        )
+
+        router = PureTpRouterNvfp4Cutlass.__new__(PureTpRouterNvfp4Cutlass)
+        attention = SimpleNamespace()
+        mlp = SimpleNamespace(fused_moe=SimpleNamespace(router=router))
+        tp_reduce.install_target_graph_all_reduce(attention, mlp)
+        tensor = SimpleNamespace(is_cuda=False)
+        group = tp_reduce.collective_torch.Group.TP
+        with (
+            patch.object(
+                tp_reduce,
+                "try_defer_sublayer_tp2",
+                side_effect=AssertionError("router reduction must not defer"),
+            ),
+            patch.object(
+                tp_reduce.collective_torch, "all_reduce", return_value=tensor
+            ) as ar,
+        ):
+            out = router.tp_all_reduce(tensor, group)
+        self.assertIs(out, tensor)
+        ar.assert_called_once_with(tensor, group)
+
+        target_reduce = tp_reduce.Qwen4TargetReduce.__new__(tp_reduce.Qwen4TargetReduce)
+        target_reduce.active = False
+        target_reduce.closed = False
+        tp_reduce.install_target_graph_all_reduce(attention, mlp, dispatch=target_reduce)
+        with (
+            patch.object(
+                tp_reduce,
+                "try_defer_sublayer_tp2",
+                side_effect=AssertionError("router reduction must not defer"),
+            ),
+            patch.object(
+                tp_reduce.collective_torch, "all_reduce", return_value=tensor
+            ) as ar,
+        ):
+            out = router.tp_all_reduce(tensor, group)
+        self.assertIs(out, tensor)
+        ar.assert_called_once_with(tensor, group)
 
     def test_routed_finalizer_uses_scoped_dispatch_but_preserves_skip_and_tp1(self):
         from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
@@ -266,6 +309,43 @@ class TpRegisteredInputTest(unittest.TestCase):
                 router.tp_all_reduce.assert_called_once_with(
                     source, group=tp_reduce.collective_torch.Group.TP
                 )
+
+    def test_ple_standalone_all_reduce_uses_hopper_communicator_without_defer(self):
+        from rtp_llm.models_py.modules.qwen4_exp.ple.ple import Qwen4ExpNGramEmbedding
+
+        group = tp_reduce.collective_torch.Group.TP
+        comm = SimpleNamespace(
+            should_use=MagicMock(return_value=True),
+            all_reduce_into=MagicMock(side_effect=lambda src, dst: dst),
+        )
+        embedding = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+        embedding.distributed_reduce = True
+        tp_reduce.install_ple_all_reduce(embedding, hopper_communicator=comm)
+
+        tensor = MagicMock()
+        flat_3d = MagicMock()
+        flat_3d.ndim = 3
+        flat_3d.shape = (4, 2, 2560)
+        flat_3d.is_contiguous.return_value = True
+        flat_2d = SimpleNamespace(is_cuda=True)
+        restored = object()
+        flat_3d.reshape.return_value = flat_2d
+        reduced_2d = MagicMock()
+        reduced_2d.reshape.return_value = restored
+        comm.all_reduce_into.side_effect = lambda src, dst: reduced_2d
+        tensor.flatten.return_value = flat_3d
+
+        with patch.object(tp_reduce, "try_defer_sublayer_tp2") as defer:
+            result = embedding._reduce_rows(tensor)
+
+        self.assertIs(result, restored)
+        defer.assert_not_called()
+        tensor.flatten.assert_called_once_with(-2)
+        flat_3d.reshape.assert_called_once_with(-1, 2560)
+        comm.should_use.assert_called_once_with(flat_2d)
+        comm.all_reduce_into.assert_called_once_with(flat_2d, flat_2d)
+        reduced_2d.reshape.assert_called_once_with((4, 2, 2560))
+        self.assertEqual(group, tp_reduce.collective_torch.Group.TP)
 
 
 if __name__ == "__main__":

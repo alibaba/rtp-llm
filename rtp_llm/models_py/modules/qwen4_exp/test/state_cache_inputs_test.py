@@ -7,7 +7,6 @@ import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_STATE_TAG,
-    PLE_NGRAM_CTX_TAG,
     PLE_STATE_TAG,
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.state_cache_inputs import (
@@ -56,7 +55,7 @@ class StateCacheInputsTest(unittest.TestCase):
             self.assertFalse(same_tensor_metadata(left, right, cache={}))
 
     def test_tag_local_geometry_and_metadata(self):
-        factors = {PLE_STATE_TAG: 1, PLE_NGRAM_CTX_TAG: 2, INDEXER_STATE_TAG: 4}
+        factors = {PLE_STATE_TAG: 1, INDEXER_STATE_TAG: 4}
         groups = {}
         expected = {}
         lengths = torch.tensor([1, 1], dtype=torch.int32)

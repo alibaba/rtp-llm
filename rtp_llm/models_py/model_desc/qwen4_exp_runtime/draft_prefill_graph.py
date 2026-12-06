@@ -7,6 +7,7 @@ import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
 
+from .qsa_cache_views import qsa_strict_validation_enabled
 from .state_cache_inputs import prepare_state_cache_inputs
 
 
@@ -77,11 +78,89 @@ class DraftPrefillGraphReplay(Mapping):
     def __len__(self):
         return len(self.impls)
 
+    def supports_device_cuda_graph_inputs(self) -> bool:
+        """Allow zero-D2H graph-captured preparation unless strict host validation is requested."""
+        if (
+            qsa_strict_validation_enabled()
+            or not self.impls
+            or self.position_factor <= 0
+            or self.token_capacity <= 0
+        ):
+            return False
+        for impl in self.impls.values():
+            try:
+                supports = impl.supports_device_cuda_graph_inputs
+            except AttributeError:
+                return False
+            if not supports():
+                return False
+        return True
+
     def prepare_cuda_graph(self, groups):
         groups = prepare_state_cache_inputs(groups, self.state_cache)
         anchor = groups[next(iter(self.impls))]
         lengths = anchor.input_lengths
         prefixes = anchor.prefix_lengths
+        # Under device_attention_preparation the graph runner captures this hook
+        # with device-resident views. Normalize combo_position_ids in place on
+        # device and refresh device RoPE page offsets without host mirrors or
+        # capture-illegal CPU/.item() checks.
+        cu_is_cuda = False
+        if (
+            lengths.is_cuda
+            and prefixes.is_cuda
+            and not qsa_strict_validation_enabled()
+        ):
+            try:
+                cu = anchor.cu_seqlens
+            except AttributeError:
+                cu = None
+            if cu is not None:
+                try:
+                    cu_is_cuda = bool(cu.is_cuda)
+                except AttributeError:
+                    cu_is_cuda = False
+        if cu_is_cuda:
+            # The draft uses logical Base-RoPE coordinates while the target
+            # transports MRoPE coordinates. Normalize the graph-owned position
+            # buffers in place on device before delegating to each cache group.
+            transported = anchor.combo_position_ids
+            expected_numel = self.token_capacity * self.position_factor
+            if (
+                not torch.is_tensor(transported)
+                or transported.numel() != expected_numel
+            ):
+                raise RuntimeError(
+                    "QSA draft graph transported position capacity changed"
+                )
+            _, _, _, positions, _ = draft_graph_rows(anchor, self.token_capacity)
+            if (
+                not torch.is_tensor(positions)
+                or positions.numel() != self.token_capacity
+            ):
+                raise RuntimeError(
+                    "QSA draft graph device positions capacity changed"
+                )
+            canonical = (
+                positions.to(device=transported.device, dtype=transported.dtype)
+                .unsqueeze(1)
+                .expand(self.token_capacity, self.position_factor)
+                .reshape(-1)
+            )
+            copied = set()
+            for value in groups.values():
+                target = value.combo_position_ids
+                if not torch.is_tensor(target) or target.numel() != expected_numel:
+                    raise RuntimeError(
+                        "QSA draft graph transported position capacity changed"
+                    )
+                ptr = target.data_ptr()
+                if ptr not in copied:
+                    target.copy_(canonical.reshape_as(target))
+                    copied.add(ptr)
+            for tag, impl in self.impls.items():
+                impl.prepare_cuda_graph(groups[tag])
+            return
         if any(value.device.type != "cpu" for value in (lengths, prefixes)):
             raise RuntimeError("QSA draft graph replay requires host length mirrors")
         lengths = lengths.tolist()

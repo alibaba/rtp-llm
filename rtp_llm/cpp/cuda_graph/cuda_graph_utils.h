@@ -7,6 +7,7 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/cuda_graph_prepare.h"
 #include <torch/version.h>
 
+#include <memory>
 #include <string>
 
 namespace rtp_llm {
@@ -85,6 +86,7 @@ public:
 
 public:
     py::object attn_pyobj_{py::none()};
+    bool       device_attention_preparation_{false};
     // Opt-in backend contract: prepare/replay do not read host metadata
     // values. Cached at capture so replay does not need a Python lookup.
     bool       uses_device_metadata_{false};
@@ -111,9 +113,13 @@ public:
 #endif
     at::cuda::CUDAGraph             graph_;
     CaptureMemoryHold               mem_hold_;
-    rtp_llm::CudaGraphPrepareReplay prepare_replay_;
-    rtp_llm::CudaGraphPrepareReplay metadata_replay_;
-    bool                            requires_uniform_verify_lengths = false;
+    // The child graph and its pool outlive the composed loop. Each child uses
+    // the same model storage serially; the loop has its own allocator pool.
+    std::unique_ptr<at::cuda::CUDAGraph> draft_loop_graph_;
+    torch::Tensor                        draft_token_ids_;
+    rtp_llm::CudaGraphPrepareReplay      prepare_replay_;
+    rtp_llm::CudaGraphPrepareReplay      metadata_replay_;
+    bool                                 requires_uniform_verify_lengths = false;
 };
 
 class CudaGraphStreamLife {

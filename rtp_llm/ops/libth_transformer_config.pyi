@@ -83,6 +83,7 @@ class ArpcConfig:
         ...
 class AttentionConfigs:
     v41_kv_source_layer_ids: list[int]
+    enable_engram_token_windows: bool
     dtype: torch.dtype
     fuse_qkv_add_bias: bool
     head_num: int
@@ -1078,6 +1079,7 @@ class KVCacheSpecDesc:
     block_stride_bytes_override: int
     block_stride_bytes_alignment: int
     block_stride_alignment_min_entries: int
+    kernel_block_token_alignment: int
     group_type: typing.Any
     reuse: typing.Any
     capacity: typing.Any

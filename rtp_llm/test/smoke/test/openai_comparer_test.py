@@ -166,5 +166,91 @@ class OpenaiComparerGraphStatusTest(unittest.TestCase):
         self.assertTrue(any("reuse_len" in diff for diff in diffs))
 
 
+class OpenaiComparerMinimumAuxInfoTest(unittest.TestCase):
+    def setUp(self):
+        self.golden = {
+            "id": "chat-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "OK"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        self.qr_info = {
+            "grammar_constraint_only": True,
+            "query": {
+                "messages": [{"role": "user", "content": "test"}],
+                "response_format": {"type": "regex", "pattern": "OK"},
+                "stream": False,
+            },
+            "result": self.golden,
+            "compare_config": {"minimum_aux_info": {"input_len": 8}},
+        }
+        self.comparer = OpenaiComparer(None, "", self.qr_info, Tracer(), False)
+        self.query = self.comparer.format_query(self.qr_info["query"])
+
+    def _parse(self, aux_info):
+        payload = copy.deepcopy(self.golden)
+        payload["aux_info"] = aux_info
+        return self.comparer.format_result(
+            self.comparer.curl_response_to_json(self.query, json.dumps(payload))
+        )
+
+    def test_grammar_only_honors_minimum_aux_info(self):
+        expected = self._parse(None)
+        self.comparer.compare_result(expected, self._parse({"input_len": 8}))
+
+        for aux_info in (None, {}, {"input_len": 7}):
+            with self.subTest(aux_info=aux_info):
+                with self.assertRaises(SmokeException) as raised:
+                    self.comparer.compare_result(expected, self._parse(aux_info))
+                self.assertEqual(
+                    raised.exception.error_status, QueryStatus.COMPARE_FAILED
+                )
+                self.assertIn("minimum aux_info", raised.exception.message)
+
+    def test_streaming_curl_response_skips_done_sentinel(self):
+        qr_info = copy.deepcopy(self.qr_info)
+        qr_info["query"]["stream"] = True
+        comparer = OpenaiComparer(None, "", qr_info, Tracer(), False)
+        query = comparer.format_query(qr_info["query"])
+        chunk1 = {
+            "id": "chat-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": "O"}, "finish_reason": None}
+            ],
+        }
+        chunk2 = {
+            "id": "chat-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test",
+            "choices": [
+                {"index": 0, "delta": {"content": "K"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+        stream_lines = [
+            f"data: {json.dumps(chunk1)}".encode("utf-8"),
+            b"",
+            f"data: {json.dumps(chunk2)}".encode("utf-8"),
+            b"",
+            b"data: [DONE]",
+        ]
+        parsed = comparer.curl_response_to_json(query, stream_lines)
+        self.assertEqual(parsed["choices"][0]["delta"]["content"], "OK")
+        self.assertEqual(parsed["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(parsed["usage"]["completion_tokens"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

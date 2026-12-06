@@ -212,6 +212,7 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.config = self.config
         clone.parallelism_config = self.parallelism_config
         clone.layer_idx = self.layer_idx
+        clone.layer_id = self.layer_id
         clone.hidden_dim = self.hidden_dim
         clone._cmp_moe_streams = self._cmp_moe_streams
         clone.ffn_dim = self.ffn_dim
@@ -241,6 +242,11 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.sigmoid_gate_scale_add = self.sigmoid_gate_scale_add
         clone.correction_bias = self.correction_bias
         clone.group_topk = self.group_topk
+        if self.group_topk is not None:
+            clone.renormalize = self.renormalize
+            clone.num_expert_group = self.num_expert_group
+            clone.topk_group = self.topk_group
+            clone.routed_scaling_factor = self.routed_scaling_factor
         clone.use_ep_shared_allreduce = self.use_ep_shared_allreduce
         clone.use_unified_tp_allreduce = self.use_unified_tp_allreduce
         return clone

@@ -10,8 +10,8 @@ from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TargetMetadataTest(unittest.TestCase):
     def setUp(self):
-        if torch.cuda.get_device_capability() != (12, 0):
-            self.skipTest("SM120 fast path")
+        if torch.cuda.get_device_capability() not in ((9, 0), (12, 0)):
+            self.skipTest("SM90/SM120 fast path")
 
     def reference(self, prefixes, q):
         visible = (
@@ -56,7 +56,7 @@ class TargetMetadataTest(unittest.TestCase):
             (p, 5, 4),
             (p, 4, 8),
             (p[:0], 4, 4),
-            (torch.zeros(33, device="cuda", dtype=torch.int32), 4, 4),
+            (torch.zeros(129, device="cuda", dtype=torch.int32), 4, 4),
         ):
             self.assertIsNone(try_target_metadata(value, q, ratio))
 

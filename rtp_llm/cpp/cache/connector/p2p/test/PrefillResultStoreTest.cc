@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include "rtp_llm/cpp/cache/connector/p2p/PrefillResultStore.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
@@ -301,6 +302,28 @@ TEST_F(PrefillResultStoreTest, SideChannelCarriesPrefillFrontendMetrics) {
     EXPECT_EQ(response.payload().frontend_context_token_num_with_cache(), 5);
     EXPECT_EQ(response.payload().frontend_context_execute_time_us(), 7);
     EXPECT_EQ(response.payload().frontend_context_execute_time_with_cache_us(), 11);
+}
+
+TEST_F(PrefillResultStoreTest, SideChannelCarriesEngramPromptTail) {
+    auto result = data();
+    P2PConnectorStartLoadResponsePB empty_response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(result, empty_response).ok());
+    EXPECT_EQ(empty_response.payload().tensors().count("engram_prompt_tail"), 0u);
+
+    result.engram_prompt_tail = {10, 111, 112, 20};
+    P2PConnectorStartLoadResponsePB response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(result, response).ok());
+    P2PConnectorStartLoadResponsePB received;
+    ASSERT_TRUE(received.ParseFromString(response.SerializeAsString()));
+    auto it = received.payload().tensors().find("engram_prompt_tail");
+    ASSERT_NE(it, received.payload().tensors().end());
+    const auto& tensor_pb = it->second.tensor();
+    EXPECT_EQ(tensor_pb.data_type(), TensorPB::INT32);
+    ASSERT_EQ(tensor_pb.int32_data().size(), 4 * sizeof(int32_t));
+    int32_t decoded[4] = {};
+    std::memcpy(decoded, tensor_pb.int32_data().data(), sizeof(decoded));
+    EXPECT_EQ((std::vector<int32_t>{decoded[0], decoded[1], decoded[2], decoded[3]}),
+              (std::vector<int32_t>{10, 111, 112, 20}));
 }
 
 }  // namespace rtp_llm

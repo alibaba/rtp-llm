@@ -1,4 +1,11 @@
-"""Qwen4 SM120 prefill admission and engine cache adaptation."""
+"""Qwen4 SM90/SM120 prefill adapters retaining every resumable cache page.
+
+The FlashInfer0.7 non-CP implementation is isolated under gdn_sm120. It does
+not replace installed FlashInfer or the speculative Decode state owner.
+"""
+
+import logging
+from functools import lru_cache
 
 import torch
 import triton
@@ -14,7 +21,36 @@ from rtp_llm.models_py.triton_kernels.fla.block import (
 )
 
 
+@lru_cache(maxsize=1)
+def _sm90_cp_available():
+    try:
+        import cutlass
+
+        if cutlass.__version__ == "4.4.2":
+            from . import gdn_prefill_cp_sm90  # noqa: F401
+
+            return True
+    except ImportError:
+        logging.warning("SM90 CP wheel unavailable, using native Prefill")
+        return False
+    logging.warning(
+        "SM90 CP wheel requires CUTLASS DSL 4.4.2; found %s, using native Prefill",
+        cutlass.__version__,
+    )
+    return False
+
+
 class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
+    sm90_cp_prefill: bool = True
+    sm90_grouped_prepare: bool = True
+    sm90_cp_extended: bool = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sm90_cp_prefill = True
+        self.sm90_grouped_prepare = True
+        self.sm90_cp_extended = True
+
     def _fla(
         self,
         mixed_qkv,
@@ -25,6 +61,27 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
         attn_inputs,
         attn_meta,
     ):
+        if (
+            self.sm90_cp_prefill
+            and mixed_qkv.is_cuda
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(mixed_qkv.device) == (9, 0)
+            and _sm90_cp_available()
+        ):
+            from .gdn_prefill_cp_sm90 import try_sm90_prefill
+
+            result = try_sm90_prefill(
+                self,
+                mixed_qkv,
+                b,
+                a,
+                kv_cache_tensor,
+                seq_size_per_block,
+                attn_inputs,
+                attn_meta,
+            )
+            if result is not None:
+                return result
         host_lengths = attn_inputs.input_lengths
         host_prefixes = attn_inputs.prefix_lengths
         supported = (

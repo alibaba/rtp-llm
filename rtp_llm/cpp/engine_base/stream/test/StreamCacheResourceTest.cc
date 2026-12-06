@@ -515,6 +515,32 @@ protected:
         ASSERT_FALSE(stream_->hasError());
     }
 
+    GenerateStream::MtpAsyncDeviceState publishMtpCacheSnapshot() {
+        const auto& cache        = stream_->streamCacheResource().kvCache();
+        const auto& resource     = cache.cacheResource(0);
+        const auto  tags         = resource.groupTags();
+        size_t      kernel_width = 0;
+        for (const auto& tag : tags) {
+            kernel_width = std::max(kernel_width, resource.kernelBlocks(tag).size());
+        }
+        auto physical = torch::full({cache.groupNums(), 1, cache.curBlocksNum()}, -1, torch::kInt32);
+        auto kernel   = torch::full({cache.groupNums(), 1, static_cast<int64_t>(kernel_width)}, -1, torch::kInt32);
+        for (size_t group = 0; group < tags.size(); ++group) {
+            const auto& blocks = resource.blocks(tags[group]);
+            const auto& slots  = resource.kernelBlocks(tags[group]);
+            physical[group][0].narrow(0, 0, blocks.size()).copy_(torch::tensor(blocks, torch::kInt32));
+            kernel[group][0].narrow(0, 0, slots.size()).copy_(torch::tensor(slots, torch::kInt32));
+        }
+        GenerateStream::MtpAsyncDeviceState state;
+        state.next_kv_cache_block_id_gpu        = physical.to(torch::kCUDA);
+        state.next_kv_cache_kernel_block_id_gpu = kernel.to(torch::kCUDA);
+        state.next_seq_len_upper_bound          = stream_->seqLength();
+        state.batch                             = std::make_shared<MtpDecodeBatchState>();
+        state.batch_row                         = 0;
+        state.epoch                             = stream_->setMtpAsyncDeviceState(state);
+        return state;
+    }
+
 #define CHECK_BLOCK(block_vec, outter_size, inner_size)                                                                \
     do {                                                                                                               \
         SCOPED_TRACE("checkBlockFunc");                                                                                \
@@ -586,6 +612,296 @@ TEST_F(StreamCacheResourceTest, LinearHistoryReclaimDefersAsyncWorkerMutationUnt
     }
     EXPECT_EQ(resource.kvCache().blocks(0, "linear")[4], before[4]);
     EXPECT_EQ(resource.kvCache().blocks(0, "linear")[5], before[5]);
+}
+
+TEST_F(StreamCacheResourceTest, CompletedMtpBookkeepingPreservesUnchangedPageTables) {
+    prepareLinearHistoryResource();
+    auto& resource = stream_->streamCacheResource();
+    commitLinearHistoryToken();
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_FALSE(stream_->hasPendingAsyncBookkeeping());
+    const auto state = publishMtpCacheSnapshot();
+
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+        const auto after = stream_->getMtpAsyncDeviceState();
+        EXPECT_TRUE(after.next_kv_cache_block_id_gpu.is_same(state.next_kv_cache_block_id_gpu));
+        EXPECT_TRUE(after.next_kv_cache_kernel_block_id_gpu.is_same(state.next_kv_cache_kernel_block_id_gpu));
+        EXPECT_EQ(after.batch, state.batch);
+        EXPECT_EQ(after.batch_row, state.batch_row);
+        EXPECT_EQ(after.epoch, state.epoch);
+    }
+}
+
+TEST_F(StreamCacheResourceTest, CompletedMtpBookkeepingDefersReclaimUntilCapacityBoundary) {
+    prepareLinearHistoryResource();
+    auto& resource = stream_->streamCacheResource();
+    // Committing host history alone must not force another page-table refresh.
+    ASSERT_TRUE(resource.incrKVBlock(/*seq_len_override=*/16).ok());
+    commitLinearHistoryToken();
+    ASSERT_EQ(resource.singleBatchNeedBlocks(stream_->seqLength(), 0), 0);
+    const auto before = resource.kvCache().blocks(0, "linear");
+    const auto state  = publishMtpCacheSnapshot();
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "linear"), before);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(state.next_kv_cache_block_id_gpu));
+    // Reclaim and physical growth share the next allocator boundary.
+    while (resource.singleBatchNeedBlocks(stream_->seqLength(), 0) == 0) {
+        commitLinearHistoryToken();
+    }
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_NE(resource.kvCache().blocks(0, "linear"), before);
+    const auto after = stream_->getMtpAsyncDeviceState();
+    EXPECT_FALSE(after.next_kv_cache_block_id_gpu.defined());
+    EXPECT_FALSE(after.next_kv_cache_kernel_block_id_gpu.defined());
+    EXPECT_EQ(after.batch, state.batch);
+    EXPECT_EQ(after.batch_row, state.batch_row);
+}
+
+TEST_F(StreamCacheResourceTest, MtpLookaheadGrowthKeepsActiveLinearTailAndNextRoundCapacity) {
+    prepareLinearHistoryResource();
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    const auto state = publishMtpCacheSnapshot();
+    commitLinearHistoryToken();
+    const int  active       = (stream_->seqLength() - 1) / stream_->seqSizePerBlock();
+    const auto active_block = resource.kvCache().blocks(0, "linear")[active];
+    ASSERT_NE(active_block, NULL_BLOCK_IDX);
+    ASSERT_GT(resource.singleBatchNeedBlocks(stream_->seqLength(), 4), 0);
+
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "linear")[active], active_block);
+    EXPECT_EQ(resource.singleBatchNeedBlocks(stream_->seqLength() + stream_->seqSizePerBlock(), 4), 0);
+    EXPECT_FALSE(stream_->hasMtpCacheSnapshot());
+    EXPECT_EQ(stream_->getMtpAsyncDeviceState().batch, state.batch);
+    const auto next = publishMtpCacheSnapshot();
+    commitLinearHistoryToken();
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(next.next_kv_cache_block_id_gpu));
+}
+
+TEST_F(StreamCacheResourceTest, MtpLookaheadShortfallRetriesRequiredCapacity) {
+    prepareLinearHistoryResource(/*enable_reclaim=*/false);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    publishMtpCacheSnapshot();
+    commitLinearHistoryToken();
+    const auto  original_full = resource.kvCache().blocks(0, "full1");
+    const auto& tags          = cache_manager_->cacheConfig().groupTags();
+    const auto  index         = std::distance(tags.begin(), std::find(tags.begin(), tags.end(), "full1"));
+    ASSERT_LT(index, tags.size());
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools()[index];
+    // FULL includes all four reserve tokens: this round needs one new block,
+    // while the optional next-round bound needs two. Only the former fits.
+    auto held = pool->malloc(pool->freeBlocksNum() - 1);
+    ASSERT_TRUE(held.has_value());
+    pool->incRef(*held);
+    auto       release  = std::shared_ptr<void>(nullptr, [pool, blocks = *held](void*) { pool->decRef(blocks); });
+    const auto failures = resource.mallocFailedTimes();
+
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_GT(resource.mallocFailedTimes(), failures);
+    const auto& full = resource.kvCache().blocks(0, "full1");
+    ASSERT_EQ(full.size(), original_full.size() + 1);
+    EXPECT_TRUE(std::equal(original_full.begin(), original_full.end(), full.begin()));
+    EXPECT_EQ(resource.singleBatchNeedBlocks(stream_->seqLength(), 4), 0);
+}
+
+TEST_F(StreamCacheResourceTest, MtpLookaheadDoesNotExtendPastModelContext) {
+    prepareLinearHistoryResource(/*enable_reclaim=*/false);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    publishMtpCacheSnapshot();
+    commitLinearHistoryToken();
+    stream_->max_seq_len_ = stream_->seqLength() + 1;
+
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "linear").size(),
+              (stream_->maxSeqLen() + stream_->seqSizePerBlock() - 1) / stream_->seqSizePerBlock() + 3);
+    EXPECT_EQ(resource.singleBatchNeedBlocks(stream_->maxSeqLen(), 4), 0);
+}
+
+TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadGrowsOneBlockAndRespectsMaxNewTokens) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    config.enable_linear_cache_reclaim = false;
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_EQ(resource.kvCache().blocks(0, "full1").size(), 1u);
+    ASSERT_EQ(resource.singleBatchNeedBlocks(stream_->seqLength(), 4), 0);
+
+    const auto state = publishMtpCacheSnapshot();
+    // Without coalescing, a mid-page stream keeps its snapshot and does not grow.
+    ASSERT_EQ(stream_->moveToNext(/*coalesce_mtp_lookahead=*/false), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 1u);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(state.next_kv_cache_block_id_gpu));
+
+    // With coalescing, the stream grows by exactly one lookahead block.
+    ASSERT_EQ(stream_->moveToNext(/*coalesce_mtp_lookahead=*/true), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 2u);
+    EXPECT_FALSE(stream_->hasMtpCacheSnapshot());
+    EXPECT_EQ(stream_->getMtpAsyncDeviceState().batch, state.batch);
+
+    // Once one lookahead block is already held, a subsequent coalesced round is a no-op.
+    const auto grown_state = publishMtpCacheSnapshot();
+    ASSERT_EQ(stream_->moveToNext(/*coalesce_mtp_lookahead=*/true), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 2u);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(
+        grown_state.next_kv_cache_block_id_gpu));
+
+    // When max_new_tokens already fits inside current capacity (10 + 6 == 16), do not allocate extra blocks.
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 6);
+    auto& clamped_resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(clamped_resource.initKVBlock().ok());
+    ASSERT_TRUE(clamped_resource.incrKVBlock().ok());
+    ASSERT_EQ(clamped_resource.kvCache().blocks(0, "full1").size(), 1u);
+    const auto clamped_state = publishMtpCacheSnapshot();
+    ASSERT_EQ(stream_->moveToNext(/*coalesce_mtp_lookahead=*/true), StreamState::RUNNING);
+    EXPECT_EQ(clamped_resource.kvCache().blocks(0, "full1").size(), 1u);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(
+        clamped_state.next_kv_cache_block_id_gpu));
+}
+
+TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadShortfallFallsBackWithoutError) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    config.enable_linear_cache_reclaim = false;
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    const auto state = publishMtpCacheSnapshot();
+
+    const auto& tags  = cache_manager_->cacheConfig().groupTags();
+    const auto  index = std::distance(tags.begin(), std::find(tags.begin(), tags.end(), "full1"));
+    ASSERT_LT(index, tags.size());
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools()[index];
+    auto held = pool->malloc(pool->freeBlocksNum());
+    ASSERT_TRUE(held.has_value());
+    pool->incRef(*held);
+    auto release = std::shared_ptr<void>(nullptr, [pool, blocks = *held](void*) { pool->decRef(blocks); });
+
+    ASSERT_EQ(stream_->moveToNext(/*coalesce_mtp_lookahead=*/true), StreamState::RUNNING);
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 1u);
+    EXPECT_TRUE(stream_->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.is_same(state.next_kv_cache_block_id_gpu));
+}
+
+TEST_F(StreamCacheResourceTest, ProactiveMtpKvGrowthDetectsNextRoundBoundaryGrowsBothGroupsAndClampsMaxNewTokens) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    config.enable_linear_cache_reclaim = false;
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_EQ(resource.kvCache().blocks(0, "full1").size(), 1u);
+    ASSERT_EQ(resource.kvCache().blocks(0, "linear").size(), 4u);
+
+    // Mid-page (seq=8, next_round=12, 12+4=16 <= 16): no proactive growth needed.
+    EXPECT_FALSE(stream_->needsProactiveMtpKvGrowth());
+
+    // Advance to seq=10 (next_round=14, 14+4=18 > 16): next round would cross page boundary.
+    stream_->setSeqLength(10);
+    EXPECT_TRUE(stream_->needsProactiveMtpKvGrowth());
+    EXPECT_TRUE(stream_->proactiveGrowMtpKvBlock(/*coalesce_one_page=*/true));
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 2u);
+    EXPECT_EQ(resource.kvCache().blocks(0, "linear").size(), 5u);
+    EXPECT_FALSE(stream_->needsProactiveMtpKvGrowth());
+    EXPECT_FALSE(stream_->hasError());
+
+    // With pending bookkeeping for round t (upper bound = 14), round t+1 scheduler
+    // check must require zero drain.
+    auto state                      = publishMtpCacheSnapshot();
+    state.next_seq_len_upper_bound  = 14;
+    stream_->setMtpAsyncDeviceState(state);
+    stream_->incPendingAsyncBookkeeping();
+    EXPECT_FALSE(stream_->needsAsyncBookkeepingJoinForKvReservation());
+    stream_->decPendingAsyncBookkeepingAndMaybeRelease();
+
+    // Clamping by max_new_tokens: input=10, max_new_tokens=4 => maxTokenNum=14,
+    // so next_round=14 >= max_useful=14 must NOT over-allocate a second page.
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 4);
+    auto& clamped_resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(clamped_resource.initKVBlock().ok());
+    ASSERT_TRUE(clamped_resource.incrKVBlock().ok());
+    ASSERT_EQ(clamped_resource.kvCache().blocks(0, "full1").size(), 1u);
+    EXPECT_FALSE(stream_->needsProactiveMtpKvGrowth());
+    EXPECT_FALSE(stream_->proactiveGrowMtpKvBlock(/*coalesce_one_page=*/true));
+    EXPECT_EQ(clamped_resource.kvCache().blocks(0, "full1").size(), 1u);
+}
+
+TEST_F(StreamCacheResourceTest, ProactiveMtpKvGrowthOomIsNonFatalAndLeavesStreamHealthy) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
+    config.enable_linear_cache_reclaim = false;
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_TRUE(stream_->needsProactiveMtpKvGrowth());
+
+    const auto& tags  = cache_manager_->cacheConfig().groupTags();
+    const auto  index = std::distance(tags.begin(), std::find(tags.begin(), tags.end(), "full1"));
+    ASSERT_LT(index, tags.size());
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools()[index];
+    auto held = pool->malloc(pool->freeBlocksNum());
+    ASSERT_TRUE(held.has_value());
+    pool->incRef(*held);
+    auto release = std::shared_ptr<void>(nullptr, [pool, blocks = *held](void*) { pool->decRef(blocks); });
+
+    EXPECT_FALSE(stream_->proactiveGrowMtpKvBlock(/*coalesce_one_page=*/true));
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_EQ(stream_->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(resource.kvCache().blocks(0, "full1").size(), 1u);
+}
+
+TEST_F(StreamCacheResourceTest, CompletedMtpBookkeepingInvalidatesGrownPageTables) {
+    prepareLinearHistoryResource(/*enable_reclaim=*/false);
+    auto& resource = stream_->streamCacheResource();
+    commitLinearHistoryToken();
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    const auto before = resource.kvCache().blocks(0, "full1");
+    const auto state  = publishMtpCacheSnapshot();
+    commitLinearHistoryToken();
+    commitLinearHistoryToken();
+    ASSERT_GT(resource.singleBatchNeedBlocks(stream_->seqLength(), 0), 0);
+    ASSERT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+    EXPECT_GT(resource.kvCache().blocks(0, "full1").size(), before.size());
+    const auto after = stream_->getMtpAsyncDeviceState();
+    EXPECT_FALSE(after.next_kv_cache_block_id_gpu.defined());
+    EXPECT_FALSE(after.next_kv_cache_kernel_block_id_gpu.defined());
+    EXPECT_EQ(after.batch, state.batch);
+    EXPECT_EQ(after.batch_row, state.batch_row);
 }
 
 TEST_F(StreamCacheResourceTest, LinearHistoryReclaimDisabledFoldsHistoryToDecodeTail) {
@@ -4377,6 +4693,95 @@ TEST_F(StreamCacheResourceTest, testFailedP2PLoadRetainsPhysicalLeaseProof) {
     EXPECT_TRUE(stream_->streamCacheResource().p2pReleasePending());
     context->lease_hold_pending_.store(false);
     EXPECT_FALSE(stream_->streamCacheResource().p2pReleasePending());
+}
+
+TEST_F(StreamCacheResourceTest, testP2PSideChannelInstallsEngramPromptTail) {
+    prepareResource(/*reuse_cache=*/false, RoleType::DECODE);
+    stream_->generateConfig()->pd_separation = true;
+    stream_->generate_status_->status        = StreamState::LOADING_CACHE;
+
+    PrefillResultStore::SideChannelData data;
+    data.has_first_token    = true;
+    data.first_token_id     = 55;
+    data.engram_prompt_tail = {10, 111, 112, 20};
+    P2PConnectorStartLoadResponsePB response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+    completeP2PSideChannel(std::move(response));
+    ASSERT_FALSE(stream_->hasError());
+    EXPECT_TRUE(stream_->hasEngramPromptTail());
+    EXPECT_EQ(stream_->getEngramPromptTail(), (std::vector<int32_t>{10, 111, 112, 20}));
+}
+
+TEST_F(StreamCacheResourceTest, testP2PSideChannelRejectsMissingAndInvalidEngramPromptTail) {
+    prepareResource(/*reuse_cache=*/false, RoleType::DECODE);
+    auto make_engram_decode_stream = [&]() {
+        ResourceContext rc;
+        rc.cache_manager = cache_manager_;
+        rc.reuse_cache   = false;
+        rc.role_type     = RoleType::DECODE;
+
+        auto query                            = std::make_shared<GenerateInput>();
+        query->input_ids                      = torch::tensor(std::vector<int32_t>{10, 900, 901, 20}, torch::kInt32);
+        query->generate_config                = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation = true;
+        query->multimodal_token_layout        = MultimodalTokenLayout{{{1, 2}}};
+        query->text_tokens_mask               = torch::tensor(std::vector<int32_t>{1, 0, 0, 1}, torch::kInt32);
+
+        ModelConfig model_config;
+        model_config.attn_config.tokens_per_block            = 2;
+        model_config.attn_config.enable_engram_token_windows = true;
+        model_config.vocab_size                              = 1024;
+        model_config.max_seq_len                             = 2048;
+
+        auto stream = std::make_shared<NormalGenerateStream>(query, model_config, RuntimeConfig{}, rc, nullptr);
+        stream->generate_status_->status = StreamState::LOADING_CACHE;
+        return stream;
+    };
+
+    // Case 1: PD Remote ViT Engram stream missing engram_prompt_tail fails at load time
+    // without publishing the first token or entering the engine decode loop.
+    stream_ = make_engram_decode_stream();
+    {
+        PrefillResultStore::SideChannelData data;
+        data.has_first_token = true;
+        data.first_token_id  = 55;
+        P2PConnectorStartLoadResponsePB response;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+        completeP2PSideChannel(std::move(response));
+        EXPECT_TRUE(stream_->hasError());
+        EXPECT_EQ(stream_->statusInfo().code(), ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED);
+        EXPECT_EQ(stream_->seqLength(), stream_->inputLength());
+    }
+
+    // Case 2: Wrong-length engram_prompt_tail inside P2PSideChannelPayload is also rejected
+    // before applying the first token.
+    stream_ = make_engram_decode_stream();
+    {
+        PrefillResultStore::SideChannelData data;
+        data.has_first_token = true;
+        data.first_token_id  = 55;
+        P2PConnectorStartLoadResponsePB response;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+        auto result = std::make_shared<DecodeLoadHelper::Result>();
+        result->response.Swap(&response);
+        result->complete(true);
+        ASSERT_TRUE(result->success());
+        result->side_channel_payload.engram_prompt_tail = {10, 111};
+        auto broadcast = std::make_shared<P2PBroadcastClient::Result>("speculative-handoff");
+        auto context   = std::make_shared<P2PConnectorAsyncReadContext>(std::make_shared<KVCacheResource>(),
+                                                                      broadcast,
+                                                                      result,
+                                                                      std::make_shared<P2PConnectorMetricsCollector>(),
+                                                                      0,
+                                                                      true);
+        context->checkDone();
+        ASSERT_TRUE(context->success());
+        stream_->streamCacheResource().p2p_load_context_ = context;
+        ASSERT_TRUE(stream_->streamCacheResource().loadCacheDone());
+        EXPECT_TRUE(stream_->hasError());
+        EXPECT_EQ(stream_->statusInfo().code(), ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED);
+        EXPECT_EQ(stream_->seqLength(), stream_->inputLength());
+    }
 }
 
 }  // namespace rtp_llm

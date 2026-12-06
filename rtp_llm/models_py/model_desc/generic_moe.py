@@ -143,6 +143,11 @@ class GenericMoeLayer(nn.Module):
         )
         self.correction_bias = weights.get(W.e_score_correction_b)
         self.group_topk = GroupTopK() if self.correction_bias is not None else None
+        if self.group_topk is not None:
+            self.renormalize = self.config.has_moe_norm
+            self.num_expert_group = self.config.moe_n_group
+            self.topk_group = self.config.moe_topk_group
+            self.routed_scaling_factor = self.config.routed_scaling_factor
 
     def _create_fused_moe(
         self,
@@ -221,11 +226,11 @@ class GenericMoeLayer(nn.Module):
                 topk_ids=topk_ids,
                 scores=router_logits,
                 correction_bias=self.correction_bias,
-                n_group=self.config.moe_n_group,
-                topk_group=self.config.moe_topk_group,
+                n_group=self.num_expert_group,
+                topk_group=self.topk_group,
                 topk=self.top_k,
-                renormalize=self.config.has_moe_norm,
-                routed_scaling_factor=self.config.routed_scaling_factor,
+                renormalize=self.renormalize,
+                routed_scaling_factor=self.routed_scaling_factor,
             )
         else:
             self.select_topk(router_logits, topk_ids, topk_weights)
@@ -246,7 +251,11 @@ class GenericMoeLayer(nn.Module):
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
-        self, hidden_states: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+        self,
+        hidden_states: torch.Tensor,
+        expert_load: Optional[ExpertLoadContext] = None,
+        *,
+        skip_tp_allreduce: bool = False,
     ) -> torch.Tensor:
         topk_ids, topk_weights = self._route(hidden_states)
         # In pure-TP mode both the routed experts and the shared expert produce
@@ -259,7 +268,7 @@ class GenericMoeLayer(nn.Module):
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation="SiGLU",
-            skip_tp_allreduce=self.use_unified_tp_allreduce,
+            skip_tp_allreduce=skip_tp_allreduce or self.use_unified_tp_allreduce,
             expert_load=expert_load,
         )
         return experts_output

@@ -230,7 +230,137 @@ protected:
     }
 };
 
+TEST_F(NormalBatchStreamProcessorTest, testDeviceInputPlacementUsesStartupSnapshot) {
+    const char*       previous       = std::getenv("RTP_LLM_DEVICE_INPUT");
+    const bool        had_previous   = previous != nullptr;
+    const std::string previous_value = had_previous ? previous : "";
+    struct RestoreEnvironment {
+        bool        existed;
+        std::string value;
+        ~RestoreEnvironment() {
+            if (existed) {
+                setenv("RTP_LLM_DEVICE_INPUT", value.c_str(), 1);
+            } else {
+                unsetenv("RTP_LLM_DEVICE_INPUT");
+            }
+        }
+    } restore{had_previous, previous_value};
+
+    NormalModelInputGathererConfig config;
+    config.kv_cache_group_nums = 0;
+    config.vocab_size          = 128;
+    config.input_vocab_size    = 128;
+    setenv("RTP_LLM_DEVICE_INPUT", "0", 1);
+    NormalModelInputGatherer host_gatherer(config);
+    setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
+    NormalModelInputGatherer device_gatherer(config);
+    // Mutating the process environment must not change an existing collector.
+    unsetenv("RTP_LLM_DEVICE_INPUT");
+    ResourceContext resource_context;
+    ModelConfig     model_config;
+    model_config.max_seq_len = 128;
+    model_config.vocab_size  = 128;
+    RuntimeConfig runtime_config;
+    auto          query    = make_shared<GenerateInput>();
+    query->input_ids       = hostIntBuffer({1, 2, 3});
+    query->generate_config = make_shared<GenerateConfig>();
+    auto stream =
+        make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->setIsContextStream(false);
+    std::list<GenerateStreamPtr> streams{stream};
+    StreamGroups                 groups(streams);
+    TensorHolder                 host_holder;
+    TensorHolder                 device_holder;
+    auto                         host_input   = host_gatherer.gather(groups, host_holder);
+    auto                         device_input = device_gatherer.gather(groups, device_holder);
+    ASSERT_TRUE(host_input.ok());
+    ASSERT_TRUE(device_input.ok());
+    cuda_graph::graphDeviceSynchronize();
+    EXPECT_FALSE(host_input->lm_output_indexes.is_cuda());
+    EXPECT_TRUE(device_input->lm_output_indexes.is_cuda());
+    EXPECT_FALSE(host_input->combo_tokens.is_cuda());
+    EXPECT_TRUE(device_input->combo_tokens.is_cuda());
+}
+
 class OutputDispatchTest: public NormalBatchStreamProcessorTest, public ::testing::WithParamInterface<int> {};
+
+TEST_F(NormalBatchStreamProcessorTest, testNonemptyDeviceInputUsesStartupSnapshot) {
+    const char* previous = std::getenv("RTP_LLM_DEVICE_INPUT");
+    struct RestoreEnvironment {
+        bool        existed;
+        std::string value;
+        ~RestoreEnvironment() {
+            if (existed) {
+                setenv("RTP_LLM_DEVICE_INPUT", value.c_str(), 1);
+            } else {
+                unsetenv("RTP_LLM_DEVICE_INPUT");
+            }
+        }
+    } restore{previous != nullptr, previous ? previous : ""};
+
+    for (bool device_input : {false, true}) {
+        for (bool context : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "device_input=" << device_input << " context=" << context);
+            setenv("RTP_LLM_DEVICE_INPUT", device_input ? "1" : "0", 1);
+            NormalModelInputGathererConfig config;
+            config.kv_cache_group_nums = 0;
+            config.vocab_size          = 128;
+            config.input_vocab_size    = 128;
+            NormalModelInputGatherer gatherer(config);
+            setenv("RTP_LLM_DEVICE_INPUT", device_input ? "0" : "1", 1);
+
+            ResourceContext resource_context;
+            ModelConfig     model_config;
+            model_config.max_seq_len = 128;
+            model_config.vocab_size  = 128;
+            RuntimeConfig runtime_config;
+            auto          query    = make_shared<GenerateInput>();
+            query->input_ids       = hostIntBuffer({1, 2, 3});
+            query->generate_config = make_shared<GenerateConfig>();
+            auto stream =
+                make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+            stream->generate_status_->status = StreamState::RUNNING;
+            stream->setIsContextStream(context);
+            if (context) {
+                stream->setReuseLength(1);
+            } else {
+                const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+                stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+                    .last_sample_token_gpu = torch::full({1}, 42, cuda_i32),
+                    .next_seq_len_gpu      = torch::full({1}, 11, cuda_i32),
+                    .last_real_seq_len     = 10,
+                    .next_real_seq_len     = 11,
+                });
+            }
+            std::list<GenerateStreamPtr> streams{stream};
+            StreamGroups                 groups(streams);
+            TensorHolder                 holder;
+            auto                         input = gatherer.gather(groups, holder);
+            ASSERT_TRUE(input.ok()) << input.status();
+            // Keep pinned host inputs alive until all asynchronous publication
+            // and CUDA index construction have finished.
+            cuda_graph::graphDeviceSynchronize();
+            const bool expected_cuda = device_input && !context;
+            EXPECT_EQ(input->combo_tokens.is_cuda(), expected_cuda);
+            EXPECT_EQ(input->input_lengths.is_cuda(), expected_cuda);
+            EXPECT_EQ(input->lm_output_indexes.is_cuda(), expected_cuda);
+            EXPECT_EQ(input->combo_tokens.scalar_type(), torch::kInt32);
+            EXPECT_EQ(input->lm_output_indexes.scalar_type(), torch::kInt32);
+            EXPECT_EQ(toVec<int>(input->combo_tokens),
+                      context ? vector<int>({2, 3}) : vector<int>({device_input ? 42 : 3}));
+            EXPECT_EQ(toVec<int>(input->input_lengths), vector<int>({context ? 2 : 3}));
+            EXPECT_EQ(toVec<int>(input->lm_output_indexes), vector<int>({context ? 1 : 0}));
+            if (context) {
+                EXPECT_FALSE(input->prefix_lengths.is_cuda());
+                EXPECT_EQ(toVec<int>(input->prefix_lengths), vector<int>({1}));
+            } else {
+                EXPECT_EQ(input->sequence_lengths.is_cuda(), device_input);
+                EXPECT_EQ(toVec<int>(input->sequence_lengths), vector<int>({device_input ? 10 : 2}));
+            }
+        }
+    }
+}
 
 INSTANTIATE_TEST_SUITE_P(SerialAndParallel, OutputDispatchTest, ::testing::Values(0, 2));
 
@@ -2142,6 +2272,157 @@ TEST_F(NormalBatchStreamProcessorTest, EngramDeviceHistoryAdvancesWithoutHostBoo
               (std::vector<int32_t>{43, 42, 3, 2}));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, EngramSemanticWindowsViaConfigFlagAndMultimodal) {
+    ModelConfig model_config;
+    model_config.max_seq_len                             = 128;
+    model_config.vocab_size                              = 1024;
+    model_config.mm_model_config.is_multimodal           = true;
+    model_config.attn_config.enable_engram_token_windows = true;
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
+
+    // Case 1: mm_extra_input carries semantic IDs (works even when multimodal_features is empty,
+    // matching Remote ViT PD decode).
+    auto query_extra              = std::make_shared<GenerateInput>();
+    query_extra->input_ids        = hostIntBuffer({10, 900, 901, 20});
+    query_extra->generate_config  = std::make_shared<GenerateConfig>();
+    query_extra->mm_locs          = torch::tensor({1}, torch::kInt32);
+    query_extra->mm_extra_input   = std::vector<torch::Tensor>{torch::tensor({111, 112}, torch::kInt32)};
+    auto stream_extra             = std::make_shared<NormalGenerateStream>(
+        query_extra, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream_extra->generate_status_->status = StreamState::RUNNING;
+
+    // Case 2: text_tokens_mask == 0 without mm_extra_input maps media slots to -1 sentinel.
+    auto query_mask              = std::make_shared<GenerateInput>();
+    query_mask->input_ids        = hostIntBuffer({30, 950, 951, 40});
+    query_mask->generate_config  = std::make_shared<GenerateConfig>();
+    query_mask->text_tokens_mask = torch::tensor({1, 0, 0, 1}, torch::kInt32);
+    auto stream_mask             = std::make_shared<NormalGenerateStream>(
+        query_mask, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream_mask->generate_status_->status = StreamState::RUNNING;
+
+    {
+        std::list<GenerateStreamPtr> streams{stream_extra, stream_mask};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(inputs->engram_token_windows.sizes().vec(), (std::vector<int64_t>{8, 4}));
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows),
+                  (std::vector<int32_t>{
+                      10,  -1,  -1,  -1,
+                      111, 10,  -1,  -1,
+                      112, 111, 10,  -1,
+                      20,  112, 111, 10,
+                      30,  -1,  -1,  -1,
+                      -1,  30,  -1,  -1,
+                      -1,  -1,  30,  -1,
+                      40,  -1,  -1,  30,
+                  }));
+    }
+
+    // Verify first decode publication via NormalExecutor also preserves semantic IDs / -1.
+    stream_extra->setIsContextStream(false);
+    stream_mask->setIsContextStream(false);
+    EngineInitParams params;
+    params.model_config_ = model_config;
+    params.py_model      = py::none();
+    NormalExecutor executor(params, nullptr, true);
+    SamplerOutput  output;
+    auto           options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    output.token_ids       = torch::tensor({55, 66}, options);
+    executor.publishNormalDeviceState(StreamGroups({stream_extra, stream_mask}), output);
+    EXPECT_EQ(toVec<int32_t>(stream_extra->getNormalAsyncDeviceState().engram_token_window_gpu),
+              (std::vector<int32_t>{55, 20, 112, 111}));
+    EXPECT_EQ(toVec<int32_t>(stream_mask->getNormalAsyncDeviceState().engram_token_window_gpu),
+              (std::vector<int32_t>{66, 40, -1, -1}));
+}
+
+TEST_F(NormalBatchStreamProcessorTest, EngramPdRemoteVitUsesSideChannelPromptTailAndFailsLoudlyWhenMissing) {
+    ModelConfig model_config;
+    model_config.max_seq_len                             = 128;
+    model_config.vocab_size                              = 1024;
+    model_config.mm_model_config.is_multimodal           = true;
+    model_config.attn_config.enable_engram_token_windows = true;
+    PDSepConfig decode_pd_config;
+    decode_pd_config.role_type = RoleType::DECODE;
+    NormalBatchStreamProcessor processor(
+        model_config, decode_pd_config, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
+
+    ResourceContext decode_rc;
+    decode_rc.role_type = RoleType::DECODE;
+
+    auto make_pd_decode_stream = [&](bool with_prompt_tail) {
+        auto query                               = std::make_shared<GenerateInput>();
+        query->input_ids                         = hostIntBuffer({10, 900, 901, 20});
+        query->generate_config                   = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation    = true;
+        query->multimodal_token_layout           = MultimodalTokenLayout{{{1, 2}}};
+        query->text_tokens_mask                  = torch::tensor({1, 0, 0, 1}, torch::kInt32);
+        auto stream                              = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, decode_rc, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setIsContextStream(false);
+        // Simulate Prefill first token appended by applyP2PSideChannel (seqLength = 5).
+        stream->complete_token_ids_->data(0)[4] = 55;
+        stream->complete_token_ids_->setSeqLength(5);
+        if (with_prompt_tail) {
+            stream->setEngramPromptTail({10, 111, 112, 20});
+        }
+        return stream;
+    };
+
+    // With engram_prompt_tail installed by P2P side-channel, Decode matches Prefill semantic IDs.
+    auto stream_with_tail = make_pd_decode_stream(/*with_prompt_tail=*/true);
+    {
+        std::list<GenerateStreamPtr> streams{stream_with_tail};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows), (std::vector<int32_t>{55, 20, 112, 111}));
+    }
+
+    // Short multimodal prompt (1 <= prompt_len < 4): Prefill packs -1 sentinels at the left of tail.
+    {
+        auto query                            = std::make_shared<GenerateInput>();
+        query->input_ids                      = hostIntBuffer({10, 900});
+        query->generate_config                = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation = true;
+        query->multimodal_token_layout        = MultimodalTokenLayout{{{1, 1}}};
+        query->text_tokens_mask               = torch::tensor({1, 0}, torch::kInt32);
+        auto short_stream                     = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, decode_rc, nullptr);
+        short_stream->generate_status_->status = StreamState::RUNNING;
+        short_stream->setIsContextStream(false);
+        short_stream->complete_token_ids_->data(0)[2] = 55;
+        short_stream->complete_token_ids_->setSeqLength(3);
+        short_stream->setEngramPromptTail({-1, -1, 10, 111});
+
+        std::list<GenerateStreamPtr> streams{short_stream};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows), (std::vector<int32_t>{55, 111, 10, -1}));
+    }
+
+    // Without engram_prompt_tail, PD Remote ViT decode overlapping media returns an error status
+    // and marks the offending stream errored instead of throwing out of the engine loop.
+    auto stream_missing_tail = make_pd_decode_stream(/*with_prompt_tail=*/false);
+    {
+        std::list<GenerateStreamPtr> streams{stream_missing_tail};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        EXPECT_FALSE(inputs.ok());
+        EXPECT_TRUE(stream_missing_tail->hasError());
+    }
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
     ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
@@ -2344,8 +2625,10 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
     EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream, invalid_stream}).empty());
 
     {
-        ScopedEnvVar disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
-        EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream}).empty());
+        ScopedEnvVar               disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
+        NormalBatchStreamProcessor disabled_processor(
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+        EXPECT_TRUE(disabled_processor.prepareDeviceStateInputs({valid_stream}).empty());
     }
 }
 

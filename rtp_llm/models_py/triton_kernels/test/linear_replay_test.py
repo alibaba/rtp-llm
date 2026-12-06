@@ -75,6 +75,26 @@ class LinearReplayInputContractTest(unittest.TestCase):
             rebuild.__getitem__.return_value.assert_called_once()
             conv.__getitem__.return_value.assert_called_once()
             verify.__getitem__.return_value.assert_called_once()
+            banked_cache = SimpleNamespace(
+                k=empty((16, steps, heads, dim)),
+                u=empty((8, steps, value_heads, dim)),
+                g=empty((16, steps, value_heads, 1)),
+                conv_inputs=empty((8, steps, channels), torch.bfloat16),
+            )
+            with patch.object(
+                replay_module, "_rebuild_state_kernel"
+            ) as rebuild, patch.object(
+                replay_module, "_replay_conv_kernel"
+            ) as conv, patch.object(
+                replay_module, "_serial_verify_kernel"
+            ) as verify:
+                banked_output = linear_serial_replay(
+                    *args[:10], banked_cache, inputs, group_id=2, vector_gate=False
+                )
+            self.assertEqual(banked_output.shape, (batch * steps, value_heads, dim))
+            rebuild.__getitem__.assert_not_called()
+            conv.__getitem__.return_value.assert_called_once()
+            verify.__getitem__.return_value.assert_called_once()
             with self.assertRaisesRegex(ValueError, "cache group"):
                 linear_serial_replay(*args, group_id=3, vector_gate=False)
             short_cache = SimpleNamespace(
@@ -490,6 +510,11 @@ class LinearReplayTest(unittest.TestCase):
         self._run_rounds(True, 4, 4, 128, 128, banked=True)
 
     def test_qwen_verify_matches_production_decode_operators(self):
+        for banked in (False, True):
+            with self.subTest(banked=banked):
+                self._check_qwen_verify_matches_production(banked=banked)
+
+    def _check_qwen_verify_matches_production(self, *, banked: bool):
         steps = 5
         for state_dtype in (torch.float32, torch.bfloat16, torch.float16):
             for weight_dtype in (torch.float32, torch.bfloat16):
@@ -506,7 +531,7 @@ class LinearReplayTest(unittest.TestCase):
                         weights,
                         alog,
                         bias,
-                    ) = self._case(False, steps=steps)
+                    ) = self._case(False, steps=steps, banked=banked)
                     inputs.slot_ids[-1] = 5
                     ssm = ssm.to(state_dtype)
                     weights = weights.to(weight_dtype)
@@ -620,6 +645,8 @@ class LinearReplayTest(unittest.TestCase):
                     inputs.state_read_block_ids[1].copy_(anchors)
                     inputs.active_block_ids[1].copy_(destination)
                     inputs.history_valid_lengths.fill_(steps)
+                    if banked:
+                        inputs.history_log_banks.fill_(1)
                     inputs.init_kinds.zero_()
                     for accepted in range(1, steps + 1):
                         inputs.prev_accept_lengths.fill_(accepted)
@@ -770,6 +797,12 @@ class LinearReplayTest(unittest.TestCase):
 
     def test_qwen_grouped_heads_and_scalar_gate(self):
         self._run_rounds(False, 4, 4, 128, 128)
+
+    def test_qwen_banked_fused_multiround(self):
+        self._run_rounds(False, 4, 4, 128, 128, banked=True)
+
+    def test_qwen_banked_fused_cuda_graph_multiround(self):
+        self._run_rounds(False, 4, 4, 128, 128, use_cuda_graph=True, banked=True)
 
     def test_kda_cuda_graph_multiround_accept_and_slot_reordering(self):
         self._run_rounds(True, 4, 4, 128, 128, use_cuda_graph=True, banked=True)

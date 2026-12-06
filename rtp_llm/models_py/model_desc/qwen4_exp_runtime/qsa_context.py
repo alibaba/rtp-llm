@@ -40,10 +40,19 @@ from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 from . import qsa_decode, qsa_geometry, qsa_prefill, qsa_target
 from .qsa_cache_views import _same_tensor_metadata
 from .qsa_plans import IncrementalPrefillPlan, TargetVerifyPlan
+from .qsa_step_plan import host_input_mirror
 
 
 @dataclass(frozen=True)
 class Qwen4ExpQSARuntimeContext:
+    """Per-layer QSA runtime wiring.
+
+    The model recreates one context per attention layer, so layer-independent
+    prefill metadata is NOT cached here: the frozen per-step plans live in
+    :mod:`.qsa_step_plan` (keyed by the step's ``main_inputs`` identity),
+    following the same freeze-once rationale as ``_target_verify_plan``.
+    """
+
     main_cache: LayerKVCache
     main_inputs: PyAttentionInputs
     indexer_kv_cache: LayerKVCache
@@ -72,6 +81,32 @@ class Qwen4ExpQSARuntimeContext:
         return DeviceChecks() if checks is None else checks
 
     def host_values(self, tensor: torch.Tensor) -> list[int]:
+        if tensor.is_cuda:
+            try:
+                is_prefill = bool(self.main_inputs.is_prefill)
+            except AttributeError:
+                is_prefill = False
+            try:
+                is_cuda_graph = bool(self.main_inputs.is_cuda_graph)
+            except AttributeError:
+                is_cuda_graph = False
+            if is_prefill and not is_cuda_graph:
+                try:
+                    input_lengths = self.main_inputs.input_lengths
+                except AttributeError:
+                    input_lengths = None
+                if tensor is input_lengths:
+                    return host_input_mirror(
+                        self.main_inputs, "input_lengths"
+                    ).tolist()
+                try:
+                    prefix_lengths = self.main_inputs.prefix_lengths
+                except AttributeError:
+                    prefix_lengths = None
+                if tensor is prefix_lengths:
+                    return host_input_mirror(
+                        self.main_inputs, "prefix_lengths"
+                    ).tolist()
         # This cache belongs to one forward invocation, never a graph buffer's
         # address across steps. Keep the tensor owner alongside the host values.
         cache = self.metadata_cache
@@ -338,9 +373,15 @@ class Qwen4ExpQSARuntimeContext:
         *,
         indexer: Any,
         rope_config: Any,
+        raw_query: bool = False,
     ) -> torch.Tensor:
         return qsa_prefill.select_prefix_reuse_prefill_tokens(
-            self, q, raw_keys, indexer=indexer, rope_config=rope_config
+            self,
+            q,
+            raw_keys,
+            indexer=indexer,
+            rope_config=rope_config,
+            raw_query=raw_query,
         )
 
     def select_draft_prefix_reuse_prefill_tokens(
@@ -364,6 +405,7 @@ class Qwen4ExpQSARuntimeContext:
         rope_config: Any,
         draft: bool,
         draft_prefix_reuse: bool = False,
+        raw_query: bool = False,
     ) -> torch.Tensor:
         return qsa_prefill._incremental_prefill_selection(
             self,
@@ -373,6 +415,7 @@ class Qwen4ExpQSARuntimeContext:
             rope_config=rope_config,
             draft=draft,
             draft_prefix_reuse=draft_prefix_reuse,
+            raw_query=raw_query,
         )
 
     def select_decode_tokens(
@@ -382,9 +425,15 @@ class Qwen4ExpQSARuntimeContext:
         *,
         indexer: Any,
         rope_config: Any,
+        raw_query: bool = False,
     ) -> torch.Tensor:
         return qsa_decode.select_decode_tokens(
-            self, q, raw_keys, indexer=indexer, rope_config=rope_config
+            self,
+            q,
+            raw_keys,
+            indexer=indexer,
+            rope_config=rope_config,
+            raw_query=raw_query,
         )
 
     def select_target_verify_tokens(

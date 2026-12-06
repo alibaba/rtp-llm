@@ -42,6 +42,8 @@ class DenseMLP(nn.Module):
     - For GELU (Gelu): Uses intermediate_proj + GELU activation + output_proj
     """
 
+    _fuse_silu_quant: bool = False
+
     def __init__(
         self,
         activation_type: ActivationType,

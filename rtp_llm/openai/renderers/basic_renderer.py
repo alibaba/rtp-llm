@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 import jinja2
 from jinja2.exceptions import TemplateError
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from packaging import version
 
@@ -20,6 +21,16 @@ from rtp_llm.openai.renderers.custom_renderer import (
 )
 from rtp_llm.ops import MMPreprocessConfig
 from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+class GenerationExtension(Extension):
+    """Support HuggingFace's {% generation %}...{% endgeneration %} template tags."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
 
 DEFAULT_CHAT_API_TEMPLATE = (
     "{% for message in messages %}"
@@ -164,7 +175,11 @@ class BasicRenderer(CustomChatRenderer):
         jinja_env = ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"],
+            extensions=[
+                "jinja2.ext.do",
+                "jinja2.ext.loopcontrols",
+                GenerationExtension,
+            ],
         )
         jinja_env.globals["raise_exception"] = raise_exception
         return jinja_env.from_string(chat_template)

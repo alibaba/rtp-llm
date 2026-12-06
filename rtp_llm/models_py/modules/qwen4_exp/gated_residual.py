@@ -58,6 +58,7 @@ class Qwen4GatedResidual(GatedResidual):
         # optional FP8 scale. Other layouts keep the shared implementation.
         if (
             not self._has_forward_hooks()
+            and torch.is_tensor(sublayer_out)
             and self.down_projection is None
             and self.hc_mult == 4
         ):
@@ -71,6 +72,7 @@ class Qwen4GatedResidual(GatedResidual):
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
+                collect_scale=False,
             )
             if result is not None:
                 residual, normed, _ = result

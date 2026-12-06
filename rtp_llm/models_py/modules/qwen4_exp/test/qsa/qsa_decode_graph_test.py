@@ -35,7 +35,13 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             head_dim=128,
             n_heads=4,
             compress_ratio=4,
-            token_budget=8,
+            # Use the production budget for the Hopper selector.
+            token_budget=(
+                2048
+                if torch.version.hip is None
+                and torch.cuda.get_device_capability() == (9, 0)
+                else 8
+            ),
             k_norm_gamma=(torch.randn(128, device="cuda") * 0.1).bfloat16(),
             norm_eps=1e-6,
         )
@@ -53,13 +59,14 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
         self.q = torch.randn(1, 4, 128, dtype=torch.bfloat16, device="cuda")
         self.raw = torch.randn(1, 128, dtype=torch.bfloat16, device="cuda")
 
-    def _context(self, graph, kv=None, state=None, *, draft=False):
+    def _context(self, graph, kv=None, state=None, *, exact=True, draft=False):
         def inputs(kv_map=None, state_map=None):
             return SimpleNamespace(
                 is_prefill=False,
                 is_target_verify=False,
                 is_cuda_graph=graph,
                 is_s_padded=graph,
+                is_exact_cuda_graph_batch=graph and exact,
                 context_parallel_info=None,
                 cache_store_inputs=None,
                 input_lengths=self.input_lengths,
@@ -90,6 +97,94 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             indexer_state_inputs=inputs(state_map=self.state_table),
             is_mtp_draft=draft,
         )
+
+    @skipUnless(torch.version.hip is not None, "ROCm ordinary-decode contract")
+    def test_rocm_actual_owner_batch1_16_page_replay(self):
+        for batch in (1, 16):
+            with self.subTest(batch=batch):
+                self.lengths = torch.full((batch,), 131, dtype=torch.int32).pin_memory()
+                self.lengths_device = (self.lengths + 1).cuda()
+                self.input_lengths = torch.ones(batch, dtype=torch.int32).pin_memory()
+                self.positions = torch.full(
+                    (batch * 3,), 131, dtype=torch.int32, device="cuda"
+                )
+                self.kv_table = torch.arange(
+                    1, batch * 2 + 1, dtype=torch.int32, device="cuda"
+                ).view(batch, 2)
+                self.state_table = self.kv_table.clone()
+                self.kv = (
+                    torch.randn(
+                        batch * 2 + 1, 32, 128, dtype=torch.bfloat16, device="cuda"
+                    )
+                    .view(torch.uint8)
+                    .reshape(batch * 2 + 1, -1)
+                )
+                self.state = torch.randn(
+                    batch * 2 + 1, 8 * 128, dtype=torch.float32, device="cuda"
+                )
+                self.q = torch.randn(batch, 4, 128, dtype=torch.bfloat16, device="cuda")
+                self.raw = torch.randn(batch, 128, dtype=torch.bfloat16, device="cuda")
+                self.indexer.token_budget = 2048
+                context = self._context(True)
+                original_kv, original_state = self.kv.clone(), self.state.clone()
+                # No mocked writer/score/topk: exercise the actual owner and
+                # its HIP Torch snapshot/topk fallbacks through capture.
+                context.select_decode_tokens(
+                    self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+                )
+                context.finalize_side_cache()
+                self.kv.copy_(original_kv)
+                self.state.copy_(original_state)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    selected = context.select_decode_tokens(
+                        self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+                    )
+                undo = context._side_cache_undo
+                context.finalize_side_cache()
+                # Capture capacity covers all replay lengths; real inputs,
+                # physical pages and the group-completion branch still change.
+                for length in (127, 128, 131):
+                    self.kv.copy_(original_kv)
+                    self.state.copy_(original_state)
+                    self.lengths.fill_(length)
+                    self.lengths_device.fill_(length + 1)
+                    self.positions.fill_(length)
+                    self.raw.normal_()
+                    self.q.normal_()
+                    self.kv_table.copy_(self.kv_table.flip(1))
+                    self.state_table.copy_(self.state_table.flip(1))
+                    graph.replay()
+                    expected_kv, expected_state = (
+                        original_kv.clone(),
+                        original_state.clone(),
+                    )
+                    eager = self._context(False, expected_kv, expected_state)
+                    expected = eager.select_decode_tokens(
+                        self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+                    )
+                    # All completed blocks fit within the budget. Equal-score
+                    # order may differ with captured/eager score widths; the
+                    # selected token set and cache bytes must be identical.
+                    torch.testing.assert_close(
+                        selected.sort(-1).values,
+                        expected.sort(-1).values,
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(self.kv, expected_kv, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        self.state, expected_state, rtol=0, atol=0
+                    )
+                    from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+                        restore_indexer_cache,
+                    )
+
+                    restore_indexer_cache(undo)
+                    torch.testing.assert_close(self.kv, original_kv, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        self.state, original_state, rtol=0, atol=0
+                    )
 
     def test_draft_graph_replays_engine_positions_and_side_cache(self):
         self._check_draft_graph_replay(False)
@@ -249,7 +344,15 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             torch.testing.assert_close(self.kv, initial_kv, rtol=0, atol=0)
             torch.testing.assert_close(self.state, initial_state, rtol=0, atol=0)
 
-    def _check_draft_graph_replay(self, use_cached_frequency):
+    def test_draft_graph_raw_query_preserves_selected_and_cache_bytes(self):
+        if torch.version.hip is not None or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            self.skipTest("SM90 draft query fusion")
+        self._check_draft_graph_replay(True, raw_query=True)
+
+    def _check_draft_graph_replay(self, use_cached_frequency, *, raw_query=False):
         self.raw = torch.randn(1, 256, dtype=torch.bfloat16, device="cuda")[:, ::2]
         self.assertFalse(self.raw.is_contiguous())
         self.rope = SimpleNamespace(
@@ -266,11 +369,19 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
             weights = torch.full((1, 4), 1.0 / 128**0.5, device="cuda")
             self.indexer.rope_inv_freq = lambda config: frequency
             self.indexer.score_weights = lambda rows, device: weights[:rows]
+        if raw_query:
+            self.indexer.q_norm_gamma = (
+                torch.randn(128, device="cuda") * 0.07
+            ).bfloat16()
         # Draft transport positions need not equal logical main-cache rows.
         self.positions = torch.tensor([13, 13, 13], dtype=torch.int32, device="cuda")
         context = self._context(True, draft=True)
         context.select_decode_tokens(
-            self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+            self.q,
+            self.raw,
+            indexer=self.indexer,
+            rope_config=self.rope,
+            raw_query=raw_query,
         )
         context.finalize_side_cache()
         initial_kv = self.kv.clone()
@@ -278,7 +389,11 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             selected = context.select_decode_tokens(
-                self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+                self.q,
+                self.raw,
+                indexer=self.indexer,
+                rope_config=self.rope,
+                raw_query=raw_query,
             )
         context.finalize_side_cache()
 
@@ -290,6 +405,10 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
         self.lengths_device.copy_((self.lengths + 1).cuda())
         self.positions.fill_(17)
         graph.replay()
+        torch.cuda.synchronize()
+        # CPU metadata stays at capture values until the eager reference. This
+        # catches a hidden H2D inside the captured indexer/side-cache writer.
+        self.lengths[0] = 8
 
         if use_cached_frequency:
             # The reference rebuilds frequencies and constants as before.
@@ -298,8 +417,17 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
         eager_kv = initial_kv.clone()
         eager_state = initial_state.clone()
         eager = self._context(False, eager_kv, eager_state, draft=True)
+        reference_q = self.q
+        if raw_query:
+            from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
+                exact_head_rms_norm,
+            )
+
+            reference_q = exact_head_rms_norm(
+                self.q, self.indexer.q_norm_gamma, self.indexer.norm_eps
+            )
         expected = eager.select_decode_tokens(
-            self.q, self.raw, indexer=self.indexer, rope_config=self.rope
+            reference_q, self.raw, indexer=self.indexer, rope_config=self.rope
         )
         torch.testing.assert_close(selected, expected, rtol=0, atol=0)
         torch.testing.assert_close(self.kv, eager_kv, rtol=0, atol=0)
@@ -328,6 +456,8 @@ class Qwen4ExpQSADecodeGraphTest(TestCase):
         self.lengths_device.copy_((self.lengths + 1).cuda())
         self.positions.fill_(8)
         graph.replay()
+        torch.cuda.synchronize()
+        self.lengths[0] = 8
 
         reference_kv = initial_kv.clone()
         reference_state = initial_state.clone()

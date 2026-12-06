@@ -235,6 +235,148 @@ class SharedExpertOverlapTest(unittest.TestCase):
                 self.assertIs(layer(x), sentinel)
             self.assertEqual(fallback.call_count, len(inputs))
 
+    def test_tp_fp8_packed_shared_overlap_preserves_branch_rounding_and_replay(self):
+        layer = make_layer()
+        layer._shared_stream = None
+        layer._ep_shared_stream = _shared_stream_for_device(torch.cuda.current_device())
+        layer._ep_shared_input_ready = torch.cuda.Event()
+        layer._ep_shared_output_ready = torch.cuda.Event()
+        layer._ep_shared_max_tokens = 128
+        layer._tp_shared_pack_reduce = True
+        layer.fused_moe = SimpleNamespace(
+            __call__=lambda x, *a, **kw: x * 0.35,
+        )
+        with patch.object(
+            GenericMoeLayer,
+            "_forward_routed",
+            side_effect=lambda x, skip_tp_allreduce=False: (
+                x * 0.35 if skip_tp_allreduce else (x * 0.35) * 2.0
+            ),
+        ):
+            comm = SimpleNamespace(
+                should_use=lambda t: t.shape[0] <= 256,
+                all_reduce=lambda t: t * 2.0,
+            )
+            layer._tp_shared_packed_comm = comm
+            for rows in (1, 4, 32, 128):
+                x = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+                for _ in range(2):
+                    layer(x)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = layer(x)
+                x.normal_()
+                graph.replay()
+                routed_ref = (x * 0.35) * 2.0
+                shared_local = layer._gate_shared_expert_output(
+                    x, layer.shared_expert(x, skip_allreduce=True)
+                )
+                expected = routed_ref + shared_local * 2.0
+                self.assertTrue(
+                    torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
+                )
+                graph.reset()
+
+    def test_tp_fp8_overlap_and_gate_fusion_support_qwen4_dense_mlp_and_bf16_gate(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.deepgemm_masked_executor_v2 import (
+            DeepGemmMaskedExecutorV2,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+            PureTpRouterFp8PerBlock,
+        )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP
+        from rtp_llm.models_py.modules.qwen4_exp.moe import shared_overlap
+
+        layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
+        torch.nn.Module.__init__(layer)
+        layer._sm90_mega_moe = None
+        layer._fuse_ep_shared_gate = True
+        layer.parallelism_config = SimpleNamespace(
+            tp_size=2, ep_size=2, dp_size=1, local_world_size=2
+        )
+        layer.use_ep_shared_allreduce = True
+        layer.use_unified_tp_allreduce = False
+        layer.config = SimpleNamespace(
+            eplb_config=SimpleNamespace(enable_eplb=lambda: False)
+        )
+        layer.fake_balance_expert = None
+        router = PureTpRouterFp8PerBlock.__new__(PureTpRouterFp8PerBlock)
+        self.assertTrue(router.supports_skip_tp_allreduce)
+        executor = DeepGemmMaskedExecutorV2.__new__(DeepGemmMaskedExecutorV2)
+        layer.fused_moe = SimpleNamespace(router=router, fused_experts=executor)
+
+        shared = Qwen4DenseMLP.__new__(Qwen4DenseMLP)
+        torch.nn.Module.__init__(shared)
+        shared.up_proj = Fp8Linear(
+            torch.zeros(640, 2560, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.tensor([0.05], device="cuda"),
+        )
+        shared.down_proj = Fp8Linear(
+            torch.zeros(2560, 320, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.tensor([0.05], device="cuda"),
+        )
+        layer.shared_expert = shared
+        gate_w = torch.randn(2560, 1, device="cuda", dtype=torch.bfloat16) * 0.1
+        layer.shared_expert_gate = CudaF16Linear(gate_w)
+
+        with (
+            patch.object(
+                shared_overlap, "cached_device_capability", return_value=(9, 0)
+            ),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.moe.moe_tp_reduce.prepare_moe_communicator",
+                return_value=None,
+            ),
+        ):
+            self.assertTrue(layer._prepare_tp_fp8_shared_overlap())
+
+        x = torch.randn(4, 2560, device="cuda", dtype=torch.bfloat16)
+        shared_out = torch.randn(4, 2560, device="cuda", dtype=torch.bfloat16)
+        sentinel = torch.empty_like(shared_out)
+        with patch.object(
+            shared_overlap, "try_linear_shared_sigmoid_mul", return_value=sentinel
+        ) as fused_linear:
+            got = layer._gate_shared_expert_output(x, shared_out)
+            self.assertIs(got, sentinel)
+            fused_linear.assert_called_once()
+            self.assertIs(fused_linear.call_args[0][1], layer.shared_expert_gate.weight)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_prequantized_input_scale_survives_intervening_dynamic_quant(self):
+        """Rows > 512 share main stream: down_proj must not clobber gate's scale."""
+        from rtp_llm.models_py.modules.base.common.fp8_linear import (
+            _prequantized_fp8_input,
+            prequantize_fp8_linear_input,
+        )
+
+        torch.manual_seed(0)
+        x = torch.randn(600, 2560, device="cuda", dtype=torch.bfloat16)
+        gate_w = (torch.randn(512, 2560, device="cuda") * 0.2).to(torch.float8_e4m3fn)
+        down_w = (torch.randn(2560, 320, device="cuda") * 0.2).to(torch.float8_e4m3fn)
+        gate = Fp8Linear(gate_w, torch.tensor([0.05], device="cuda"))
+        down = Fp8Linear(down_w, torch.tensor([0.05], device="cuda"))
+
+        expected = gate(x)
+        entry = prequantize_fp8_linear_input(gate, x)
+        self.assertIsNotNone(entry)
+        scope = _prequantized_fp8_input.set(entry)
+        try:
+            # Intervening dynamic per-tensor FP8 quant on the same stream with
+            # a 50x different magnitude (simulating shared_expert.down_proj).
+            activated = torch.randn(600, 320, device="cuda", dtype=torch.bfloat16) * 50.0
+            _ = down(activated)
+            actual = gate(x)
+        finally:
+            _prequantized_fp8_input.reset(scope)
+
+        self.assertTrue(
+            torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)),
+            f"max abs diff={(actual.float() - expected.float()).abs().max().item()}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,26 +31,70 @@ class MoeTopkTritonTest(unittest.TestCase):
     def test_large_prefill_batches_use_fused_routing_and_match_native(self):
         for rows in (8192, 12288, 16384):
             for dtype in (torch.bfloat16, torch.float32):
-                with self.subTest(rows=rows, dtype=dtype):
-                    logits = torch.randn(rows, 512, device="cuda", dtype=dtype)
-                    logits[0] = 0
-                    ids = torch.empty(rows, 10, device="cuda", dtype=torch.int32)
-                    weights = torch.empty(rows, 10, device="cuda")
-                    with patch.object(
-                        self.native,
-                        "forward",
-                        side_effect=AssertionError("large prefill fell back to native"),
-                    ):
-                        self.fused(logits, ids, weights)
-                    self.compare(logits, ids, weights)
+                for ids_dtype in (torch.int32, torch.int64):
+                    with self.subTest(rows=rows, dtype=dtype, ids_dtype=ids_dtype):
+                        logits = torch.randn(rows, 512, device="cuda", dtype=dtype)
+                        logits[0] = 0
+                        ids = torch.empty(rows, 10, device="cuda", dtype=ids_dtype)
+                        weights = torch.empty(rows, 10, device="cuda")
+                        with patch.object(self.native, "forward") as fallback:
+                            self.fused(logits, ids, weights)
+                            fallback.assert_not_called()
+                        self.compare(logits, ids, weights)
 
     def test_batches_above_prefill_limit_delegate(self):
-        logits = torch.empty(16385, 512, device="cuda", dtype=torch.bfloat16)
-        ids = torch.empty(16385, 10, device="cuda", dtype=torch.int32)
-        weights = torch.empty(16385, 10, device="cuda")
+        logits = torch.empty(32769, 512, device="cuda", dtype=torch.bfloat16)
+        ids = torch.empty(32769, 10, device="cuda", dtype=torch.int32)
+        weights = torch.empty(32769, 10, device="cuda")
         with patch.object(self.native, "forward") as call:
             self.fused(logits, ids, weights)
         call.assert_called_once_with(logits, ids, weights)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "requires SM90",
+    )
+    def test_long_prefill_preserves_native_weights_and_ids(self):
+        for rows, dtype in ((8193, torch.float32), (32768, torch.bfloat16)):
+            with self.subTest(rows=rows, dtype=dtype):
+                logits = torch.randn(rows, 512, device="cuda", dtype=dtype)
+                logits[0] = 0
+                logits[1] = float("-inf")
+                logits[2, 1] = float("nan")
+                logits[3, 2] = float("inf")
+                logits[4] = -91
+                logits[4, 6] = -89
+                logits[4, 7] = 0
+                ids = torch.empty(rows, 10, device="cuda", dtype=torch.int32)
+                weights = torch.empty(rows, 10, device="cuda")
+                expected_ids = torch.empty_like(ids)
+                expected_weights = torch.empty_like(weights)
+                self.native(logits, expected_ids, expected_weights)
+                with patch.object(self.native, "forward") as fallback:
+                    self.fused(logits, ids, weights)
+                    fallback.assert_not_called()
+                torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    weights, expected_weights, atol=2e-7, rtol=2e-6, equal_nan=True
+                )
+
+    def test_nonfinite_logits_preserve_native_routing_and_bounded_ids(self):
+        logits = torch.randn(7, 512, device="cuda")
+        logits[0] = float("nan")
+        logits[1, 0] = float("nan")
+        logits[2, 0] = float("inf")
+        logits[3] = float("-inf")
+        ids = torch.empty(7, 10, device="cuda", dtype=torch.int32)
+        weights = torch.empty(7, 10, device="cuda")
+        self.fused(logits, ids, weights)
+        expected_ids = torch.empty_like(ids)
+        expected_weights = torch.empty_like(weights)
+        self.native(logits, expected_ids, expected_weights)
+        torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
+        torch.testing.assert_close(
+            weights, expected_weights, atol=2e-7, rtol=2e-6, equal_nan=True
+        )
+        self.assertTrue(((ids >= 0) & (ids < 512)).all())
 
     def test_unsupported_geometry_delegates_without_touching_outputs(self):
         class Native(nn.Module):
@@ -93,7 +137,7 @@ class MoeTopkTritonTest(unittest.TestCase):
                     call.assert_called_once()
                 self.compare(logits, ids, weights)
         with patch.object(self.native, "forward") as call:
-            self.fused(logits, ids.long(), weights)
+            self.fused(logits, ids.to(torch.int16), weights)
             call.assert_called_once()
 
 

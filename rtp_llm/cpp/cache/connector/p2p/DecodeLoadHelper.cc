@@ -8,8 +8,10 @@
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include <grpc++/grpc++.h>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace rtp_llm {
@@ -313,6 +315,21 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
                 size_t      count = tensor_pb.int32_data().size() / sizeof(int32_t);
                 side_channel_payload.position_ids.assign(data, data + count);
             }
+        }
+
+        auto it_engram_tail = payload.tensors().find("engram_prompt_tail");
+        if (it_engram_tail != payload.tensors().end() && it_engram_tail->second.has_tensor()) {
+            const auto&      tensor_pb             = it_engram_tail->second.tensor();
+            constexpr size_t kEngramPromptTailSize = 4;
+            if (tensor_pb.data_type() != TensorPB::INT32) {
+                throw std::runtime_error("invalid engram_prompt_tail tensor data_type");
+            }
+            const auto& raw_bytes = tensor_pb.int32_data();
+            if (raw_bytes.size() != kEngramPromptTailSize * sizeof(int32_t)) {
+                throw std::runtime_error("invalid engram_prompt_tail byte size: " + std::to_string(raw_bytes.size()));
+            }
+            side_channel_payload.engram_prompt_tail.resize(kEngramPromptTailSize);
+            std::memcpy(side_channel_payload.engram_prompt_tail.data(), raw_bytes.data(), raw_bytes.size());
         }
     }
 

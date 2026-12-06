@@ -4,6 +4,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from rtp_llm.models_py.modules.qwen4_exp.qsa.main_qk_cache import prepare_main_qk_cache
+
 from rtp_llm.models_py.modules.qwen4_exp.test.support.main_qk_cache import (
     MainQkCacheFixture,
 )
@@ -13,8 +15,8 @@ from rtp_llm.ops.fused_rope_kvcache_op import _get_fused_rope_kvcache
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
     def setUp(self):
-        if torch.cuda.get_device_capability() != (12, 0):
-            self.skipTest("SM120 native math contract")
+        if torch.cuda.get_device_capability() not in ((9, 0), (12, 0)):
+            self.skipTest("SM90/SM120 required")
         torch.manual_seed(81002)
         self.init_fixture()
 
@@ -310,6 +312,88 @@ class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
                     qk_norm=norm,
                 )
         norm.assert_called_once_with(c[2])
+
+    def test_sm90_bf16_cache_page64_and_c32_verify(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 required")
+        for page_size, shape_fn in (
+            (128, lambda p: (p, 2, 1, 128, 256)),
+            (64, lambda p: (p, 32768)),
+        ):
+            c = list(self.case(6, 32, 4, [63 + i for i in range(32)]))
+            cfg, norm, source, positions, params, original, table, lens, _ = c
+            cfg.kernel_tokens_per_block = page_size
+            original = type(original)(cfg)
+            columns = (max(63 + i for i in range(32)) + 4 + page_size - 1) // page_size
+            pages = 1 + 32 * columns
+            table = torch.arange(1, pages, device="cuda", dtype=torch.int32).view(
+                32, columns
+            )
+            params.kv_cache_offset = (
+                _get_fused_rope_kvcache().convert_offset_to_block_array(table)
+            )
+            dut_backing = (
+                torch.randn(*shape_fn(pages), device="cuda", dtype=torch.bfloat16) * 0.2
+            )
+            ref_backing = dut_backing.clone()
+            ref_cache = SimpleNamespace(kv_cache_base=ref_backing, kv_scale_base=None)
+            plan = SimpleNamespace(kv_lens=lens, block_table=table, page_size=page_size)
+            op = prepare_main_qk_cache(
+                source,
+                positions,
+                norm,
+                cfg.rope_config,
+                dut_backing,
+                None,
+                plan,
+                params,
+            )
+            self.assertIsNotNone(op)
+            actual = op.run()
+            expected = original.forward(norm(source.clone()), ref_cache, params)
+            torch.testing.assert_close(actual, expected[:, :1536], rtol=0, atol=0)
+            torch.testing.assert_close(dut_backing, ref_backing, rtol=0, atol=0)
+
+    def test_sm90_pdl_waits_for_adjacent_lens_producer_when_meta_not_pre_ready(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("SM90 PDL test requires Hopper GPU")
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _delayed_lens_producer(DST, SRC, N: tl.constexpr, SPIN: tl.constexpr):
+            tl.extra.cuda.gdc_launch_dependents()
+            acc = tl.zeros((), dtype=tl.int32)
+            for i in range(SPIN):
+                acc = acc + (i & 1)
+            offs = tl.arange(0, N)
+            vals = tl.load(SRC + offs) + (acc - acc)
+            tl.store(DST + offs, vals)
+
+        cfg, norm, source, positions, params, original, table, target_lens, _ = (
+            self.case(12, 4, 4, [63, 127, 128, 255])
+        )
+        n = int(target_lens.numel())
+        live_lens = torch.zeros_like(target_lens)
+        pages = int(table.max().item()) + 2
+        dut_backing = (
+            torch.randn(pages, 2, 1, 128, 256, device="cuda", dtype=torch.bfloat16)
+            * 0.2
+        )
+        ref_backing = dut_backing.clone()
+        ref_cache = SimpleNamespace(kv_cache_base=ref_backing, kv_scale_base=None)
+        plan = SimpleNamespace(kv_lens=live_lens, block_table=table, page_size=128)
+        op = prepare_main_qk_cache(
+            source, positions, norm, cfg.rope_config, dut_backing, None, plan, params
+        )
+        self.assertIsNotNone(op)
+        self.assertFalse(op.pre_ready_meta)
+
+        _delayed_lens_producer[(1,)](live_lens, target_lens, N=n, SPIN=4096, launch_pdl=True)
+        actual = op.run()
+        expected = original.forward(norm(source.clone()), ref_cache, params)
+        torch.testing.assert_close(actual, expected[:, :3072], rtol=0, atol=0)
+        torch.testing.assert_close(dut_backing, ref_backing, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -219,6 +220,63 @@ class DraftPrefillGraphTest(unittest.TestCase):
         groups[INDEXER_STATE_TAG].kv_cache_block_id_device[1, 1] = 0
         with self.assertRaisesRegex(RuntimeError, "raw-state pages"):
             hook.prepare_cuda_graph(groups)
+
+    def test_supports_device_cuda_graph_inputs_and_strict_override(self):
+        hook, groups, delegate = self._replay()
+        delegate.supports_device_cuda_graph_inputs.return_value = True
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(hook.supports_device_cuda_graph_inputs())
+            hook.position_factor = 0
+            self.assertFalse(hook.supports_device_cuda_graph_inputs())
+            hook.position_factor = 3
+        with patch.dict(
+            os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}, clear=True
+        ):
+            self.assertFalse(hook.supports_device_cuda_graph_inputs())
+        delegate.supports_device_cuda_graph_inputs.return_value = False
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(hook.supports_device_cuda_graph_inputs())
+
+    def test_device_view_prepare_skips_host_mirror_validation(self):
+        hook, groups, delegate = self._replay()
+        anchor = groups["full"]
+        storage = anchor.combo_position_ids.data_ptr()
+        anchor.combo_position_ids.fill_(999)
+        fake_cuda = SimpleNamespace(is_cuda=True)
+        for group in groups.values():
+            group.input_lengths = fake_cuda
+            group.prefix_lengths = fake_cuda
+            group.cu_seqlens = fake_cuda
+        with patch.dict(os.environ, {}, clear=True):
+            hook.prepare_cuda_graph(groups)
+        expected = [7, 127, 128, 129, 130] + [0] * 7
+        torch.testing.assert_close(
+            anchor.combo_position_ids,
+            torch.tensor(expected, dtype=torch.int32).repeat_interleave(3),
+        )
+        self.assertEqual(anchor.combo_position_ids.data_ptr(), storage)
+        delegate.prepare_cuda_graph.assert_called_once_with(groups["full"])
+
+    def test_device_view_prepare_rejects_mismatched_positions_capacity(self):
+        hook, groups, delegate = self._replay()
+        fake_cuda = SimpleNamespace(is_cuda=True)
+        for group in groups.values():
+            group.input_lengths = fake_cuda
+            group.prefix_lengths = fake_cuda
+            group.cu_seqlens = fake_cuda
+        short_positions = torch.zeros(hook.token_capacity - 1, dtype=torch.int32)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "rtp_llm.models_py.model_desc.qwen4_exp_runtime.draft_prefill_graph.draft_graph_rows",
+                return_value=(None, None, None, short_positions, None),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "device positions capacity changed"
+            ):
+                hook.prepare_cuda_graph(groups)
+        delegate.prepare_cuda_graph.assert_not_called()
 
 
 if __name__ == "__main__":

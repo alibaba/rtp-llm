@@ -137,7 +137,9 @@ class QsaProjectionPairTest(unittest.TestCase):
             (2, 1),
             (3, 1),
             (32, 1),
-            (33, 0),
+            (33, 1),
+            (32768, 1),
+            (32784, 0),
         ):
             x = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
             with (

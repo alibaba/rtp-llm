@@ -117,10 +117,14 @@ void samplePreparedGroups(const SamplerInputs& inputs, std::vector<SamplingGroup
     const bool distribution = inputs.probability_output == SamplerProbabilityOutput::DISTRIBUTION
                               && enableCudaSampling() && !has_beams && inputs.skip_logits_probs_restore
                               && !inputs.return_original_all_probs && !inputs.cum_log_probs.defined();
+    const bool no_prob_point_mass = inputs.probability_output == SamplerProbabilityOutput::NONE && !has_beams
+                                    && !inputs.cum_log_probs.defined() && !inputs.return_original_all_probs
+                                    && !inputs.return_logprobs;
     output.token_ids_are_point_mass =
-        distribution && !inputs.return_logprobs && std::all_of(groups.begin(), groups.end(), [](const auto& group) {
-            return std::get<GreedyParams>(group.params).mode.all_top_k_one;
-        });
+        (distribution || no_prob_point_mass) && !inputs.return_logprobs && !groups.empty()
+        && std::all_of(groups.begin(), groups.end(), [](const auto& group) {
+               return std::get<GreedyParams>(group.params).mode.all_top_k_one;
+           });
     const bool compact = distribution && inputs.force_topk > 0 && inputs.force_topk <= 4096
                          && inputs.force_topk < inputs.logits.size(1)
                          && std::all_of(groups.begin(), groups.end(), [](const auto& group) {
@@ -153,7 +157,8 @@ void samplePreparedGroups(const SamplerInputs& inputs, std::vector<SamplingGroup
             if (inputs.return_logprobs) {
                 sampling_probs.push_back(greedy_output.sampling_probs);
             }
-            output.token_ids_are_point_mass = output.token_ids_are_point_mass && greedy_output.all_probs_point_mass;
+            output.token_ids_are_point_mass =
+                output.token_ids_are_point_mass && (no_prob_point_mass || greedy_output.all_probs_point_mass);
             if (greedy_output.success.defined()) {
                 success.copy_(greedy_output.success);
             } else {
@@ -193,7 +198,8 @@ Sampler::Sampler(const SamplerInitParams& params):
 SamplerOutput Sampler::forward(const SamplerInputs& requested_inputs) {
     auto inputs = requested_inputs;
     if (inputs.probability_output == SamplerProbabilityOutput::NONE && inputs.all_probs.defined()) {
-        inputs.probability_output = inputs.all_probs_point_mass ? SamplerProbabilityOutput::DISTRIBUTION : SamplerProbabilityOutput::DENSE;
+        inputs.probability_output =
+            inputs.all_probs_point_mass ? SamplerProbabilityOutput::DISTRIBUTION : SamplerProbabilityOutput::DENSE;
     }
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     RTP_LLM_PROFILE_SCOPE("sampler.forward");
@@ -260,7 +266,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& requested_inputs) {
     if (mapped) {
         output = scatterSamplingRows(output, inputs.row_mapping->dense_to_packed);
     }
-    output.raw_logprobs_logits = inputs.raw_logprobs_logits;
+    output.raw_logprobs_logits      = inputs.raw_logprobs_logits;
     output.raw_logprobs_row_indices = inputs.raw_logprobs_row_indices;
     return output;
 }
