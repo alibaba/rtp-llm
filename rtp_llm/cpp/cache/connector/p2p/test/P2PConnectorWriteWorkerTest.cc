@@ -78,7 +78,7 @@ public:
     bool                                    regMem(const BlockInfo&, uint64_t = 0) override {
         return true;
     }
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override {
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override {
         if (registrations++ == fail_after) {
             return nullptr;
         }

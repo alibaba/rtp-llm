@@ -1388,6 +1388,41 @@ TEST_F(PPSchedulerTest, M4VisualPrefillReceivesTheCompletePromptOrDefers) {
     EXPECT_EQ(remaining_budget, 0);
 }
 
+TEST_F(PPSchedulerTest, M4ExpandedVisualDecodeLayoutDisablesPrefixReuse) {
+    ModelConfig model;
+    model.model_type = "minimax_m3pro_vl";
+    model.max_seq_len = 64;
+    model.vocab_size = 128;
+    RuntimeConfig runtime;
+    ResourceContext resources;
+    resources.cache_manager = cache_manager_;
+    resources.role_type = RoleType::DECODE;
+    resources.reuse_cache = true;
+
+    const auto make_stream = [&](bool expanded_visual) {
+        auto input = std::make_shared<GenerateInput>();
+        input->request_id = next_request_id_++;
+        input->input_ids = torch::ones({9}, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        input->generate_config->reuse_cache = true;
+        input->text_tokens_mask = torch::ones({9}, torch::kInt32);
+        if (expanded_visual) {
+            input->text_tokens_mask->narrow(0, 2, 4).zero_();
+            input->mm_locs = torch::tensor({2}, torch::kInt32);
+        }
+        return std::make_shared<NormalGenerateStream>(input, model, runtime, resources, nullptr);
+    };
+    auto visual = make_stream(true);
+    ASSERT_FALSE(visual->hasError());
+    EXPECT_TRUE(visual->requiresCompleteVisualPrefill());
+    EXPECT_FALSE(visual->streamCacheResource().reuseCache());
+
+    auto text = make_stream(false);
+    ASSERT_FALSE(text->hasError());
+    EXPECT_FALSE(text->requiresCompleteVisualPrefill());
+    EXPECT_TRUE(text->streamCacheResource().reuseCache());
+}
+
 TEST_F(PPSchedulerTest, WaitingChunkIsGrantedAfterCacheReuseFinalizes) {
     installReadinessAllocator([&](const MallocInfo&) { return std::shared_ptr<LoadAsyncContext>{}; });
     ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))

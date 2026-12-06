@@ -1171,6 +1171,7 @@ class GenerateConfigTest(TestCase):
         server_config.rank_id = 2
         distribute_config.rank_id = 2
         py_env_configs.pd_separation_config.role_type = RoleType.DECODE
+        py_env_configs.cache_store_config.cache_store_rdma_mode = True
 
         setup_pd_sep_config(
             py_env_configs.pd_separation_config,
@@ -1197,19 +1198,32 @@ class GenerateConfigTest(TestCase):
         )
 
     def test_rdma_port_must_be_inside_worker_port_block(self):
-        configs = PyEnvConfigs()
-        configs.server_config.start_port = 20000
-        configs.server_config.worker_info_port_num = 4
-        configs.pd_separation_config.role_type = RoleType.PREFILL
-        configs.cache_store_config.cache_store_rdma_mode = True
-
-        with self.assertRaisesRegex(ValueError, "outside the valid worker reserved port block"):
-            setup_pd_sep_config(
-                configs.pd_separation_config,
-                configs.cache_store_config,
-                configs.server_config,
-                configs.distribute_config,
-            )
+        cases = (
+            (20000, 4, True, False),
+            (20000, 5, True, True),
+            (65531, 5, True, True),
+            (65532, 5, True, False),
+            (20000, 4, False, True),
+        )
+        for start_port, stride, rdma, valid in cases:
+            with self.subTest(start_port=start_port, stride=stride, rdma=rdma):
+                configs = PyEnvConfigs()
+                configs.server_config.start_port = start_port
+                configs.server_config.worker_info_port_num = stride
+                configs.pd_separation_config.role_type = RoleType.PREFILL
+                configs.cache_store_config.cache_store_rdma_mode = rdma
+                args = (
+                    configs.pd_separation_config,
+                    configs.cache_store_config,
+                    configs.server_config,
+                    configs.distribute_config,
+                )
+                if valid:
+                    setup_pd_sep_config(*args)
+                    self.assertEqual(configs.pd_separation_config.cache_store_rdma_listen_port, start_port + 4)
+                else:
+                    with self.assertRaisesRegex(ValueError, "outside the valid worker reserved port block"):
+                        setup_pd_sep_config(*args)
 
     def setUp(self):
         # clear=True below removes CUDA_VISIBLE_DEVICES after torch is imported;

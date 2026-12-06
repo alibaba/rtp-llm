@@ -198,9 +198,8 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
             state_group ? stateProjection(group, keys.size(), cache_key_tokens_per_block) : std::map<size_t, size_t>{};
         // Resolve every requested key exactly; an inactive/missing slot is an error, never a silent skip.
         for (size_t pos : logical_positions) {
-            const std::string pos_context = context + " logical_pos=" + std::to_string(pos);
             if (pos >= keys.size()) {
-                return conversionError(pos_context
+                return conversionError(context + " logical_pos=" + std::to_string(pos)
                                        + " cache_key=<missing> block_id=<missing>: logical position out of range");
             }
             std::optional<size_t> physical;
@@ -212,16 +211,18 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
             } else {
                 physical = CPSlotMapper::physicalBlockPosition(group.policy, pos, keys.size(), cp_rank, cp_size);
             }
-            const std::string key_context = pos_context + " cache_key=" + std::to_string(keys[pos]);
+            const auto keyContext = [&] {
+                return context + " logical_pos=" + std::to_string(pos) + " cache_key=" + std::to_string(keys[pos]);
+            };
             if (!physical || *physical >= blocks.size()) {
-                return conversionError(key_context + " block_id=<missing> physical_pos="
+                return conversionError(keyContext() + " block_id=<missing> physical_pos="
                                        + (physical ? std::to_string(*physical) : "<missing>")
                                        + " key_tokens=" + std::to_string(cache_key_tokens_per_block)
                                        + " group_tokens=" + std::to_string(group.seqSizePerBlock())
                                        + ": required physical block is missing");
             }
             if (isNullBlockIdx(blocks[*physical]) || blocks[*physical] < 0) {
-                return conversionError(key_context + " block_id=" + std::to_string(blocks[*physical])
+                return conversionError(keyContext() + " block_id=" + std::to_string(blocks[*physical])
                                        + " physical_pos=" + std::to_string(*physical)
                                        + " key_tokens=" + std::to_string(cache_key_tokens_per_block) + " group_tokens="
                                        + std::to_string(group.seqSizePerBlock()) + ": null/invalid block");
@@ -289,24 +290,25 @@ LayerCacheBufferUtil::buildKeyBlockInfos(const std::shared_ptr<LayerBlockConvert
         return conversionError(context + ": empty required block map");
     }
     transfer::KeyBlockInfoMap result;
+    result.reserve(buffer->blockIdMap().size());
     for (const auto& [key, block_id] : buffer->blockIdMap()) {
-        const auto key_context = bufferContext(*buffer, key, block_id);
+        const auto keyContext = [&] { return bufferContext(*buffer, key, block_id); };
         if (block_id < 0 || isNullBlockIdx(block_id)) {
-            return conversionError(key_context + ": null/invalid block");
+            return conversionError(keyContext() + ": null/invalid block");
         }
         std::vector<BlockInfo> parts;
         try {
             parts = converter->convertIndexToBuffer(
                 buffer->getLayerId(), buffer->cacheTag(), block_id, partition_count, partition_id);
         } catch (const std::exception& error) {
-            return conversionError(key_context + ": " + error.what());
+            return conversionError(keyContext() + ": " + error.what());
         }
         if (parts.empty()) {
-            return conversionError(key_context + ": converter returned no block info");
+            return conversionError(keyContext() + ": converter returned no block info");
         }
         for (const auto& part : parts) {
             if (!part.addr || part.size_bytes == 0) {
-                return conversionError(key_context + ": converter returned an invalid block info");
+                return conversionError(keyContext() + ": converter returned an invalid block info");
             }
         }
         transfer::KeyBlockInfo info;
@@ -346,11 +348,10 @@ LayerCacheBufferUtil::buildKeyBlockInfosLinearQkv(const std::shared_ptr<LayerBlo
     if (!whole_blocks.ok()) {
         return whole_blocks.status();
     }
-    transfer::KeyBlockInfoMap result;
-    for (const auto& [key, info] : whole_blocks.value()) {
-        const auto context = bufferContext(*buffer, key, buffer->getBlockId(key));
+    for (auto& [key, info] : whole_blocks.value()) {
+        const auto keyContext = [&] { return bufferContext(*buffer, key, buffer->getBlockId(key)); };
         if (info->blocks.size() != 1) {
-            return conversionError(context + ": LINEAR_QKV requires one contiguous block");
+            return conversionError(keyContext() + ": LINEAR_QKV requires one contiguous block");
         }
         const auto&            whole = info->blocks.front();
         transfer::KeyBlockInfo projected;
@@ -359,16 +360,16 @@ LayerCacheBufferUtil::buildKeyBlockInfosLinearQkv(const std::shared_ptr<LayerBlo
         for (const auto& slice : slices) {
             if (slice.destination_offset > whole.size_bytes
                 || slice.bytes > whole.size_bytes - slice.destination_offset) {
-                return conversionError(context + ": LINEAR_QKV segment out of bounds");
+                return conversionError(keyContext() + ": LINEAR_QKV segment out of bounds");
             }
             auto subspan       = whole;
             subspan.addr       = static_cast<char*>(whole.addr) + slice.destination_offset;
             subspan.size_bytes = slice.bytes;
             projected.blocks.push_back(subspan);
         }
-        result.emplace(key, std::make_shared<const transfer::KeyBlockInfo>(std::move(projected)));
+        info = std::make_shared<const transfer::KeyBlockInfo>(std::move(projected));
     }
-    return std::move(result);
+    return whole_blocks;
 }
 
 ErrorResult<transfer::KeyBlockInfoMap>
@@ -395,31 +396,30 @@ LayerCacheBufferUtil::buildKeyBlockInfosSliced(const std::shared_ptr<LayerBlockC
     }
     const size_t              count = static_cast<size_t>(slice.count);
     const size_t              index = static_cast<size_t>(slice.index);
-    transfer::KeyBlockInfoMap result;
-    for (const auto& [key, info] : blocks.value()) {
-        const auto key_context = bufferContext(*buffer, key, buffer->getBlockId(key));
+    for (auto& [key, info] : blocks.value()) {
+        const auto keyContext = [&] { return bufferContext(*buffer, key, buffer->getBlockId(key)); };
         if (info->blocks.size() != 1) {
-            return conversionError(key_context + ": expected one block part for CP slice");
+            return conversionError(keyContext() + ": expected one block part for CP slice");
         }
         auto         part  = info->blocks.front();
         const size_t bytes = slice.mode == CpBlockSliceMode::PAYLOAD_BYTES ? payload_bytes : part.size_bytes;
         if (bytes == 0 || bytes > part.size_bytes || bytes % count != 0) {
-            return conversionError(key_context + ": invalid slice bytes=" + std::to_string(bytes) + " block_bytes="
+            return conversionError(keyContext() + ": invalid slice bytes=" + std::to_string(bytes) + " block_bytes="
                                    + std::to_string(part.size_bytes) + " count=" + std::to_string(count));
         }
         const size_t size = bytes / count;
         // index < count and bytes <= block size guarantee both operations cannot overflow.
         const size_t offset = size * index;
         if (offset > part.size_bytes || size > part.size_bytes - offset) {
-            return conversionError(key_context + ": slice out of bounds");
+            return conversionError(keyContext() + ": slice out of bounds");
         }
         part.addr       = static_cast<char*>(part.addr) + offset;
         part.size_bytes = size;
         transfer::KeyBlockInfo sliced;
         sliced.cache_key = key;
         sliced.blocks.push_back(part);
-        result.emplace(key, std::make_shared<const transfer::KeyBlockInfo>(std::move(sliced)));
+        info = std::make_shared<const transfer::KeyBlockInfo>(std::move(sliced));
     }
-    return std::move(result);
+    return blocks;
 }
 }  // namespace rtp_llm

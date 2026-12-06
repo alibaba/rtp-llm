@@ -249,31 +249,54 @@ RdmaTaskContext::buildRdmaBlockPairs(const std::shared_ptr<RdmaStagingBufferPool
         }
     }
 
-    KeyBlockInfoMap batch_blocks;
+    const auto& targets = task_->getBlockInfos();
+    using OfferedBlocks = ::rdma_transfer::RdmaCacheKeyBlockBufferInfo;
+    std::vector<std::pair<const KeyBlockInfoMap::value_type*, const OfferedBlocks*>> expected_blocks;
     if (has_batch_callback) {
-        const auto& targets = task_->getBlockInfos();
-        batch_blocks.reserve(offered_blocks.size());
-        for (const auto& offered : offered_blocks) {
-            const auto target = targets.find(offered.first);
+        expected_blocks.reserve(std::min(offered_blocks.size(), targets.size()));
+        for (const auto& [key, offered] : offered_blocks) {
+            const auto target = targets.find(key);
             if (target != targets.end()) {
-                batch_blocks.emplace(target->first, target->second);
+                expected_blocks.emplace_back(&*target, offered);
             }
         }
+    } else {
+        expected_blocks.reserve(targets.size());
+        for (const auto& target : targets) {
+            const auto offered = offered_blocks.find(target.first);
+            expected_blocks.emplace_back(&target, offered == offered_blocks.end() ? nullptr : offered->second);
+        }
     }
-    const auto& expected_blocks = has_batch_callback ? batch_blocks : task_->getBlockInfos();
 
     std::vector<RdmaBlockPair> result;
+    result.reserve(expected_blocks.size());
+    batch_keys_.reserve(expected_blocks.size());
 
-    auto build_remote_buffer = [](const ::rdma_transfer::RdmaBlockBufferInfo& info) {
+    // Extents from the same MR usually use the same ordered rkey list. The
+    // request owns the protobuf fields for this entire call.
+    const ::rdma_transfer::RdmaBlockBufferInfo* previous_buffer = nullptr;
+    std::shared_ptr<std::map<uint32_t, uint32_t>> nic_rkeys;
+    auto build_remote_buffer = [&](const ::rdma_transfer::RdmaBlockBufferInfo& info) {
         const auto& rdma_info = info.rdma_info();
-        auto        nic_rkeys = std::make_shared<std::map<uint32_t, uint32_t>>();
-        for (const auto& nic_rkey : rdma_info.nic_rkeys()) {
-            nic_rkeys->insert({nic_rkey.nicid(), nic_rkey.rkey()});
+        const auto& keys = rdma_info.nic_rkeys();
+        if (!previous_buffer
+            || !std::equal(keys.begin(), keys.end(),
+                           previous_buffer->rdma_info().nic_rkeys().begin(),
+                           previous_buffer->rdma_info().nic_rkeys().end(),
+                           [](const auto& a, const auto& b) {
+                               return a.nicid() == b.nicid() && a.rkey() == b.rkey();
+                           })) {
+            nic_rkeys = std::make_shared<std::map<uint32_t, uint32_t>>();
+            for (const auto& nic_rkey : keys) {
+                nic_rkeys->emplace(nic_rkey.nicid(), nic_rkey.rkey());
+            }
+            previous_buffer = &info;
         }
         return std::make_shared<RemoteBuffer>(rdma_info.addr(), info.len(), nic_rkeys);
     };
 
-    for (const auto& [cache_key, expected_kbi] : expected_blocks) {
+    for (const auto& [entry, offered] : expected_blocks) {
+        const auto& [cache_key, expected_kbi] = *entry;
         if (!expected_kbi) {
             return {false,
                     {},
@@ -285,14 +308,13 @@ RdmaTaskContext::buildRdmaBlockPairs(const std::shared_ptr<RdmaStagingBufferPool
                     "rdma block validation failed: Decode sub-block set is empty for cache key="
                         + std::to_string(cache_key)};
         }
-        const auto offered_it = offered_blocks.find(cache_key);
-        if (offered_it == offered_blocks.end()) {
+        if (!offered) {
             return {false,
                     {},
                     "rdma block validation failed: Prefill did not offer Decode cache key="
                         + std::to_string(cache_key)};
         }
-        const auto& offered_kbi = *offered_it->second;
+        const auto& offered_kbi = *offered;
         if (offered_kbi.blocks_size() < static_cast<int>(expected_kbi->blocks.size())) {
             return {false,
                     {},
@@ -326,7 +348,7 @@ RdmaTaskContext::buildRdmaBlockPairs(const std::shared_ptr<RdmaStagingBufferPool
             }
             auto remote_buf = build_remote_buffer(block_info);
             remote_buf->partition_layer_key = unique_key_;
-            result.push_back({*local_buf, remote_buf});
+            result.push_back({std::move(*local_buf), std::move(remote_buf)});
             collector_->total_block_size += block_info.len();
         }
         batch_keys_.push_back(cache_key);

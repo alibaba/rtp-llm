@@ -7,6 +7,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import Future
+from contextlib import contextmanager
 from typing import Any, List, Optional
 from unittest import TestCase, main, mock
 
@@ -1035,6 +1036,73 @@ class MMSchedulerTest(TestCase):
             sched = MMScheduler(fake, device="cuda:3")
             sched.close()
         set_device.assert_called_once_with(3)
+
+    def test_cuda_worker_warms_and_publishes_on_its_nondefault_stream(self):
+        self._assert_cuda_worker_publishes_on_its_nondefault_stream(warmup=True)
+
+    def test_cuda_worker_keeps_stream_order_without_warmup(self):
+        self._assert_cuda_worker_publishes_on_its_nondefault_stream(warmup=False)
+
+    def _assert_cuda_worker_publishes_on_its_nondefault_stream(self, warmup):
+        fake = _FakeMMPart()
+        work = _FakeWorkItem()
+        caller_thread = threading.get_ident()
+        producer, stream = mock.Mock(), mock.Mock()
+        transitions = []
+        current_stream = None
+
+        @contextmanager
+        def on_stream(selected):
+            nonlocal current_stream
+            previous = current_stream
+            current_stream = selected
+            try:
+                yield
+            finally:
+                current_stream = previous
+
+        def record(label):
+            self.assertIs(current_stream, stream)
+            self.assertNotEqual(threading.get_ident(), caller_thread)
+            transitions.append(label)
+
+        result = object()
+
+        def embedding(*args):
+            record("embedding")
+            return [result]
+
+        fake.batched_embedding = embedding
+        stream.synchronize.side_effect = lambda: record("synchronize")
+        work.complete_cache = lambda _: record("publish")
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "set_device") as bind,
+            mock.patch.object(torch.cuda, "current_stream", return_value=producer),
+            mock.patch.object(torch.cuda, "Stream", return_value=stream) as allocate,
+            mock.patch.object(torch.cuda, "stream", side_effect=on_stream),
+        ):
+            scheduler = MMScheduler(
+                fake, batch_wait_ms=0, device="cuda:3",
+                use_cuda_worker_stream=True,
+                worker_cuda_warmup=(lambda: record("warmup")) if warmup else None,
+            )
+            try:
+                startup = ["warmup", "synchronize"] if warmup else []
+                self.assertEqual(transitions, startup)
+                scheduler.submit_and_wait([work])
+                self.assertIs(work.embedding_result, result)
+                self.assertEqual(
+                    transitions,
+                    startup + ["embedding", "synchronize", "publish"],
+                )
+            finally:
+                scheduler.close()
+        bind.assert_called_once_with(3)
+        allocate.assert_called_once_with(device="cuda:3")
+        producer.record_event.assert_called_once_with()
+        stream.wait_event.assert_called_once_with(producer.record_event.return_value)
 
     def test_forward_profiler_captures_batched_embedding(self):
         """The executor's real profiler captures the CPU fake's forward event."""

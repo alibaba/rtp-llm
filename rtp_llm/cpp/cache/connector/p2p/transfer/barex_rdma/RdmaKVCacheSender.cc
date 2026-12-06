@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/RdmaKVCacheSender.h"
 
-#include <limits>
+#include <atomic>
+#include <exception>
 
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
@@ -43,6 +44,23 @@ inline TransferErrorCode transRdmaErrorCode(::rdma_transfer::RdmaTransferErrorCo
     }
 }
 
+using TransferCompletion = std::function<void(TransferErrorCode, const std::string&)>;
+
+const std::string kSubmissionException = "exception preparing or submitting RDMA control RPC";
+const std::string kResponseException = "exception handling RDMA control RPC response";
+
+void invokeTransferCompletion(const TransferCompletion& callback,
+                              TransferErrorCode code,
+                              const std::string& message) noexcept {
+    try {
+        callback(code, message);
+    } catch (const std::exception& error) {
+        RTP_LLM_LOG_ERROR("RDMA transfer completion callback threw: %s", error.what());
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("RDMA transfer completion callback threw an unknown exception");
+    }
+}
+
 class RdmaTransferClosure: public ::google::protobuf::Closure {
 public:
     RdmaTransferClosure(const std::string&                                                      peer_ip,
@@ -60,42 +78,70 @@ public:
         callback_(std::move(callback)),
         permit_(std::move(permit)) {}
 
-    void Run() override {
-        std::unique_ptr<RdmaTransferClosure> self_guard(this);
-        permit_.release();
-        TransferErrorCode error_code = TransferErrorCode::OK;
-        std::string       error_msg;
+    void retainForRpc(const std::shared_ptr<RdmaTransferClosure>& self) noexcept {
+        rpc_reference_ = self;
+    }
 
-        if (controller_->Failed()) {
-            error_code = TransferErrorCode::RPC_FAILED;
-            error_msg  = "rdma transfer failed: rpc_code=" + std::to_string(controller_->GetErrorCode())
-                        + " " + controller_->ErrorText() + " peer [" + peer_ip_ + ":"
-                        + std::to_string(peer_port_) + "]";
-        } else if (response_->has_error_code()
-                   && response_->error_code() != ::rdma_transfer::RDMA_TRANSFER_NONE_ERROR) {
-            error_code = transRdmaErrorCode(response_->error_code());
-            error_msg  = "wire_code=" + std::to_string(static_cast<int>(response_->error_code())) + ": "
-                         + (response_->has_error_message() ? response_->error_message() : "");
+    void failSubmission() noexcept {
+        if (auto self = takeRpcReference()) {
+            invokeTransferCompletion(callback_, TransferErrorCode::UNKNOWN, kSubmissionException);
         }
+    }
 
-        if (error_code != TransferErrorCode::OK) {
-            error_msg += " [received_at location=RDMATransferClosure::Run peer=" + peer_ip_ + ":"
-                         + std::to_string(peer_port_) + " partition_layer_key=" + request_->unique_key() + "]";
-            RTP_LLM_LOG_WARNING("P2P RDMA send RPC failed, partition_layer_key=%s peer=%s:%u "
-                                "transfer_code=%d transfer_name=%s rpc_code=%d wire_code=%d error=%s",
-                                request_->unique_key().c_str(),
-                                peer_ip_.c_str(),
-                                peer_port_,
-                                static_cast<int>(error_code),
-                                transferErrorCodeToString(error_code),
-                                controller_->GetErrorCode(),
-                                response_->has_error_code() ? static_cast<int>(response_->error_code()) : -1,
-                                error_msg.c_str());
+    void Run() noexcept override {
+        auto self = takeRpcReference();
+        if (!self) {
+            return;
         }
-        callback_(error_code, error_msg);
+        try {
+            TransferErrorCode error_code = TransferErrorCode::OK;
+            std::string       error_msg;
+
+            if (controller_->Failed()) {
+                error_code = TransferErrorCode::RPC_FAILED;
+                error_msg  = "rdma transfer failed: rpc_code=" + std::to_string(controller_->GetErrorCode())
+                            + " " + controller_->ErrorText() + " peer [" + peer_ip_ + ":"
+                            + std::to_string(peer_port_) + "]";
+            } else if (response_->has_error_code()
+                       && response_->error_code() != ::rdma_transfer::RDMA_TRANSFER_NONE_ERROR) {
+                error_code = transRdmaErrorCode(response_->error_code());
+                error_msg  = "wire_code=" + std::to_string(static_cast<int>(response_->error_code())) + ": "
+                             + (response_->has_error_message() ? response_->error_message() : "");
+            }
+
+            if (error_code != TransferErrorCode::OK) {
+                error_msg += " [received_at location=RDMATransferClosure::Run peer=" + peer_ip_ + ":"
+                             + std::to_string(peer_port_) + " partition_layer_key=" + request_->unique_key() + "]";
+                RTP_LLM_LOG_WARNING("P2P RDMA send RPC failed, partition_layer_key=%s peer=%s:%u "
+                                    "transfer_code=%d transfer_name=%s rpc_code=%d wire_code=%d error=%s",
+                                    request_->unique_key().c_str(),
+                                    peer_ip_.c_str(),
+                                    peer_port_,
+                                    static_cast<int>(error_code),
+                                    transferErrorCodeToString(error_code),
+                                    controller_->GetErrorCode(),
+                                    response_->has_error_code() ? static_cast<int>(response_->error_code()) : -1,
+                                    error_msg.c_str());
+            }
+            invokeTransferCompletion(callback_, error_code, error_msg);
+        } catch (const std::exception& error) {
+            RTP_LLM_LOG_ERROR("RDMA transfer response handling threw: %s", error.what());
+            invokeTransferCompletion(callback_, TransferErrorCode::UNKNOWN, kResponseException);
+        } catch (...) {
+            RTP_LLM_LOG_ERROR("RDMA transfer response handling threw an unknown exception");
+            invokeTransferCompletion(callback_, TransferErrorCode::UNKNOWN, kResponseException);
+        }
     }
 
 private:
+    std::shared_ptr<RdmaTransferClosure> takeRpcReference() noexcept {
+        if (completed_.test_and_set(std::memory_order_acq_rel)) {
+            return {};
+        }
+        permit_.release();
+        return std::move(rpc_reference_);
+    }
+
     std::string                                                      peer_ip_;
     uint32_t                                                         peer_port_;
     std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>  request_;
@@ -103,6 +149,8 @@ private:
     std::unique_ptr<arpc::ANetRPCController>                           controller_;
     std::function<void(TransferErrorCode, const std::string&)>       callback_;
     RdmaControlRpcWindow::Permit                                     permit_;
+    std::shared_ptr<RdmaTransferClosure>                              rpc_reference_;
+    std::atomic_flag                                                 completed_ = ATOMIC_FLAG_INIT;
 };
 
 }  // anonymous namespace
@@ -110,6 +158,17 @@ private:
 RdmaKVCacheSender::RdmaKVCacheSender(const std::shared_ptr<IRdmaMemoryManager>& rdma_memory_manager,
                                      const kmonitor::MetricsReporterPtr&        metrics_reporter):
     rdma_memory_manager_(rdma_memory_manager), metrics_reporter_(metrics_reporter) {}
+
+RdmaKVCacheSender::~RdmaKVCacheSender() {
+    control_rpc_window_.stop();
+}
+
+void RdmaKVCacheSender::stop() {
+    control_rpc_window_.stop();
+    if (rdma_server_) {
+        rdma_server_->stop();
+    }
+}
 
 bool RdmaKVCacheSender::init(int64_t rdma_listen_port,
                              int tcp_io_thread_count,
@@ -213,48 +272,61 @@ RdmaKVCacheSender::makeTransferRequest(const transfer::SendRequest&             
 void RdmaKVCacheSender::loadToRemote(
     const SendRequest&                                                     request,
     const std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>& transfer_request,
-    std::function<void(TransferErrorCode, const std::string&)>             callback,
+    const TransferCompletion&                                             callback,
     RdmaControlRpcWindow::Permit                                           permit) {
-    const auto fail = [&](TransferErrorCode code, const char* error) {
+    std::shared_ptr<RdmaTransferClosure> closure;
+    const auto fail = [&](TransferErrorCode code, const std::string& error) noexcept {
         permit.release();
-        callback(code, error);
+        invokeTransferCompletion(callback, code, error);
     };
-    if (request.deadline_ms <= currentTimeMs()) {
-        fail(TransferErrorCode::TIMEOUT, "transfer deadline expired before RDMA submission");
-        return;
-    }
-    auto channel = tcp_client_->getChannel(request.ip, request.port);
-    if (!channel) {
-        fail(TransferErrorCode::CONNECTION_FAILED, "get channel failed");
-        return;
-    }
+    try {
+        if (request.deadline_ms <= currentTimeMs()) {
+            fail(TransferErrorCode::TIMEOUT, "transfer deadline expired before RDMA submission");
+            return;
+        }
+        auto channel = tcp_client_->getChannel(request.ip, request.port);
+        if (!channel) {
+            fail(TransferErrorCode::CONNECTION_FAILED, "get channel failed");
+            return;
+        }
 
-    const auto remaining_ms = request.deadline_ms - currentTimeMs();
-    if (request.is_cancelled && request.is_cancelled()) {
-        fail(TransferErrorCode::CANCELLED, "transfer cancelled before RDMA submission");
-        return;
-    }
-    if (remaining_ms <= 0) {
-        fail(TransferErrorCode::TIMEOUT, "transfer deadline expired during RDMA preparation");
-        return;
-    }
-    const auto timeout_ms = std::min<int64_t>(remaining_ms, std::numeric_limits<int32_t>::max());
-    transfer_request->set_timeout_ms(timeout_ms);
-    auto transfer_response = std::make_shared<::rdma_transfer::RdmaLayerBlockTransferResponse>();
-    auto controller        = std::make_unique<arpc::ANetRPCController>();
-    controller->SetExpireTime(timeout_ms);
+        const auto remaining_ms = request.deadline_ms - currentTimeMs();
+        if (request.is_cancelled && request.is_cancelled()) {
+            fail(TransferErrorCode::CANCELLED, "transfer cancelled before RDMA submission");
+            return;
+        }
+        if (remaining_ms <= 0) {
+            fail(TransferErrorCode::TIMEOUT, "transfer deadline expired during RDMA preparation");
+            return;
+        }
+        const auto timeout_ms = std::min<int64_t>(remaining_ms, std::numeric_limits<int32_t>::max());
+        transfer_request->set_timeout_ms(timeout_ms);
+        auto transfer_response = std::make_shared<::rdma_transfer::RdmaLayerBlockTransferResponse>();
+        auto controller = std::make_unique<arpc::ANetRPCController>();
+        controller->SetExpireTime(timeout_ms);
 
-    ::rdma_transfer::RdmaTransferService_Stub stub((::google::protobuf::RpcChannel*)(channel.get()),
-                                                   ::google::protobuf::Service::STUB_DOESNT_OWN_CHANNEL);
-    auto* rpc_controller = controller.get();
-    auto* closure = new RdmaTransferClosure(request.ip,
-                                           request.port,
-                                           transfer_request,
-                                           transfer_response,
-                                           std::move(controller),
-                                           std::move(callback),
-                                           std::move(permit));
-    stub.transfer(rpc_controller, transfer_request.get(), transfer_response.get(), closure);
+        ::rdma_transfer::RdmaTransferService_Stub stub((::google::protobuf::RpcChannel*)(channel.get()),
+                                                       ::google::protobuf::Service::STUB_DOESNT_OWN_CHANNEL);
+        auto* rpc_controller = controller.get();
+        closure = std::make_shared<RdmaTransferClosure>(request.ip, request.port, transfer_request, transfer_response,
+                                                        std::move(controller), callback, std::move(permit));
+        closure->retainForRpc(closure);
+        // ANet's nonblocking CallMethod may run a rejection inline. Keep the
+        // caller's reference until it returns. The paired ANet implementation
+        // has no throwing operation after PostPacket accepts the request.
+        stub.transfer(rpc_controller, transfer_request.get(), transfer_response.get(), closure.get());
+        return;
+    } catch (const std::exception& error) {
+        RTP_LLM_LOG_ERROR("RDMA control RPC submission threw for %s:%u: %s",
+                          request.ip.c_str(), request.port, error.what());
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("RDMA control RPC submission threw for %s:%u", request.ip.c_str(), request.port);
+    }
+    if (closure) {
+        closure->failSubmission();
+    } else {
+        fail(TransferErrorCode::UNKNOWN, kSubmissionException);
+    }
 }
 
 void RdmaKVCacheSender::send(const transfer::SendRequest&                               request,
@@ -266,40 +338,83 @@ void RdmaKVCacheSender::send(const transfer::SendRequest&                       
 
     auto collector     = std::make_shared<TransferClientMetricsCollector>();
     auto start_time_us = currentTimeUs();
-    auto callback2     = [callback = std::move(callback), collector, start_time_us, metrics_reporter = metrics_reporter_](
-                         TransferErrorCode error_code, const std::string& error_msg) {
-        collector->success    = (error_code == TransferErrorCode::OK);
-        collector->latency_us = currentTimeUs() - start_time_us;
-        if (metrics_reporter) {
-            metrics_reporter->report<TransferMetric, TransferClientMetricsCollector>(nullptr, collector.get());
-        }
-        callback(error_code, error_msg);
-    };
+    TransferCompletion callback2 =
+        [callback = std::move(callback), collector, start_time_us, metrics_reporter = metrics_reporter_](
+            TransferErrorCode error_code, const std::string& error_msg) noexcept {
+            collector->success    = (error_code == TransferErrorCode::OK);
+            collector->latency_us = currentTimeUs() - start_time_us;
+            try {
+                if (metrics_reporter) {
+                    metrics_reporter->report<TransferMetric, TransferClientMetricsCollector>(nullptr, collector.get());
+                }
+            } catch (...) {
+                RTP_LLM_LOG_ERROR("RDMA transfer completion metrics threw");
+            }
+            invokeTransferCompletion(callback, error_code, error_msg);
+        };
 
-    const auto now_ms = currentTimeMs();
-    if (request.deadline_ms <= now_ms) {
-        callback2(TransferErrorCode::TIMEOUT, "transfer deadline expired before RDMA submission");
+    if (request.is_cancelled && request.is_cancelled()) {
+        callback2(TransferErrorCode::CANCELLED, "transfer cancelled before RDMA preparation");
         return;
     }
-    const auto remaining_ms = std::min<int64_t>(request.deadline_ms - now_ms, std::numeric_limits<int32_t>::max());
-    const auto credit_deadline = RdmaControlRpcWindow::Clock::now() + std::chrono::milliseconds(remaining_ms);
-    auto acquired = control_rpc_window_.acquire(request.ip, request.port, credit_deadline, request.is_cancelled);
-    if (!acquired.permit) {
-        if (acquired.status == RdmaControlRpcWindow::Status::CANCELLED) {
-            callback2(TransferErrorCode::CANCELLED, "transfer cancelled while waiting for RDMA control RPC credit");
-        } else {
-            callback2(TransferErrorCode::TIMEOUT, "transfer deadline expired waiting for RDMA control RPC credit");
-        }
+    if (request.deadline_ms <= currentTimeMs()) {
+        callback2(TransferErrorCode::TIMEOUT, "transfer deadline expired before RDMA preparation");
         return;
     }
-
     auto transfer_request = makeTransferRequest(request, collector);
     if (!transfer_request) {
-        acquired.permit.reset();
         callback2(TransferErrorCode::BUILD_REQUEST_FAILED, "make rdma transfer request failed");
         return;
     }
-    loadToRemote(request, transfer_request, std::move(callback2), std::move(*acquired.permit));
+
+    const auto credit_begin = RdmaControlRpcWindow::Clock::now();
+    const auto remaining_ms = request.deadline_ms - currentTimeMs();
+    if (remaining_ms <= 0) {
+        callback2(TransferErrorCode::TIMEOUT, "transfer deadline expired during RDMA preparation");
+        return;
+    }
+    const auto credit_deadline =
+        credit_begin + std::chrono::milliseconds(std::min<int64_t>(remaining_ms, std::numeric_limits<int32_t>::max()));
+
+    // The protobuf owns all metadata needed by the RPC. The completion
+    // callback retains the caller's source buffer lease through deferral.
+    SendRequest route;
+    route.ip = request.ip;
+    route.port = request.port;
+    route.deadline_ms = request.deadline_ms;
+    route.is_cancelled = request.is_cancelled;
+    using Status = RdmaControlRpcWindow::Status;
+    control_rpc_window_.submit(
+        request.ip,
+        request.port,
+        credit_deadline,
+        request.is_cancelled,
+        [this, route = std::move(route), transfer_request = std::move(transfer_request),
+         callback = std::move(callback2), collector, credit_begin](
+            Status status, std::optional<RdmaControlRpcWindow::Permit> permit) {
+            collector->control_credit_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                RdmaControlRpcWindow::Clock::now() - credit_begin).count();
+            switch (status) {
+                case Status::ACQUIRED:
+                    loadToRemote(route, transfer_request, callback, std::move(*permit));
+                    return;
+                case Status::CANCELLED:
+                    callback(TransferErrorCode::CANCELLED, "transfer cancelled while waiting for RDMA control RPC credit");
+                    return;
+                case Status::CANCEL_CHECK_FAILED:
+                    callback(TransferErrorCode::UNKNOWN, "cancellation check threw while waiting for RDMA control RPC credit");
+                    return;
+                case Status::EXPIRED:
+                    callback(TransferErrorCode::TIMEOUT, "transfer deadline expired waiting for RDMA control RPC credit");
+                    return;
+                case Status::QUEUE_FULL:
+                    callback(TransferErrorCode::QUEUE_REJECTED, "RDMA control RPC credit wait queue is full");
+                    return;
+                case Status::STOPPED:
+                    callback(TransferErrorCode::CONTEXT_DESTROYED, "RDMA control RPC credit window stopped");
+                    return;
+            }
+        });
 }
 
 }  // namespace barex_rdma

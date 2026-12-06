@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 
 namespace rtp_llm {
 namespace transfer {
@@ -190,7 +191,7 @@ bool RdmaMemoryManager::regUserMrInternal(void* buf, uint64_t size, bool gpu, ui
     std::unique_lock<std::shared_mutex> lock(mr_mutex_);
     mr_info_list_.insert(mr_info_list_.end(), mr_infos.begin(), mr_infos.end());
     std::sort(mr_info_list_.begin(), mr_info_list_.end(), [](const mr_info& a, const mr_info& b) {
-        return a.begin_ < b.begin_;
+        return reinterpret_cast<uintptr_t>(a.begin_) < reinterpret_cast<uintptr_t>(b.begin_);
     });
     return true;
 }
@@ -215,45 +216,64 @@ bool RdmaMemoryManager::deregUserMrInternal(void* buf, bool gpu) {
 }
 
 bool RdmaMemoryManager::findMemoryMr(::accl::barex::memp_t& mem_info, void* buf, uint64_t size, bool gpu) {
-    auto mr = findMemoryMrInternal(buf, size, gpu);
+    ReadLookup lookup(*this);
+    return lookup.findMemoryMr(mem_info, buf, size, gpu);
+}
+
+bool RdmaMemoryManager::ReadLookup::findMemoryMr(::accl::barex::memp_t& mem_info,
+                                                void* buf,
+                                                uint64_t size,
+                                                bool gpu) {
+    const auto* mr = findMemoryMrLocked(manager_.mr_info_list_, hint_, buf, size, gpu);
     if (!mr) {
         return false;
     }
 
     mem_info         = mr->mem_info_;
-    mem_info.buf     = (char*)buf;
+    mem_info.buf     = static_cast<char*>(buf);
     mem_info.buf_len = size;
     return true;
 }
 
 std::optional<RdmaMemoryManager::mr_info>
 RdmaMemoryManager::findMemoryMrInternal(void* buf, uint64_t size, bool gpu) const {
-    ::accl::barex::device_type          d_type = gpu ? ::accl::barex::GPU : ::accl::barex::CPU;
     std::shared_lock<std::shared_mutex> lock(mr_mutex_);
+    auto hint = mr_info_list_.end();
+    const auto* mr = findMemoryMrLocked(mr_info_list_, hint, buf, size, gpu);
+    // The returned registration metadata does not reference the table slot.
+    return mr ? std::optional<mr_info>(*mr) : std::nullopt;
+}
 
-    auto it = std::upper_bound(mr_info_list_.begin(), mr_info_list_.end(), buf, [](void* buf, const mr_info& info) {
-        return buf < info.begin_;
-    });
-
-    if (it == mr_info_list_.begin()) {
+const RdmaMemoryManager::mr_info* RdmaMemoryManager::findMemoryMrLocked(
+    const std::vector<mr_info>& registrations, MrIterator& hint, void* buf, uint64_t size, bool gpu) {
+    const auto addr   = reinterpret_cast<uintptr_t>(buf);
+    const auto d_type = gpu ? ::accl::barex::GPU : ::accl::barex::CPU;
+    // A cached MR is the upper_bound predecessor only until the next MR
+    // begins, even if its registered range overlaps that next MR.
+    if (hint == registrations.end() || addr < reinterpret_cast<uintptr_t>(hint->begin_)
+        || (hint + 1 != registrations.end() && addr >= reinterpret_cast<uintptr_t>((hint + 1)->begin_))) {
+        const auto after = std::upper_bound(
+            registrations.begin(), registrations.end(), addr, [](uintptr_t address, const mr_info& info) {
+                return address < reinterpret_cast<uintptr_t>(info.begin_);
+            });
+        hint = after == registrations.begin() ? registrations.end() : after - 1;
+    }
+    if (hint == registrations.end()) {
         RTP_LLM_LOG_WARNING("find memory mr from mr_info_list failed, buf: %p, gpu: %d", buf, gpu);
-        return std::nullopt;
+        return nullptr;
     }
 
-    --it;
-    const uintptr_t buf_end = reinterpret_cast<uintptr_t>(buf) + size;
-    if (buf < it->begin_ || buf_end > reinterpret_cast<uintptr_t>(it->end_) || it->mem_info_.d_type != d_type) {
+    const auto end = reinterpret_cast<uintptr_t>(hint->end_);
+    if (addr > end || size > end - addr || hint->mem_info_.d_type != d_type) {
         RTP_LLM_LOG_WARNING("find memory mr from mr_info_list failed, buf: %p, size: %lu, begin: %p, end: %p, gpu: %d",
                             buf,
                             size,
-                            it->begin_,
-                            it->end_,
+                            hint->begin_,
+                            hint->end_,
                             gpu);
-        return std::nullopt;
+        return nullptr;
     }
-
-    // 在持锁期间按值拷贝，调用方拿到的副本生命周期独立于 mr_info_list_，并发 reg/dereg 安全。
-    return *it;
+    return &*hint;
 }
 
 }  // namespace barex_rdma

@@ -19,14 +19,10 @@ class RdmaKVCacheSender : public IKVCacheSender {
 public:
     RdmaKVCacheSender(const std::shared_ptr<IRdmaMemoryManager>& rdma_memory_manager,
                       const kmonitor::MetricsReporterPtr&         metrics_reporter = nullptr);
-    ~RdmaKVCacheSender() = default;
+    ~RdmaKVCacheSender() override;
 
 public:
-    void stop() override {
-        if (rdma_server_) {
-            rdma_server_->stop();
-        }
-    }
+    void stop() override;
 
     /// @brief 初始化 TCP client 及 RDMA server
     bool init(int64_t rdma_listen_port,
@@ -56,7 +52,7 @@ private:
 
     void loadToRemote(const SendRequest&                                                       request,
                       const std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>&   transfer_request,
-                      std::function<void(TransferErrorCode, const std::string&)>               callback,
+                      const std::function<void(TransferErrorCode, const std::string&)>&        callback,
                       RdmaControlRpcWindow::Permit                                           permit);
 
 private:
@@ -65,7 +61,7 @@ private:
     std::shared_ptr<IRdmaMemoryManager>    rdma_memory_manager_;
     kmonitor::MetricsReporterPtr           metrics_reporter_;
     // Keep a margin under ANet's nonblocking per-channel POST limit.
-    RdmaControlRpcWindow                  control_rpc_window_{TcpClient::kChannelQueueLimit * 3 / 4};
+    RdmaControlRpcWindow control_rpc_window_{TcpClient::kChannelQueueLimit * 3 / 4, 4096};
 };
 
 }  // namespace barex_rdma

@@ -1,5 +1,7 @@
 """MiniMax-M3Pro 1x32 MXFP8 projection from serialized checkpoint tensors."""
 
+from functools import lru_cache
+
 import torch
 from torch import nn
 
@@ -188,6 +190,11 @@ def mxfp8_gemm(
     return out
 
 
+@lru_cache(maxsize=None)
+def _is_sm103(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device) == (10, 3)
+
+
 def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare one non-empty, contiguous BF16 CUDA activation for MXFP8 GEMMs."""
     import deep_gemm
@@ -200,7 +207,7 @@ def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
-        and torch.cuda.get_device_capability(x.device) == (10, 3)
+        and _is_sm103(x.device)
     ):
         return _quantize_packed_activation(x, m, k)
 
@@ -220,7 +227,7 @@ def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         and k % 128 == 0
         and scale_u8.dtype == torch.uint8
         and scale_flat.numel() == m * (k // 32)
-        and torch.cuda.get_device_capability(x.device) == (10, 3)
+        and _is_sm103(x.device)
     ):
         return q, _pack_activation_scales(scale_flat, m, k // 128)
     n = scale_flat.numel()

@@ -404,6 +404,11 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(const 
             return report_early_failure(routes.status());
         }
         rank_routes = std::move(routes.value());
+        static const bool trace_reads = autil::EnvUtil::getEnv("RTP_LLM_TRACE_P2P_READS", false);
+        RTP_LLM_LOG(trace_reads ? alog::LOG_LEVEL_INFO : alog::LOG_LEVEL_DEBUG,
+                    "P2P Decode READ plan, unique_key=%s plan_us=%ld",
+                          unique_key.c_str(),
+                          collector->decode_schedule_plan_cost_time_us.load());
 
         std::set<int> active_route_id_set;
         for (const auto& worker_routes : rank_routes) {
@@ -432,6 +437,11 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(const 
                                                                         transfer_deadline_ms);
 
     const auto enqueue_time_us = currentTimeUs();
+    static const bool trace_handoff = autil::EnvUtil::getEnv("RTP_LLM_TRACE_DSPARK_STALL", false);
+    if (trace_handoff) {
+        RTP_LLM_LOG_INFO("M4_PD_HANDOFF request_id=%ld now_us=%ld plan_us=%ld phase=read_kickoff_submit",
+                         request_id, enqueue_time_us, collector->decode_schedule_plan_cost_time_us.load());
+    }
     auto       submit_result   = async_read_pool_->pushTask(
         [this,
          request_id,
@@ -450,7 +460,12 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(const 
          no_transfer,
          pipeline,
          enqueue_time_us]() mutable {
-            collector->decode_schedule_kickoff_queue_time_us = currentTimeUs() - enqueue_time_us;
+            const auto now_us = currentTimeUs();
+            collector->decode_schedule_kickoff_queue_time_us = now_us - enqueue_time_us;
+            if (trace_handoff) {
+                RTP_LLM_LOG_INFO("M4_PD_HANDOFF request_id=%ld now_us=%ld queue_us=%ld phase=read_kickoff_begin",
+                                 request_id, now_us, now_us - enqueue_time_us);
+            }
             if (async_context->expireTransferDeadlineIfNeeded() || !async_context->beginKickoff()) {
                 return;
             }

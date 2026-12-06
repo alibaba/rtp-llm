@@ -244,6 +244,9 @@ def build_runtime_metadata(
     write_requests = write_requests.contiguous()
     write_starts = write_starts.contiguous()
     write_row_starts = write_row_starts.contiguous()
+    # Every layer projects its attention output on the same stream before the
+    # next layer can reuse it. Keep scratch scoped to this forward.
+    split_attention_buffers = {}
     result = []
     for layer_id in layer_ids:
         caches = get_m3pro_layer_caches(kv_cache, layer_id)
@@ -275,6 +278,7 @@ def build_runtime_metadata(
                 write_row_starts=write_row_starts,
                 cp_context=cp_context,
                 sharded_cache=sharded_cache,
+                split_attention_buffers=split_attention_buffers,
                 is_decode=(
                     not bool(main_inputs.is_prefill)
                     or bool(getattr(main_inputs, "is_target_verify", False))

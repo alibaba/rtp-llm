@@ -74,7 +74,7 @@ public:
 
     /// @brief 注册一次接收任务，返回任务句柄
     /// Prefill 端发起 transfer 后，该任务句柄会在数据到达后变为 done=true
-    virtual IKVCacheRecvTaskPtr recv(const RecvRequest& request) = 0;
+    virtual IKVCacheRecvTaskPtr recv(RecvRequest request) = 0;
 
     /// @brief 从 task store 中移除并获取任务（转移所有权，供发送端确认时调用）
     virtual void stealTask(const std::string& unique_key) = 0;

@@ -16,6 +16,7 @@ public:
     int64_t block_count      = 0;
     int64_t total_block_size = 0;
     int64_t latency_us       = 0;
+    int64_t control_credit_wait_us = -1;
 };
 
 class TransferServerMetricsCollector final {
@@ -48,6 +49,7 @@ private:
     kmonitor::MutableMetric* transfer_client_block_count_metric      = nullptr;
     kmonitor::MutableMetric* transfer_client_total_block_size_metric = nullptr;
     kmonitor::MutableMetric* transfer_client_latency_us_metric       = nullptr;
+    kmonitor::MutableMetric* transfer_client_control_credit_wait_us_metric = nullptr;
 
     // server metrics
     kmonitor::MutableMetric* transfer_server_qps_metric                  = nullptr;

@@ -30,7 +30,7 @@ public:
     bool regMem(const BlockInfo& block_info, uint64_t aligned_size = 0) override;
 
     /// @brief 注册一次接收任务，返回任务句柄
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override;
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override;
 
     void                          stealTask(const std::string& unique_key) override;
     transfer::IKVCacheRecvTaskPtr getTask(const std::string& unique_key) override;

@@ -169,7 +169,7 @@ public:
         return true;
     }
 
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override {
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override {
         const int call_index = recv_call_count_.fetch_add(1) + 1;
         if (fail_recv_call_index_ > 0 && call_index == fail_recv_call_index_) {
             return nullptr;

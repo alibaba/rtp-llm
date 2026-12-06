@@ -290,7 +290,10 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 
     std::optional<WarmUpResult> warm_up_result = std::nullopt;
 #if USING_CUDA
-    if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)) {
+    const bool warm_up_m4_vl_decode = model_config_.model_type == "minimax_m3pro_vl"
+                                     && pd_sep_config.role_type == RoleType::DECODE
+                                     && sp_config.type == SP_TYPE_NONE;
+    if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal || warm_up_m4_vl_decode)) {
         // warm up
         RTP_LLM_LOG_INFO("warm up (max_context_batch_size %d, max_seq_len %d calculate_loss %d) query begin",
                          runtime_config.fifo_scheduler_config.max_context_batch_size,
@@ -539,7 +542,8 @@ NormalEngine::runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& genera
     stream->enableWarmupChunkWindow();
     while (true) {
         const int64_t remaining = static_cast<int64_t>(stream->seqLength()) - stream->reuseLength();
-        const int64_t grant     = computeChunkGrant(token_budget, stream->currentBatchSize(), remaining, block_size);
+        const int64_t grant     = computeChunkGrant(
+            token_budget, stream->currentBatchSize(), remaining, block_size, stream->requiresCompleteVisualPrefill());
         if (grant <= 0) {
             return absl::InvalidArgumentError(
                 "chunked prefill warmup shape cannot make progress within the global token budget");
@@ -790,6 +794,13 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     // finalized warmup topology that the temporary executor owns.
     {
         ScopedWarmUpCacheManagerBinding cache_binding(resource_context_, cache_manager);
+        if (model_config_.model_type == "minimax_m3pro_vl" && pd_sep_config.role_type == RoleType::DECODE
+            && sp_config.type == SP_TYPE_NONE) {
+            // Short visual prompts enter the small-batch sparse decode kernel
+            // family, which is distinct from the peak-memory warmup shape.
+            auto short_input = makeFakeInput(std::min<size_t>(getWarmUpInputLength(), 512));
+            THROW_IF_STATUSOR_ERROR(preRun(short_input, preRunMode::decode_warm_up));
+        }
         THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::decode_warm_up));
     }
     const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
@@ -1160,6 +1171,7 @@ absl::Status NormalEngine::stop() {
         loop_thread_->join();
         loop_thread_.reset();
     }
+    dspark_idle_stream_.reset();
     // The loop has stopped using FIFO resources. Batch Decode releases its
     // streams later in finalizeStop(), after the executor has drained.
     const auto release_status = scheduler_->stop();
@@ -1194,6 +1206,15 @@ void NormalEngine::loop() try {
     }
     c10::InferenceMode inference_guard(true);
     setCurrentThreadDevice(getDeviceId());
+    if (parallelism_config.pp_size == 1 && parallelism_config.dp_size > 1 && parallelism_config.tp_rank == 0
+        && pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK) {
+        // Idle EP ranks replay all three model phases. The fake stream uses
+        // the reserved KV page and skips token dispatch, so its seed tensors
+        // can be reused across rounds without allocating beside a live replay.
+        const auto draft_vocab_size = propose_params_->getEngineInitParams().model_config_.vocab_size;
+        dspark_idle_stream_ = MtpExecutor::createMinFakeDecodeStream(
+            sp_config.gen_num_per_cycle, model_config_, runtime_config, resource_context_, draft_vocab_size, true);
+    }
     auto& tp_broadcaster = CpuTpBroadcaster::instance();
     while (parallelism_config.pp_size > 1 ? running_.load() : !tp_broadcaster.shouldStop(!running_)) {
         try {
@@ -1435,11 +1456,35 @@ absl::Status NormalEngine::step() try {
     const bool trace_this_step =
         trace_decode_window && !step_profiler_.enabled() && (streams.size() == 16 || streams.size() == 24);
 
+    static const bool trace_vl_enabled = [] {
+        const char* value = std::getenv("RTP_LLM_TRACE_DSPARK_STALL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    std::vector<int64_t> traced_vl_requests;
+    if (trace_vl_enabled && pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_NONE) {
+        for (const auto& stream : streams) {
+            if (stream->requiresCompleteVisualPrefill() && stream->iterCount() <= 1) {
+                traced_vl_requests.push_back(stream->streamId());
+                RTP_LLM_LOG_INFO("M4_VL_STALL request_id=%ld now_us=%ld phase=execute_begin",
+                                 stream->streamId(),
+                                 step_begin_time_us);
+            }
+        }
+    }
     {
         // Both executors drive profiling from actual model-work callbacks,
         // after TP input synchronization has rejected idle steps.
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.execute(stream_size=%zu)", streams.size());
         status = executor_->process(schedule_output, tps_schedule_time_us);
+    }
+    if (!traced_vl_requests.empty()) {
+        const auto now_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        for (const auto request_id : traced_vl_requests) {
+            RTP_LLM_LOG_INFO("M4_VL_STALL request_id=%ld now_us=%ld phase=execute_end ok=%d",
+                             request_id,
+                             now_us,
+                             status.ok());
+        }
     }
 
     if (!streams.empty()) {
@@ -1623,7 +1668,9 @@ void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
             streams.emplace_back(
                 MtpExecutor::createMinFakePrefillStream(1, model_config_, runtime_config, resource_context_));
         }
-        if (need_decode) {
+        if (need_decode && dspark_idle_stream_) {
+            streams.emplace_back(dspark_idle_stream_);
+        } else if (need_decode) {
             const int mtp_vocab_size = propose_params_->getEngineInitParams().model_config_.vocab_size;
             streams.emplace_back(MtpExecutor::createMinFakeDecodeStream(sp_config.gen_num_per_cycle,
                                                                         model_config_,

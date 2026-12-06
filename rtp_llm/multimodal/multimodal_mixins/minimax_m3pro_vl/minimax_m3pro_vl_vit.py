@@ -688,8 +688,8 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
         stream = torch.cuda.current_stream(device)
         plan = None
         with self._eager_flashinfer_lock:
-            for index, cached in enumerate(self._idle_eager_flashinfer_plans):
-                if cached[0] == stream:
+            for index in reversed(range(len(self._idle_eager_flashinfer_plans))):
+                if self._idle_eager_flashinfer_plans[index][0] == stream:
                     plan = self._idle_eager_flashinfer_plans.pop(index)
                     break
         if plan is None:
@@ -704,8 +704,9 @@ class MiniMaxM3ProVLVisionModel(nn.Module):
             # Reuse only on the same stream: all operations enqueued by the
             # previous forward must precede the next mutation of its buffers.
             with self._eager_flashinfer_lock:
-                if len(self._idle_eager_flashinfer_plans) < 4:
-                    self._idle_eager_flashinfer_plans.append(plan)
+                if len(self._idle_eager_flashinfer_plans) == 4:
+                    self._idle_eager_flashinfer_plans.pop(0)
+                self._idle_eager_flashinfer_plans.append(plan)
 
     @contextmanager
     def _prepare_attention_context(

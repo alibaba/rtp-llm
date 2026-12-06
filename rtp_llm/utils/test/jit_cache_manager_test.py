@@ -25,7 +25,9 @@ from rtp_llm.utils import jit_cache_store as store
 from rtp_llm.utils.util import COMPILE_FLAG_ENVS, torch_abi_fingerprint
 
 
-def _fake_probes(hip=None, arch="sm_90", pkg="1_0", toolkit="nvcc-test"):
+def _fake_probes(
+    hip=None, arch="sm_90", pkg="1_0", toolkit="nvcc-test", driver="driver-test"
+):
     stack = contextlib.ExitStack()
     stack.enter_context(mock.patch("torch.version.hip", hip))
     stack.enter_context(mock.patch("torch.version.cuda", None if hip else "12.8"))
@@ -33,6 +35,7 @@ def _fake_probes(hip=None, arch="sm_90", pkg="1_0", toolkit="nvcc-test"):
         "_accelerator_scope": f"{'rocm' if hip else 'cuda'}-{hip or '12.8'}-{arch}",
         "_toolkit_scope": toolkit,
         "_cpp_runtime_scope": "cxx-test",
+        "_cuda_driver_scope": driver,
     }
     for name, value in probes.items():
         stack.enter_context(mock.patch.object(jit, name, return_value=value))
@@ -843,6 +846,31 @@ class ScopeTest(JitCacheTestBase):
             scope = jit.setup_jit_cache_env()
         triton = next(item for item in scope.components if item.name == "triton")
         self.assertEqual(os.environ["TRITON_CACHE_DIR"], str(triton.local_dir))
+
+    def test_setup_env_reuses_the_owned_mounted_root(self):
+        os.environ.pop("TEST_JIT_LOCAL_DIR")
+        mounted = self.root / "pod-cache"
+        os.environ[jit.LOCAL_JIT_ROOT_ENV] = str(mounted)
+        with _fake_probes():
+            first = jit.setup_jit_cache_env()
+            self.assertEqual(first.root.parents[1], mounted)
+            self.assertEqual(mounted.stat().st_mode & 0o777, 0o700)
+            self.assertIn(str(mounted), os.environ["DG_JIT_CACHE_DIR"])
+
+            for item in first.components:
+                os.environ.pop(item.env_name, None)
+            jit.setup_jit_cache_env.cache_clear()
+            rebuilt = jit.setup_jit_cache_env()
+
+        self.assertEqual(first.scope_id, rebuilt.scope_id)
+        self.assertEqual(first.root, rebuilt.root)
+
+    def test_persistent_cuda_cache_scope_tracks_the_driver(self):
+        with _fake_probes(driver="driver-a"):
+            first = jit.resolve_scope(self.root, persistent_root=True)
+        with _fake_probes(driver="driver-b"):
+            second = jit.resolve_scope(self.root, persistent_root=True)
+        self.assertNotEqual(first.scope_id, second.scope_id)
 
     def test_setup_env_replaces_automatic_wrapper_fallbacks(self):
         automatic = {

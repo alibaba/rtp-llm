@@ -32,8 +32,12 @@ from rtp_llm.models_py.modules.dsv41._rope_only_triton import (
 )
 from rtp_llm.models_py.modules.dsv41.rope import precompute_freqs_cis
 from rtp_llm.models_py.modules.minimax_m3pro.attention import (
+    MAIN_Q_HEADS,
+    MAIN_V_DIM,
+    M3ProSparseAttentionWorkspace,
     _validate_attention_inputs,
     m3pro_sparse_attention,
+    m3pro_sparse_attention_workspace,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     PAGE_SIZE,
@@ -170,6 +174,9 @@ class M3ProAttentionMetadata:
     cp_context: Optional[object] = None
     is_decode: bool = False
     sharded_cache: Optional[M3ProShardedPrefillCache] = None
+    split_attention_buffers: Optional[
+        Dict[torch.cuda.Stream, tuple[M3ProSparseAttentionWorkspace, torch.Tensor]]
+    ] = None
 
 
 class M3ProGemmaRMSNorm(nn.Module):
@@ -639,9 +646,29 @@ class M3ProModelAttention(nn.Module):
                     )
 
         if context is None:
+            workspace = output = None
+            scratch = meta.split_attention_buffers
+            if scratch is not None and q_fp8.is_cuda and selected_blocks.shape[-1] == 128:
+                with torch.cuda.device(q_fp8.device):
+                    if not torch.cuda.is_current_stream_capturing():
+                        stream = torch.cuda.current_stream()
+                        buffers = scratch.get(stream)
+                        if buffers is None:
+                            workspace = m3pro_sparse_attention_workspace(q_fp8, selected_blocks)
+                            if workspace is not None:
+                                output = torch.empty(
+                                    (tokens, MAIN_Q_HEADS, MAIN_V_DIM),
+                                    dtype=torch.bfloat16,
+                                    device=q_fp8.device,
+                                )
+                                scratch[stream] = (workspace, output)
+                        elif buffers[1].shape[0] == tokens:
+                            workspace, output = buffers
             context = m3pro_sparse_attention(
                 *attention_args,
                 **attention_kwargs,
+                workspace=workspace,
+                output=output,
                 enable_decode_head_tile_16=head_tile_16,
                 prefetch_decode_page_ids=_DECODE_PREFETCH_PAGE_IDS,
             )

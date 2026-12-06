@@ -75,7 +75,7 @@ ErrorInfo P2PWorkerPrefillWrite::handleWrite(const std::string&         unique_k
             recv_request.block_info  = std::move(unit.blocks);
             recv_request.deadline_ms = deadline_ms;
             try {
-                auto task = receiver_->recv(recv_request);
+                auto task = receiver_->recv(std::move(recv_request));
                 if (!task) {
                     group->error = ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                              "write recv registration failed");

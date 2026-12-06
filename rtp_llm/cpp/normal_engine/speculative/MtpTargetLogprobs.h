@@ -20,6 +20,7 @@ struct MtpTargetLogprobs {
     // During sparse capture this maps compact raw rows to dense rows. During
     // final selection it maps emitted output rows to compact raw rows.
     torch::Tensor source_row_indices;
+    torch::Tensor dense_to_packed;  // Optional packed verify row for each dense sampler row.
     // Pinned H2D source for sparse CUDA indices. Kept through dispatch so the
     // non-blocking copy cannot outlive its host allocation.
     torch::Tensor source_row_indices_cpu_owner;
@@ -39,7 +40,8 @@ struct MtpTargetLogprobs {
 
     bool finalized() const {
         return token_logprobs.defined() && !raw_logits.defined() && !row_max.defined()
-               && !row_shifted_logsumexp.defined() && !top_logits.defined() && !source_row_indices.defined();
+               && !row_shifted_logsumexp.defined() && !top_logits.defined() && !source_row_indices.defined()
+               && !dense_to_packed.defined();
     }
 
     int64_t maxTopLogprobs() const {
@@ -61,7 +63,10 @@ struct MtpTargetLogprobs {
 // Decode deliberately exposes no row-selection argument: even a 127/128 mixed
 // batch must remain an O(1) identity view until acceptance selects final rows.
 MtpTargetLogprobs
-captureMtpDecodeTargetLogprobs(const torch::Tensor& logits, int64_t max_top_logprobs, int64_t real_vocab_size);
+captureMtpDecodeTargetLogprobs(const torch::Tensor& logits,
+                              int64_t max_top_logprobs,
+                              int64_t real_vocab_size,
+                              const torch::Tensor& dense_to_packed = {});
 
 // Generic identity capture is O(1). Supplying sparse rows performs one compact
 // row copy for prefill/tests, but no logsumexp or top-k is launched.

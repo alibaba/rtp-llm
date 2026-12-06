@@ -5,7 +5,7 @@ import os
 import sys
 import unittest
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -58,6 +58,113 @@ def _checkpoint(experts, shared):
 
 
 class M3ProGCRoutingTest(unittest.TestCase):
+    def test_prefill_router_keeps_the_loader_weight_update_alias(self):
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
+        )
+
+        def initialize_gate(layer, config, parallelism, weights):
+            torch.nn.Module.__init__(layer)
+            layer.parallelism_config = parallelism
+            layer.gate = CudaF16Linear(weights[W.moe_gate])
+
+        for role in (RoleType.PREFILL, RoleType.DECODE):
+            with self.subTest(role=role):
+                weights = {W.moe_gate: torch.arange(12, dtype=torch.float32).reshape(4, 3)}
+                original = weights[W.moe_gate]
+                with patch.object(moe.GenericMoeLayer, "__init__", initialize_gate):
+                    layer = moe.M3ProMoeLayer(None, SimpleNamespace(role_type=role), weights)
+                self.assertIs(weights[W.moe_gate], original)
+                self.assertEqual(layer.gate.gate.weight.data_ptr(), original.data_ptr())
+                replacement = torch.arange(12, dtype=torch.float32).reshape(4, 3) + 1
+                weights[W.moe_gate].copy_(replacement)
+                x = torch.ones(1, 4)
+                torch.testing.assert_close(layer.gate(x), x @ replacement)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_prefill_router_logits_are_stable_across_batch_shapes(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("requires SM103")
+        generator = torch.Generator(device="cuda").manual_seed(6749)
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
+        )
+
+        weight = torch.empty(7168, 384, device="cuda", dtype=torch.float32)
+        with torch.no_grad():
+            weight.uniform_(-0.01, 0.01, generator=generator)
+            gate = moe.M3ProRouterGate(CudaF16Linear(weight), is_prefill=True)
+            rows = torch.randn(844, 7168, device="cuda", generator=generator)
+            reference = gate(rows)
+            self.assertEqual(gate(rows[:0]).shape, (0, 384))
+            for size in (1, 63, 64, 65, 127, 128, 129, 844, 1688, 3376):
+                with self.subTest(rows=size):
+                    repeat = (size + len(rows) - 1) // len(rows)
+                    batch = rows.repeat(repeat, 1)[:size]
+                    expected = reference.repeat(repeat, 1)[:size]
+                    torch.testing.assert_close(gate(batch), expected, rtol=0, atol=0)
+            strided = torch.empty((len(rows), rows.shape[1] + 16), device="cuda")[:, 16:]
+            strided.copy_(rows)
+            torch.testing.assert_close(gate(strided), reference, rtol=0, atol=0)
+
+    def test_visual_overflow_wait_uses_only_metadata_stream(self):
+        main_stream, metadata_stream = object(), object()
+        current = main_stream
+        device_count, host_count = Mock(), Mock()
+        event, work, group = Mock(), Mock(), object()
+
+        @contextmanager
+        def on_stream(stream):
+            nonlocal current
+            previous = current
+            current = stream
+            try:
+                yield
+            finally:
+                current = previous
+
+        def check_stream(*args, **kwargs):
+            self.assertIs(current, metadata_stream)
+
+        device_count.fill_.side_effect = check_stream
+        host_count.copy_.side_effect = check_stream
+        event.record.side_effect = check_stream
+        work.wait.side_effect = check_stream
+
+        def reduce(*args, **kwargs):
+            check_stream()
+            return work
+
+        with (
+            patch.object(torch.cuda, "Stream", return_value=metadata_stream),
+            patch.object(torch.cuda, "Event", return_value=event),
+            patch.object(torch.cuda, "stream", side_effect=on_stream),
+            patch.object(torch, "empty", side_effect=(device_count, host_count)) as allocate,
+            patch.object(dist, "all_reduce", side_effect=reduce) as all_reduce,
+        ):
+            reduction = moe._VisualOverflowReduction("cuda")
+            for local, maximum in ((0, 0), (0, 1025), (7, 11)):
+                with self.subTest(local=local, maximum=maximum):
+                    host_count.item.return_value = maximum
+                    event.reset_mock()
+                    work.reset_mock()
+                    agreement = reduction.start(local, group)
+                    self.assertIs(current, main_stream)
+                    work.wait.assert_not_called()
+                    event.synchronize.assert_not_called()
+                    self.assertEqual(reduction.finish(agreement), maximum)
+                    device_count.fill_.assert_called_with(local)
+                    all_reduce.assert_called_with(
+                        device_count, op=dist.ReduceOp.MAX, group=group, async_op=True
+                    )
+                    host_count.copy_.assert_called_with(device_count, non_blocking=True)
+                    event.record.assert_called_once_with(metadata_stream)
+                    event.synchronize.assert_called_once_with()
+                    self.assertIs(current, main_stream)
+            self.assertEqual(allocate.call_count, 2)
+            self.assertTrue(allocate.call_args.kwargs["pin_memory"])
+            self.assertEqual(allocate.call_args.kwargs["device"], "cpu")
+
     def test_dedicated_decode_warmup(self):
         from rtp_llm.models.minimax_m3pro_config import validate_m3pro_gc_warmup
 
@@ -163,7 +270,7 @@ class M3ProGCRoutingTest(unittest.TestCase):
                     )
 
                     def create():
-                        return moe.M3ProMoeLayer._create_fused_moe(
+                        return moe.M3ProMoeLayer._fused_moe_from_adapter(
                             SimpleNamespace(_gc_workspaces={}), cfg, {}
                         )
 
@@ -192,6 +299,19 @@ class M3ProGCDistributedTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         dist.destroy_process_group()
+
+    def test_visual_overflow_reduction_preserves_exact_global_max(self):
+        rank = dist.get_rank()
+        group = dist.group.WORLD
+        device = torch.device("cuda", torch.cuda.current_device())
+        reduction = moe._VisualOverflowReduction(device)
+        primary = torch.zeros((256,), device=device)
+        cases = ((0, 0), (1025 if rank == 1 else 0, 1025), (rank, dist.get_world_size() - 1))
+        for local, maximum in cases:
+            agreement = reduction.start(local, group)
+            primary.add_(1)
+            self.assertEqual(reduction.finish(agreement), maximum)
+        torch.testing.assert_close(primary, torch.full_like(primary, 3))
 
     @torch.inference_mode()
     def compare_strategy(self, shared):

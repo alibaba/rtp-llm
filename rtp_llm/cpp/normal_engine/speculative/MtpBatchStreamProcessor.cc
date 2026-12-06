@@ -1271,10 +1271,19 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
 }
 
 absl::StatusOr<SamplerInputs>
+MtpBatchStreamProcessor::gatherSamplerInput(const StreamGroups&    stream_groups,
+                                            const GptModelInputs&  model_inputs,
+                                            const GptModelOutputs& model_output) const {
+    return sampler_input_gatherer_->gather(
+        stream_groups, model_inputs, model_output, is_block_draft_ && stream_groups.decodeStreams().empty());
+}
+
+absl::StatusOr<SamplerInputs>
 MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                 const GptModelOutputs&                      model_output,
                                                 const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
-                                                const torch::Tensor&                        draft_token_ids) const {
+                                                const torch::Tensor&                        draft_token_ids,
+                                                const torch::Tensor&                        dense_to_packed) const {
     RTP_LLM_PROFILE_SCOPE("mtp_batch_stream_processor.gather_spec_sampler_input");
     RTP_LLM_CHECK(!stream_groups.empty());
     auto               all_streams      = stream_groups.allStreams();
@@ -1381,7 +1390,10 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.
-    sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();
+    const auto logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_));
+    // The packed row gather produces the writable buffer required for
+    // in-place logits processing. A second full-vocabulary clone is redundant.
+    sampler_inputs.logits = dense_to_packed.defined() ? logits.index_select(0, dense_to_packed) : logits.clone();
     if (spec_logits_result.has_active_processor) {
         // The runner uploads packed masks on its own (worker) stream; order this
         // stream's mask application after the uploads, then apply on GPU.
@@ -1991,13 +2003,8 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
 
     const size_t total_batch_size_out = stream_groups.totalSamplerBatchSizeOut();
     RTP_LLM_CHECK(total_batch_size_out == (size_t)new_all_token_ids.size(0));
-    const size_t token_stride = new_all_token_ids.size(1);
-
-    // TODO(async): stream bookkeeping below still iterates token_ids/success
-    // on CPU. Keep the .cpu() explicit until spec-update assembly is
-    // device-native.
-    const torch::Tensor new_all_token_ids_cpu =
-        new_all_token_ids.is_cuda() ? new_all_token_ids.cpu() : new_all_token_ids;
+    // Only the newly sampled column is consumed by prefill dispatch.
+    const auto sampled_tokens_cpu = new_all_token_ids.select(1, new_all_token_ids.size(1) - 1).contiguous().cpu();
     const torch::Tensor success_cpu = sampler_output.success.defined() ? sampler_output.success.cpu() : torch::Tensor();
 
     int batch_idx_in      = 0;
@@ -2013,8 +2020,7 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
         // normal stream info
         auto new_tokens = new_tokens_all.narrow(0, batch_idx_out, next_batch_size);
         for (size_t i = 0; i < next_batch_size; ++i) {
-            new_tokens.data_ptr<int32_t>()[i] =
-                new_all_token_ids_cpu.data_ptr<int32_t>()[(batch_idx_out + i) * token_stride + token_stride - 1];
+            new_tokens.data_ptr<int32_t>()[i] = sampled_tokens_cpu.data_ptr<int32_t>()[batch_idx_out + i];
         }
 
         for (int i = 0; i < cur_batch_size; ++i) {

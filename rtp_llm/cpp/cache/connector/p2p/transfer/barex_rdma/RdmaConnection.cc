@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <thread>
-#include <cstdlib>
 
 namespace rtp_llm {
 namespace transfer {
@@ -285,6 +284,7 @@ TransferErrorCode RdmaConnection::validateAndBuildRwMemps(
     std::string& error_message) {
 
     mems.clear();
+    mems.reserve(local_remote_buffers.size());
     error_message.clear();
 
     auto concrete_mm = std::dynamic_pointer_cast<RdmaMemoryManager>(memory_manager_);
@@ -294,6 +294,7 @@ TransferErrorCode RdmaConnection::validateAndBuildRwMemps(
         return TransferErrorCode::UNKNOWN;
     }
 
+    RdmaMemoryManager::ReadLookup mr_lookup(*concrete_mm);
     for (const auto& [local_buffer, remote_buffer] : local_remote_buffers) {
         if (!local_buffer.defined()) {
             RTP_LLM_LOG_WARNING("rdma connection read failed, local buffer is not defined");
@@ -319,8 +320,8 @@ TransferErrorCode RdmaConnection::validateAndBuildRwMemps(
             return TransferErrorCode::BUFFER_MISMATCH;
         }
 
-        ::accl::barex::memp_t mem;
-        if (!concrete_mm->findMemoryMr(mem, data_ptr, size_bytes, is_gpu)) {
+        ::accl::barex::rw_memp_t rw_mem;
+        if (!mr_lookup.findMemoryMr(rw_mem.data, data_ptr, size_bytes, is_gpu)) {
             RTP_LLM_LOG_ERROR("RDMA READ MR lookup failed, partition_layer_key=%s stage=local_mr_lookup "
                               "peer=%s:%u local_addr=%p bytes=%zu cuda=%d remote_addr=%ld",
                               remote_buffer->partition_layer_key.c_str(),
@@ -330,7 +331,9 @@ TransferErrorCode RdmaConnection::validateAndBuildRwMemps(
                               size_bytes,
                               is_gpu,
                               remote_buffer->addr);
-            std::abort();
+            error_message = readContext() + "local RDMA memory registration missing for "
+                            + remote_buffer->partition_layer_key;
+            return TransferErrorCode::RDMA_FAILED;
         }
 
         auto* channel = conn ? conn->GetChannel() : nullptr;
@@ -345,12 +348,10 @@ TransferErrorCode RdmaConnection::validateAndBuildRwMemps(
         }
         const auto r_addr = static_cast<uint64_t>(remote_buffer->addr);
 
-        ::accl::barex::rw_memp_t rw_mem;
-        rw_mem.data     = mem;
         rw_mem.r_addr   = r_addr;
         rw_mem.r_key    = *rkey;
         rw_mem.r_ttl_ms = deadline_ms;
-        mems.push_back(rw_mem);
+        mems.push_back(std::move(rw_mem));
     }
 
     return TransferErrorCode::OK;
@@ -392,16 +393,23 @@ void RdmaConnection::sendReadRequest(
         return;
     }
 
+    static const bool trace_reads = autil::EnvUtil::getEnv("RTP_LLM_TRACE_P2P_READS", false);
+    const auto trace_level = trace_reads ? alog::LOG_LEVEL_INFO : alog::LOG_LEVEL_DEBUG;
     std::string trace_key;
-    if (!local_remote_buffers.empty() && Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
+    size_t payload_bytes = 0;
+    if (!local_remote_buffers.empty() && Logger::getEngineLogger().isLevelEnabled(trace_level)) {
         trace_key = local_remote_buffers.front().second->partition_layer_key;
+        for (const auto& entry : local_remote_buffers) {
+            // The validated local length equals the remote READ extent length.
+            payload_bytes += entry.second->len;
+        }
     }
     auto rdma_callback =
-        [callback, collector, ip = ip_, port = port_, num_mems = mems.size(), trace_key](::accl::barex::Status status) {
+        [callback, collector, ip = ip_, port = port_, num_mems = mems.size(), trace_key, trace_level](::accl::barex::Status status) {
             collector->write_done_time_us = currentTimeUs();
             int64_t rdma_latency_us = collector->write_done_time_us - collector->pending_done_time_us;
             if (!trace_key.empty()) {
-                RTP_LLM_LOG_DEBUG("RDMA native READ complete, key=%s op=%p started_us=%ld observed_us=%ld success=%d",
+                RTP_LLM_LOG(trace_level, "RDMA native READ complete, key=%s op=%p started_us=%ld observed_us=%ld success=%d",
                                   trace_key.c_str(),
                                   static_cast<const void*>(collector.get()),
                                   collector->pending_done_time_us,
@@ -444,15 +452,20 @@ void RdmaConnection::sendReadRequest(
         callback(TransferErrorCode::TIMEOUT, readContext() + "RDMA read deadline expired before submission");
         return;
     }
-    RTP_LLM_LOG_DEBUG("RDMA native READ begin, key=%s op=%p started_us=%ld peer=%s:%u mems=%zu",
-                      trace_key.c_str(),
-                      static_cast<const void*>(collector.get()),
-                      collector->pending_done_time_us,
-                      ip_.c_str(),
-                      port_,
-                      mems.size());
+    if (!trace_key.empty()) {
+        RTP_LLM_LOG(trace_level, "RDMA native READ begin, key=%s op=%p started_us=%ld peer=%s:%u mems=%zu "
+                          "submit_us=%ld payload_bytes=%zu",
+                          trace_key.c_str(),
+                          static_cast<const void*>(collector.get()),
+                          collector->pending_done_time_us,
+                          ip_.c_str(),
+                          port_,
+                          mems.size(),
+                          currentTimeUs(),
+                          payload_bytes);
+    }
     const auto result = channel->ReadBatch(mems, rdma_callback, false);
-    RTP_LLM_LOG_DEBUG("RDMA native READ return, key=%s op=%p started_us=%ld observed_us=%ld accepted=%d",
+    RTP_LLM_LOG(trace_level, "RDMA native READ return, key=%s op=%p started_us=%ld observed_us=%ld accepted=%d",
                       trace_key.c_str(),
                       static_cast<const void*>(collector.get()),
                       collector->pending_done_time_us,

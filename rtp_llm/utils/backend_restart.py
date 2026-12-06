@@ -16,8 +16,10 @@ import enum
 import logging
 import os
 import signal
+import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import timedelta
 from multiprocessing.process import BaseProcess
 from typing import Callable, Dict, List, Optional, Tuple
@@ -666,11 +668,21 @@ class BackendRestarter:
                 return RestartOutcome.SHUTDOWN, self._running()
             if self.coordinator.peer_lost():
                 return RestartOutcome.GIVE_UP, self.live
-            logging.error(
-                "backend generation %d failed (%s); restarting the backend subtree",
-                self.coordinator.generation,
-                reason,
+            generation = self.coordinator.generation
+            exited = [
+                (proc.pid, exitcode)
+                for proc in self.live
+                if (exitcode := proc.exitcode) is not None
+            ]
+            failure = (
+                f"backend generation {generation} failed ({reason}); "
+                f"restarting the backend subtree; exited_processes={exited}"
             )
+            logging.error("%s", failure)
+            # The worker launcher retains stderr across replacements. The Python
+            # rank log can disappear before its restart diagnostics are collected.
+            with suppress(OSError, ValueError):
+                print(failure, file=sys.stderr, flush=True)
             if local:
                 self.coordinator.report_failure(reason)
             self._set_gate(False)
@@ -697,6 +709,7 @@ class BackendRestarter:
 
     def _start_generation(self) -> Tuple[RestartOutcome, List[BaseProcess]]:
         g = self.coordinator.generation
+        started_at = self._clock()
         logging.info("starting backend generation %d", g)
         try:
             proc, check_ready = self._spawn_backend()
@@ -741,5 +754,9 @@ class BackendRestarter:
         # A stop or failure can arrive while report_ready was writing.
         check_generation("opening the health gate")
         self._set_gate(True)
-        logging.info("backend generation %d is ready", g)
+        logging.info(
+            "backend generation %d is ready start_to_ready_s=%.3f",
+            g,
+            self._clock() - started_at,
+        )
         return RestartOutcome.RESTARTED, [proc]

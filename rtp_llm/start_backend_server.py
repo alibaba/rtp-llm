@@ -83,9 +83,19 @@ def _send_pipe_status(
                 "max_seq_len": max_seq_len,
             }
         )
-        pipe_writer.close()
     except Exception as e:
-        logging.warning(f"Failed to send status via pipe: {e}")
+        logging.warning(
+            "Failed to send backend startup status via pipe: pid=%d parent_pid=%d "
+            "status=%s message=%s error=%s",
+            os.getpid(),
+            os.getppid(),
+            status,
+            message,
+            e,
+        )
+    finally:
+        with suppress(OSError):
+            pipe_writer.close()
 
 
 def _register_scr_resources(backend_manager, py_env_configs):
@@ -492,9 +502,9 @@ def multi_rank_start(
         )
         local_world_size = len(processes)
 
-        if py_env_configs.distribute_config.fake_gang_env:
-            # Test-only path: returning releases the manager, which publishes one
-            # last snapshot; the caller-owned ranks keep serving from the local tree.
+        if py_env_configs.distribute_config.fake_gang_env and pipe_writer is None:
+            # Direct test callers own the ranks. A launcher waiting on the
+            # outer pipe requires normal rank supervision and the ready reply.
             _close_readers(rank_pipe_readers)
             return processes
 

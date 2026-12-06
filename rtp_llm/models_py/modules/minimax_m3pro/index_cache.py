@@ -14,16 +14,29 @@ INDEX_DIM = 128
 
 
 @triton.jit
+def _write_window(cache, slot, payload, scales):
+    page = cache + slot // 16 * 288
+    window = slot % 16 // 4
+    tl.store(page + window * 64 + tl.arange(0, 64), payload)
+    tl.store(page + 256 + window * 8 + tl.arange(0, 8), scales.to(tl.uint8, bitcast=True))
+
+
+@triton.jit
 def _seal_windows(
     keys, positions, requests, starts, row_starts, write_slots,
-    tail_blocks, tail, pooling_query, cache,
+    tail_blocks, tail, pooling_query, cache, reader_slots, reader,
+    has_reader: tl.constexpr,
     tail_entries: tl.constexpr, tail_tokens_per_block: tl.constexpr,
     tail_width: tl.constexpr, tail_stride: tl.constexpr,
 ):
     row = tl.program_id(0)
     pos = tl.load(positions + row)
     slot = tl.load(write_slots + row).to(tl.int64)
-    if (slot >= 0) & (pos >= 0) & (pos % 4 == 3):
+    if has_reader:
+        reader_slot = tl.load(reader_slots + row).to(tl.int64)
+    else:
+        reader_slot = tl.full((), -1, tl.int64)
+    if ((slot >= 0) | (reader_slot >= 0)) & (pos >= 0) & (pos % 4 == 3):
         request = tl.load(requests + row)
         start = tl.load(starts + request)
         row_start = tl.load(row_starts + request)
@@ -46,10 +59,11 @@ def _seal_windows(
         pooled = tl.sum(x * weight[:, None], axis=0) / tl.sum(weight, axis=0)
         payload, scales = _quantize_index_row(pooled)
 
-        page = cache + slot // 16 * 288
-        window = slot % 16 // 4
-        tl.store(page + window * 64 + tl.arange(0, 64), payload)
-        tl.store(page + 256 + window * 8 + tl.arange(0, 8), scales.to(tl.uint8, bitcast=True))
+        if slot >= 0:
+            _write_window(cache, slot, payload, scales)
+        if has_reader:
+            if reader_slot >= 0:
+                _write_window(reader, reader_slot, payload, scales)
 
 
 @triton.jit
@@ -120,11 +134,7 @@ def write_compressed_index_k(
     grid = (keys.shape[0],)
     _seal_windows[grid](
         keys, positions, requests, starts, row_starts, slots, tail_blocks,
-        tail, pooling_query, cache, **args,
+        tail, pooling_query, cache, reader_slots, reader_cache,
+        has_reader=reader_slots is not None, **args,
     )
-    if reader_slots is not None:
-        _seal_windows[grid](
-            keys, positions, requests, starts, row_starts, reader_slots,
-            tail_blocks, tail, pooling_query, reader_cache, **args,
-        )
     _retain_tail[grid](keys, positions, requests, ends, tail_blocks, tail, **args)

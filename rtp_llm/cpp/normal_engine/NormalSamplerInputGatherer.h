@@ -19,7 +19,8 @@ public:
 
     absl::StatusOr<SamplerInputs> gather(const StreamGroups&    stream_groups,
                                          const GptModelInputs&  model_inputs,
-                                         const GptModelOutputs& model_output) const;
+                                         const GptModelOutputs& model_output,
+                                         bool                   allow_compact_history = false) const;
 
     SamplerInputs allocateSamplerInputs(const StreamGroups& stream_groups,
                                         size_t              total_batch_size_in,

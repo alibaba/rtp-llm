@@ -1,8 +1,10 @@
 import logging
 import os
 import signal
+import sys
 import threading
 import time
+from contextlib import suppress
 from multiprocessing import Process
 from typing import Callable, Dict, List, Optional, Set
 
@@ -790,7 +792,13 @@ class ProcessManager:
                 # Unexpected death → escalate to failure shutdown.
                 for proc in self.processes:
                     if not proc.is_alive():
-                        logging.error(f"Process {proc.pid} died unexpectedly")
+                        failure = (
+                            f"Child process {proc.name} pid={proc.pid} "
+                            f"died unexpectedly exitcode={proc.exitcode}"
+                        )
+                        logging.error("%s", failure)
+                        with suppress(OSError, ValueError):
+                            print(failure, file=sys.stderr, flush=True)
                 self.failure_detected = True
                 logging.error("Some processes died unexpectedly, terminating all...")
                 self._terminate_processes(drain_timeout=0, staged=False)

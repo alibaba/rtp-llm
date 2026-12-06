@@ -48,7 +48,7 @@ public:
     /// @brief 将 block 内存注册为 RDMA MR
     bool                regMem(const BlockInfo& block_info, uint64_t aligned_size = 0) override;
     /// @brief 注册一次接收任务，返回任务句柄
-    IKVCacheRecvTaskPtr recv(const RecvRequest& request) override;
+    IKVCacheRecvTaskPtr recv(RecvRequest request) override;
     void                          stealTask(const std::string& unique_key) override;
     transfer::IKVCacheRecvTaskPtr getTask(const std::string& unique_key) override;
 

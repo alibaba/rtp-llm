@@ -117,6 +117,52 @@ class StartupRealWarmupTest(unittest.TestCase):
             4096,
         )
 
+    def test_backend_ready_pipe_closes_when_reader_has_gone(self):
+        reader, writer = multiprocessing.Pipe(duplex=False)
+        reader.close()
+        self.addCleanup(writer.close)
+
+        with self.assertLogs(level="WARNING") as logs:
+            start_backend_server._send_pipe_status(
+                writer, "success", "Backend server started successfully on rank 3"
+            )
+
+        self.assertTrue(writer.closed)
+        self.assertTrue(
+            any("status=success" in log and "rank 3" in log for log in logs.output)
+        )
+
+    def test_managed_backend_reports_ready_with_inherited_fake_gang_flag(self):
+        configs = PyEnvConfigs()
+        configs.distribute_config.fake_gang_env = True
+        reader, writer = multiprocessing.Pipe(duplex=False)
+        self.addCleanup(reader.close)
+        self.addCleanup(writer.close)
+        proc = Mock(exitcode=None)
+        proc.is_alive.return_value = True
+
+        def create_ranks(_controller, _config, _ctx, processes, readers, *_):
+            rank_reader, rank_writer = multiprocessing.Pipe(duplex=False)
+            processes.append(proc)
+            readers.append(rank_reader)
+            start_backend_server._send_pipe_status(
+                rank_writer, "success", "rank ready", max_seq_len=4096
+            )
+
+        with patch.object(
+            start_backend_server, "_create_rank_processes", side_effect=create_ranks
+        ), patch.object(start_backend_server, "ProcessManager") as manager:
+            start_backend_server.multi_rank_start(None, configs, pipe_writer=writer)
+
+        self.assertTrue(reader.poll(0))
+        message = reader.recv()
+        self.assertEqual(message["status"], "success")
+        self.assertEqual(message["max_seq_len"], 4096)
+        manager.return_value.set_processes.assert_called_once_with(
+            [proc], shutdown_group="backend"
+        )
+        manager.return_value.monitor_and_release_processes.assert_called_once()
+
     def test_warmup_uses_resolved_model_length(self):
         config = SimpleNamespace(
             model_args=SimpleNamespace(max_seq_len=None),

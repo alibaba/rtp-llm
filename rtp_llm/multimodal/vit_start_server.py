@@ -11,6 +11,7 @@ from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
 from rtp_llm.multimodal.multimodal_mixin_factory import MultimodalMixinFactory
 from rtp_llm.ops import TaskType
 from rtp_llm.server.vit_app import VitEndpointApp
+from rtp_llm.utils.warmup import model_warm_up_enabled
 
 setup_logging()
 
@@ -72,6 +73,9 @@ def vit_start_server(
         device=f"cuda:{local_rank}",
         server_id=server_id,
         is_proxy_mode=is_proxy_mode,
+        warmup_vision=(
+            model_config.model_type == "minimax_m3pro_vl" and model_warm_up_enabled()
+        ),
     )
 
     logging.info(

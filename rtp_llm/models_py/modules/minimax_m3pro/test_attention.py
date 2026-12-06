@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from rtp_llm.models_py.modules.minimax_m3pro.attention import (
+    _split_config,
     m3pro_sparse_attention,
     m3pro_sparse_attention_out,
     m3pro_sparse_attention_reference,
@@ -22,6 +24,28 @@ def _quantize_e4m3(values):
         (values.float() / scale.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
     )
     return quantized, scale
+
+
+class M3ProSplitConfigTest(unittest.TestCase):
+    def test_split_boundaries(self):
+        device = torch.device("cuda:0")
+        shapes = {
+            0: None, 1: 16, 2: 16, 3: 8, 4: 8, 5: 16,
+            13: 16, 14: 4, 18: 4, 19: 16, 32: 16, 33: 2,
+            37: 8, 38: 16, 56: 16, 57: 8, 112: 8, 113: 8,
+            120: 8, 121: 4, 240: 4, 241: 4, 249: 4, 250: 2,
+            256: 2, 257: None,
+        }
+        _split_config.cache_clear()
+        self.addCleanup(_split_config.cache_clear)
+        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+            for queries, expected_split_count in shapes.items():
+                with self.subTest(queries=queries):
+                    config = _split_config(device, queries, 128)
+                    self.assertEqual(config.count if config else None, expected_split_count)
+                    if config is not None:
+                        self.assertEqual(128 % config.count, 0)
+            self.assertIsNone(_split_config(device, 16, 127))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -173,7 +197,10 @@ class M3ProAttentionTest(unittest.TestCase):
         lengths = positions + 1
         output = torch.empty(queries, 128, 192, device="cuda", dtype=torch.bfloat16)
         workspace = m3pro_sparse_attention_workspace(q, selected)
-        self.assertIsNotNone(workspace)
+        if torch.cuda.get_device_capability(q.device) == (10, 3):
+            self.assertIsNotNone(workspace)
+        else:
+            self.assertIsNone(workspace)
         m3pro_sparse_attention(
             q,
             main_k,

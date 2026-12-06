@@ -41,6 +41,8 @@ class MultimodalMixinFactory:
         device: str = "cuda:0",
         server_id: int = 0,
         is_proxy_mode: bool = False,
+        warmup_vision: bool = False,
+        use_cuda_worker_stream: bool = False,
     ) -> MMProcessEngine:
         mm_mixin = MultimodalMixinFactory._create_multimodal_mixin(
             model_config=model_config,
@@ -57,4 +59,8 @@ class MultimodalMixinFactory:
             is_proxy_mode,
             device=device,
             kv_cache_config=engine_config.kv_cache_config,
+            worker_cuda_warmup=(
+                mm_mixin.mm_part.warmup_embedding if warmup_vision else None
+            ),
+            use_cuda_worker_stream=use_cuda_worker_stream,
         )

@@ -94,10 +94,15 @@ public:
                                                       const std::vector<CacheGroupType>& group_types,
                                                       const std::vector<int64_t>&        group_spans);
 
+    absl::StatusOr<SamplerInputs> gatherSamplerInput(const StreamGroups&    stream_groups,
+                                                     const GptModelInputs&  model_inputs,
+                                                     const GptModelOutputs& model_output) const override;
+
     absl::StatusOr<SamplerInputs> gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                          const GptModelOutputs&                      model_output,
                                                          const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
-                                                         const torch::Tensor& draft_token_ids) const;
+                                                         const torch::Tensor& draft_token_ids,
+                                                         const torch::Tensor& dense_to_packed = {}) const;
 
     void prepareDecodeDraftModelInput(const StreamGroups& stream_groups,
                                       GptModelInputs&     model_input,

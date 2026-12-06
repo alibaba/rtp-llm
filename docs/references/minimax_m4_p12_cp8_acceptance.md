@@ -230,3 +230,25 @@ The original acceptance wheel ran on both roles. Its SHA-256 is
 It was built from the M4 changes on `a6fc3817`. The published branch also
 contains three pre-existing FlexLB commits. The tested wheel predates the
 combined branch commit.
+
+## Upgrade and rollback for the draft-window transfer protocol
+
+The draft-window protocol v1 is a P/D group contract. Drain traffic before
+switching either role and restart both roles with the same version. Roll back
+by restoring the previous P and D wheels together and rebuilding their caches
+before routing traffic. A v1 worker rejects a peer whose protocol version
+differs.
+
+M4 uses 16-token KV pages by default. Rebuild the KV caches when changing
+page size or binary version. The model configuration comes from the 68-layer
+checkpoint. Remove the obsolete `M3PRO_NUM_LAYERS_OVERRIDE` deployment value.
+
+The RDMA listener is assigned at worker base port plus 4. The launcher
+validates that this port is within the worker's reserved port interval and
+within 1 to 65535. Use a worker stride that reserves the listener for each rank.
+
+The default DSpARK verify mode uses the static width. Optional confidence
+budgets require CUDA Decode with PP1, TP1, and the full target sampling
+stride. An explicit budget of 0 verifies only the anchor. The maximum budget
+uses the static full width. Intermediate values allocate proposal rows by
+confidence.

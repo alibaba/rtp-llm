@@ -11,7 +11,8 @@ namespace rtp_llm {
 
 absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGroups&    stream_groups,
                                                                  const GptModelInputs&  model_inputs,
-                                                                 const GptModelOutputs& model_output) const {
+                                                                 const GptModelOutputs& model_output,
+                                                                 bool                   allow_compact_history) const {
     (void)model_inputs;
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     RTP_LLM_CHECK(!stream_groups.empty());
@@ -20,7 +21,19 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
     auto               total_batch_size_out = stream_groups.totalSamplerBatchSizeOut();
     ReturnAllProbsMode return_all_probs     = stream_groups.needReturnAllProbs();
 
-    SamplerInputs sampler_inputs = allocateSamplerInputs(stream_groups, total_batch_size_in, total_batch_size_out);
+    const bool compact_history = allow_compact_history
+                                 && std::all_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+                                        const auto& config = stream->generateConfig();
+                                        const auto& processors = stream->getAllLogitsProcessorPtr();
+                                        return !stream->hasNumBeams() && !stream->needTilingForSampling()
+                                               && config->repetition_penalty == 1.0f && config->presence_penalty == 0.0f
+                                               && config->frequency_penalty == 0.0f
+                                               && config->no_repeat_ngram_size.value_or(0) == 0
+                                               && std::none_of(processors.begin(), processors.end(),
+                                                               [](const auto& processor) { return bool(processor); });
+                                    });
+    SamplerInputs sampler_inputs =
+        allocateSamplerInputs(stream_groups, total_batch_size_in, total_batch_size_out, 0, !compact_history);
     fillSamplerCommonInputs(sampler_inputs, all_streams);
 
     setLogitsProcessorInputs(sampler_inputs, all_streams);
@@ -33,18 +46,21 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
     size_t               model_batch_idx            = 0;
     std::vector<int64_t> raw_logprobs_row_indices;
     for (auto& stream : all_streams) {
-        auto complete_token_ids = stream->completeTokenIds();
-        auto complete_seq_len   = complete_token_ids.size(1);
-        auto seq_len            = stream->seqLength();
+        torch::Tensor complete_token_ids;
+        if (!compact_history) {
+            complete_token_ids = stream->completeTokenIds();
+        }
         auto current_batch_size = stream->currentBatchSize();
         auto sampler_batch_size =
             stream->needTilingForSampling() ? stream->nextBatchSize() : stream->currentBatchSize();
 
         for (int i = 0; i < sampler_batch_size; ++i) {
-            int cur_batch = std::min(i, current_batch_size - 1);
-            memcpy(sampler_inputs.token_ids.data_ptr<int32_t>() + ((batch_idx) * (sampler_inputs.step + 1)),
-                   complete_token_ids.data_ptr<int32_t>() + cur_batch * complete_seq_len,
-                   seq_len * sizeof(int));
+            if (!compact_history) {
+                const auto cur_batch = std::min(i, current_batch_size - 1);
+                memcpy(sampler_inputs.token_ids.data_ptr<int32_t>() + batch_idx * (sampler_inputs.step + 1),
+                       complete_token_ids.data_ptr<int32_t>() + cur_batch * complete_token_ids.size(1),
+                       stream->seqLength() * sizeof(int32_t));
+            }
             reinterpret_cast<bool*>(sampler_inputs.finished_mask.data_ptr())[batch_idx] =
                 stream->isSubGenerateDoneWithoutLock(i);
             batch_idx += 1;

@@ -81,19 +81,21 @@ class MMSchedulerRequestTooLargeError(MMSchedulerError, ValueError):
 
 def _run_embedding(
     mm_part: MultiModalEmbeddingInterface,
-    items: List[MMWorkItem],
+    items: List["MMWorkItem"],
+    completion_stream: Optional[torch.cuda.Stream] = None,
 ) -> None:
-    """Run one GPU forward over `items` and write results back.
-
-    Does the batched forward, guards the output count, writes embedding_result
-    onto each work item, and caches cacheable results. Errors propagate.
-    """
+    """Run one GPU forward and publish each work item's validated result."""
     data_list = [wi.preprocess_result for wi in items]
     type_list = [wi.mm_type for wi in items]
 
     with Timer() as route_timer:
         with torch.profiler.record_function("batched_embedding"):
             batch_outputs = mm_part.batched_embedding(data_list, type_list)
+            if completion_stream is not None:
+                # Some C++ consumers enter with no producer-stream event
+                # (uncached or private embedding results). Publish only after
+                # the dedicated vision stream completes, without syncing EP.
+                completion_stream.synchronize()
     # Forward-only latency, sampled per merged batch -> its own metric. The
     # historical per-request (wait + forward) latency stays on
     # VIT_EMBEDDING_RT_METRIC, reported in submit_and_wait.
@@ -223,6 +225,8 @@ class MMScheduler:
         max_queue_size: int = 1024,
         device: Optional[str] = None,
         forward_profiler: Optional[Callable[[], AbstractContextManager]] = None,
+        worker_cuda_warmup: Optional[Callable[[], None]] = None,
+        use_cuda_worker_stream: bool = False,
     ):
         if batch_wait_ms < 0:
             raise ValueError(f"batch_wait_ms must be >= 0, got {batch_wait_ms}")
@@ -247,6 +251,15 @@ class MMScheduler:
         # defaults to cuda:0; without pinning, a non-zero local rank would run the
         # forward on the wrong device. None (tests / CPU) skips pinning.
         self._device = device
+        self._embedding_stream: Optional[torch.cuda.Stream] = None
+        self._worker_cuda_warmup = worker_cuda_warmup
+        self._weights_ready = None
+        if use_cuda_worker_stream or worker_cuda_warmup is not None:
+            if not torch.cuda.is_available() or _cuda_device_index(device) is None:
+                raise ValueError("MMScheduler CUDA worker stream requires an explicit CUDA device")
+            # Model weights were loaded on the constructing thread's stream.
+            producer = torch.cuda.current_stream(torch.device(device))
+            self._weights_ready = producer.record_event()
         # Optional per-forward profiling hook: a factory returning a context
         # manager, entered on THIS executor thread around the forward so the GPU
         # compute is actually captured (torch.profiler doesn't span threads). None
@@ -283,8 +296,9 @@ class MMScheduler:
         self._executor.start()
         self._ready.wait()
         if self._init_error is not None:
+            action = "bind device" if worker_cuda_warmup is None else "initialize CUDA worker on"
             raise RuntimeError(
-                f"MMScheduler failed to bind device {self._device!r}"
+                f"MMScheduler failed to {action} {self._device!r}"
             ) from self._init_error
 
     @property
@@ -673,6 +687,20 @@ class MMScheduler:
                 cuda_index = _cuda_device_index(self._device)
                 if cuda_index is not None:
                     torch.cuda.set_device(cuda_index)
+            if self._weights_ready is not None:
+                self._embedding_stream = torch.cuda.Stream(device=self._device)
+                self._embedding_stream.wait_event(self._weights_ready)
+                self._weights_ready = None
+            if self._worker_cuda_warmup is not None:
+                started = time.monotonic()
+                with torch.cuda.stream(self._embedding_stream):
+                    self._worker_cuda_warmup()
+                    self._embedding_stream.synchronize()
+                logging.info(
+                    "MMScheduler: vision warmup complete on %s elapsed_s=%.3f",
+                    self._device,
+                    time.monotonic() - started,
+                )
         except Exception as e:  # noqa: BLE001 - surfaced via __init__
             self._init_error = e
             self._stopped.set()
@@ -872,7 +900,12 @@ class MMScheduler:
                 with torch.profiler.record_function(
                     f"mm_forward(batch_size={batch_size})"
                 ):
-                    _run_embedding(self._mm_part, items)
+                    stream = self._embedding_stream
+                    if stream is None:
+                        _run_embedding(self._mm_part, items)
+                    else:
+                        with torch.cuda.stream(stream):
+                            _run_embedding(self._mm_part, items, completion_stream=stream)
         except Exception as e:
             source_type, source_message, is_oom = self._failure_details(e)
             logging.error(

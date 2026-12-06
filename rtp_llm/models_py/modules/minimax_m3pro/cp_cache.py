@@ -36,18 +36,24 @@ def _plan_pages(prefixes, lengths, main_table, index_table, cp_size, cp_rank):
     if np.any(main_ids <= 0) or np.any(index_ids <= 0):
         raise RuntimeError("M3Pro sharded prefill has an unallocated prefix block")
 
-    complete = (columns + 1) * cp_size * PAGE_SIZE <= np.asarray(prefixes)[rows]
-    # A unique third key prevents aliasing incomplete stripes. Preserve
-    # first-occurrence ordering so all ranks agree on the gather layout.
-    private_key = np.where(complete, 0, np.arange(rows.size) + 1)
-    keys = np.stack((main_ids, index_ids, private_key), axis=-1)
-    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    order = np.argsort(first)
-    first = first[order]
-    stripe_ids = np.empty_like(order)
-    stripe_ids[order] = np.arange(order.size)
     offsets = np.empty((len(lengths), stripe_columns.size), dtype=np.int32)
-    offsets[rows, columns] = stripe_ids[inverse.reshape(-1)]
+    if len(lengths) == 1:
+        # Each stripe belongs to this single request. Its block table has
+        # distinct allocated rows, so no cross-request alias check is needed.
+        first = columns
+        offsets[0] = columns
+    else:
+        complete = (columns + 1) * cp_size * PAGE_SIZE <= np.asarray(prefixes)[rows]
+        # A unique third key prevents aliasing incomplete stripes. Preserve
+        # first-occurrence ordering so all ranks agree on the gather layout.
+        private_key = np.where(complete, 0, np.arange(rows.size) + 1)
+        keys = np.stack((main_ids, index_ids, private_key), axis=-1)
+        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        order = np.argsort(first)
+        first = first[order]
+        stripe_ids = np.empty_like(order)
+        stripe_ids[order] = np.arange(order.size)
+        offsets[rows, columns] = stripe_ids[inverse.reshape(-1)]
 
     local_pages = first.size
     history_pages = local_pages * cp_size
@@ -69,13 +75,16 @@ def _plan_pages(prefixes, lengths, main_table, index_table, cp_size, cp_rank):
     return table, history, tail_start
 
 
-@triton.jit
+# Query count and table dimensions vary with each CP chunk. Keep them runtime
+# scalars so a new suffix length or a wider history does not compile a new kernel.
+@triton.jit(do_not_specialize=[
+    "COUNT", "MAIN_WIDTH", "MAIN_STRIDE", "INDEX_WIDTH", "INDEX_STRIDE", "READER_WIDTH",
+])
 def _map_slots(
     positions, requests, main, index, reader, main_slots, index_slots, reader_slots,
-    COUNT: tl.constexpr, PAGE: tl.constexpr, CP_SIZE: tl.constexpr, CP_RANK: tl.constexpr,
-    MAIN_WIDTH: tl.constexpr, MAIN_STRIDE: tl.constexpr,
-    INDEX_WIDTH: tl.constexpr, INDEX_STRIDE: tl.constexpr,
-    READER_WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+    COUNT, PAGE: tl.constexpr, CP_SIZE: tl.constexpr, CP_RANK: tl.constexpr,
+    MAIN_WIDTH, MAIN_STRIDE, INDEX_WIDTH, INDEX_STRIDE,
+    READER_WIDTH, BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = row < COUNT

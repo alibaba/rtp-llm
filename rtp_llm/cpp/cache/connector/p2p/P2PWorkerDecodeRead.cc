@@ -12,7 +12,6 @@
 #include <chrono>
 #include <functional>
 #include <limits>
-#include <set>
 #include <thread>
 
 namespace rtp_llm {
@@ -22,22 +21,35 @@ namespace {
 class ReceiveWindow {
 public:
     explicit ReceiveWindow(const transfer::KeyBlockInfoMap& targets) {
+        keys_.reserve(targets.size());
         for (const auto& target : targets) {
-            pending_.insert(target.first);
+            keys_.push_back(target.first);
         }
+        std::sort(keys_.begin(), keys_.end());
+        copied_.resize(keys_.size());
+        remaining_ = keys_.size();
     }
 
     bool onBatchCopied(const std::vector<int64_t>& keys) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto key : keys) {
-            pending_.erase(key);
+            const auto found = std::lower_bound(keys_.begin(), keys_.end(), key);
+            if (found != keys_.end() && *found == key) {
+                const auto index = static_cast<size_t>(found - keys_.begin());
+                if (!copied_[index]) {
+                    copied_[index] = 1;
+                    --remaining_;
+                }
+            }
         }
-        return pending_.empty();
+        return remaining_ == 0;
     }
 
 private:
-    std::mutex mutex_;
-    std::set<int64_t> pending_;
+    std::mutex           mutex_;
+    std::vector<int64_t> keys_;
+    std::vector<uint8_t> copied_;
+    size_t               remaining_ = 0;
 };
 
 }  // namespace
@@ -172,18 +184,19 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
         task_group->task_start_time_us.emplace(receive.request.unique_key, 0);
         ++task_group->pending_buffer_tasks.at(task_group->task_buffer_keys.at(receive.request.unique_key));
     }
-    for (const auto& receive : prepared) {
+    for (auto& receive : prepared) {
         task_group->partition_keys.push_back(receive.request.unique_key);
+        const auto block_count = receive.request.block_info.size();
         const int64_t recv_start_us = currentTimeUs();
-        auto task = receiver_->recv(receive.request);
+        auto task = receiver_->recv(std::move(receive.request));
         if (!task) {
             return fail_registration(receive.context + ": create recv task failed");
         }
         task_group->lease->onTransferStarted();
         task_group->tasks.push_back(task);
-        task_group->task_start_time_us.at(receive.request.unique_key) = recv_start_us;
+        task_group->task_start_time_us.at(task_group->partition_keys.back()) = recv_start_us;
         registerTaskCompletionCallback(task, unique_key, task_group);
-        total_block_count += static_cast<int>(receive.request.block_info.size());
+        total_block_count += static_cast<int>(block_count);
     }
     return ErrorInfo::OkStatus();
 }
@@ -409,6 +422,20 @@ ErrorInfo P2PWorkerDecodeRead::read(int64_t                   request_id,
     auto recv_result = aggregateRecvTaskResults(task_group);
 
     reportReadMetrics(collector, recv_result.success, read_start_time_us, task_group);
+    static const bool trace_reads = autil::EnvUtil::getEnv("RTP_LLM_TRACE_P2P_READS", false);
+    static const bool trace_handoff = autil::EnvUtil::getEnv("RTP_LLM_TRACE_DSPARK_STALL", false);
+    RTP_LLM_LOG(trace_reads || trace_handoff ? alog::LOG_LEVEL_INFO : alog::LOG_LEVEL_DEBUG,
+                "P2P Decode READ phases, request_id=%ld unique_key=%s rank=%d success=%d "
+                      "prepare_us=%ld recv_wait_us=%ld elapsed_us=%ld blocks=%d tasks=%zu",
+                      request_id,
+                      unique_key.c_str(),
+                      static_cast<int>(config_.tp_rank),
+                      recv_result.success,
+                      collector.decode_worker_prepare_time_us,
+                      collector.decode_worker_recv_wait_time_us,
+                      currentTimeUs() - read_start_time_us,
+                      total_block_count,
+                      task_group->tasks.size());
 
     if (!recv_result.success) {
         RTP_LLM_LOG_WARNING("P2P Decode read failed, request_id=%ld unique_key=%s rank=%d "

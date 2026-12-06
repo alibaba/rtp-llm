@@ -255,9 +255,23 @@ cuda13_sm100_py_test(
 )
 
 cuda13_sm100_py_test(
+    name = "minimax_m3pro_sparse_attention_test",
+    srcs = ["modules/minimax_m3pro/test_attention.py"],
+    main = "modules/minimax_m3pro/test_attention.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
     name = "minimax_m3pro_host_main_kv_test",
     srcs = ["modules/minimax_m3pro/test_host_main_kv.py"],
     main = "modules/minimax_m3pro/test_host_main_kv.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_cp_cache_test",
+    srcs = ["modules/minimax_m3pro/test_cp_cache.py"],
+    main = "modules/minimax_m3pro/test_cp_cache.py",
     deps = ["//rtp_llm:testlib"],
 )
 

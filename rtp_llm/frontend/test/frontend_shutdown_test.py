@@ -13,6 +13,7 @@ from uvicorn import Config, Server
 
 from rtp_llm.embedding.embedding_endpoint import EmbeddingEndpoint
 from rtp_llm.frontend.frontend_app import (
+    STARTUP_WARMUP_HEALTH_GATE_FILE_ENV,
     FrontendApp,
     GracefulShutdownServer,
     _AllocatorDumpRequestGuard,
@@ -197,6 +198,67 @@ class FrontendShutdownManagerTest(unittest.TestCase):
         response = client.post("/health_check")
         self.assertEqual(response.status_code, 400)
 
+        response = client.get("/readiness")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.headers["X-RTP-LLM-Readiness-Reason"], "backend_unhealthy"
+        )
+
+    def test_readiness_reports_backend_rpc_failure(self):
+        owner = FrontendApp.__new__(FrontendApp)
+        owner.frontend_server = FakeFrontendServer()
+        owner.shutdown_manager = FrontendShutdownManager()
+        owner.separated_frontend = False
+        owner.server_config = SimpleNamespace(http_port=0)
+        owner.grpc_client = FakeGrpcClient(response={"status": "failed"})
+        client = TestClient(owner.create_app())
+
+        response = client.get("/readiness")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.headers["X-RTP-LLM-Readiness-Reason"], "backend_unhealthy"
+        )
+        self.assertEqual(client.get("/health").status_code, 400)
+
+        owner.grpc_client.post_request = AsyncMock(
+            return_value={"status": "error", "transport_error": True}
+        )
+        response = client.get("/readiness")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.headers["X-RTP-LLM-Readiness-Reason"], "backend_rpc_failed"
+        )
+
+        owner.grpc_client.post_request = AsyncMock(side_effect=RuntimeError("offline"))
+        response = client.get("/readiness")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.headers["X-RTP-LLM-Readiness-Reason"], "backend_rpc_failed"
+        )
+        self.assertEqual(client.get("/liveness").status_code, 200)
+
+    def test_readiness_reports_a_closed_startup_gate(self):
+        owner = FrontendApp.__new__(FrontendApp)
+        owner.frontend_server = FakeFrontendServer()
+        owner.shutdown_manager = FrontendShutdownManager()
+        owner.separated_frontend = True
+        owner.server_config = SimpleNamespace(http_port=0)
+        owner.grpc_client = None
+        client = TestClient(owner.create_app())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = Path(tmp) / "ready"
+            with patch.dict("os.environ", {STARTUP_WARMUP_HEALTH_GATE_FILE_ENV: str(gate)}):
+                for route in ("/health", "/readiness"):
+                    response = client.get(route)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(
+                        response.headers["X-RTP-LLM-Readiness-Reason"], "startup_or_restart"
+                    )
+                self.assertEqual(client.get("/liveness").status_code, 200)
+                gate.touch()
+                self.assertEqual(client.get("/readiness").status_code, 200)
+
     def test_draining_rejects_new_business_and_marks_health_unavailable(self):
         app_owner = FrontendApp.__new__(FrontendApp)
         app_owner.frontend_server = FakeFrontendServer()
@@ -212,7 +274,9 @@ class FrontendShutdownManagerTest(unittest.TestCase):
         app_owner.shutdown_manager.start_draining("unit test")
 
         self.assertEqual(client.get("/liveness").status_code, 200)
-        self.assertEqual(client.get("/health").status_code, 503)
+        response = client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["X-RTP-LLM-Readiness-Reason"], "draining")
         response = client.post("/", json={"prompt": "hello"})
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers.get("retry-after"), "1")

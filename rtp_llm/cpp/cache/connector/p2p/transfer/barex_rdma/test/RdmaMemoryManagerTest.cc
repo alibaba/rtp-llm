@@ -9,7 +9,10 @@
 #include <torch/torch.h>
 
 #include <atomic>
+#include <chrono>
 #include <exception>
+#include <future>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -271,6 +274,72 @@ TEST_F(RdmaMemoryManagerTest, FindMemoryMr_MultipleBlocks_ReturnsCorrectOne) {
 
     ASSERT_TRUE(manager_->deregUserMr(blk_a));
     ASSERT_TRUE(manager_->deregUserMr(blk_b));
+}
+
+TEST(RdmaMemoryManagerRangeHintTest, ChoosesGreatestBeginWithOverlappingAndEqualStarts) {
+    unsigned char buffer[256]{};
+    ::accl::barex::memp_t cpu;
+    ::accl::barex::memp_t gpu;
+    cpu.d_type = ::accl::barex::CPU;
+    gpu.d_type = ::accl::barex::GPU;
+    const std::vector<RdmaMemoryManager::mr_info> registrations{
+        {buffer, buffer, buffer + 256, cpu, nullptr},
+        {buffer, buffer + 32, buffer + 64, cpu, nullptr},
+        {buffer, buffer + 32, buffer + 96, gpu, nullptr},
+        {buffer, buffer + 128, buffer + 160, cpu, nullptr},
+    };
+    auto hint = registrations.end();
+    const auto find = [&](size_t offset, uint64_t size, bool is_gpu) {
+        return RdmaMemoryManager::findMemoryMrLocked(registrations, hint, buffer + offset, size, is_gpu);
+    };
+
+    EXPECT_EQ(find(8, 8, false), &registrations[0]);
+    EXPECT_EQ(find(16, 8, false), &registrations[0]);
+    // An overlapping MR with a newer begin wins, even if the old one
+    // can cover this extent and the winner has the wrong device type.
+    EXPECT_EQ(find(32, 8, false), nullptr);
+    EXPECT_EQ(find(32, 8, true), &registrations[2]);
+    EXPECT_EQ(find(92, 8, true), nullptr);
+    EXPECT_EQ(find(120, 4, false), nullptr);
+    EXPECT_EQ(find(128, 32, false), &registrations[3]);
+    EXPECT_EQ(find(128, std::numeric_limits<uint64_t>::max(), false), nullptr);
+    EXPECT_EQ(find(32, 8, true), &registrations[2]);
+    EXPECT_EQ(find(8, 8, false), &registrations[0]);
+}
+
+TEST_F(RdmaMemoryManagerTest, ReadLookupRevalidatesAfterDeregisterBetweenBatches) {
+    const auto block = allocCpuBlock(1024);
+    ASSERT_TRUE(manager_->regUserMr(block));
+    const auto sub_address = static_cast<unsigned char*>(block.addr) + 256;
+    ::accl::barex::memp_t mem;
+    std::promise<void> dereg_started;
+    auto started = dereg_started.get_future();
+    std::future<bool> dereg_result;
+    {
+        RdmaMemoryManager::ReadLookup lookup(*manager_);
+        ASSERT_TRUE(lookup.findMemoryMr(mem, block.addr, block.size_bytes, false));
+        dereg_result = std::async(std::launch::async, [&] {
+            dereg_started.set_value();
+            return manager_->deregUserMr(block);
+        });
+        ASSERT_EQ(started.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+        EXPECT_EQ(dereg_result.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+        EXPECT_TRUE(lookup.findMemoryMr(mem, sub_address, 128, false));
+        EXPECT_EQ(mem.buf, static_cast<void*>(sub_address));
+        EXPECT_EQ(mem.buf_len, 128u);
+    }
+
+    ASSERT_TRUE(dereg_result.get());
+    {
+        RdmaMemoryManager::ReadLookup next_batch(*manager_);
+        EXPECT_FALSE(next_batch.findMemoryMr(mem, sub_address, 128, false));
+    }
+    ASSERT_TRUE(manager_->regUserMr(block));
+    {
+        RdmaMemoryManager::ReadLookup after_register(*manager_);
+        EXPECT_TRUE(after_register.findMemoryMr(mem, sub_address, 128, false));
+    }
+    EXPECT_TRUE(manager_->deregUserMr(block));
 }
 
 // ============================================================================

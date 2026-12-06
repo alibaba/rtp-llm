@@ -368,7 +368,7 @@ public:
         return true;
     }
 
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override {
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override {
         {
             std::unique_lock<std::mutex> lock(block_mutex_);
             if (block_next_recv_) {

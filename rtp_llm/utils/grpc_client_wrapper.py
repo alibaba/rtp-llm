@@ -80,6 +80,7 @@ class GrpcClientWrapper:
             return {
                 "status": "error",
                 "message": e,
+                "transport_error": True,
             }
 
     async def get_cache_status(self, query_params: Dict[str, Any]) -> Dict[str, Any]:

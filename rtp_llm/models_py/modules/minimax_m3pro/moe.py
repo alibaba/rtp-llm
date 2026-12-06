@@ -51,6 +51,7 @@ from rtp_llm.models_py.modules.minimax_m3pro.vision_routing import (
 from rtp_llm.models_py.triton_kernels.common.router_sigmoid_bias import (
     ENABLED as ROUTER_SIGMOID_BIAS_FUSION_ENABLED,
 )
+from rtp_llm.models_py.utils.profiler import record_function_range
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.model_weight import W
 from rtp_llm.utils.warmup import model_warm_up_enabled
@@ -67,15 +68,82 @@ _M3PRO_MOE_PARTS = (
 class M3ProRouterGate(nn.Module):
     """Run the checkpoint FP32 router without downcasting its weights."""
 
-    def __init__(self, gate: nn.Module):
+    _PREFILL_ROUTER_BLOCK_ROWS = 64
+
+    def __init__(self, gate: nn.Module, *, is_prefill: bool = False):
         super().__init__()
         self.gate = gate
+        self.is_prefill = is_prefill
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         weight = getattr(self.gate, "weight", None)
         if not isinstance(weight, torch.Tensor):
             raise RuntimeError("M3Pro router gate must expose its checkpoint weight")
-        return self.gate(hidden_states.to(weight.dtype))
+        values = hidden_states.to(weight.dtype)
+        if not self.is_prefill or not values.shape[0]:
+            return self.gate(values)
+
+        # Keep the accumulation kernel stable when the number of Prefill rows
+        # changes. A singleton batch can dispatch through a different GEMM.
+        block_rows = self._PREFILL_ROUTER_BLOCK_ROWS
+        rows = values.shape[0]
+        min_rows = 2 * block_rows
+        if rows < min_rows:
+            padded = torch.nn.functional.pad(values, (0, 0, 0, min_rows - rows))
+            return self._prefill_bmm(padded, weight)[:rows]
+
+        tail_rows = rows % block_rows
+        if not tail_rows:
+            return self._prefill_bmm(values, weight)
+
+        # Pad only the tail so long contexts do not duplicate the activations.
+        aligned, tail = values.split((rows - tail_rows, tail_rows))
+        padded = torch.nn.functional.pad(tail, (0, 0, 0, min_rows - tail_rows))
+        return torch.cat((
+            self._prefill_bmm(aligned, weight),
+            self._prefill_bmm(padded, weight)[:tail_rows],
+        ))
+
+    def _prefill_bmm(self, values: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        block_rows = self._PREFILL_ROUTER_BLOCK_ROWS
+        groups = values.shape[0] // block_rows
+        grouped_values = values.reshape(groups, block_rows, weight.shape[1])
+        shared_weight = weight.T.unsqueeze(0).expand(groups, -1, -1)
+        return torch.bmm(grouped_values, shared_weight).reshape(-1, weight.shape[0])
+
+
+class _VisualOverflowReduction:
+    """Copy the exact EP maximum without waiting for the primary MoE stream."""
+
+    def __init__(self, device):
+        self.stream = torch.cuda.Stream(device=device)
+        self.ready = torch.cuda.Event()
+        with torch.cuda.stream(self.stream):
+            self.device_count = torch.empty((), dtype=torch.int64, device=device)
+        self.host_count = torch.empty((), dtype=torch.int64, device="cpu", pin_memory=True)
+
+    def start(self, local_rows, group):
+        # The row count is already available on the host from route packing.
+        # Fill on the metadata stream to avoid a host-to-device scalar copy
+        # queued behind visual router work on the primary stream.
+        with torch.cuda.stream(self.stream):
+            self.device_count.fill_(local_rows)
+            return dist.all_reduce(
+                self.device_count, op=dist.ReduceOp.MAX, group=group, async_op=True
+            )
+
+    def finish(self, work):
+        with torch.cuda.stream(self.stream):
+            # NCCL fences the current CUDA stream in Work.wait(). Keep this
+            # after primary launch even if blocking wait is configured.
+            work.wait()
+            self.host_count.copy_(self.device_count, non_blocking=True)
+            self.ready.record(self.stream)
+        # This event covers the reduction and scalar copy, not the primary
+        # MegaMoE forward. Do not reuse either scalar until the copy completes.
+        with record_function_range("m4.visual_moe.wait_overflow_count"):
+            self.ready.synchronize()
+        return int(self.host_count.item())
 
 
 @dataclass(frozen=True)
@@ -84,7 +152,7 @@ class M3ProPrefillChunkPlan:
     chunks: int
     cp_capacity_verified: bool = False
     visual: VisualRoutingPlan | None = None
-    has_visual: bool = False
+    visual_overflow: _VisualOverflowReduction | None = None
 
 
 PREFILL_CHUNK_PLAN: ContextVar[M3ProPrefillChunkPlan | None] = ContextVar(
@@ -136,7 +204,7 @@ def prepare_m3pro_prefill_chunks(
             local_chunks,
             cp_capacity_verified=True,
             visual=visual,
-            has_visual=visual is not None,
+            visual_overflow=_VisualOverflowReduction(device) if visual is not None else None,
         )
 
     values = [local_chunks, capacity, -capacity, int(visual is not None)]
@@ -154,7 +222,7 @@ def prepare_m3pro_prefill_chunks(
         chunks,
         cp_capacity_verified=full_cp,
         visual=visual,
-        has_visual=bool(has_visual),
+        visual_overflow=_VisualOverflowReduction(device) if has_visual else None,
     )
 
 
@@ -566,7 +634,7 @@ class M3ProNVFP4MegaExecutor(_M3ProNVFP4Executor):
             limit,
             self.buffer,
             self._shared_weights,
-            assume_all_topk_valid=plan is None or not plan.has_visual,
+            assume_all_topk_valid=plan is None or plan.visual_overflow is None,
         )
 
     @staticmethod
@@ -790,7 +858,7 @@ class M3ProMoeLayer(GenericMoeLayer):
 
     def forward(self, hidden_states, x_fp8=None, x_scale=None):
         plan = PREFILL_CHUNK_PLAN.get()
-        if plan is None or not plan.has_visual:
+        if plan is None or plan.visual_overflow is None:
             return super().forward(hidden_states, x_fp8, x_scale)
         return self._forward_with_router_logits(
             hidden_states, self._gate_logits(hidden_states)
@@ -798,7 +866,7 @@ class M3ProMoeLayer(GenericMoeLayer):
 
     def _forward_with_router_logits(self, hidden_states, router_logits):
         plan = PREFILL_CHUNK_PLAN.get()
-        if plan is None or not plan.has_visual:
+        if plan is None or plan.visual_overflow is None:
             return super()._forward_with_router_logits(hidden_states, router_logits)
 
         executor = self.fused_moe.fused_experts
@@ -829,13 +897,8 @@ class M3ProMoeLayer(GenericMoeLayer):
 
         # Each EP rank must issue the same number of overflow launches.
         # Start agreement while the main routed/shared expert pass can run.
-        overflow_count = torch.tensor(
-            overflow_rows.numel(), dtype=torch.int64, device=hidden_states.device
-        )
         group = _get_validated_world_ep_group(executor.cfg, dist)
-        agreement = dist.all_reduce(
-            overflow_count, op=dist.ReduceOp.MAX, group=group, async_op=True
-        )
+        agreement = plan.visual_overflow.start(overflow_rows.numel(), group)
         activation, extra_expert_args = self._moe_activation_args()
         output = self._run_fused_moe(
             hidden_states,
@@ -845,7 +908,6 @@ class M3ProMoeLayer(GenericMoeLayer):
             extra_expert_args,
             self.use_unified_tp_allreduce,
         )
-        agreement.wait()
         output = executor.add_visual_overflow(
             output,
             hidden_states,
@@ -853,19 +915,21 @@ class M3ProMoeLayer(GenericMoeLayer):
             overflow_rows,
             overflow_weights,
             overflow_ids,
-            int(overflow_count.item()),
+            plan.visual_overflow.finish(agreement),
             self.config.swiglu_alpha,
             self.config.swiglu_limit,
         )
         return self._add_shared_expert(hidden_states, output)
 
-    def __init__(self, *args, gc_workspaces=None, **kwargs):
+    def __init__(self, config, parallelism_config, weights, *args, gc_workspaces=None, **kwargs):
         self._gc_workspaces = {} if gc_workspaces is None else gc_workspaces
-        super().__init__(*args, **kwargs)
+        super().__init__(config, parallelism_config, weights, *args, **kwargs)
         # The checkpoint deliberately stores router weights in FP32 while the
         # decoder stream is BF16. GenericMoe's plain F.linear path requires
         # equal dtypes, so keep the router calculation explicitly in FP32.
-        self.gate = M3ProRouterGate(self.gate)
+        self.gate = M3ProRouterGate(
+            self.gate, is_prefill=self.parallelism_config.role_type == RoleType.PREFILL
+        )
         # M3Pro shared-expert weights are replicated by the current loader.
         # Force GenericMoe's fallback: routed experts finalize their own
         # collective and the complete shared result is merged locally.

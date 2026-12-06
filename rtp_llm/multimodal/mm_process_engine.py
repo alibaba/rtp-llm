@@ -735,6 +735,8 @@ class MMProcessEngine:
         is_proxy_mode: bool = False,
         device: str = "cuda:0",
         kv_cache_config: Optional[Any] = None,
+        worker_cuda_warmup: Optional[Callable[[], None]] = None,
+        use_cuda_worker_stream: bool = False,
     ):
         """
         Initialize the multimodal process engine.
@@ -849,6 +851,8 @@ class MMProcessEngine:
                 mm_part=mm_part,
                 device=self.device,
                 forward_profiler=self.profiler.profile_forward,
+                worker_cuda_warmup=worker_cuda_warmup,
+                use_cuda_worker_stream=use_cuda_worker_stream,
                 **scheduler_args,
             )
         except Exception:
@@ -1463,6 +1467,9 @@ class MMProcessEngine:
         service_name: str = "",
     ) -> MMEmbeddingRes:
         """Process multimodal inputs from C++ interface."""
+        trace = request_id and os.environ.get("RTP_LLM_TRACE_DSPARK_STALL") == "1"
+        if trace:
+            logging.info("M4_VL_STALL request_id=%d phase=python_embedding_begin", request_id)
         try:
             mm_inputs = [
                 MultimodalInput(
@@ -1478,12 +1485,16 @@ class MMProcessEngine:
         res = self._embed_with_greennet_sync(
             mm_inputs, request_id=request_id, user_id=user_id, service_name=service_name
         )
+        if trace:
+            logging.info("M4_VL_STALL request_id=%d phase=python_embedding_ready", request_id)
         try:
             with cuda_graph_gate.operation():
                 res.position_ids = [pos.cpu() for pos in res.position_ids]
         except Exception as error:
             self.report_vit_error(error)
             raise
+        if trace:
+            logging.info("M4_VL_STALL request_id=%d phase=python_embedding_end", request_id)
         return res
 
     def mm_embedding_impl(
@@ -1513,6 +1524,7 @@ class MMProcessEngine:
         never made visible.
         """
         logging.debug(f"{self.server_id} request [{request_id}] received")
+        trace = request_id and os.environ.get("RTP_LLM_TRACE_DSPARK_STALL") == "1"
         work_items: List[MMWorkItem] = []
         query_started = False
         try:
@@ -1539,11 +1551,15 @@ class MMProcessEngine:
                         deadline=deadline,
                     )
                     self._wait_for_preprocessing(work_items)
+                    if trace:
+                        logging.info("M4_VL_STALL request_id=%d phase=media_preprocess_end", request_id)
 
                 with torch.profiler.record_function("compute_embeddings"):
                     emb_res, pos_res, extra_input_res = self._compute_embeddings(
                         work_items, deadline=deadline
                     )
+                    if trace:
+                        logging.info("M4_VL_STALL request_id=%d phase=visual_compute_end", request_id)
                     if report_embedding_length:
                         kmonitor.report(
                             GaugeMetrics.VIT_EMBEDDING_LENGTH_METRIC,

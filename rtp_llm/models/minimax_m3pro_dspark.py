@@ -259,7 +259,10 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
 
     @classmethod
     def _configure_sharded_prefill_cache(cls, model_config, kv_cache_config, parallelism):
-        desc = model_config.kv_cache_spec_descs[0][0]
+        specs = model_config.kv_cache_spec_descs
+        if not specs or not specs[0]:
+            raise ValueError("MiniMax-M3Pro DSpARK requires a draft KV cache spec")
+        desc = specs[0][0]
         if desc.tag != DSPARK_WINDOW_KV_TAG or parallelism.role_type != RoleType.PREFILL:
             return False
         cp = parallelism.prefill_cp_config

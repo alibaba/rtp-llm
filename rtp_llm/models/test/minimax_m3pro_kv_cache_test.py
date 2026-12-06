@@ -146,6 +146,16 @@ class MiniMaxM3ProKVCacheTest(unittest.TestCase):
                     model.load()
                 load.assert_not_called()
 
+    def test_dspark_rejects_empty_cache_descriptors(self):
+        for specs in ([], [[]]):
+            with self.subTest(specs=specs):
+                with self.assertRaisesRegex(ValueError, "requires a draft KV cache spec"):
+                    MiniMaxM3ProDSpark._configure_sharded_prefill_cache(
+                        SimpleNamespace(kv_cache_spec_descs=specs),
+                        None,
+                        SimpleNamespace(role_type=RoleType.PREFILL),
+                    )
+
     def test_rejects_invalid_geometry(self):
         for dims in (
             (0, 1, 256, 128),

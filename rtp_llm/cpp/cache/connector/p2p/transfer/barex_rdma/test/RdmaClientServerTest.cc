@@ -15,7 +15,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <csignal>
 #include <cstring>
 #include <future>
 #include <map>
@@ -519,19 +518,34 @@ TEST_F(RdmaClientServerTest, A3_ReadGpuToGpu_ContentVerified) {
 
 // ─── Group D: read request validation errors ─────────────────────────────────
 
-TEST_F(RdmaInitOnlyTest, ReadUnregisteredLocalBufferAbortsBeforePosting) {
-    EXPECT_EXIT(
-        {
-            auto mm = std::make_shared<RdmaMemoryManager>();
-            RdmaConnection conn(mm, "127.0.0.1", kTestPort, nullptr);
-            auto tensor = torch::empty({64}, torch::kUInt8);
-            auto remote = std::make_shared<RemoteBuffer>(0x1000, 64, nullptr);
-            std::vector<::accl::barex::rw_memp_t> mems;
-            std::string message;
-            conn.validateAndBuildRwMemps({{tensor, remote}}, mems, currentTimeMs() + kDeadlineMs, nullptr, message);
-        },
-        ::testing::KilledBySignal(SIGABRT),
-        "");
+TEST_F(RdmaInitOnlyTest, ReadUnregisteredLocalBufferFailsBeforePosting) {
+    auto mm = std::make_shared<RdmaMemoryManager>();
+    RdmaConnection conn(mm, "127.0.0.1", kTestPort, nullptr);
+    auto tensor = torch::empty({64}, torch::kUInt8);
+    auto remote = std::make_shared<RemoteBuffer>(0x1000, 64, nullptr);
+    remote->partition_layer_key = "missing-test-mr";
+    std::vector<::accl::barex::rw_memp_t> mems;
+    std::string message;
+    EXPECT_EQ(conn.validateAndBuildRwMemps({{tensor, remote}}, mems, currentTimeMs() + kDeadlineMs, nullptr, message),
+              TransferErrorCode::RDMA_FAILED);
+    EXPECT_TRUE(mems.empty());
+    EXPECT_NE(message.find("missing-test-mr"), std::string::npos);
+}
+
+TEST_F(RdmaClientServerTest, ReadRegisteredBufferSucceedsAfterRegistrationMiss) {
+    constexpr size_t kSize = 64;
+    auto [srv_blk, srv_tensor, remote] = allocAndRegCpuBlock(kSize, 0x45);
+    auto dst = torch::zeros({static_cast<int64_t>(kSize)}, torch::kUInt8);
+    BlockInfo dst_blk{false, 0, 0, dst.data_ptr(), kSize};
+    auto conn = client_->getConnection("127.0.0.1", kTestPort);
+    ASSERT_NE(conn, nullptr);
+    EXPECT_FALSE(syncRead(*conn, {{dst, remote}}));
+
+    ASSERT_TRUE(client_mm_->regUserMr(dst_blk));
+    EXPECT_TRUE(syncRead(*conn, {{dst, remote}}));
+    EXPECT_EQ(dst.data_ptr<uint8_t>()[0], 0x45);
+    EXPECT_TRUE(client_mm_->deregUserMr(dst_blk));
+    EXPECT_TRUE(server_mm_->deregUserMr(srv_blk));
 }
 
 TEST_F(RdmaClientServerTest, D2_Read_SizeMismatch_ReturnsFalse) {

@@ -1955,7 +1955,7 @@ void CudaGraphRunner::initCaptureAttentionInputsPost() {
     if (isGenerationPrefillCudaGraph()) {
         inputs.attention_inputs.prefill_cuda_graph_copy_params =
             PyPrefillCudaGaphCopyParams{cuda_graph_prefill_batch_size, max_num_token_, int(max_bs_)};
-    } else if (num_tokens_per_bs_ > 1 && num_tokens_per_bs_ != max_seq_len_) {
+    } else if (is_target_verify_ || (num_tokens_per_bs_ > 1 && num_tokens_per_bs_ != max_seq_len_)) {
         inputs.attention_inputs.prefill_cuda_graph_copy_params =
             PyPrefillCudaGaphCopyParams{cuda_graph_prefill_batch_size, num_tokens_per_bs_, int(max_bs_)};
     } else {

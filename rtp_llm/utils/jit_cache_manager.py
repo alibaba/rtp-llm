@@ -30,6 +30,7 @@ from rtp_llm.utils.jit_cache_deep_gemm import (
 from rtp_llm.utils.jit_cache_env import (
     CacheEnvConfig,
     configure_cache_env,
+    ensure_writable_directory,
     read_cache_env,
 )
 
@@ -40,8 +41,9 @@ SYNC_POLL_S, STOP_TIMEOUT_S = 120.0, 10.0
 EARLY_WAKE_MIN_GAP_S = 1.0
 RTP_JIT_VERSION, CUDA, ROCM = "v2", "cuda", "rocm"
 LOCKS_DIR, STAGING_DIR = ".locks", ".staging"
-# Fixed path: build artifacts embed absolute paths, so relocating voids snapshots; opt out via --manage_jit_cache.
+# Build artifacts can embed absolute paths. Keep the same path across restarts.
 LOCAL_JIT_ROOT = Path("/tmp/rtp-llm/.jit_cache")
+LOCAL_JIT_ROOT_ENV = "RTP_LLM_LOCAL_JIT_ROOT"
 GPU_PROBE = """import torch
 a={str(torch.cuda.get_device_properties(i).gcnArchName).split(":")[0] if torch.version.hip else "sm_{}{}".format(*torch.cuda.get_device_capability(i)) for i in range(torch.cuda.device_count())}
 if len(a)!=1: raise SystemExit(f"mixed GPU architectures: {sorted(a)}")
@@ -90,6 +92,11 @@ def _cpp_runtime_scope() -> str | None:
     except (IndexError, OSError, ValueError, subprocess.SubprocessError) as error:
         detail = getattr(error, "stderr", "") or error
         logging.warning("JIT_CACHE_FAIL_OPEN: C++ probe failed: %s", detail)
+
+
+def _cuda_driver_scope() -> str:
+    driver = Path("/proc/driver/nvidia/version").read_bytes()
+    return "driver-" + sha256(driver).hexdigest()[:16]
 
 
 # fmt: off
@@ -146,7 +153,10 @@ def _distribution_version(name: str) -> str:
 
 
 def resolve_scope(
-    local_root: Path, cache_env_config: CacheEnvConfig | None = None
+    local_root: Path,
+    cache_env_config: CacheEnvConfig | None = None,
+    *,
+    persistent_root: bool = False,
 ) -> Scope | None:
     if cache_env_config is None:
         cache_env_config = read_cache_env(item.env_name for item in COMPONENTS)
@@ -168,6 +178,10 @@ def resolve_scope(
     torch_scope = "-".join(map(str, (soabi, libc, accelerator, cpp, *abi)))
     scopes = {"accelerator": accelerator, "torch": torch_scope, "cxx": cpp}
     selected, keys = [], [f"root-{local_root}", toolkit, accelerator, torch_scope]
+    if persistent_root and backend == CUDA:
+        # Unlike the default container-local tree, this mount can outlive a
+        # driver replacement. Do not restore code built under a different driver.
+        keys.append(_cuda_driver_scope())
     flags = [f"{k}={v}" for k in COMPILE_FLAG_ENVS if (v := os.environ.get(k))]
     if flags:  # toolchain overrides change codegen: they belong in the key
         keys.append("flags-" + sha256("\0".join(flags).encode()).hexdigest()[:12])
@@ -270,15 +284,30 @@ NOISY_WATCHDOG_LOGGERS = ("watchdog.observers.inotify_buffer",)
 def setup_jit_cache_env() -> Scope | None:
     try:
         # Test-only override: isolated roots intentionally skip the shared parent.
-        override = os.getenv("TEST_JIT_LOCAL_DIR", "").strip()
-        local_root = Path(override) if override else LOCAL_JIT_ROOT
-        if not (scope := resolve_scope(local_root)):
+        test_root = os.getenv("TEST_JIT_LOCAL_DIR", "").strip()
+        mounted_root = os.getenv(LOCAL_JIT_ROOT_ENV, "").strip()
+        if test_root:
+            local_root = Path(test_root)
+        elif mounted_root:
+            if not Path(mounted_root).is_absolute():
+                raise ValueError(f"{LOCAL_JIT_ROOT_ENV} must be an absolute path")
+            local_root = ensure_writable_directory(mounted_root)
+            if local_root is None:
+                raise OSError(f"{LOCAL_JIT_ROOT_ENV} is not a writable, owned local directory")
+        else:
+            local_root = LOCAL_JIT_ROOT
+        if not (
+            scope := resolve_scope(
+                local_root, persistent_root=bool(mounted_root and not test_root)
+            )
+        ):
             return None
-        if not override:
-            _make_shared_dir(local_root.parent)
-        _prepare_shared_root(local_root)
+        if test_root or not mounted_root:
+            if not test_root:
+                _make_shared_dir(local_root.parent)
+            _prepare_shared_root(local_root)
         mode = os.stat(local_root).st_mode & 0o7777
-        logging.info("JIT shared root %s mode %o", local_root, mode)
+        logging.info("JIT local root %s mode %o", local_root, mode)
         if scope.root.exists() and not os.access(scope.root, os.W_OK):
             raise OSError(f"scope root not shared by its owner: {scope.root}")
         for item in scope.components:

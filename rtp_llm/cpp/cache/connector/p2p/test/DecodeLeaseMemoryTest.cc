@@ -68,7 +68,7 @@ public:
         return true;
     }
 
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override {
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override {
         auto task = std::make_shared<transfer::TransferTask>(request.block_info, request.deadline_ms);
         std::lock_guard<std::mutex> lock(mutex_);
         if (tasks_.size() < started_count_) {

@@ -734,32 +734,43 @@ class FrontendApp(object):
             if request.url.path == "/liveness":
                 return
             if self.shutdown_manager.is_unavailable():
-                detail = (
-                    "frontend is draining"
-                    if self.shutdown_manager.is_draining()
-                    else "frontend is unavailable"
+                reason = (
+                    "draining" if self.shutdown_manager.is_draining() else "unavailable"
                 )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=detail,
-                    headers={"Retry-After": "1"},
+                    detail=f"frontend is {reason}",
+                    headers={"Retry-After": "1", "X-RTP-LLM-Readiness-Reason": reason},
                 )
 
+        def readiness_error(reason: str, detail: str, started_at: float):
+            logging.warning(
+                "frontend readiness failed reason=%s elapsed_ms=%.1f detail=%s",
+                reason,
+                (time.monotonic() - started_at) * 1000,
+                detail,
+            )
+            return HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=detail,
+                headers={"X-RTP-LLM-Readiness-Reason": reason},
+            )
+
         async def check_all_health():
+            started_at = time.monotonic()
             if not self.frontend_server.check_health():
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="inference service is not ready",
+                raise readiness_error(
+                    "backend_unhealthy", "inference service is not ready", started_at
                 )
 
         def check_startup_warmup_ready(request: Request):
             if request.url.path == "/liveness":
                 return
+            started_at = time.monotonic()
             gate_file = os.environ.get(STARTUP_WARMUP_HEALTH_GATE_FILE_ENV, "").strip()
             if gate_file and not os.path.exists(gate_file):
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="startup warmup is not ready",
+                raise readiness_error(
+                    "startup_or_restart", "startup warmup is not ready", started_at
                 )
 
         @app.post("/frontend_health")
@@ -771,6 +782,7 @@ class FrontendApp(object):
 
         @app.get("/health")
         @app.post("/health")
+        @app.get("/readiness")
         @app.get("/liveness")
         @app.post("/liveness")
         @app.get("/GraphService/cm2_status")
@@ -790,18 +802,47 @@ class FrontendApp(object):
             if self.separated_frontend:
                 await check_all_health()
                 return "ok"
+            readiness_probe = request.url.path == "/readiness"
+            started_at = time.monotonic()
             if self.frontend_server.is_embedding:
                 if await self.frontend_server._embedding_endpoint.health_check():
                     return "ok"
+                if readiness_probe:
+                    raise readiness_error(
+                        "backend_unhealthy", "embedding service is not ready", started_at
+                    )
                 return ORJSONResponse(
                     status_code=400,
                     content={"error": f" HTTP health check failed"},
                 )
-            response = await self.grpc_client.post_request("health_check", {})
+            try:
+                response = await self.grpc_client.post_request("health_check", {})
+            except Exception:
+                logging.exception(
+                    "backend health RPC failed elapsed_ms=%.1f",
+                    (time.monotonic() - started_at) * 1000,
+                )
+                if readiness_probe:
+                    raise readiness_error(
+                        "backend_rpc_failed", "backend health RPC failed", started_at
+                    ) from None
+                raise
             if response.get("status", "") != "ok":
+                rpc_failed = response.get("transport_error", False)
+                reason = "backend_rpc_failed" if rpc_failed else "backend_unhealthy"
+                if readiness_probe:
+                    raise readiness_error(
+                        reason, "inference service is not ready", started_at
+                    )
+                logging.warning(
+                    "backend health check failed reason=%s elapsed_ms=%.1f",
+                    reason,
+                    (time.monotonic() - started_at) * 1000,
+                )
                 return ORJSONResponse(
                     status_code=400,
                     content={"error": f" HTTP health check failed"},
+                    headers={"X-RTP-LLM-Readiness-Reason": reason},
                 )
             return "ok"
 

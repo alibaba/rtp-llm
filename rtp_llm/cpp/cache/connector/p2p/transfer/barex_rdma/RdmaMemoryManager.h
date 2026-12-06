@@ -15,27 +15,6 @@ namespace barex_rdma {
 
 /// @brief RDMA 内存管理器，负责注册、注销和查找 RDMA Memory Region
 class RdmaMemoryManager: public IRdmaMemoryManager {
-public:
-    RdmaMemoryManager();
-    ~RdmaMemoryManager();
-
-public:
-    bool regUserMr(const BlockInfo& block_info, uint64_t aligned_size = 0) override;
-    bool deregUserMr(const BlockInfo& block_info) override;
-    std::shared_ptr<RemoteBuffer> findMemoryMr(const BlockInfo& block_info) override;
-
-    /// @brief 通过 memp_t 填充 MR 信息（供连接层使用）
-    bool findMemoryMr(::accl::barex::memp_t& mem_info, void* buf, uint64_t size, bool gpu);
-
-    /// @brief 获取底层 XSimpleMempool 供 RDMA transport 初始化使用
-    std::shared_ptr<::accl::barex::XSimpleMempool> getXMempool() {
-        if (!rdma_mempool_) {
-            return nullptr;
-        }
-        return rdma_mempool_->GetXMempool();
-    }
-
-private:
     struct mr_info {
         void*                                         base_{nullptr};
         void*                                         begin_{nullptr};
@@ -49,8 +28,47 @@ private:
                 const std::shared_ptr<std::map<uint32_t, uint32_t>>& nic_rkeys):
             base_(base), begin_(begin), end_(end), mem_info_(mem_info), nic_rkeys_(nic_rkeys) {}
     };
+    using MrIterator = std::vector<mr_info>::const_iterator;
+
+public:
+    RdmaMemoryManager();
+    ~RdmaMemoryManager();
+
+    bool regUserMr(const BlockInfo& block_info, uint64_t aligned_size = 0) override;
+    bool deregUserMr(const BlockInfo& block_info) override;
+    std::shared_ptr<RemoteBuffer> findMemoryMr(const BlockInfo& block_info) override;
+
+    /// @brief 通过 memp_t 填充 MR 信息（供连接层使用）
+    bool findMemoryMr(::accl::barex::memp_t& mem_info, void* buf, uint64_t size, bool gpu);
+
+    // Keeps the registry lookup hint valid across a single READ batch. This
+    // scope covers descriptor construction, not the DMA lease or callbacks.
+    class ReadLookup {
+    public:
+        explicit ReadLookup(const RdmaMemoryManager& manager):
+            manager_(manager), lock_(manager.mr_mutex_), hint_(manager.mr_info_list_.end()) {}
+        ReadLookup(const ReadLookup&) = delete;
+        ReadLookup& operator=(const ReadLookup&) = delete;
+
+        bool findMemoryMr(::accl::barex::memp_t& mem_info, void* buf, uint64_t size, bool gpu);
+
+    private:
+        const RdmaMemoryManager&             manager_;
+        std::shared_lock<std::shared_mutex> lock_;
+        MrIterator                          hint_;
+    };
+
+    /// @brief 获取底层 XSimpleMempool 供 RDMA transport 初始化使用
+    std::shared_ptr<::accl::barex::XSimpleMempool> getXMempool() {
+        if (!rdma_mempool_) {
+            return nullptr;
+        }
+        return rdma_mempool_->GetXMempool();
+    }
 
 private:
+    static const mr_info*
+    findMemoryMrLocked(const std::vector<mr_info>& registrations, MrIterator& hint, void* buf, uint64_t size, bool gpu);
     std::optional<mr_info> findMemoryMrInternal(void* buf, uint64_t size, bool gpu) const;
     bool regUserMrInternal(void* buf, uint64_t size, bool gpu, uint64_t aligned_size = 0);
     bool deregUserMrInternal(void* buf, bool gpu);

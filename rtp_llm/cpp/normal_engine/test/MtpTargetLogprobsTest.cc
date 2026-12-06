@@ -76,6 +76,28 @@ void checkSelectedRows(const torch::Device& device, torch::ScalarType dtype) {
     }
 }
 
+void checkPackedRows(const torch::Device& device, torch::ScalarType dtype) {
+    auto logits = makeLogits(device, dtype).narrow(0, 0, 3);
+    auto mapping = torch::tensor({0, 0, 1, 2, 2, 2}, torch::kInt64).to(device);
+    auto emitted = torch::tensor({11, 22, 33, 44, 55, 66}, torch::kInt32).to(device);
+    auto reference = logits.index_select(0, mapping).cpu().to(torch::kFloat32).narrow(1, 0, kVocab).log_softmax(-1);
+    auto result = captureMtpDecodeTargetLogprobs(logits, 7, kVocab, mapping);
+    EXPECT_TRUE(result.raw_logits.is_alias_of(logits));
+    EXPECT_EQ(result.raw_logits.size(0), 3);
+    const std::vector<int64_t> selected_rows{3, 0, 2, 4};
+    finalizeSelectedMtpTargetLogprobs(result, emitted, selected_rows);
+    expectLogprobs(result, reference, emitted, selected_rows, 7);
+
+    auto empty = captureMtpDecodeTargetLogprobs(logits, 7, kVocab, mapping);
+    finalizeSelectedMtpTargetLogprobs(empty, emitted, {});
+    EXPECT_TRUE(empty.finalized());
+    EXPECT_EQ(empty.token_logprobs.numel(), 0);
+}
+
+TEST(MtpTargetLogprobsTest, PackedRowsMatchDenseLogSoftmaxCpu) {
+    checkPackedRows(torch::Device(torch::kCPU), torch::kFloat32);
+}
+
 TEST(MtpTargetLogprobsTest, ComputeSnapshotSurvivesSamplerMutationCpu) {
     checkComputeSnapshot(torch::Device(torch::kCPU), torch::kFloat32);
 }
@@ -89,6 +111,13 @@ TEST(MtpTargetLogprobsTest, ComputeSnapshotSurvivesSamplerMutationCuda) {
     ASSERT_TRUE(torch::cuda::is_available());
     for (auto dtype : {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
         checkComputeSnapshot(torch::Device(torch::kCUDA), dtype);
+    }
+}
+
+TEST(MtpTargetLogprobsTest, PackedRowsMatchDenseLogSoftmaxCuda) {
+    ASSERT_TRUE(torch::cuda::is_available());
+    for (auto dtype : {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
+        checkPackedRows(torch::Device(torch::kCUDA), dtype);
     }
 }
 

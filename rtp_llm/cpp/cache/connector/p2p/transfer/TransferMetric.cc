@@ -13,6 +13,8 @@ bool TransferMetric::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(transfer_client_block_count_metric, "rtp_llm.transfer.client.block_count");
     REGISTER_GAUGE_MUTABLE_METRIC(transfer_client_total_block_size_metric, "rtp_llm.transfer.client.total_block_size");
     REGISTER_GAUGE_MUTABLE_METRIC(transfer_client_latency_us_metric, "rtp_llm.transfer.client.latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(transfer_client_control_credit_wait_us_metric,
+                                  "rtp_llm.transfer.client.control_credit_wait_us");
 
     // server metrics
     REGISTER_QPS_MUTABLE_METRIC(transfer_server_qps_metric, "rtp_llm.transfer.server.qps");
@@ -38,6 +40,9 @@ void TransferMetric::report(const kmonitor::MetricsTags* tags, TransferClientMet
     }
     if (collector->latency_us > 0) {
         RTP_REPORT_MUTABLE_METRIC(transfer_client_latency_us_metric, collector->latency_us);
+    }
+    if (collector->control_credit_wait_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(transfer_client_control_credit_wait_us_metric, collector->control_credit_wait_us);
     }
 }
 

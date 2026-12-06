@@ -427,7 +427,8 @@ __global__ void mtpSelectedRowLogProbsKernel(const scalar_t* __restrict__ logits
                                              int64_t logits_rows,
                                              int64_t row_stride,
                                              int64_t vocab_size,
-                                             int32_t top_k) {
+                                             int32_t top_k,
+                                             bool token_ids_are_selected) {
     const int64_t selected_row = static_cast<int64_t>(blockIdx.x);
     const int64_t source_row   = source_row_indices[selected_row];
     const int     tid          = static_cast<int>(threadIdx.x);
@@ -511,8 +512,9 @@ __global__ void mtpSelectedRowLogProbsKernel(const scalar_t* __restrict__ logits
     }
 
     if (tid == 0) {
+        const int64_t token_row = token_ids_are_selected ? selected_row : source_row;
         int64_t emitted_token_id =
-            emitted_token_ids_i64 != nullptr ? emitted_token_ids_i64[source_row] : emitted_token_ids_i32[source_row];
+            emitted_token_ids_i64 != nullptr ? emitted_token_ids_i64[token_row] : emitted_token_ids_i32[token_row];
         emitted_token_id = emitted_token_id < 0 ? 0 : emitted_token_id;
         emitted_token_id = emitted_token_id >= vocab_size ? vocab_size - 1 : emitted_token_id;
         token_logprobs[selected_row] =
@@ -563,7 +565,8 @@ void launchMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   torch::Tensor&       top_logprob_token_ids,
                                   torch::Tensor&       top_logprobs,
                                   int32_t              top_k,
-                                  cudaStream_t         stream) {
+                                  cudaStream_t         stream,
+                                  bool                 token_ids_are_selected) {
     const int32_t* emitted_token_ids_i32 =
         emitted_token_ids.scalar_type() == torch::kInt32 ? emitted_token_ids.data_ptr<int32_t>() : nullptr;
     const int64_t* emitted_token_ids_i64 =
@@ -582,7 +585,8 @@ void launchMtpSelectedRowLogProbs(const torch::Tensor& logits,
             logits.size(0),
             logits.stride(0),
             logits.size(1),
-            top_k);
+            top_k,
+            token_ids_are_selected);
 }
 
 template<typename scalar_t>
@@ -593,7 +597,8 @@ void dispatchMtpSelectedRowLogProbsTopK(const torch::Tensor& logits,
                                         torch::Tensor&       top_logprob_token_ids,
                                         torch::Tensor&       top_logprobs,
                                         int32_t              top_k,
-                                        cudaStream_t         stream) {
+                                        cudaStream_t         stream,
+                                        bool                 token_ids_are_selected) {
 #define LAUNCH_MTP_SELECTED_LOGPROBS(LOCAL_TOP_K)                                                                      \
     launchMtpSelectedRowLogProbs<scalar_t, LOCAL_TOP_K>(logits,                                                        \
                                                         source_row_indices,                                            \
@@ -602,7 +607,8 @@ void dispatchMtpSelectedRowLogProbsTopK(const torch::Tensor& logits,
                                                         top_logprob_token_ids,                                         \
                                                         top_logprobs,                                                  \
                                                         top_k,                                                         \
-                                                        stream)
+                                                        stream,                                                        \
+                                                        token_ids_are_selected)
     if (top_k == 0) {
         LAUNCH_MTP_SELECTED_LOGPROBS(0);
     } else if (top_k == 1) {
@@ -637,7 +643,8 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   torch::Tensor&       top_logprob_token_ids,
                                   torch::Tensor&       top_logprobs,
                                   int64_t              top_k,
-                                  cudaStream_t         stream) {
+                                  cudaStream_t         stream,
+                                  bool                 token_ids_are_selected) {
     RTP_LLM_CHECK_WITH_INFO(logits.defined() && logits.is_cuda(), "MTP logits must be a CUDA tensor");
     RTP_LLM_CHECK_WITH_INFO(logits.dim() == 2, "MTP logits must be 2-D, got dim=%ld", logits.dim());
     RTP_LLM_CHECK_WITH_INFO(logits.stride(1) == 1, "MTP logits innermost stride must be 1, got %ld", logits.stride(1));
@@ -674,10 +681,11 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
     RTP_LLM_CHECK_WITH_INFO(emitted_token_ids.scalar_type() == torch::kInt32
                                 || emitted_token_ids.scalar_type() == torch::kInt64,
                             "emitted_token_ids must be int32 or int64");
-    RTP_LLM_CHECK_WITH_INFO(emitted_token_ids.numel() >= logits.size(0),
-                            "emitted_token_ids numel %ld must cover all %ld dense logits rows",
+    const auto required_token_rows = token_ids_are_selected ? selected_rows : logits.size(0);
+    RTP_LLM_CHECK_WITH_INFO(emitted_token_ids.numel() >= required_token_rows,
+                            "emitted_token_ids numel %ld must cover %ld rows",
                             emitted_token_ids.numel(),
-                            logits.size(0));
+                            required_token_rows);
 
     checkMtpSelectedLogprobsCudaTensor(token_logprobs, device, "token_logprobs");
     RTP_LLM_CHECK_WITH_INFO(token_logprobs.scalar_type() == torch::kFloat32, "token_logprobs must be float32");
@@ -715,7 +723,8 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                                       top_logprob_token_ids,
                                                       top_logprobs,
                                                       static_cast<int32_t>(top_k),
-                                                      stream);
+                                                      stream,
+                                                      token_ids_are_selected);
             break;
         case torch::kFloat16:
             dispatchMtpSelectedRowLogProbsTopK<at::Half>(logits,
@@ -725,7 +734,8 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                                          top_logprob_token_ids,
                                                          top_logprobs,
                                                          static_cast<int32_t>(top_k),
-                                                         stream);
+                                                         stream,
+                                                         token_ids_are_selected);
             break;
         case torch::kBFloat16:
             dispatchMtpSelectedRowLogProbsTopK<at::BFloat16>(logits,
@@ -735,7 +745,8 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                                              top_logprob_token_ids,
                                                              top_logprobs,
                                                              static_cast<int32_t>(top_k),
-                                                             stream);
+                                                             stream,
+                                                             token_ids_are_selected);
             break;
         default:
             RTP_LLM_CHECK_WITH_INFO(false, "unsupported MTP logits dtype %s", c10::toString(logits.scalar_type()));

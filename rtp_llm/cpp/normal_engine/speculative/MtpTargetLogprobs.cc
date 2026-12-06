@@ -50,9 +50,8 @@ bool isIdentityMtpTargetLogprobRows(const std::vector<int64_t>& source_row_indic
     return true;
 }
 
-torch::Tensor materializeMtpTargetLogprobRowIndices(MtpTargetLogprobs&          target_logprobs,
-                                                    const std::vector<int64_t>& source_row_indices) {
-    validateMtpTargetLogprobRows(target_logprobs, source_row_indices);
+torch::Tensor copyMtpTargetLogprobRowIndices(MtpTargetLogprobs& target_logprobs,
+                                             const std::vector<int64_t>& source_row_indices) {
     const int64_t requested_row_count = static_cast<int64_t>(source_row_indices.size());
     if (target_logprobs.raw_logits.is_cuda()) {
         target_logprobs.source_row_indices_cpu_owner = torch::empty(
@@ -79,7 +78,7 @@ void selectMtpTargetLogprobRows(MtpTargetLogprobs& target_logprobs, const std::v
         return;
     }
 
-    materializeMtpTargetLogprobRowIndices(target_logprobs, source_row_indices);
+    copyMtpTargetLogprobRowIndices(target_logprobs, source_row_indices);
     target_logprobs.raw_logits =
         target_logprobs.raw_logits.index_select(/*dim=*/0, target_logprobs.source_row_indices).detach();
     target_logprobs.retains_full_lm_head_storage = false;
@@ -230,12 +229,22 @@ MtpTargetLogprobs captureMtpTargetLogprobs(const torch::Tensor&        logits,
 }
 
 MtpTargetLogprobs
-captureMtpDecodeTargetLogprobs(const torch::Tensor& logits, int64_t max_top_logprobs, int64_t real_vocab_size) {
+captureMtpDecodeTargetLogprobs(const torch::Tensor& logits,
+                              int64_t max_top_logprobs,
+                              int64_t real_vocab_size,
+                              const torch::Tensor& dense_to_packed) {
     // Acceptance is the first point where decode knows both which streams
     // requested logprobs and which of their P+1 rows were emitted. Deferring
     // selection avoids a pre-acceptance [R,V] index_select for dense mixed
     // batches while preserving the original LM-head storage as an O(1) view.
-    return captureMtpTargetLogprobs(logits, max_top_logprobs, real_vocab_size);
+    auto result = captureMtpTargetLogprobs(logits, max_top_logprobs, real_vocab_size);
+    if (dense_to_packed.defined()) {
+        RTP_LLM_CHECK(dense_to_packed.dim() == 1 && dense_to_packed.scalar_type() == torch::kInt64);
+        RTP_LLM_CHECK(dense_to_packed.device() == logits.device() && dense_to_packed.numel() >= logits.size(0));
+        result.dense_to_packed = dense_to_packed;
+        result.dense_row_count = dense_to_packed.numel();
+    }
+    return result;
 }
 
 MtpTargetLogprobs computeMtpTargetLogprobs(const torch::Tensor&        logits,
@@ -341,6 +350,7 @@ void finalizeSelectedMtpTargetLogprobs(MtpTargetLogprobs&          target_logpro
         target_logprobs.top_logprobs                 = torch::empty({0, top_k}, fp32_options);
         target_logprobs.raw_logits                   = torch::Tensor();
         target_logprobs.source_row_indices           = torch::Tensor();
+        target_logprobs.dense_to_packed               = torch::Tensor();
         target_logprobs.retains_full_lm_head_storage = false;
         RTP_LLM_CHECK(target_logprobs.finalized());
         return;
@@ -352,10 +362,21 @@ void finalizeSelectedMtpTargetLogprobs(MtpTargetLogprobs&          target_logpro
     // continue indexing both tensors with one compact-row vector.
     auto compact_emitted_token_ids  = alignMtpEmittedTokenIdsToCapturedRows(target_logprobs, emitted_token_ids);
     auto compact_source_row_indices = mapDenseMtpLogprobRowsToCapturedRows(target_logprobs, selected_dense_row_indices);
+    const bool packed = target_logprobs.dense_to_packed.defined();
+    if (!packed) {
+        validateMtpTargetLogprobRows(target_logprobs, compact_source_row_indices);
+    }
 
 #if USING_CUDA
     if (target_logprobs.raw_logits.is_cuda()) {
-        auto row_indices = materializeMtpTargetLogprobRowIndices(target_logprobs, compact_source_row_indices);
+        auto row_indices = copyMtpTargetLogprobRowIndices(target_logprobs, compact_source_row_indices);
+        if (packed) {
+            recordSpecTensorUseOnCurrentStream(target_logprobs.dense_to_packed);
+            recordSpecTensorUseOnCurrentStream(compact_emitted_token_ids);
+            compact_emitted_token_ids = compact_emitted_token_ids.index_select(0, row_indices);
+            row_indices = target_logprobs.dense_to_packed.index_select(0, row_indices);
+            target_logprobs.dense_to_packed = torch::Tensor();
+        }
         RTP_LLM_CHECK_WITH_INFO(compact_emitted_token_ids.is_cuda(),
                                 "CUDA MTP target logits require CUDA emitted token IDs");
 
@@ -379,7 +400,8 @@ void finalizeSelectedMtpTargetLogprobs(MtpTargetLogprobs&          target_logpro
                                      target_logprobs.top_logprob_token_ids,
                                      target_logprobs.top_logprobs,
                                      top_k,
-                                     cuda_graph::graphGetCurrentStream().stream());
+                                     cuda_graph::graphGetCurrentStream().stream(),
+                                     packed);
 
         // The fused kernel reads selected source rows directly. No [R,V]
         // index_select or full-vocabulary probability tensor is materialized.
@@ -393,6 +415,15 @@ void finalizeSelectedMtpTargetLogprobs(MtpTargetLogprobs&          target_logpro
 
     // CPU-only tests/non-CUDA builds use the simple reference implementation;
     // production CUDA decode takes the indexed fused path above.
+    if (packed) {
+        auto dense_rows = torch::tensor(compact_source_row_indices, torch::kInt64);
+        auto packed_rows = target_logprobs.dense_to_packed.index_select(0, dense_rows);
+        target_logprobs.raw_logits = target_logprobs.raw_logits.index_select(0, packed_rows);
+        target_logprobs.dense_to_packed = torch::Tensor();
+        computeMtpTargetLogprobRowStatistics(target_logprobs);
+        finalizeMtpTargetLogprobs(target_logprobs, compact_emitted_token_ids.index_select(0, dense_rows));
+        return;
+    }
     const bool selected_every_captured_row =
         isIdentityMtpTargetLogprobRows(compact_source_row_indices, target_logprobs.raw_logits.size(0));
     selectMtpTargetLogprobRows(target_logprobs, compact_source_row_indices);

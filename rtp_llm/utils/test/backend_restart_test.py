@@ -1,6 +1,7 @@
 """Unit tests for in-place backend restart: budget, barrier, stop precedence, heartbeats."""
 
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -57,6 +58,10 @@ class FakeProc:
 
     def is_alive(self):
         return self.alive
+
+    @property
+    def exitcode(self):
+        return None if self.alive else -signal.SIGKILL
 
     def join(self, timeout=None):
         pass

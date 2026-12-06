@@ -49,7 +49,8 @@ void invokeMtpRowLogSoftmaxStats(const torch::Tensor& logits,
 
 // Computes target-model logprobs for selected dense rows without gathering a
 // [selected_rows, vocab] tensor. source_row_indices maps each compact output
-// row to a row in logits and to the corresponding flattened emitted token ID.
+// row to a row in logits. When token IDs are selected, they follow compact output order;
+// otherwise they follow logits row order.
 // logits may have a padded row stride, but its width must already be cropped to
 // the real vocabulary. Top-K values are returned in descending order.
 void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
@@ -59,7 +60,8 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   torch::Tensor&       top_logprob_token_ids,
                                   torch::Tensor&       top_logprobs,
                                   int64_t              top_k,
-                                  cudaStream_t         stream);
+                                  cudaStream_t         stream,
+                                  bool                 token_ids_are_selected);
 
 // Single-kernel replacement for MtpBatchStreamProcessor::advanceLinearCacheBlockTable.
 // Applies the two sequential block swaps on every linear group specified by

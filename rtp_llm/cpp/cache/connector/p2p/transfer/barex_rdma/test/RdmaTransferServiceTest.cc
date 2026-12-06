@@ -1192,6 +1192,41 @@ TEST(RdmaReadDeadlineTest, CloseWithoutCompletionKeepsTransferActive) {
     EXPECT_TRUE(service.active_transfers_.empty());
 }
 
+TEST(RdmaBlockPairBuildTest, ReusesIdenticalRkeysWithoutMixingDifferentRegistrationKeys) {
+    char source[192]{};
+    char target[192]{};
+    const auto deadline = currentTimeMs() + 60000;
+    auto request = makeRequest("mixed-rkeys", deadline);
+    addRdmaBlock(request, 7, source, 64);
+    addRdmaSubBlock(request.mutable_blocks(0), source + 64, 64);
+    addRdmaSubBlock(request.mutable_blocks(0), source + 128, 64);
+    request.mutable_blocks(0)->mutable_blocks(2)->mutable_rdma_info()->mutable_nic_rkeys(0)->set_rkey(123);
+
+    auto block_info = std::make_shared<KeyBlockInfo>();
+    block_info->cache_key = 7;
+    for (int offset : {0, 64, 128}) {
+        block_info->blocks.push_back(BlockInfo{false, 0, 0, target + offset, 64});
+    }
+    TransferTaskStore store;
+    auto task = store.addTask("mixed-rkeys", {{7, block_info}}, deadline);
+    ASSERT_NE(task, nullptr);
+    ::rdma_transfer::RdmaLayerBlockTransferResponse response;
+    MockRpcController controller;
+    BlockingClosure closure;
+    RdmaTaskContext context(&controller, &request, &response, &closure, nullptr);
+    context.setTask(task);
+    auto result = context.buildRdmaBlockPairs();
+    ASSERT_TRUE(result.success) << result.error_message;
+    ASSERT_EQ(result.pairs.size(), 3u);
+    const auto& first = result.pairs[0].second->nic_rkeys;
+    const auto& second = result.pairs[1].second->nic_rkeys;
+    const auto& third = result.pairs[2].second->nic_rkeys;
+    EXPECT_EQ(first, second);
+    EXPECT_NE(first, third);
+    EXPECT_EQ(first->at(0), 0xDEADBEEFu);
+    EXPECT_EQ(third->at(0), 123u);
+}
+
 TEST(RdmaReadFirstCauseTest, LaterIndexFailureSurvivesWatchdogAndCancellationUntilAllDmaCompletes) {
     auto store = std::make_shared<TransferTaskStore>();
     auto client = std::make_shared<HangingRdmaClient>();

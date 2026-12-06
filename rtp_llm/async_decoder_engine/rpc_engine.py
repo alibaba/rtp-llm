@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from typing import Dict, Optional
 
@@ -13,6 +14,7 @@ from rtp_llm.multimodal.multimodal_mixin_factory import MultimodalMixinFactory
 from rtp_llm.ops import RoleType, VitSeparation
 from rtp_llm.ops.rtp_llm.rtp_llm_op import RtpLLMOp
 from rtp_llm.utils.time_util import timer_wrapper
+from rtp_llm.utils.warmup import model_warm_up_enabled
 
 
 class LanguageCppEngine(BaseEngine):
@@ -48,12 +50,20 @@ class LanguageCppEngine(BaseEngine):
             and engine_config.pd_sep_config.role_type
             in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION)
         ):
+            use_cuda_worker_stream = (
+                self.model.model_config.model_type == "minimax_m3pro_vl"
+                and engine_config.pd_sep_config.role_type == RoleType.DECODE
+                and propose_model is None
+                and os.environ.get("RTP_LLM_STREAM_ASYNC") == "1"
+            )
             self.mm_process_engine = (
                 MultimodalMixinFactory.create_multimodal_process_engine(
                     model_config=self.model.model_config,
                     engine_config=engine_config,
                     vit_config=self.model.vit_config,
                     device=f"cuda:{engine_config.parallelism_config.local_rank}",
+                    warmup_vision=use_cuda_worker_stream and model_warm_up_enabled(),
+                    use_cuda_worker_stream=use_cuda_worker_stream,
                 )
             )
         self.rtp_llm_op_ = RtpLLMOp(

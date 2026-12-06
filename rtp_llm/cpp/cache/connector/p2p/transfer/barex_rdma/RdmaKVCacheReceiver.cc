@@ -148,8 +148,11 @@ bool RdmaKVCacheReceiver::regMem(const BlockInfo& block_info, uint64_t aligned_s
     return rdma_memory_manager_->regUserMr(block_info, aligned_size);
 }
 
-transfer::IKVCacheRecvTaskPtr RdmaKVCacheReceiver::recv(const transfer::RecvRequest& request) {
-    return task_store_->addTask(request.unique_key, request.block_info, request.deadline_ms, request.on_batch_copied);
+transfer::IKVCacheRecvTaskPtr RdmaKVCacheReceiver::recv(transfer::RecvRequest request) {
+    return task_store_->addTask(request.unique_key,
+                                std::move(request.block_info),
+                                request.deadline_ms,
+                                std::move(request.on_batch_copied));
 }
 
 void RdmaKVCacheReceiver::stealTask(const std::string& unique_key) {

@@ -674,6 +674,11 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         RTP_LLM_FAIL("M4 confidence verification requires CUDA");
 #endif
         RTP_LLM_LOG_INFO("M4 DSpARK confidence verify budget=%ld proposals/request", dspark_verify_budget_);
+        // The full budget is the static full-width policy. Zero is a
+        // distinct anchor-only policy with one target and commit row.
+        if (dspark_verify_budget_ == static_cast<int64_t>(propose_step_)) {
+            dspark_verify_budget_ = -1;
+        }
     }
     if (is_block_draft_) {
         RTP_LLM_LOG_INFO("DSpARK proposal width=%zu target verify width=%zu", propose_step_, target_verify_width_);
@@ -831,7 +836,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     model_init_params.hidden_state_capture_layer_ids = selectHiddenStateCaptureLayerIds(
         HiddenStateCaptureModelRole::TARGET, role_type_, warm_up_, params.model_config_.hidden_state_capture_layer_ids);
     model_init_params.hidden_state_capture_dtype = params.model_config_.hidden_state_capture_dtype;
-    if (dspark_verify_budget_ > 0) {
+    if (dspark_verify_budget_ >= 0) {
         model_init_params.dspark_verify_graph_rows_per_request = dspark_verify_budget_ + 1;
     }
 #if USING_CUDA || USING_ROCM
@@ -862,7 +867,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
             false,
             true,
             DSparkModelRole::NONE,
-            dspark_verify_budget_ != 0,
+            /*allow_cuda_graph=*/true,
             dspark_prefill_commit_only_));
     }
 
@@ -975,7 +980,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                         prefill_py_model = prefill_py_model.attr("clone_for_cuda_graph")();
                     }
                 }
-                if (dspark_verify_budget_ > 0) {
+                if (dspark_verify_budget_ >= 0) {
                     model_params.dspark_verify_graph_rows_per_request = dspark_verify_budget_ + 1;
                 }
                 sp_prefill_draft_model_.reset(
@@ -984,7 +989,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                        !is_block_draft_,
                                        false,
                                        is_block_draft_ ? DSparkModelRole::COMMIT : DSparkModelRole::NONE,
-                                       draft_graph_allowed && dspark_verify_budget_ != 0,
+                                       draft_graph_allowed,
                                        dspark_prefill_commit_only_,
                                        /*enable_cache_store=*/true,
                                        mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL));
@@ -1029,7 +1034,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                 "DSpARK Markov weights must be CUDA [target_vocab,rank] and "
                                 "[draft_vocab,rank] tensors with matching rank and dtype");
         dspark_markov_w2_ = dspark_markov_w2_.narrow(0, 0, static_cast<int64_t>(draft_vocab_size_));
-        if (dspark_verify_budget_ >= 0) {
+        if (dspark_verify_budget_ > 0) {
             const auto& weight = draft_weights.dspark_confidence_w;
             const auto& bias = draft_weights.dspark_confidence_b;
             const auto hidden_size = propose_params->getEngineInitParams().model_config_.hidden_size;
@@ -1727,7 +1732,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             launchTargetVerifyPrepareAsync(proposal_input, batch_size);
         }
         trace_key.logStall("proposal_begin");
-        runDSparkProposal(proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
+        runDSparkProposal(
+            proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us, trace_key);
         trace_key.logStall("proposal_end");
 
         {
@@ -1939,16 +1945,14 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         recordLinearReplayLastUse(replay_rounds);
 
         if (packed_verify_to_dense.defined() && !model_input.is_fake_stream) {
-            // Keep the sampler, processors and output bookkeeping on their
-            // existing dense stride. Rejection reads only each chosen prefix.
-            auto& logits = model_output.logits;
+            const auto& logits = model_output.logits;
             RTP_LLM_CHECK_WITH_INFO(logits.defined() && logits.size(0) == packed_verify_to_dense.numel(),
                                     "M4 packed verify logits must match the physical query rows");
-            logits = logits.index_select(0, dense_verify_to_packed);
         }
         if (!model_input.is_fake_stream && isTpRank0() && stream_groups.needReturnLogProbs()) {
             target_logprobs = captureMtpDecodeTargetLogprobs(
-                model_output.logits, stream_groups.maxTopLogProbs(), static_cast<int64_t>(vocab_size_));
+                model_output.logits, stream_groups.maxTopLogProbs(), static_cast<int64_t>(vocab_size_),
+                dense_verify_to_packed);
         }
 
         if (speculativeTargetTransactionsEnabled()) {
@@ -2061,7 +2065,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 // target model sample
                 trace_key.logStall("sampler_input_begin");
                 auto sampler_input_status = batch_stream_processor_->gatherSpecSamplerInput(
-                    stream_groups, model_output, *spec_logits_result, draft_sampler_output.token_ids);
+                    stream_groups,
+                    model_output,
+                    *spec_logits_result,
+                    draft_sampler_output.token_ids,
+                    dense_verify_to_packed);
                 if (!sampler_input_status.ok()) {
                     return sampler_input_status.status();
                 }
@@ -2529,7 +2537,17 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input,
         // fail-stop boundary.
         model_->prepareAttentionInputs(model_input);
     }
-    GptModelOutputs model_output = forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET);
+    GptModelOutputs model_output;
+    if (is_dspark_ && role_type_ == RoleType::DECODE && parallelism_config_.tp_size == 1 && !warm_up_
+        && model_input.is_fake_stream) {
+        // Idle EP peers need the target features for draft commit. Their fake
+        // acceptance result does not consume logits.
+        auto idle_input = model_input;
+        idle_input.skip_lm_head = true;
+        model_output = forwardModel(model_.get(), idle_input, ModelInputsModelRole::TARGET);
+    } else {
+        model_output = forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET);
+    }
     RTP_LLM_LOG_DEBUG("[MTP decode] target model verify forward end");
     model_input.is_target_verify = false;
     return model_output;
@@ -2932,40 +2950,48 @@ SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
     }
     buffer_holder_.hold_host(temperature_cpu);
     auto temperature = temperature_cpu.to(base_logits.device(), /*non_blocking=*/true);
+    // Anchor-only verification never reads the draft distribution. Keep one
+    // placeholder proposal and advance RNG through the unused proposal slots.
+    const bool anchor_only = dspark_verify_budget_ == 0;
     return speculative_sampler_->sampleDSparkDraft(base_logits,
                                                    anchors,
                                                    temperature,
                                                    dspark_markov_w1_,
                                                    dspark_markov_w2_,
                                                    draft_vocab_size_,
-                                                   target_verify_width_ - 1,
-                                                   retain_probabilities,
-                                                   /*sample_all_proposals=*/dspark_verify_budget_ >= 0);
+                                                   anchor_only ? 1 : target_verify_width_ - 1,
+                                                   retain_probabilities && !anchor_only,
+                                                   /*sample_all_proposals=*/dspark_verify_budget_ > 0);
 }
 
 void MtpExecutor::runDSparkProposal(GptModelInputs&              proposal_input,
                                     const StreamGroups&          stream_groups,
                                     const mtp::DSparkRoundState& round_state,
                                     SamplerOutput&               draft_sampler_output,
-                                    int64_t&                     model_forward_us) {
+                                    int64_t&                     model_forward_us,
+                                    const DecodeWindowTraceKey&  trace_key) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.dspark_model_decode(batch_size=%zu)",
                                   proposal_input.input_lengths.size(0));
 
     const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     mtp::applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
     int64_t start_time_us  = autil::TimeUtility::currentTimeInMicroSeconds();
-    auto    propose_output = runDSparkProposeForward(proposal_input);
+    trace_key.logStall("proposal_forward_begin");
+    auto propose_output = runDSparkProposeForward(proposal_input);
+    trace_key.logStall("proposal_forward_end");
     model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
 
     if (isTpRank0()) {
+        trace_key.logStall("proposal_sample_begin");
         draft_sampler_output = is_dflash_ ?
                                    speculative_sampler_->sampleDFlashDraft(
                                        propose_output.logits, stream_groups.allStreams(), draft_vocab_size_) :
                                    sampleDSparkDraft(stream_groups, propose_output.logits, round_state.anchors);
+        trace_key.logStall("proposal_sample_end");
         if (dspark_verify_budget_ >= 0) {
             const auto batch_size = static_cast<int64_t>(stream_groups.size());
             const auto width = static_cast<int64_t>(propose_step_);
-            if (proposal_input.is_fake_stream) {
+            if (dspark_verify_budget_ == 0 || proposal_input.is_fake_stream) {
                 draft_sampler_output.valid_draft_lengths = torch::full(
                     {batch_size}, dspark_verify_budget_, draft_sampler_output.token_ids.options());
             } else {
@@ -3346,6 +3372,19 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
                 trace_key.stall_request_id = streams.front()->streamId();
                 trace_key.stall_batch = streams.size();
                 ++stall_batches_logged_;
+                std::ostringstream request_ids;
+                for (const auto& stream : streams) {
+                    if (!stream->isFakeStream()) {
+                        request_ids << stream->streamId() << ',';
+                    }
+                }
+                RTP_LLM_LOG_INFO("DSPARK_STALL round=%ld dp_rank=%ld tp_rank=%d schedule_us=%ld now_us=%ld "
+                                 "phase=dispatch_members request_ids=%s",
+                                 trace_key.stall_round,
+                                 trace_key.dp_rank,
+                                 trace_key.stall_tp_rank,
+                                 trace_key.stall_schedule_us,
+                                 autil::TimeUtility::currentTimeInMicroSeconds(), request_ids.str().c_str());
             }
         }
     }

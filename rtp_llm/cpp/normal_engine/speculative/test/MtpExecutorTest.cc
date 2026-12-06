@@ -1696,7 +1696,7 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     mtp::DSparkRoundState round;
     SamplerOutput         output;
     int64_t               forward_us = 0;
-    executor->runDSparkProposal(input, streams, round, output, forward_us);
+    executor->runDSparkProposal(input, streams, round, output, forward_us, {});
     EXPECT_TRUE(saw_proposal);
 }
 
@@ -2323,7 +2323,7 @@ TEST_F(MtpExecutorTest, DFlashExecutorRoutesOneBlockForwardToPlainSampler) {
     state.anchors = torch::tensor({1}, torch::kInt32);
     SamplerOutput draft;
     int64_t       forward_us = 0;
-    components.executor->runDSparkProposal(input, streams, state, draft, forward_us);
+    components.executor->runDSparkProposal(input, streams, state, draft, forward_us, {});
 
     EXPECT_EQ(model->forward_count_, 1);
     EXPECT_TRUE(torch::equal(draft.token_ids.cpu(), torch::full({1, 7}, 3, torch::kInt32)));
@@ -4550,6 +4550,44 @@ TEST_F(MtpExecutorTest, testDraftModelDecodeExpandsTargetVerifyPositionIds) {
     };
     components.executor->setTargetModel(std::move(components.fake_target_model));
     components.executor->runTargetVerifyForward(model_input, stream_groups);
+}
+
+TEST_F(MtpExecutorTest, DSparkIdleTargetSkipsOnlyTheLmHead) {
+    MtpExecutorTestConfig config;
+    config.role_type            = RoleType::DECODE;
+    config.sp_type              = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id = 0;
+    auto components              = createMtpExecutorComponents(config);
+    auto features                = torch::ones({5, 8});
+    auto logits                  = torch::ones({5, 4});
+    GptModelOutputs idle_output;
+    idle_output.all_hidden_states = features;
+    GptModelOutputs live_output     = idle_output;
+    live_output.logits             = logits;
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_target_model->setOutputs({idle_output, live_output});
+    components.fake_target_model->forward_hook = [](GptModelInputs& inputs) {
+        EXPECT_TRUE(inputs.is_target_verify);
+        EXPECT_EQ(inputs.skip_lm_head, inputs.is_fake_stream);
+    };
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+
+    GptModelInputs input;
+    input.combo_tokens     = torch::zeros({5}, torch::kInt32);
+    input.input_lengths    = torch::tensor({5}, torch::kInt32);
+    input.prefix_lengths   = torch::tensor({1}, torch::kInt32);
+    input.sequence_lengths = torch::empty({0}, torch::kInt32);
+    input.is_fake_stream   = true;
+    StreamGroups stream_groups;
+    auto idle = components.executor->runTargetVerifyForward(input, stream_groups);
+    EXPECT_FALSE(input.skip_lm_head);
+    EXPECT_FALSE(idle.logits.defined());
+    EXPECT_TRUE(torch::equal(idle.all_hidden_states, features));
+
+    input.is_fake_stream = false;
+    auto live            = components.executor->runTargetVerifyForward(input, stream_groups);
+    EXPECT_FALSE(input.skip_lm_head);
+    EXPECT_TRUE(torch::equal(live.logits, logits));
 }
 
 TEST_F(MtpExecutorTest, testDSparkDraftMasksInvalidTemperatureAndUsesProbabilitySampling) {

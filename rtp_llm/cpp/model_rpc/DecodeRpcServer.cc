@@ -728,8 +728,24 @@ grpc::Status DecodeRpcServer::preparePDRequest(const GenerateInputPB&          r
     }
     // Preserve the configured duration on the wire; D keeps its own deadline.
     input->generate_config->timeout_ms = request.generate_config().timeout_ms();
+    static const bool trace_media = autil::EnvUtil::getEnv("RTP_LLM_TRACE_DSPARK_STALL", false);
+    const bool trace_prepare = trace_media && request.multimodal_inputs_size() > 0;
+    if (trace_prepare) {
+        RTP_LLM_LOG_INFO("M4_VL_STALL request_id=%ld phase=decode_preprocess_begin now_us=%ld "
+                         "media=%d frontend_expanded=%d",
+                         request.request_id(),
+                         currentTimeUs(),
+                         request.multimodal_inputs_size(),
+                         request.has_multimodal_token_layout());
+    }
     auto status = preprocessForPD(
         input, mm_processor_.get(), engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
+    if (trace_prepare) {
+        RTP_LLM_LOG_INFO("M4_VL_STALL request_id=%ld phase=decode_preprocess_end now_us=%ld ok=%d",
+                         request.request_id(),
+                         currentTimeUs(),
+                         status.ok());
+    }
     if (!status.ok())
         return serializeErrorMsg(std::to_string(request.request_id()), status);
     prefill_request.CopyFrom(request);
@@ -1050,8 +1066,14 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
             prefill_context_guard.context = prefill_caller_ctx;
         }
 
+        const auto enqueue_begin_us = currentTimeUs();
         engine_->enqueue(stream);
         unenqueued_guard.submitted = true;
+        static const bool trace_dispatch = autil::EnvUtil::getEnv("RTP_LLM_TRACE_DSPARK_STALL", false);
+        if (trace_dispatch) {
+            RTP_LLM_LOG_INFO("M4_PD_HANDOFF request_id=%ld now_us=%ld enqueue_us=%ld phase=decode_enqueue_end",
+                             request_id, currentTimeUs(), currentTimeUs() - enqueue_begin_us);
+        }
 
         // Keep the async prefill RPC alive for the handoff lifecycle only. StartLoad applies the first token to the
         // decode stream, so client output must come exclusively from pollStreamOutput().

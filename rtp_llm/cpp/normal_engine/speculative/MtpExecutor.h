@@ -175,7 +175,8 @@ protected:
                                       const StreamGroups&          stream_groups,
                                       const mtp::DSparkRoundState& round_state,
                                       SamplerOutput&               draft_sampler_output,
-                                      int64_t&                     model_forward_us);
+                                      int64_t&                     model_forward_us,
+                                      const DecodeWindowTraceKey&  trace_key);
     GptModelOutputs runDraftPrefillForward(GptModelInputs& model_input);
     SpecLogitsVerifyRunner::LaunchResult
          buildSpecLogitsVerifyInline(const std::list<GenerateStreamPtr>& streams,

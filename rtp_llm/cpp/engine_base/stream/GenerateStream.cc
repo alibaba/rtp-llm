@@ -92,9 +92,12 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     RTP_LLM_PROFILE_FUNCTION();
     request_profile_.begin(input->request_id, input->begin_time_us, input->generate_config->global_request_id);
     stream_async_reserve_ = useStreamAsyncReserveTokens();
-    requires_complete_visual_prefill_ = model_config.model_type == "minimax_m3pro_vl"
-                                        && input->multimodal_features.has_value()
-                                        && !input->multimodal_features->empty();
+    // Decode can receive a frontend-expanded visual layout without embeddings.
+    // Its placeholder tokens still cannot identify reusable visual KV.
+    requires_complete_visual_prefill_ =
+        model_config.model_type == "minimax_m3pro_vl"
+        && ((input->multimodal_features && !input->multimodal_features->empty())
+            || (input->mm_locs && input->mm_locs->defined() && input->mm_locs->numel() > 0));
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
@@ -1270,6 +1273,17 @@ StreamState GenerateStream::moveToNext() {
         should_report_metric = old_status != StreamState::FINISHED && new_status == StreamState::FINISHED;
 
         if (new_status != old_status) {
+            static const bool trace_vl_enabled = autil::EnvUtil::getEnv("RTP_LLM_TRACE_DSPARK_STALL", false);
+            if (trace_vl_enabled && requiresCompleteVisualPrefill() && queryPdSep()
+                && stream_cache_resource_->resourceContext().role_type == RoleType::DECODE) {
+                RTP_LLM_LOG_INFO(
+                    "M4_VL_STALL request_id=%ld now_us=%ld phase=state_change from=%s to=%s handoff_ready_us=%ld",
+                    streamId(),
+                    autil::TimeUtility::currentTimeInMicroSeconds(),
+                    StreamStateToString(old_status).c_str(),
+                    StreamStateToString(new_status).c_str(),
+                    p2pHandoffReadyTimeUs());
+            }
             consumer_cv_->notify_all();
         }
     }

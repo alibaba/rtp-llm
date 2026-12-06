@@ -381,8 +381,12 @@ def index_block_scores_out(
     if out.numel():
         blocks_per_tile = 32
         if blocks >= 1024 and torch.cuda.get_device_capability(q_payload.device) == (10, 3):
-            if queries >= 256 and blocks >= 2048:
-                tile = 64
+            # Wider Decode graph tables amortize the paired kernel's larger
+            # tile even when the active histories use a fraction of that width.
+            prefill_pair = queries >= 256 and blocks >= 2048
+            wide_decode_pair = queries >= 40 and blocks >= 16384
+            if prefill_pair or wide_decode_pair:
+                tile = 64 if prefill_pair else 128
                 _paired_index_block_scores_kernel[(triton.cdiv(queries, 2), triton.cdiv(out.shape[1], tile))](
                     q_payload, q_scales, index_cache, block_table, query_batch_ids, query_positions,
                     sequence_lengths, out, *block_table.stride(), out.stride(0), requests,

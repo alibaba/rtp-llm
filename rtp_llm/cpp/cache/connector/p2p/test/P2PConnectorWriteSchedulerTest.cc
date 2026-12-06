@@ -235,7 +235,7 @@ public:
     bool regMem(const BlockInfo&, uint64_t = 0) override {
         return true;
     }
-    transfer::IKVCacheRecvTaskPtr recv(const transfer::RecvRequest& request) override {
+    transfer::IKVCacheRecvTaskPtr recv(transfer::RecvRequest request) override {
         auto task = tasks_.addTask(request.unique_key, request.block_info, request.deadline_ms);
         if (task && task->startTransfer()) {
             std::lock_guard<std::mutex> lock(mutex_);
