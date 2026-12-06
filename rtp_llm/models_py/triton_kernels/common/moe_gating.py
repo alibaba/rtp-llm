@@ -140,3 +140,56 @@ def sigmoid_gate_scale_add_triton(
         BLOCK_H=BLOCK_H,
     )
     return experts
+
+
+@triton.jit
+def _FusedLinearSigmoidGateScaleAdd_kernel(
+    hidden_ptr,  # [T, H]
+    weight_ptr,  # [1, H]
+    shared_ptr,  # [T, H]
+    output_ptr,  # [T, H] (modified in-place)
+    H: tl.constexpr,
+    stride_hidden_t,
+    stride_shared_t,
+    stride_out_t,
+    BLOCK_H: tl.constexpr,
+):
+    tid = tl.program_id(axis=0)
+    h_offsets = tl.arange(0, BLOCK_H)
+    mask = h_offsets < H
+
+    h_vec = tl.load(hidden_ptr + tid * stride_hidden_t + h_offsets, mask=mask, other=0.0).to(tl.float32)
+    w_vec = tl.load(weight_ptr + h_offsets, mask=mask, other=0.0).to(tl.float32)
+    gate_val = tl.sigmoid(tl.sum(h_vec * w_vec, axis=0))
+
+    shared_vec = tl.load(shared_ptr + tid * stride_shared_t + h_offsets, mask=mask, other=0.0)
+    out_base = output_ptr + tid * stride_out_t
+    experts_vec = tl.load(out_base + h_offsets, mask=mask, other=0.0)
+    result = gate_val * shared_vec.to(tl.float32) + experts_vec.to(tl.float32)
+    tl.store(out_base + h_offsets, result.to(shared_vec.dtype), mask=mask)
+
+
+def fused_linear_sigmoid_gate_scale_add_triton(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    shared: torch.Tensor,
+    experts: torch.Tensor,
+) -> torch.Tensor:
+    """Fuse scalar BF16/FP16 gate GEMV (hidden @ weight.T) with sigmoid-scale-add."""
+    T, H = shared.shape
+    if T == 0 or H == 0:
+        return experts
+    block_h = triton.next_power_of_2(H)
+    _FusedLinearSigmoidGateScaleAdd_kernel[(T,)](
+        hidden,
+        weight,
+        shared,
+        experts,
+        H=H,
+        stride_hidden_t=hidden.stride(0),
+        stride_shared_t=shared.stride(0),
+        stride_out_t=experts.stride(0),
+        BLOCK_H=block_h,
+        num_warps=8 if block_h >= 2048 else 4,
+    )
+    return experts

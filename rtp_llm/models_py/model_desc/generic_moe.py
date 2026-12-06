@@ -178,6 +178,35 @@ class GenericMoeLayer(nn.Module):
         gate_output: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.shared_expert_gate is not None:
+            if (
+                gate_output is None
+                and not self.batch_invariant
+                and hidden_states.is_cuda
+                and torch.version.hip is None
+                and hidden_states.ndim == 2
+                and 1 <= hidden_states.shape[0] <= 128
+                and hidden_states.shape[1] <= 4096
+                and hidden_states.dtype in (torch.bfloat16, torch.float16)
+                and hidden_states.stride(-1) == 1
+                and shared_expert_output.stride(-1) == 1
+                and experts_output.stride(-1) == 1
+                and getattr(self.shared_expert_gate, "bias", None) is None
+                and getattr(self.shared_expert_gate, "weight_scales", None) is None
+                and isinstance(getattr(self.shared_expert_gate, "weight", None), torch.Tensor)
+                and self.shared_expert_gate.weight.dtype == hidden_states.dtype
+                and self.shared_expert_gate.weight.shape == (1, hidden_states.shape[1])
+                and self.shared_expert_gate.weight.is_contiguous()
+            ):
+                from rtp_llm.models_py.triton_kernels.common.moe_gating import (
+                    fused_linear_sigmoid_gate_scale_add_triton,
+                )
+
+                return fused_linear_sigmoid_gate_scale_add_triton(
+                    hidden_states,
+                    self.shared_expert_gate.weight,
+                    shared_expert_output,
+                    experts_output,
+                )
             if gate_output is None:
                 gate_output = self.shared_expert_gate(hidden_states)  # [T, 1]
             self.sigmoid_gate_scale_add(
