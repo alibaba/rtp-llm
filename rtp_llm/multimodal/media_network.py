@@ -238,9 +238,12 @@ class MediaNetwork:
         future.add_done_callback(report)
         return future
 
-    async def service_request(self, method, url, body, headers, timeout_s):
+    async def service_request(
+        self, method, url, body, headers, timeout_s, *, fresh_connection=False
+    ):
         req = self.native.Request()
         req.media = False
+        req.fresh_connection = fresh_connection
         req.method = method
         req.url = url
         req.headers = headers

@@ -145,9 +145,10 @@ struct Request {
     Headers     headers, proxy_headers;
     size_t      limit      = 0;
     long        connect_ms = 3000, idle_ms = 20000, budget_ms = 30000;
-    int         attempts = 1;
-    bool        media    = true;
-    bool        observe  = false;
+    int         attempts         = 1;
+    bool        media            = true;
+    bool        observe          = false;
+    bool        fresh_connection = false;
 };
 struct RangeMetadata {
     std::string url, etag;
@@ -641,6 +642,10 @@ void configure_transfer(CURL*              curl,
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (req.fresh_connection
+        && (curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK
+            || curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L) != CURLE_OK))
+        throw Failure("transport");
     if (req.media) {
         curl_easy_setopt(curl, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, 150L);
         // Let curl finish a redirect at the headers. Authorize every next hop here.
@@ -1595,7 +1600,8 @@ PYBIND11_MODULE(_media_network, m) {
         .def_readwrite("budget_ms", &Request::budget_ms)
         .def_readwrite("attempts", &Request::attempts)
         .def_readwrite("observe", &Request::observe)
-        .def_readwrite("media", &Request::media);
+        .def_readwrite("media", &Request::media)
+        .def_readwrite("fresh_connection", &Request::fresh_connection);
     py::class_<Job, std::shared_ptr<Job>>(m, "Job").def("cancel", &Job::cancel).def("result", [](const Job& j) {
         if (!j.completed.load())
             throw std::logic_error("transfer still in progress");
