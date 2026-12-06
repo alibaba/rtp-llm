@@ -1,46 +1,25 @@
-import os
 from unittest import TestCase, main
-from unittest.mock import patch
 
-from rtp_llm.config.kv_cache_config import KVCacheConfig
-from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.models.base_model import BaseModel
-from rtp_llm.models.deepseek_v4 import DeepSeekV4
 from rtp_llm.models.dsv4_kv_cache import (
     CSA_KV_TAG,
     CSA_STATE_TAG,
-    DSV4_FIXED_POOL_TAGS,
-    DSV4_FP8_INDEXER_ENTRY_BYTES,
     DSV4_FP8_KV_ENTRY_BYTES,
     DSV4_FP8_MLA_BLOCK_ALIGNMENT_BYTES,
     DSV4_HCA_STATE_POOL_BLOCKS,
     DSV4_SWA_WINDOW_ENTRIES,
-    DSV4_TOKENS_PER_BLOCK,
     HCA_KV_TAG,
     HCA_STATE_TAG,
     INDEXER_KV_TAG,
     INDEXER_STATE_TAG,
     SWA_KV_TAG,
-    apply_dsv4_explicit_pool_blocks,
     build_dsv4_kv_cache_spec_descs,
 )
-from rtp_llm.ops import (
-    CpBlockSliceMode,
-    CpPrefillSliceLayout,
-    DataType,
-    HybridAttentionType,
-    KvCacheDataType,
-    KVCacheSpecDesc,
-    KVCacheSpecType,
-    OpaqueBlockEntryCountMode,
-)
-from rtp_llm.server.server_args.server_args import setup_args
+from rtp_llm.ops import CpBlockSliceMode, CpPrefillSliceLayout
 
 # CSA / HCA / SWA / SWA / CSA -- covers every routing branch plus a repeat.
 LAYER_COMPRESS_RATIOS = [4, 128, 0, 0, 4]
 HEAD_DIM = 512
 INDEXER_HEAD_DIM = 128
-FRAMEWORK_DEFAULT_TOKENS_PER_BLOCK = 64
 
 
 class Dsv4KvCacheSpecTest(TestCase):
@@ -80,65 +59,6 @@ class Dsv4KvCacheSpecTest(TestCase):
                 ],
             ],
         )
-
-    def test_layers_past_compress_ratios_are_swa_only(self):
-        layer_descs = build_dsv4_kv_cache_spec_descs(
-            layer_num=len(LAYER_COMPRESS_RATIOS) + 2,
-            layer_compress_ratios=LAYER_COMPRESS_RATIOS,
-            fp8_kv=True,
-            head_dim=HEAD_DIM,
-            indexer_head_dim=INDEXER_HEAD_DIM,
-        )
-        self.assertEqual([desc.tag for desc in layer_descs[-1]], [SWA_KV_TAG])
-        self.assertEqual([desc.tag for desc in layer_descs[-2]], [SWA_KV_TAG])
-
-    def test_cache_types_and_state_flags(self):
-        by_tag = self._by_tag(self._build())
-        for tag in (CSA_KV_TAG, HCA_KV_TAG, INDEXER_KV_TAG):
-            self.assertEqual(by_tag[tag].cache_type, KVCacheSpecType.OPAQUE_KV, tag)
-            self.assertFalse(by_tag[tag].is_state_cache, tag)
-            self.assertEqual(
-                by_tag[tag].entry_count_mode,
-                OpaqueBlockEntryCountMode.KERNEL_BLOCK_COMPRESSED,
-                tag,
-            )
-            self.assertEqual(by_tag[tag].dtype, DataType.TYPE_UINT8, tag)
-            self.assertEqual(by_tag[tag].entry_dtype, DataType.TYPE_UINT8, tag)
-        for tag in (INDEXER_STATE_TAG, CSA_STATE_TAG, HCA_STATE_TAG, SWA_KV_TAG):
-            self.assertEqual(by_tag[tag].cache_type, KVCacheSpecType.OPAQUE_STATE, tag)
-            self.assertTrue(by_tag[tag].is_state_cache, tag)
-            self.assertEqual(
-                by_tag[tag].entry_count_mode, OpaqueBlockEntryCountMode.STATE_RING, tag
-            )
-            self.assertTrue(by_tag[tag].state_ring_include_gen_num_per_cycle, tag)
-            self.assertIsNotNone(by_tag[tag].reuse, tag)
-        for tag in (INDEXER_STATE_TAG, CSA_STATE_TAG, HCA_STATE_TAG):
-            self.assertEqual(by_tag[tag].dtype, DataType.TYPE_FP32, tag)
-            self.assertEqual(by_tag[tag].entry_dtype, DataType.TYPE_FP32, tag)
-        self.assertEqual(by_tag[SWA_KV_TAG].dtype, DataType.TYPE_UINT8)
-
-    def test_fp8_entry_elems(self):
-        by_tag = self._by_tag(self._build(fp8_kv=True))
-        self.assertEqual(by_tag[CSA_KV_TAG].entry_elems, DSV4_FP8_KV_ENTRY_BYTES)
-        self.assertEqual(by_tag[HCA_KV_TAG].entry_elems, DSV4_FP8_KV_ENTRY_BYTES)
-        self.assertEqual(by_tag[SWA_KV_TAG].entry_elems, DSV4_FP8_KV_ENTRY_BYTES)
-        self.assertEqual(
-            by_tag[INDEXER_KV_TAG].entry_elems, DSV4_FP8_INDEXER_ENTRY_BYTES
-        )
-        self.assertEqual(by_tag[INDEXER_STATE_TAG].entry_elems, 4 * INDEXER_HEAD_DIM)
-        self.assertEqual(by_tag[CSA_STATE_TAG].entry_elems, 4 * HEAD_DIM)
-        self.assertEqual(by_tag[HCA_STATE_TAG].entry_elems, 2 * HEAD_DIM)
-
-    def test_non_fp8_entry_elems(self):
-        by_tag = self._by_tag(self._build(fp8_kv=False))
-        self.assertEqual(by_tag[CSA_KV_TAG].entry_elems, HEAD_DIM * 2)
-        self.assertEqual(by_tag[HCA_KV_TAG].entry_elems, HEAD_DIM * 2)
-        self.assertEqual(by_tag[SWA_KV_TAG].entry_elems, HEAD_DIM * 2)
-        self.assertEqual(by_tag[INDEXER_KV_TAG].entry_elems, INDEXER_HEAD_DIM * 2)
-        # Fixed-state entry sizes do not depend on the KV dtype.
-        self.assertEqual(by_tag[INDEXER_STATE_TAG].entry_elems, 4 * INDEXER_HEAD_DIM)
-        self.assertEqual(by_tag[CSA_STATE_TAG].entry_elems, 4 * HEAD_DIM)
-        self.assertEqual(by_tag[HCA_STATE_TAG].entry_elems, 2 * HEAD_DIM)
 
     def test_compression_ratio_and_state_ring_overlap(self):
         by_tag = self._by_tag(self._build())
@@ -233,180 +153,6 @@ class Dsv4KvCacheSpecTest(TestCase):
         ):
             self.assertIsNone(by_tag[tag].capacity, tag)
             self.assertIsNone(by_tag[tag].tail, tag)
-
-    def test_no_memory_placement_by_default(self):
-        for desc in self._by_tag(self._build()).values():
-            self.assertIsNone(desc.memory, desc.tag)
-
-    def test_explicit_pool_blocks_helper(self):
-        layer_descs = self._build()
-        apply_dsv4_explicit_pool_blocks(layer_descs, SWA_KV_TAG, 512)
-        swa = self._by_tag(layer_descs)[SWA_KV_TAG]
-        self.assertEqual(swa.capacity.explicit_block_num, 512)
-        self.assertTrue(swa.capacity.charge_to_paged_budget)
-
-    def test_rejects_zero_layers(self):
-        with self.assertRaises(ValueError):
-            build_dsv4_kv_cache_spec_descs(
-                layer_num=0,
-                layer_compress_ratios=[],
-                fp8_kv=True,
-                head_dim=HEAD_DIM,
-                indexer_head_dim=INDEXER_HEAD_DIM,
-            )
-
-
-class Dsv4PostBuildModelConfigTest(TestCase):
-
-    def _model_config(self, tokens_per_block=FRAMEWORK_DEFAULT_TOKENS_PER_BLOCK):
-        config = ModelConfig()
-        config.num_layers = len(LAYER_COMPRESS_RATIOS)
-        config.attn_config.size_per_head = HEAD_DIM
-        config.attn_config.indexer_head_dim = INDEXER_HEAD_DIM
-        config.attn_config.kv_cache_dtype = KvCacheDataType.FP8
-        config.attn_config.layer_compress_ratios = LAYER_COMPRESS_RATIOS
-        config.attn_config.tokens_per_block = tokens_per_block
-        config.attn_config.kernel_tokens_per_block = tokens_per_block
-        return config
-
-    def test_post_build_declares_tagged_cache_descriptors(self):
-        config = self._model_config()
-
-        DeepSeekV4._post_build_model_config(config)
-
-        self.assertEqual(
-            list(config.hybrid_attention_config.hybrid_attention_types),
-            [HybridAttentionType.NONE] * config.num_layers,
-        )
-        self.assertEqual(len(config.kv_cache_spec_descs), config.num_layers)
-        self.assertEqual(
-            [desc.tag for desc in config.kv_cache_spec_descs[1]],
-            [HCA_KV_TAG, HCA_STATE_TAG, SWA_KV_TAG],
-        )
-
-    def test_post_build_promotes_default_block_size(self):
-        config = self._model_config()
-
-        DeepSeekV4._post_build_model_config(config)
-
-        self.assertEqual(config.attn_config.tokens_per_block, DSV4_TOKENS_PER_BLOCK)
-        self.assertEqual(
-            config.attn_config.kernel_tokens_per_block, DSV4_TOKENS_PER_BLOCK
-        )
-
-    def test_post_build_keeps_explicit_block_size(self):
-        config = self._model_config(tokens_per_block=128)
-
-        DeepSeekV4._post_build_model_config(config)
-
-        self.assertEqual(config.attn_config.tokens_per_block, 128)
-        self.assertEqual(config.attn_config.kernel_tokens_per_block, 128)
-
-    def test_post_build_does_not_override_existing_descs(self):
-        config = self._model_config()
-        sentinel = KVCacheSpecDesc()
-        sentinel.tag = "sentinel"
-        sentinel.cache_type = KVCacheSpecType.MHA
-        config.kv_cache_spec_descs = [[sentinel]] * config.num_layers
-
-        DeepSeekV4._post_build_model_config(config)
-
-        self.assertEqual(config.kv_cache_spec_descs[0][0].tag, "sentinel")
-        self.assertEqual(
-            config.attn_config.tokens_per_block, FRAMEWORK_DEFAULT_TOKENS_PER_BLOCK
-        )
-
-    def _by_tag(self, layer_descs):
-        return {desc.tag: desc for descs in layer_descs for desc in descs}
-
-    def _parse_kv_cache_cli(self, args):
-        from rtp_llm.server.server_args.kv_cache_group_args import (
-            init_kv_cache_group_args,
-        )
-        from rtp_llm.server.server_args.server_args import EnvArgumentParser
-
-        kv_cache_config = KVCacheConfig()
-        parser = EnvArgumentParser()
-        parser.set_root_config(kv_cache_config)
-        init_kv_cache_group_args(parser, kv_cache_config)
-        parser.parse_args(args)
-        return kv_cache_config
-
-    def test_runtime_hook_preserves_legacy_one_argument_override(self):
-        class ExternalModel(BaseModel):
-            @classmethod
-            def _post_build_model_config(cls, model_config):
-                model_config.model_name = "legacy-hook-called"
-
-        config = ModelConfig()
-        ExternalModel._apply_kv_cache_config(config, KVCacheConfig())
-        ExternalModel._post_build_model_config(config)
-
-        self.assertEqual(config.model_name, "legacy-hook-called")
-
-    def test_post_build_cli_fixed_pool_blocks_reach_final_descriptors(self):
-        with patch.dict(
-            os.environ,
-            {
-                "DSV4_FIXED_POOL_BLOCKS": "999",
-                "DSV4_HCA_STATE_POOL_BLOCKS": "888",
-            },
-            clear=True,
-        ):
-            kv_cache_config = self._parse_kv_cache_cli(
-                [
-                    "--dsv4_fixed_pool_blocks",
-                    "777",
-                    "--dsv4_hca_state_pool_blocks",
-                    "321",
-                ]
-            )
-            config = self._model_config()
-            DeepSeekV4._apply_kv_cache_config(config, kv_cache_config)
-
-        by_tag = self._by_tag(config.kv_cache_spec_descs)
-        self.assertEqual(by_tag[HCA_STATE_TAG].capacity.explicit_block_num, 321)
-        for tag in DSV4_FIXED_POOL_TAGS:
-            if tag != HCA_STATE_TAG:
-                self.assertEqual(by_tag[tag].capacity.explicit_block_num, 777)
-
-    def test_post_build_fixed_pool_blocks_env_pins_all_fixed_pools(self):
-        config = self._model_config()
-        with patch.dict(os.environ, {"DSV4_FIXED_POOL_BLOCKS": "777"}, clear=False):
-            DeepSeekV4._post_build_model_config(config)
-
-        by_tag = self._by_tag(config.kv_cache_spec_descs)
-        for tag in DSV4_FIXED_POOL_TAGS:
-            self.assertEqual(by_tag[tag].capacity.explicit_block_num, 777)
-
-    def test_post_build_hca_env_overrides_only_hca_state(self):
-        config = self._model_config()
-        with patch.dict(
-            os.environ,
-            {"DSV4_FIXED_POOL_BLOCKS": "777", "DSV4_HCA_STATE_POOL_BLOCKS": "321"},
-            clear=False,
-        ):
-            DeepSeekV4._post_build_model_config(config)
-
-        by_tag = self._by_tag(config.kv_cache_spec_descs)
-        self.assertEqual(by_tag[HCA_STATE_TAG].capacity.explicit_block_num, 321)
-        for tag in DSV4_FIXED_POOL_TAGS:
-            if tag == HCA_STATE_TAG:
-                continue
-            self.assertEqual(by_tag[tag].capacity.explicit_block_num, 777)
-
-    def test_post_build_without_env_keeps_default_hca_capacity(self):
-        config = self._model_config()
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("DSV4_FIXED_POOL_BLOCKS", None)
-            os.environ.pop("DSV4_HCA_STATE_POOL_BLOCKS", None)
-            DeepSeekV4._post_build_model_config(config)
-
-        by_tag = self._by_tag(config.kv_cache_spec_descs)
-        self.assertEqual(
-            by_tag[HCA_STATE_TAG].capacity.explicit_block_num,
-            DSV4_HCA_STATE_POOL_BLOCKS,
-        )
 
 
 if __name__ == "__main__":

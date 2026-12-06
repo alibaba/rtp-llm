@@ -1,108 +1,78 @@
 """PPU overrides; unchanged behavior is inherited from the shared DSV4 implementation."""
 
 from __future__ import annotations
-from rtp_llm.models_py.modules.dsv4.block import (
-    _PrefillFastHCImpls,
-    _MOE_WEIGHT_NAMES,
-)
-import logging
-import os
-from typing import Callable, Dict, Optional, Tuple
+
+from typing import Dict, Optional
+
 import torch
 import torch.nn as nn
+
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv4 import _profiler
-from rtp_llm.models_py.modules.dsv4.ppu.chunk_env import chunked_moe_enabled
+from rtp_llm.models_py.modules.dsv4.block import (
+    _ATTN_INIT_KEYS,
+    _MOE_INIT_KEYS,
+    _MOE_WEIGHT_NAMES,
+)
+from rtp_llm.models_py.modules.dsv4.block import Block as _BaseBlock
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.attention import (
     AttentionFP8,
     CommitOnlyAttentionFP8,
 )
+from rtp_llm.models_py.modules.dsv4.ppu.chunk_env import chunked_moe_enabled
 from rtp_llm.models_py.modules.dsv4.ppu.hc.factory import build_hc_unit
+from rtp_llm.models_py.modules.dsv4.ppu.tp_norm import tp_rms_norm
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     ChunkedFp8Fp4MoeLayer,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.weight_adapter import (
     adapt_split_moe_weights,
 )
-from rtp_llm.models_py.modules.dsv4.ppu.tp_norm import tp_rms_norm
 from rtp_llm.utils.model_weight import W
-from rtp_llm.models_py.modules.dsv4.block import Block as _BaseBlock
 
-def build_baseline_moe(*, tp_size=1, tp_rank=0, platform_provider=None, **kwargs):
-    # PPU builders receive the untouched checkpoint dictionary and therefore
-    # retain their loader-owned TP layout. Only this selected baseline packs
-    # weights into the generic fused-MoE convention.
-    options = getattr(platform_provider, "execution_options", os.environ)
-    adapt_split_moe_weights(
-        kwargs["layer_weights"],
-        kwargs["moe_inter_dim"],
-        kwargs["n_shared_experts"],
-        _MOE_WEIGHT_NAMES,
-    )
-    return ChunkedFp8Fp4MoeLayer(
-        chunking_enabled=chunked_moe_enabled(options),
+
+class _BaselinePpuMoeLayer(ChunkedFp8Fp4MoeLayer):
+    forward_with_hc_pre = None
+    forward_with_hc = None
+
+
+def build_baseline_moe(*, tp_size=1, tp_rank=0, platform_provider=None, **kw):
+    del tp_size, tp_rank
+    opts = None if platform_provider is None else platform_provider.execution_options
+    w, mi, ns = kw["layer_weights"], kw["moe_inter_dim"], kw["n_shared_experts"]
+    adapt_split_moe_weights(w, mi, ns, _MOE_WEIGHT_NAMES)
+    return _BaselinePpuMoeLayer(
+        chunking_enabled=chunked_moe_enabled(opts),
         model_type="deepseek_v4",
         moe_w1_layout="gate_up",
-        **kwargs,
+        **kw,
     )
 
-def _prefill_fast_norm(
-    norm: nn.Module,
-    x: torch.Tensor,
-    *,
-    tp_size: int = 1,
-    tp_rank: int = 0,
-    global_dim: int | None = None,
-) -> torch.Tensor:
-    # Regular CUDA TP retains full-width hidden states. Preserve its in-place
-    # norm path; hidden-dimension shards need the TP adapter, including the
-    # layout where the affine weight is sharded to the same local width.
-    if tp_size > 1 and (
-        (global_dim is not None and x.shape[-1] != global_dim)
-        or norm.weight.numel() != x.shape[-1]
-    ):
-        return tp_rms_norm(
-            norm,
-            x,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            global_dim=global_dim,
-        )
-    if (
-        isinstance(norm, RMSNorm)
-        and norm.__class__.__module__ == "rtp_llm.models_py.modules.base.cuda.norm"
-    ):
-        return norm(x, output=x)
-    return norm(x)
-
-def _prefill_fast_hc_pre_norm(
-    hc: nn.Module,
-    pre_impl: Callable,
-    norm: nn.Module,
-    x: torch.Tensor,
-    *,
-    tp_size: int,
-    tp_rank: int,
-):
-    fused = getattr(hc, "prefill_fast_pre_norm", None)
-    if fused is not None:
-        result = fused(x, norm, tp_size=tp_size, tp_rank=tp_rank)
-        if result is not None:
-            return result, True
-    x_pre, post, comb = pre_impl(x)
-    return (x_pre, post, comb), False
 
 class Block(_BaseBlock):
-    def _hc_pre_norm(self, hc, x, norm, *, tp_size, tp_rank, dbg_tag=None):
-        x_pre, post, comb = hc.pre(x, dbg_tag=dbg_tag)
-        shape = x_pre.shape
-        return norm(x_pre.reshape(-1, shape[-1])).view(shape), post, comb
+    supports_ppu_prefill_fast: bool = True
+    tp_size, tp_rank, dim = 1, 0, None
 
-    tp_size: int = 1
-
-    tp_rank: int = 0
-
-    dim: int | None = None
+    def _hc_pre_norm(
+        self,
+        x,
+        hc,
+        norm,
+        *,
+        hc_pre_impl=None,
+        ws_prefix=None,
+        profiled=False,
+        fast_norm=False,
+        tp_size=None,
+        tp_rank=None,
+        dbg_tag=None,
+    ):
+        del ws_prefix, profiled, fast_norm, tp_size, tp_rank
+        xp, post, comb = (
+            hc_pre_impl(x) if hc_pre_impl is not None else hc.pre(x, dbg_tag=dbg_tag)
+        )
+        shp = xp.shape
+        return norm(xp.reshape(-1, shp[-1])).view(shp), post, comb
 
     def __init__(
         self,
@@ -156,480 +126,200 @@ class Block(_BaseBlock):
         n_physical_experts: Optional[int] = None,
     ):
         super(_BaseBlock, self).__init__()
-        self.layer_id = layer_id
-        self.tp_size = int(tp_size)
-        self.tp_rank = int(tp_rank)
-        self.dim = int(dim)
-        self.fp8_kv_cache = fp8_kv_cache
-        self._platform_provider = platform_provider
         if platform_provider is None:
             raise ValueError("PPU block requires an instance-owned provider")
-
-        attn_cls = CommitOnlyAttentionFP8 if commit_only else AttentionFP8
-        attn_kwargs = dict(
-            layer_id=layer_id,
-            dim=dim,
-            n_heads=n_heads,
-            q_lora_rank=q_lora_rank,
-            head_dim=head_dim,
-            rope_head_dim=rope_head_dim,
-            o_lora_rank=o_lora_rank,
-            o_groups=o_groups,
-            window_size=window_size,
-            compress_ratio=compress_ratio,
-            compress_rope_theta=compress_rope_theta,
-            rope_theta=rope_theta,
-            rope_factor=rope_factor,
-            beta_fast=beta_fast,
-            beta_slow=beta_slow,
-            original_seq_len=original_seq_len,
-            max_batch_size=max_batch_size,
-            max_seq_len=max_seq_len,
-            index_n_heads=index_n_heads,
-            index_head_dim=index_head_dim,
-            index_topk=index_topk,
-            norm_eps=norm_eps,
-            layer_weights=layer_weights,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-        )
-        self.attn = platform_provider.build_attention(attn_cls, **attn_kwargs)
-        self._cp_sync_after_attn_done = False
+        loc, prov = locals(), platform_provider
+        self.layer_id, self.tp_size = layer_id, int(tp_size)
+        self.tp_rank, self.dim = int(tp_rank), int(dim)
+        self.fp8_kv_cache, self._platform_provider = fp8_kv_cache, prov
+        self._commit_only = bool(commit_only)
+        acls = CommitOnlyAttentionFP8 if commit_only else AttentionFP8
+        self.attn = prov.build_attention(acls, **{k: loc[k] for k in _ATTN_INIT_KEYS})
         if commit_only:
-            self.ffn = None
-            self.attn_norm = None
-            self.ffn_norm = None
-            self.attn_hc = None
-            self.ffn_hc = None
-            self._prefill_fast_hc_impls_cached = None
+            self.ffn = self.attn_norm = self.ffn_norm = None
+            self.attn_hc = self.ffn_hc = None
             return
-
         if layer_weights is None:
             raise ValueError("Block requires per-layer weights")
-        moe_kwargs = dict(
-            layer_id=layer_id,
-            dim=dim,
-            moe_inter_dim=moe_inter_dim,
-            n_routed_experts=n_routed_experts,
-            n_activated_experts=n_activated_experts,
-            n_shared_experts=n_shared_experts,
-            score_func=score_func,
-            route_scale=route_scale,
-            swiglu_limit=swiglu_limit,
-            n_hash_layers=n_hash_layers,
-            vocab_size=vocab_size,
-            layer_weights=layer_weights,
-            tp_size=tp_size,
-            ep_size=ep_size,
-            ep_rank=ep_rank,
-            world_size=world_size,
-            world_rank=world_rank,
-            max_tokens_per_rank=max_tokens_per_rank,
-            is_decode_role=is_decode_role,
-            strategy=moe_strategy,
-            n_physical_experts=n_physical_experts,
-            record_function_scope=_profiler.moe_record_function_scope,
-        )
-        self.ffn = (
-            platform_provider.build_moe(
-                build_baseline_moe, tp_rank=tp_rank, **moe_kwargs
+        mkw = {k: loc[k] for k in _MOE_INIT_KEYS}
+        mkw.update(tp_size=tp_size, strategy=moe_strategy)
+        mkw["record_function_scope"] = _profiler.moe_record_function_scope
+        self.ffn = prov.build_moe(build_baseline_moe, tp_rank=tp_rank, **mkw)
+        lw = layer_weights
+        self.attn_norm = RMSNorm(lw[W.v4_attn_norm], norm_eps)
+        self.ffn_norm = RMSNorm(lw[W.v4_ffn_norm], norm_eps)
+        hkw = dict(dim=dim, hc_mult=hc_mult, hc_sinkhorn_iters=hc_sinkhorn_iters)
+        hkw.update(norm_eps=norm_eps, hc_eps=hc_eps, layer_id=layer_id)
+        hkw.update(tp_size=tp_size, tp_rank=tp_rank, platform_provider=prov)
+        self.attn_hc, self.ffn_hc = (
+            build_hc_unit(lw[f], lw[b], lw[s], **hkw, name=nm)
+            for nm, f, b, s in (
+                ("attn", W.v4_hc_attn_fn, W.v4_hc_attn_base, W.v4_hc_attn_scale),
+                ("ffn", W.v4_hc_ffn_fn, W.v4_hc_ffn_base, W.v4_hc_ffn_scale),
             )
-        )
-
-        # Framework loader already casts norms to bf16 (compute_dtype) and
-        # hc_* tensors to fp32 (descriptor data_type); pass refs straight
-        # into ``RMSNorm`` at construction time.  Norms here see 2D inputs
-        # ``[T, dim]`` from the hc_pre output, so framework ``RMSNorm``
-        # (which expects 2D) drops in directly.
-        self.attn_norm = RMSNorm(layer_weights[W.v4_attn_norm], norm_eps)
-        self.ffn_norm = RMSNorm(layer_weights[W.v4_ffn_norm], norm_eps)
-
-        self.attn_hc = build_hc_unit(
-            layer_weights[W.v4_hc_attn_fn],
-            layer_weights[W.v4_hc_attn_base],
-            layer_weights[W.v4_hc_attn_scale],
-            dim=dim,
-            hc_mult=hc_mult,
-            hc_sinkhorn_iters=hc_sinkhorn_iters,
-            norm_eps=norm_eps,
-            hc_eps=hc_eps,
-            layer_id=layer_id,
-            name="attn",
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            platform_provider=self._platform_provider,
-        )
-        self.ffn_hc = build_hc_unit(
-            layer_weights[W.v4_hc_ffn_fn],
-            layer_weights[W.v4_hc_ffn_base],
-            layer_weights[W.v4_hc_ffn_scale],
-            dim=dim,
-            hc_mult=hc_mult,
-            hc_sinkhorn_iters=hc_sinkhorn_iters,
-            norm_eps=norm_eps,
-            hc_eps=hc_eps,
-            layer_id=layer_id,
-            name="ffn",
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            platform_provider=self._platform_provider,
         )
         self._prefill_fast_hc_impls_cached = self._resolve_prefill_fast_hc_impls()
-        self._mega_csa_adapter = None
-        self._mega_hca_adapter = None
-
-    def enable_mega_csa(self, runtime, layer_weights: Dict[str, torch.Tensor]) -> None:
-        """Attach the TP1 CSA adapter only to compress-ratio-4 layers."""
-        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_csa_weights import (
-            COMPRESS_RATIO,
-        )
-
-        if int(self.attn.compress_ratio) != COMPRESS_RATIO:
-            return
-        from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.decode.mega_csa_adapter import MegaCSAAdapter
-
-        # Packed Mega weights add GPU memory; keep the original weights for
-        # prefill and decode shapes that use the ordinary attention path.
-        self._mega_csa_adapter = MegaCSAAdapter(self, layer_weights, runtime)
-
-    def enable_mega_hca(self, runtime, layer_weights: Dict[str, torch.Tensor]) -> None:
-        """Attach the TP1 HCA adapter only to compress-ratio-128 layers."""
-        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_hca_weights import (
-            HCA_COMPRESS_RATIO,
-        )
-
-        if int(self.attn.compress_ratio) != HCA_COMPRESS_RATIO:
-            return
-        from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.decode.mega_hca_adapter import MegaHCAAdapter
-
-        self._mega_hca_adapter = MegaHCAAdapter(self, layer_weights, runtime)
 
     def prefill_fast_callable(self):
-        if getattr(self.attn, "prefill_fast_protocol", None) != "dsv4.fp8-attention.v1":
-            return None
-        # ``prefill.forward_layers`` caches this private callable only after the
-        # layer has passed the production FP8 support matrix. Keep the public
-        # ``forward_prefill_fast`` wrapper defensive for tests/manual calls.
-        return self._forward_prefill_fast_fp8
-
-    def prefill_fast_attn_pre(self, x: torch.Tensor):
-        attn_hc_pre, _, _, _ = self._prefill_fast_hc_impls()
-        residual = x
-        (x_pre, post, comb), norm_fused = _prefill_fast_hc_pre_norm(
-            self.attn_hc,
-            attn_hc_pre,
-            self.attn_norm,
-            x,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-        )
-        if not norm_fused:
-            x_pre = _prefill_fast_norm(
-                self.attn_norm,
-                x_pre,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                global_dim=self.dim,
-            )
-        return residual, x_pre, post, comb
-
-    def prefill_fast_ffn_pre(self, x: torch.Tensor):
-        _, ffn_hc_pre, _, _ = self._prefill_fast_hc_impls()
-        residual = x
-        (x_pre, post, comb), norm_fused = _prefill_fast_hc_pre_norm(
-            self.ffn_hc,
-            ffn_hc_pre,
-            self.ffn_norm,
-            x,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-        )
-        if not norm_fused:
-            x_pre = _prefill_fast_norm(
-                self.ffn_norm,
-                x_pre,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                global_dim=self.dim,
-            )
-        return residual, x_pre, post, comb
+        p = self.attn.prefill_fast_protocol
+        return self._forward_prefill_fast_fp8 if p == "dsv4.fp8-attention.v1" else None
 
     def forward_decode(
         self,
-        x: torch.Tensor,  # [B, 1, hc, dim]
-        attn_metadata: "DSv4DecodeAttnMetadata",  # type: ignore[name-defined]
-        input_ids: torch.Tensor,  # [B, 1]
+        x,
+        attn_metadata,
+        input_ids,
         kv_cache=None,
         attn_fn=None,
-    ) -> torch.Tensor:
-        """Decode-only block forward — mirrors prefill ``forward`` but
-        delegates attention to ``Attention.forward_decode``. Prefill
-        ``forward`` is byte-identical for PD-disagg cleanliness.
-
-        ``attn_fn`` overrides the attention call (normed input -> attention
-        output) while keeping this block's hyper-connection choreography as
-        the single authority; the DSpARK draft substitutes its non-causal
-        fixed-block attention this way instead of copying the block body.
-        """
-        mega_adapter = self._mega_csa_adapter or self._mega_hca_adapter
-        use_mega_attention = (
-            attn_fn is None
-            and mega_adapter is not None
-            and mega_adapter.supports_decode_shape(x, attn_metadata)
-        )
-        if use_mega_attention:
-            # Fused HC/norm intermediates are not exposed by Mega;
-            # DSV4_MEGA=0 restores the ordinary attention path.
-            x = mega_adapter.forward_attention_sublayer(
-                self, x, attn_metadata, kv_cache=kv_cache
-            )
+        *,
+        expert_load=None,
+    ):
+        del expert_load
+        res, fa = x, self.attn.forward_decode_with_hc_pre
+        tk, prep = dict(tp_size=self.tp_size, tp_rank=self.tp_rank), None
+        if attn_fn is None and callable(fa):
+            prep = fa(x, attn_metadata, self.attn_hc, self.attn_norm, kv_cache=kv_cache)
+        if prep is not None:
+            aout, post, comb = prep
         else:
-            # Attention path
-            residual = x
-            prepared = None
-            fused_attn_pre = getattr(self.attn, "forward_decode_with_hc_pre", None)
-            if attn_fn is None and callable(fused_attn_pre):
-                prepared = fused_attn_pre(
-                    x, attn_metadata, self.attn_hc, self.attn_norm, kv_cache=kv_cache
-                )
-            if prepared is not None:
-                attn_out, post, comb = prepared
+            xp, post, comb = self._hc_pre_norm(x, self.attn_hc, self.attn_norm, **tk)
+            if attn_fn is not None:
+                aout = attn_fn(xp)
             else:
-                x_pre, post, comb = self._hc_pre_norm(
-                    self.attn_hc,
-                    x,
-                    self.attn_norm,
-                    tp_size=self.tp_size,
-                    tp_rank=self.tp_rank,
-                )
-                if attn_fn is not None:
-                    attn_out = attn_fn(x_pre)
-                else:
-                    attn_out = self.attn.forward_decode(
-                        x_pre,
-                        attn_metadata,
-                        kv_cache=kv_cache,
-                    )
-            x = self.attn_hc.post(attn_out, residual, post, comb)
+                aout = self.attn.forward_decode(xp, attn_metadata, kv_cache=kv_cache)
+        x = self.attn_hc.post(aout, res, post, comb)
+        res = x
+        mask = None if attn_metadata is None else attn_metadata.active_token_mask
+        fp = self.ffn.forward_with_hc_pre
+        if callable(fp):
+            fused = fp(x, input_ids, self.ffn_hc, self.ffn_norm, active_token_mask=mask)
+            if fused is not None:
+                return fused
+        xp, post, comb = self._hc_pre_norm(x, self.ffn_hc, self.ffn_norm, **tk)
+        fkw = {"active_token_mask": mask} if mask is not None else {}
+        fh = self.ffn.forward_with_hc
+        if callable(fh):
+            fused = fh(xp, input_ids, self.ffn_hc, res, post, comb, **fkw)
+            if fused is not None:
+                return fused
+        out = self.ffn(xp, input_ids, is_decode_forward=True, **fkw)
+        return self.ffn_hc.post(out, res, post, comb)
 
-        # FFN path — MoE has no per-step state, reuse existing forward
-        residual = x
-        fused_ffn_pre = getattr(self.ffn, "forward_with_hc_pre", None)
-        if callable(fused_ffn_pre):
-            fused = fused_ffn_pre(
-                x, input_ids, self.ffn_hc, self.ffn_norm,
-                active_token_mask=getattr(attn_metadata, "active_token_mask", None),
-            )
-            if fused is not None:
-                return fused
-        x_pre, post, comb = self._hc_pre_norm(
-            self.ffn_hc,
-            x,
-            self.ffn_norm,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-        )
-        active_token_mask = getattr(attn_metadata, "active_token_mask", None)
-        ffn_kwargs = (
-            {"active_token_mask": active_token_mask}
-            if active_token_mask is not None else {}
-        )
-        fused_ffn_hc = getattr(self.ffn, "forward_with_hc", None)
-        if callable(fused_ffn_hc):
-            fused = fused_ffn_hc(
-                x_pre, input_ids, self.ffn_hc, residual, post, comb, **ffn_kwargs
-            )
-            if fused is not None:
-                return fused
-        ffn_out = self.ffn(x_pre, input_ids, is_decode_forward=True, **ffn_kwargs)
-        x = self.ffn_hc.post(ffn_out, residual, post, comb)
-        return x
+    def _prefill_fast_hc_pre_norm(self, hc, pre_impl, norm, x: torch.Tensor):
+        kw = dict(tp_size=self.tp_size, tp_rank=self.tp_rank)
+        fused = hc.prefill_fast_pre_norm(x, norm, **kw)
+        return (fused, True) if fused is not None else (pre_impl(x), False)
+
+    def _fast_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        shard = self.dim is not None and x.shape[-1] != self.dim
+        if self.tp_size > 1 and (shard or norm.weight.numel() != x.shape[-1]):
+            kw = dict(tp_size=self.tp_size, tp_rank=self.tp_rank, global_dim=self.dim)
+            return tp_rms_norm(norm, x, **kw)
+        c = norm.__class__
+        if c.__name__ == "RMSNorm" and c.__module__.endswith(".cuda.norm"):
+            return norm(x, output=x)
+        return norm(x)
 
     def _forward_prefill_fast_fp8(
         self,
-        x: torch.Tensor,
-        input_ids: Optional[torch.Tensor],
-        positions: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        x,
+        input_ids,
+        positions,
+        cu_seqlens,
         kv_cache=None,
         block_tables_by_type=None,
+        *,
+        expert_load=None,
     ) -> torch.Tensor:
-        """Validated FP8 prefill fast body.
-
-        This private method is cached by ``prefill.forward_layers`` after the
-        layer is proven to be ``Block + AttentionFP8``. Keep it semantically
-        paired with ``forward``: production runs may switch between the normal
-        and fast paths via env/debug gates.
-        """
+        del cu_seqlens, expert_load
         if input_ids is None:
             raise RuntimeError("DSV4 prefill fast path requires input_ids")
-
-        (
-            attn_hc_pre,
-            ffn_hc_pre,
-            attn_hc_post,
-            ffn_hc_post,
-        ) = self._prefill_fast_hc_impls()
-
-        residual = x
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import PpuFp8Linear
-
-        quant_pre = getattr(self.attn_hc, "prefill_fast_pre_norm_quantized", None)
-        quant_result = None
-        if (
-            callable(quant_pre)
-            and type(self.attn.wq_a) is PpuFp8Linear
-            and type(self.attn.wkv) is PpuFp8Linear
-            and self.attn.wq_a.quantization in ("auto", "v2_row")
-            and self.attn.wkv.quantization == self.attn.wq_a.quantization
-        ):
-            quant_result = quant_pre(
-                x, self.attn_norm, tp_size=self.tp_size, tp_rank=self.tp_rank
-            )
-        if quant_result is None:
-            (x_pre, post, comb), norm_fused = _prefill_fast_hc_pre_norm(
-                self.attn_hc,
-                attn_hc_pre,
-                self.attn_norm,
-                x,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-            )
-        else:
-            x_pre, post, comb, shared_input_quant = quant_result
-            norm_fused = True
-        if quant_result is not None:
-            attn_out = self.attn.forward_with_shared_input_quant(
-                x_pre,
-                positions,
-                shared_input_quant,
-                kv_cache=kv_cache,
-                block_tables_by_type=block_tables_by_type,
-            )
-            del quant_result, shared_input_quant
-        elif norm_fused:
-            attn_out = self.attn(
-                x_pre,
-                positions,
-                kv_cache=kv_cache,
-                block_tables_by_type=block_tables_by_type,
-            )
-        elif (
-            self.tp_size == 1 or self.attn_norm.weight.numel() == x_pre.shape[-1]
-        ) and self.attn.can_fuse_prefill_attn_norm_input_quant(
-            x_pre, self.attn_norm.weight.data
-        ):
-            x_pre, shared_input_quant = self.attn.prefill_fused_attn_norm_input_quant(
-                x_pre,
-                self.attn_norm.weight.data,
-                self.attn_norm.variance_epsilon,
-            )
-            attn_out = self.attn.forward_with_shared_input_quant(
-                x_pre,
-                positions,
-                shared_input_quant,
-                kv_cache=kv_cache,
-                block_tables_by_type=block_tables_by_type,
-            )
-        else:
-            x_pre = _prefill_fast_norm(
-                self.attn_norm,
-                x_pre,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                global_dim=self.dim,
-            )
-            attn_out = self.attn(
-                x_pre,
-                positions,
-                kv_cache=kv_cache,
-                block_tables_by_type=block_tables_by_type,
-            )
-        x = attn_hc_post(attn_out, residual, post, comb)
-        self._sync_after_first_cp_prefill_attention()
-
-        residual = x
-        (x_pre, post, comb), norm_fused = _prefill_fast_hc_pre_norm(
-            self.ffn_hc,
-            ffn_hc_pre,
-            self.ffn_norm,
-            x,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+        a_pre, f_pre, a_post, f_post = self._prefill_fast_hc_impls()
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import (
+            PpuFp8Linear,
         )
-        if not norm_fused:
-            x_pre = _prefill_fast_norm(
-                self.ffn_norm,
-                x_pre,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                global_dim=self.dim,
+
+        at, norm = self.attn, self.attn_norm
+        akw = dict(kv_cache=kv_cache, block_tables_by_type=block_tables_by_type)
+        q0, q1 = at.wq_a, at.wkv
+        same_q = type(q0) is PpuFp8Linear and type(q1) is PpuFp8Linear
+        qr = None
+        if same_q:
+            qm = q0.quantization
+            if qm in ("auto", "v2_row") and q1.quantization == qm:
+                kw = dict(tp_size=self.tp_size, tp_rank=self.tp_rank)
+                qr = self.attn_hc.prefill_fast_pre_norm_quantized(x, norm, **kw)
+        if qr is not None:
+            xp, post, comb, sq = qr
+            aout = at.forward_with_shared_input_quant(xp, positions, sq, **akw)
+            del qr, sq
+        else:
+            (xp, post, comb), fused = self._prefill_fast_hc_pre_norm(
+                self.attn_hc, a_pre, norm, x
             )
-        ffn_out = self.ffn(x_pre, input_ids)
-        return ffn_hc_post(ffn_out, residual, post, comb)
+            w, eps = norm.weight.data, norm.variance_epsilon
+            tp_ok = self.tp_size == 1 or w.numel() == xp.shape[-1]
+            if fused:
+                aout = at(xp, positions, **akw)
+            elif tp_ok and at.can_fuse_prefill_attn_norm_input_quant(xp, w):
+                xp, sq = at.prefill_fused_attn_norm_input_quant(xp, w, eps)
+                aout = at.forward_with_shared_input_quant(xp, positions, sq, **akw)
+            else:
+                aout = at(self._fast_norm(norm, xp), positions, **akw)
+        x = a_post(aout, x, post, comb)
+        self._sync_after_first_cp_prefill_attention()
+        fn = self.ffn_norm
+        (xp, post, comb), fused = self._prefill_fast_hc_pre_norm(
+            self.ffn_hc, f_pre, fn, x
+        )
+        if not fused:
+            xp = self._fast_norm(fn, xp)
+        return f_post(self.ffn(xp, input_ids), x, post, comb)
 
     def forward(
         self,
-        x: torch.Tensor,  # [T, hc, dim]
-        input_ids: Optional[torch.Tensor],  # [T]
-        positions: torch.Tensor,  # [T] int64
-        cu_seqlens: torch.Tensor,  # [B+1] int64
+        x,
+        input_ids,
+        positions,
+        cu_seqlens,
         kv_cache=None,
         block_tables_by_type=None,
+        *,
+        expert_load=None,
     ) -> torch.Tensor:
-        """Flat per-block forward — accepts ``[T, hc, dim]`` hidden and 1D
-        ``input_ids`` / ``positions`` / ``cu_seqlens``, matching the vLLM
-        DSV4 layer layout.  HC pre/post are flat-native;
-        ``self.ffn`` (MoE) reshapes to 2D internally so any shape flows.
-
-        Attention is called with a padded ``[B, max_S, dim]`` tensor and
-        per-row ``start_pos [B]`` / ``sequence_lengths [B]`` derived from
-        ``cu_seqlens`` + ``positions``.  For B==1 the scatter/gather
-        collapses to an identity copy and Attention's internal scalar
-        path kicks in (start_pos tensor with ``numel()==1`` falls through
-        to ``int(start_pos)``), so the single-request case is bit-equal
-        to the pre-batched behavior.
-        """
-        # Attention path
-        residual = x
-        x_pre, post, comb = self._hc_pre_norm(
-            self.attn_hc,
-            x,
-            self.attn_norm,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-        )  # [T, dim], [T, hc, 1], [T, hc, hc]
-
-        # PPU attention consumes flat tokens and per-token positions even when
-        # the runtime KV-cache dtype flag is false.
-        attn_out = self.attn(
-            x_pre,  # [T, dim]
-            positions,  # [T] int64 absolute positions
-            kv_cache=kv_cache,
-            block_tables_by_type=block_tables_by_type,
-        )  # [T, dim]
-        x = self.attn_hc.post(attn_out, residual, post, comb)  # [T, hc, dim]
+        del cu_seqlens, expert_load
+        hkw = dict(tp_size=self.tp_size, tp_rank=self.tp_rank)
+        xp, post, comb = self._hc_pre_norm(x, self.attn_hc, self.attn_norm, **hkw)
+        aout = self.attn(
+            xp, positions, kv_cache=kv_cache, block_tables_by_type=block_tables_by_type
+        )
+        x = self.attn_hc.post(aout, x, post, comb)
         self._sync_after_first_cp_prefill_attention()
-
-        # FFN path
-        residual = x
-        x_pre, post, comb = self._hc_pre_norm(
-            self.ffn_hc,
-            x,
-            self.ffn_norm,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-        )  # [T, dim], ...
-        ffn_in_ids = (
+        xp, post, comb = self._hc_pre_norm(x, self.ffn_hc, self.ffn_norm, **hkw)
+        fids = (
             input_ids
             if input_ids is not None
-            else torch.zeros(x.size(0), dtype=torch.long, device=x.device)
+            else x.new_zeros(x.size(0), dtype=torch.long)
         )
-        ffn_out = self.ffn(x_pre, ffn_in_ids)  # [T, dim]
-        x = self.ffn_hc.post(ffn_out, residual, post, comb)  # [T, hc, dim]
-        return x  # [T, hc, dim]
+        return self.ffn_hc.post(self.ffn(xp, fids), x, post, comb)
 
 
 class PpuBlock(Block):
-    def _hc_pre_norm(self, hc, x, norm, *, tp_size, tp_rank, dbg_tag=None):
-        return hc.pre_norm(x, norm, tp_size=tp_size, tp_rank=tp_rank, dbg_tag=dbg_tag)
+    def _hc_pre_norm(
+        self,
+        x,
+        hc,
+        norm,
+        *,
+        hc_pre_impl=None,
+        ws_prefix=None,
+        profiled=False,
+        fast_norm=False,
+        tp_size=None,
+        tp_rank=None,
+        dbg_tag=None,
+    ):
+        del hc_pre_impl, ws_prefix, profiled, fast_norm
+        ts = self.tp_size if tp_size is None else tp_size
+        tr = self.tp_rank if tp_rank is None else tp_rank
+        return hc.pre_norm(x, norm, tp_size=ts, tp_rank=tr, dbg_tag=dbg_tag)

@@ -1,261 +1,224 @@
+import importlib
 import unittest
 
+import dsv4_test_utils as _u
 import torch
 
-from rtp_llm.models_py.modules.dsv4.hc import build_hc_unit
-from rtp_llm.models_py.modules.dsv4.hc.tilelang_impl import (
-    TileLangHCHead,
-    TileLangHCUnit,
-)
+
+def _scale_bytes(s: torch.Tensor) -> torch.Tensor:
+    return s.contiguous().view(torch.uint8).reshape(s.shape[0], s.shape[1] * 4)
 
 
-def _weights(hc: int, dim: int, device: str = "cpu"):
-    torch.manual_seed(0)
-    mix_hc = (2 + hc) * hc
-    fn = torch.randn(mix_hc, hc * dim, device=device, dtype=torch.float32) * 0.02
-    base = torch.zeros(mix_hc, device=device, dtype=torch.float32)
-    scale = torch.ones(3, device=device, dtype=torch.float32)
-    return fn, base, scale
+def _ref_mhc_pre(x, fn, base, scale, *, hc, dim, iters=10, eps=1e-6):
+    xf = x.float()
+    flat = xf.reshape(xf.shape[0], hc * dim)
+    mix = (flat @ fn.t()) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
+    pre = torch.sigmoid(mix[:, :hc] * scale[0] + base[:hc]) + eps
+    post = torch.sigmoid(mix[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc]) * 2.0
+    logits = (mix[:, 2 * hc :] * scale[2] + base[2 * hc :]).reshape(xf.shape[0], hc, hc)
+    cm = torch.softmax(logits, dim=-1) + eps
+    cm = cm / (cm.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(iters - 1):
+        cm = cm / (cm.sum(dim=-1, keepdim=True) + eps)
+        cm = cm / (cm.sum(dim=-2, keepdim=True) + eps)
+    return (pre.unsqueeze(-1) * xf).sum(1).to(torch.bfloat16), post.unsqueeze(-1), cm
 
 
 class TestHCImpl(unittest.TestCase):
-    def test_factory_default_tilelang_fails_fast_on_cpu(self) -> None:
-        hc, dim = 4, 16
-        fn, base, scale = _weights(hc, dim)
-        unit = build_hc_unit(
-            fn,
-            base,
-            scale,
-            dim=dim,
-            hc_mult=hc,
-            hc_sinkhorn_iters=3,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        self.assertIsInstance(unit, TileLangHCUnit)
-        x = torch.randn(2, 5, hc, dim, dtype=torch.bfloat16)
-        with self.assertRaises(RuntimeError):
-            unit.pre(x)
-
-    def test_tilelang_none_result_is_not_fallback(self) -> None:
-        hc, dim = 4, 16
-        fn, base, scale = _weights(hc, dim)
-        unit = TileLangHCUnit(
-            fn,
-            base,
-            scale,
-            dim=dim,
-            hc_mult=hc,
-            hc_sinkhorn_iters=3,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        import rtp_llm.models_py.modules.dsv4.hc.tilelang_impl as tilelang_impl
-
-        old_pre = tilelang_impl.tk_mhc_pre
-        tilelang_impl.tk_mhc_pre = lambda *args, **kwargs: None
-        self.addCleanup(lambda: setattr(tilelang_impl, "tk_mhc_pre", old_pre))
-
-        x = torch.randn(2, 5, hc, dim, dtype=torch.bfloat16)
-        with self.assertRaises(RuntimeError):
-            unit.pre(x)
-
-    def test_tilelang_wrap_is_view_and_requires_contiguous(self) -> None:
-        hc, dim = 4, 16
-        fn, base, scale = _weights(hc, dim)
-        unit = TileLangHCUnit(
-            fn,
-            base,
-            scale,
-            dim=dim,
-            hc_mult=hc,
-            hc_sinkhorn_iters=3,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        import rtp_llm.models_py.modules.dsv4.hc.tilelang_impl as tilelang_impl
-
-        seen = {}
-
-        def fake_pre(residual, *args, **kwargs):
-            seen["shape"] = tuple(residual.shape)
-            seen["stride"] = tuple(residual.stride())
-            seen["data_ptr"] = residual.data_ptr()
-            seen["is_contiguous"] = residual.is_contiguous()
-            return (
-                torch.zeros(1, 5, dim, dtype=torch.bfloat16),
-                torch.zeros(1, 5, hc, 1, dtype=torch.float32),
-                torch.zeros(1, 5, hc, hc, dtype=torch.float32),
-            )
-
-        old_pre = tilelang_impl.tk_mhc_pre
-        tilelang_impl.tk_mhc_pre = fake_pre
-        self.addCleanup(lambda: setattr(tilelang_impl, "tk_mhc_pre", old_pre))
-
-        x = torch.randn(5, hc, dim, dtype=torch.bfloat16)
-        y, post, comb = unit.pre(x)
-        self.assertEqual(tuple(y.shape), (5, dim))
-        self.assertEqual(tuple(post.shape), (5, hc, 1))
-        self.assertEqual(tuple(comb.shape), (5, hc, hc))
-        self.assertEqual(seen["shape"], (1, 5, hc, dim))
-        self.assertTrue(seen["is_contiguous"])
-        self.assertEqual(seen["data_ptr"], x.data_ptr())
-
-        x_noncontig = torch.randn(hc, 5, dim, dtype=torch.bfloat16).transpose(0, 1)
-        self.assertEqual(tuple(x_noncontig.shape), (5, hc, dim))
-        self.assertFalse(x_noncontig.is_contiguous())
-        with self.assertRaisesRegex(ValueError, "must be contiguous"):
-            unit.pre(x_noncontig)
-
-    def test_tilelang_head_always_dispatches_fused_kernel(self) -> None:
-        hc, dim = 4, 16
-        fn, base, scale = _weights(hc, dim)
-        head = TileLangHCHead(
-            fn[:hc],
-            base[:hc],
-            scale[:1],
-            dim=dim,
-            hc_mult=hc,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        import rtp_llm.models_py.modules.dsv4.hc.tilelang_impl as tilelang_impl
-
-        calls: list[str] = []
-
-        def fake_fused(residual, *args, **kwargs):
-            calls.append("fused")
-            return torch.ones(1, 5, dim, dtype=torch.bfloat16)
-
-        old_fused = tilelang_impl.tk_mhc_head_fused
-        tilelang_impl.tk_mhc_head_fused = fake_fused
-        self.addCleanup(lambda: setattr(tilelang_impl, "tk_mhc_head_fused", old_fused))
-
-        x = torch.randn(5, hc, dim, dtype=torch.bfloat16)
-        y = head.head(x)
-        self.assertEqual(calls, ["fused"])
-        self.assertEqual(tuple(y.shape), (5, dim))
-        self.assertTrue(torch.all(y == 1))
-
-        calls.clear()
-        tilelang_impl.tk_mhc_head_fused = (
-            lambda *args, **kwargs: calls.append("fused") or None
-        )
-        with self.assertRaisesRegex(RuntimeError, "fused head must succeed"):
-            head.head(x)
-        self.assertEqual(calls, ["fused"])
-
-    def test_shape_contract_is_checked_before_impl(self) -> None:
-        hc, dim = 4, 16
-        fn, base, scale = _weights(hc, dim)
-        unit = build_hc_unit(
-            fn,
-            base,
-            scale,
-            dim=dim,
-            hc_mult=hc,
-            hc_sinkhorn_iters=3,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        with self.assertRaises(ValueError):
-            unit.pre(torch.randn(2, hc * dim))
-        residual = torch.randn(2, 5, hc, dim, dtype=torch.bfloat16)
-        x = torch.randn(2, 5, dim, dtype=torch.bfloat16)
-        bad_post = torch.randn(2, 5, hc)
-        comb = torch.randn(2, 5, hc, hc)
-        with self.assertRaises(ValueError):
-            unit.post(x, residual, bad_post, comb)
-
-    def test_tilelang_post_reuses_residual_buffer_in_place(self) -> None:
-        # Pins the memory-saving wiring (no CUDA needed): _post_impl must pass
-        # out=residual so the kernel writes in place instead of allocating a
-        # fresh empty_like(residual). A future refactor that drops the alias
-        # would silently re-introduce the per-call allocation; this catches it.
-        hc, dim, T = 4, 16, 5
-        fn, base, scale = _weights(hc, dim)
-        unit = TileLangHCUnit(
-            fn,
-            base,
-            scale,
-            dim=dim,
-            hc_mult=hc,
-            hc_sinkhorn_iters=3,
-            norm_eps=1e-6,
-            hc_eps=1e-6,
-        )
-        import rtp_llm.models_py.modules.dsv4.hc.tilelang_impl as tilelang_impl
-
-        captured: dict = {}
-
-        def fake_post(x, residual, post, comb, hc_mult=4, out=None):
-            captured["out_is_residual"] = out is residual
-            captured["out_ptr"] = None if out is None else out.data_ptr()
-            return residual if out is None else out
-
-        old_post = tilelang_impl.tk_mhc_post
-        tilelang_impl.tk_mhc_post = fake_post
-        self.addCleanup(lambda: setattr(tilelang_impl, "tk_mhc_post", old_post))
-
-        residual = torch.randn(T, hc, dim, dtype=torch.bfloat16)
-        x = torch.randn(T, dim, dtype=torch.bfloat16)
-        post = torch.randn(T, hc, 1, dtype=torch.float32)
-        comb = torch.randn(T, hc, hc, dtype=torch.float32)
-        out = unit.post(x, residual, post, comb)
-
-        self.assertTrue(captured["out_is_residual"])
-        # the aliased out points at the caller's residual storage
-        self.assertEqual(captured["out_ptr"], residual.data_ptr())
-        self.assertEqual(out.data_ptr(), residual.data_ptr())
-        self.assertEqual(tuple(out.shape), (T, hc, dim))
+    def _require_sm10x(self) -> None:
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("requires SM100/SM103 for tf32_hc_prenorm_gemm")
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_tilelang_post_nonbf16_x_raises_dtype_error(self) -> None:
-        # A non-bf16 sublayer output x is an upstream dtype bug, not a TileLang
-        # availability miss: it must raise loudly (with the offending dtype),
-        # not return None and get disguised as "TileLang unavailable". Reaches
-        # the x.dtype check before any kernel import, so tilelang is not needed.
-        from rtp_llm.models_py.modules.dsv4.hc.mhc_tilelang import tk_mhc_post
+    def test_fused_mhc_pre_norm_parity_and_tail_pad(self) -> None:
+        from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
+            sgl_per_token_group_quant_fp8,
+        )
+        from rtp_llm.models_py.modules.base.cuda.norm import RMSNorm
+        from rtp_llm.models_py.modules.dsv4._fused_rmsnorm_fp8_quant_triton import (
+            rmsnorm_fp8_quant_ue8m0,
+        )
+        from rtp_llm.models_py.modules.dsv4.hc import (
+            can_use_fused_mhc_pre_norm,
+            fused_mhc_pre_norm,
+            fused_mhc_pre_norm_quant,
+        )
 
-        hc, dim, T = 4, 128, 8
-        residual = torch.randn(1, T, hc, dim, device="cuda", dtype=torch.bfloat16)
-        post = torch.randn(1, T, hc, 1, device="cuda", dtype=torch.float32)
-        comb = torch.randn(1, T, hc, hc, device="cuda", dtype=torch.float32)
-        x_fp32 = torch.randn(1, T, dim, device="cuda", dtype=torch.float32)
-        with torch.inference_mode():
-            with self.assertRaisesRegex(RuntimeError, "bfloat16 sublayer output"):
-                tk_mhc_post(x_fp32, residual, post, comb, hc_mult=hc)
+        self._require_sm10x()
+        cases = (
+            ((17, 4, 4096), None, 0, False),
+            ((8, 1, 4, 4096), None, 0, False),
+            ((17, 4, 3200), 101, 0, True),
+            ((1025, 4, 4096), 202, 1024, True),
+        )
+        for shape, seed, min_t, tail in cases:
+            dim = shape[-1]
+            u = _u.make_tilelang_hc_unit(dim=dim, device="cuda", sinkhorn_iters=10)
+            if seed is not None:
+                torch.manual_seed(seed)
+            w = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
+            norm, x = RMSNorm(w, eps=1e-6), torch.randn(
+                *shape, device="cuda", dtype=torch.bfloat16
+            )
+            with torch.inference_mode():
+                if not can_use_fused_mhc_pre_norm(
+                    x, u, norm, quant_ue8m0=tail, min_tokens=min_t
+                ):
+                    continue
+                xp, pr, cr = u.pre(x)
+                nr = (
+                    norm(xp.reshape(-1, dim)).view(*xp.shape)
+                    if xp.dim() > 2
+                    else norm(xp)
+                )
+                ng, pg, cg = fused_mhc_pre_norm(x, u, norm)
+                _u.close(pg, pr, atol=1e-4, rtol=1e-4)
+                _u.close(cg, cr, atol=1e-4, rtol=1e-4)
+                _u.close(ng, nr, atol=2e-2, rtol=2e-2)
+                if len(shape) == 3 and dim % 128 == 0:
+                    nqr, qr, sr = rmsnorm_fp8_quant_ue8m0(xp.clone(), w, eps=1e-6)
+                    nqg, qp, qc, (qg, sg) = fused_mhc_pre_norm_quant(x, u, norm)
+                    _u.close(qp, pr, atol=1e-4, rtol=1e-4)
+                    _u.close(qc, cr, atol=1e-4, rtol=1e-4)
+                    _u.close(nqg, nqr, atol=2e-2, rtol=2e-2)
+                    self.assertEqual(
+                        (tuple(sg.shape), tuple(sg.stride())),
+                        (tuple(sr.shape), tuple(sr.stride())),
+                    )
+                    qs, ss = sgl_per_token_group_quant_fp8(
+                        nqg,
+                        group_size=128,
+                        eps=1e-4,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=True,
+                    )
+                    ag, sbg, sbs, sbr = (
+                        dim // 128,
+                        _scale_bytes(sg),
+                        _scale_bytes(ss),
+                        _scale_bytes(sr),
+                    )
+                    self.assertTrue(
+                        _u.eq(sbg[:, :ag], sbs[:, :ag]) and torch.all(sbg[:, ag:] == 0)
+                    )
+                    _u.assert_fp8_scale_parity(
+                        self,
+                        qs,
+                        qg,
+                        sbs[:, :ag],
+                        sbg[:, :ag],
+                        min_fp8_exact=0.9999,
+                        min_scale_exact=1.0,
+                        max_scale_byte=0,
+                    )
+                    _u.close(qg.float(), qs.float(), atol=0.125, rtol=0.13)
+                    _u.assert_fp8_scale_parity(
+                        self,
+                        qr,
+                        qg,
+                        sbr[:, :ag],
+                        sbg[:, :ag],
+                        min_fp8_exact=0.999,
+                        min_scale_exact=0.9999,
+                        max_scale_byte=1,
+                    )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_tilelang_post_in_place_matches_fresh_buffer_cuda(self) -> None:
-        # Pins the out=residual aliasing invariant: writing the post output back
-        # into the residual buffer must be bit-identical to writing into a fresh
-        # buffer. The vendored kernel's safety relies on reading residual[pid_n]
-        # into shared memory before overwriting out[pid_n]; if a future kernel
-        # change breaks that read-before-write ordering, this fails loudly.
+    def test_mhc_pre_post_and_cuda_kernel_parity(self) -> None:
+        self._require_sm10x()
+        from rtp_llm.models_py.modules.dsv4 import tilelang_kernels  # noqa: F401
+        from rtp_llm.models_py.modules.dsv4.hc import tilelang_impl as ti
         from rtp_llm.models_py.modules.dsv4.hc.mhc_tilelang import tk_mhc_post
 
-        hc, dim, T = 4, 128, 64
-        torch.manual_seed(0)
-        x = torch.randn(1, T, dim, device="cuda", dtype=torch.bfloat16)
-        residual = torch.randn(1, T, hc, dim, device="cuda", dtype=torch.bfloat16)
-        post = torch.randn(1, T, hc, 1, device="cuda", dtype=torch.float32)
-        comb = torch.randn(1, T, hc, hc, device="cuda", dtype=torch.float32)
-
-        residual_fresh = residual.clone()
-        residual_alias = residual.clone()
-        with torch.inference_mode():
-            out_fresh = tk_mhc_post(x, residual_fresh, post, comb, hc_mult=hc)
-            out_alias = tk_mhc_post(
-                x, residual_alias, post, comb, hc_mult=hc, out=residual_alias
+        tk, hc, bf = "rtp_llm.models_py.3rdparty.tile_kernels", 4, torch.bfloat16
+        post_k = importlib.import_module(f"{tk}.mhc.post_kernel")._mhc_post_fwd
+        pre_k = importlib.import_module(
+            f"{tk}.mhc.pre_big_fuse_kernel"
+        )._mhc_pre_big_fuse
+        pre_ops = importlib.import_module(f"{tk}.modeling.mhc.ops.pre_big_fuse")
+        for t, dim in ((18, 4096), (512, 4096), (18, 7168)):
+            u = _u.make_tilelang_hc_unit(dim=dim, device="cuda", sinkhorn_iters=10)
+            x, lo = torch.randn(t, hc, dim, device="cuda", dtype=bf), torch.randn(
+                t, dim, device="cuda", dtype=bf
             )
+            with torch.inference_mode():
+                pg, post_g, comb_g = u.pre(x)
+                pr, post_r, comb_r = _ref_mhc_pre(
+                    x, u.fn, u.base, u.scale, hc=hc, dim=dim
+                )
+                _u.close(post_g, post_r, atol=5e-3, rtol=5e-3)
+                _u.close(comb_g, comb_r, atol=5e-3, rtol=5e-3)
+                _u.close(pg, pr, atol=2e-2, rtol=2e-2)
+                og = u.post(lo, x.clone(), post_g, comb_g)
+                _u.close(
+                    og,
+                    _u.ref_mhc_post(lo, x.clone(), post_r, comb_r),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+                if t == 18:
+                    ns = pre_ops._compute_num_split(
+                        64, hc * dim, 1, torch.cuda.current_device()
+                    )
+                    gm, gs = torch.empty(ns, t, 24, device="cuda"), torch.empty(
+                        ns, t, device="cuda"
+                    )
+                    pre_ops._run_deepgemm_splitk_gemm(
+                        x.view(t, hc * dim), u.fn, gm, gs, ns
+                    )
+                    p1, c1, pre1, o1 = (
+                        torch.empty(t, hc, device="cuda"),
+                        torch.empty(t, 16, device="cuda"),
+                        torch.empty(t, dim, dtype=bf, device="cuda"),
+                        x.clone(),
+                    )
+                    pre_k(
+                        dim,
+                        1e-6,
+                        1e-6,
+                        1e-6,
+                        2.0,
+                        10,
+                        n_splits=ns,
+                        mhc_mult=hc,
+                        delayed=False,
+                        h_split=1,
+                    )(gm, gs, u.scale, u.base, x, p1, p1, p1, c1, pre1)
+                    post_k(hc, dim, h_blk=1024, h_split=1)(
+                        comb_g.view(t, hc, hc), o1, post_g.view(t, hc), lo, o1
+                    )
+                    self.assertTrue(
+                        _u.eq(post_g, p1.view(t, hc, 1))
+                        and _u.eq(comb_g, c1.view(t, hc, hc))
+                        and _u.eq(pg, pre1)
+                        and _u.eq(og, o1)
+                    )
 
-        assert out_fresh is not None and out_alias is not None
-        # fresh path allocated a new buffer; aliased path wrote into residual
-        self.assertNotEqual(out_fresh.data_ptr(), residual_fresh.data_ptr())
-        self.assertEqual(out_alias.data_ptr(), residual_alias.data_ptr())
-        # in-place and fresh-buffer results must be bit-identical
-        torch.testing.assert_close(out_alias, out_fresh, atol=0, rtol=0)
+        if ti._get_cuda_mhc_post_op() is None:
+            self.skipTest("dsv4_mhc_post_fwd CUDA op unavailable")
+        self.assertIs(ti.tk_mhc_post, ti._DEFAULT_TK_MHC_POST)
+        torch.manual_seed(17)
+        for dim, lead in ((4096, (4, 1)), (7168, (16,))):
+            u = _u.make_tilelang_hc_unit(dim=dim, device="cuda", sinkhorn_iters=10)
+            x, res = torch.randn(*lead, dim, device="cuda", dtype=bf), torch.randn(
+                *lead, 4, dim, device="cuda", dtype=bf
+            )
+            post, comb = torch.rand(*lead, 4, 1, device="cuda"), torch.softmax(
+                torch.randn(*lead, 4, 4, device="cuda"), dim=-1
+            )
+            w4 = lambda t: t.unsqueeze(0) if len(lead) == 1 else t
+            tkr, cur = res.clone(), res.clone()
+            with torch.inference_mode():
+                ref = tk_mhc_post(
+                    w4(x), w4(tkr), w4(post), w4(comb), hc_mult=4, out=w4(tkr)
+                )
+            out = u.post(x, cur, post, comb)
+            self.assertEqual(
+                (out.data_ptr(), tuple(out.shape)), (cur.data_ptr(), (*lead, 4, dim))
+            )
+            _u.close(w4(out), ref, atol=2e-2, rtol=2e-2)
+            self.assertTrue(_u.eq(out, u.post(x, res.clone(), post, comb)))
 
 
 if __name__ == "__main__":

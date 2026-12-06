@@ -1,295 +1,158 @@
-"""CPU UTs for CP-sharded attention LSE/O merge.
+"""CPU UTs for CP-sharded attention LSE/O merge."""
 
-These tests validate the math needed to avoid gathering cached KV during
-cache-hit prefill: local attention over disjoint KV shards can be merged into
-the exact full attention result with only per-query LSE and output exchange.
-"""
-
-import importlib.util
-import sys
-from pathlib import Path
+import unittest
 
 import torch
+from dsv4_test_utils import close, eq, i64, load_dsv4_module
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
-
-
-def _import_merge_module():
-    name = "_dsv4_cp_attention_merge_for_test"
-    spec = importlib.util.spec_from_file_location(
-        name,
-        _REPO_ROOT / "rtp_llm/models_py/modules/dsv4/fp8/_cp_attention_merge.py",
-    )
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+MERGE = load_dsv4_module(
+    "fp8/_cp_attention_merge.py", "_dsv4_cp_attention_merge_for_test"
+)
 
 
-MERGE = _import_merge_module()
-
-
-def _dense_attn(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference attention returning (O, LSE).
-
-    q: [T, H, D], k/v: [N, H, D], mask: optional [T, N] boolean.
-    """
-    T, H, D = q.shape
-    N = k.shape[0]
-    if N == 0:
-        return (
-            torch.zeros((T, H, D), dtype=q.dtype, device=q.device),
-            torch.full((T, H), float("-inf"), dtype=torch.float32, device=q.device),
+def _dense_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask=None):
+    t_len, h, d = q.shape
+    if k.shape[0] == 0:
+        return torch.zeros((t_len, h, d), dtype=q.dtype, device=q.device), torch.full(
+            (t_len, h), float("-inf"), device=q.device
         )
-
-    logits = torch.einsum("thd,nhd->thn", q.float(), k.float()) * (D**-0.5)
+    logits = torch.einsum("thd,nhd->thn", q.float(), k.float()) * (d**-0.5)
     if mask is not None:
         logits = logits.masked_fill(~mask[:, None, :], float("-inf"))
     lse = torch.logsumexp(logits, dim=-1)
     probs = torch.softmax(logits, dim=-1)
     probs = torch.where(torch.isfinite(probs), probs, torch.zeros_like(probs))
-    out = torch.einsum("thn,nhd->thd", probs, v.float()).to(q.dtype)
-    return out, lse
+    return torch.einsum("thn,nhd->thd", probs, v.float()).to(q.dtype), lse
 
 
-def _merge_split_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    shards: list[torch.Tensor],
-    mask: torch.Tensor | None = None,
-    out_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    outs = []
-    lses = []
+def _merge_split(q, k, v, shards, mask=None, out_dtype=None):
+    outs, lses = [], []
     for idx in shards:
-        local_mask = mask.index_select(1, idx) if mask is not None else None
-        out, lse = _dense_attn(
-            q, k.index_select(0, idx), v.index_select(0, idx), local_mask
+        o, lse = _dense_attn(
+            q,
+            k.index_select(0, idx),
+            v.index_select(0, idx),
+            mask.index_select(1, idx) if mask is not None else None,
         )
-        if out_dtype is not None:
-            out = out.to(out_dtype)
-        outs.append(out)
+        outs.append(o.to(out_dtype) if out_dtype is not None else o)
         lses.append(lse)
     return MERGE.merge_lse_output(torch.stack(outs, dim=0), torch.stack(lses, dim=0))
 
 
-def _rr_block_shards(n_keys: int, cp_size: int, block_size: int) -> list[torch.Tensor]:
+def _rr_shards(n_keys: int, cp_size: int, block_size: int) -> list[torch.Tensor]:
     shards: list[list[int]] = [[] for _ in range(cp_size)]
-    for token in range(n_keys):
-        block = token // block_size
-        shards[block % cp_size].append(token)
-    return [torch.tensor(s, dtype=torch.long) for s in shards]
+    for tok in range(n_keys):
+        shards[(tok // block_size) % cp_size].append(tok)
+    return [i64(s) for s in shards]
 
 
-def test_two_shards_matches_full_dense_attention() -> None:
-    torch.manual_seed(11)
-    q = torch.randn(7, 3, 16)
-    k = torch.randn(13, 3, 16)
-    v = torch.randn(13, 3, 16)
-    full_out, full_lse = _dense_attn(q, k, v)
-    merged_out, merged_lse = _merge_split_attention(
-        q,
-        k,
-        v,
-        [
-            torch.tensor([0, 2, 4, 6, 8, 10, 12]),
-            torch.tensor([1, 3, 5, 7, 9, 11]),
-        ],
-    )
-    torch.testing.assert_close(merged_lse, full_lse, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(merged_out, full_out, rtol=1e-5, atol=1e-5)
-
-
-def test_uneven_and_empty_shards_match_full_attention() -> None:
-    torch.manual_seed(12)
-    q = torch.randn(5, 2, 8)
-    k = torch.randn(4, 2, 8)
-    v = torch.randn(4, 2, 8)
-    shards = [
-        torch.tensor([0, 3]),
-        torch.tensor([], dtype=torch.long),
-        torch.tensor([1]),
-        torch.tensor([2]),
-    ]
-    full_out, full_lse = _dense_attn(q, k, v)
-    merged_out, merged_lse = _merge_split_attention(q, k, v, shards)
-    torch.testing.assert_close(merged_lse, full_lse, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(merged_out, full_out, rtol=1e-5, atol=1e-5)
-
-
-def test_all_empty_rows_produce_zero_output_and_negative_inf_lse() -> None:
-    local_outs = torch.randn(3, 4, 2, 8)
-    local_lse = torch.full((3, 4, 2), float("-inf"))
-    merged_out, merged_lse = MERGE.merge_lse_output(local_outs, local_lse)
-    assert torch.equal(merged_out, torch.zeros_like(merged_out))
-    assert torch.equal(merged_lse, torch.full_like(merged_lse, float("-inf")))
-
-
-def test_bf16_local_outputs_keep_bf16_with_fp32_lse() -> None:
-    torch.manual_seed(13)
-    q = torch.randn(6, 4, 16)
-    k = torch.randn(17, 4, 16)
-    v = torch.randn(17, 4, 16)
-    shards = _rr_block_shards(n_keys=17, cp_size=3, block_size=4)
-    full_out, full_lse = _dense_attn(q, k, v)
-    merged_out, merged_lse = _merge_split_attention(
-        q, k, v, shards, out_dtype=torch.bfloat16
-    )
-    assert merged_out.dtype == torch.bfloat16
-    assert merged_lse.dtype == torch.float32
-    torch.testing.assert_close(merged_lse, full_lse, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(merged_out.float(), full_out, rtol=4e-3, atol=4e-3)
-
-
-def test_prefix_plus_input_causal_mask_with_rr_blocks_matches_full_attention() -> None:
-    torch.manual_seed(14)
-    prefix_len = 19
-    input_len = 7
-    n_keys = prefix_len + input_len
-    q = torch.randn(input_len, 3, 16)
-    k = torch.randn(n_keys, 3, 16)
-    v = torch.randn(n_keys, 3, 16)
-
-    key_pos = torch.arange(n_keys)
-    query_pos = torch.arange(prefix_len, prefix_len + input_len)
-    causal_mask = key_pos.unsqueeze(0) <= query_pos.unsqueeze(1)
-    shards = _rr_block_shards(n_keys=n_keys, cp_size=4, block_size=5)
-
-    full_out, full_lse = _dense_attn(q, k, v, causal_mask)
-    merged_out, merged_lse = _merge_split_attention(q, k, v, shards, causal_mask)
-    torch.testing.assert_close(merged_lse, full_lse, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(merged_out, full_out, rtol=1e-5, atol=1e-5)
-
-
-def test_varlen_batch_compressed_rr_and_replicated_swa_logical_shards_match_full_attention() -> (
-    None
-):
-    """Attention-module contract for the raw-Q/O/LSE merge path.
-
-    The compressed region is physically page-RR sharded. SWA_KV is physically
-    replicated, but the optimized attention path must still partition SWA
-    keys logically before merging O/LSE, otherwise replicated SWA keys would
-    be counted once per CP rank. This test builds a B>1 varlen request batch
-    and validates that the disjoint rank-local key sets exactly recover full
-    attention.
-    """
-    torch.manual_seed(15)
-    cp_size = 4
-    block_size = 2
-    compress_ratio = 4
-    window_size = 4
-    prefix_lengths = torch.tensor([7, 3], dtype=torch.long)
-    input_lengths = torch.tensor([3, 2], dtype=torch.long)
-    total_lens = prefix_lengths + input_lengths
-
-    req_ids = []
-    query_pos = []
-    for req, (prefix, input_len) in enumerate(zip(prefix_lengths, input_lengths)):
-        req_ids.extend([req] * int(input_len.item()))
-        query_pos.extend(
-            range(int(prefix.item()), int(prefix.item()) + int(input_len.item()))
+class CpAttentionMergeTest(unittest.TestCase):
+    def test_shard_merge_parity_variants(self) -> None:
+        cases = (
+            (
+                11,
+                (7, 3, 16),
+                13,
+                [i64([0, 2, 4, 6, 8, 10, 12]), i64([1, 3, 5, 7, 9, 11])],
+                None,
+                None,
+                1e-5,
+            ),
+            (
+                12,
+                (5, 2, 8),
+                4,
+                [i64([0, 3]), i64([]), i64([1]), i64([2])],
+                None,
+                None,
+                1e-5,
+            ),
+            (13, (6, 4, 16), 17, _rr_shards(17, 3, 4), None, torch.bfloat16, 4e-3),
+            (
+                14,
+                (7, 3, 16),
+                26,
+                _rr_shards(26, 4, 5),
+                torch.arange(26)[None] <= torch.arange(19, 26)[:, None],
+                None,
+                1e-5,
+            ),
         )
-    req_id_per_token = torch.tensor(req_ids, dtype=torch.long)
-    query_pos_t = torch.tensor(query_pos, dtype=torch.long)
+        for seed, qsh, n_k, shards, mask, dt, tol in cases:
+            torch.manual_seed(seed)
+            q, k, v = (
+                torch.randn(*qsh),
+                torch.randn(n_k, qsh[1], qsh[2]),
+                torch.randn(n_k, qsh[1], qsh[2]),
+            )
+            fo, fl = _dense_attn(q, k, v, mask)
+            mo, ml = _merge_split(q, k, v, shards, mask, out_dtype=dt)
+            if dt is not None:
+                self.assertEqual((mo.dtype, ml.dtype), (dt, torch.float32))
+            close(ml, fl, rtol=1e-6, atol=1e-6)
+            close(mo.float() if dt else mo, fo, rtol=tol, atol=tol)
 
-    keys: list[tuple[str, int, int]] = []
-    for req, total_len in enumerate(total_lens.tolist()):
-        for cmp_idx in range(total_len // compress_ratio):
-            keys.append(("cmp", req, cmp_idx))
-        for pos in range(total_len):
-            keys.append(("swa", req, pos))
-
-    T = int(query_pos_t.numel())
-    H = 3
-    D = 8
-    q = torch.randn(T, H, D)
-    k = torch.randn(len(keys), H, D)
-    v = torch.randn(len(keys), H, D)
-
-    full_mask = torch.zeros((T, len(keys)), dtype=torch.bool)
-    rank_masks = [torch.zeros_like(full_mask) for _ in range(cp_size)]
-    for row in range(T):
-        req = int(req_id_per_token[row].item())
-        qpos = int(query_pos_t[row].item())
-        max_cmp = min(
-            (qpos + 1) // compress_ratio, int(total_lens[req].item()) // compress_ratio
+    def test_empty_rows_and_global_topk_hazard(self) -> None:
+        mo, ml = MERGE.merge_lse_output(
+            torch.randn(3, 4, 2, 8), torch.full((3, 4, 2), float("-inf"))
         )
-        swa_start = max(0, qpos - window_size + 1)
-        for col, (kind, key_req, key_pos) in enumerate(keys):
-            if key_req != req:
-                continue
-            if kind == "cmp":
-                visible = key_pos < max_cmp
-                owner = (key_pos // block_size) % cp_size
-            else:
-                visible = swa_start <= key_pos <= qpos
-                # SWA is replicated, so owner is a logical compute partition,
-                # not a storage owner.
-                owner = key_pos % cp_size
-            if visible:
-                full_mask[row, col] = True
-                rank_masks[owner][row, col] = True
+        self.assertTrue(
+            eq(mo, torch.zeros_like(mo)) and eq(ml, torch.full_like(ml, float("-inf")))
+        )
+        q, k, v = (
+            torch.ones(1, 1, 1),
+            torch.tensor([[[10.0]], [[9.0]]]),
+            torch.tensor([[[0.0]], [[10.0]]]),
+        )
+        full_top1, _ = _dense_attn(q, k, v, torch.tensor([[True, False]]))
+        merged_loc, _ = _merge_split(q, k, v, [i64([0]), i64([1])])
+        self.assertGreater(float((merged_loc - full_top1).abs().max()), 1.0)
 
-    union = torch.zeros_like(full_mask)
-    overlap = torch.zeros_like(full_mask)
-    for mask in rank_masks:
-        overlap |= union & mask
-        union |= mask
-    assert torch.equal(union, full_mask)
-    assert not overlap.any()
-
-    full_out, full_lse = _dense_attn(q, k, v, full_mask)
-    outs = []
-    lses = []
-    for mask in rank_masks:
-        out, lse = _dense_attn(q, k, v, mask)
-        outs.append(out)
-        lses.append(lse)
-    merged_out, merged_lse = MERGE.merge_lse_output(
-        torch.stack(outs, dim=0), torch.stack(lses, dim=0)
-    )
-    torch.testing.assert_close(merged_lse, full_lse, rtol=1e-6, atol=1e-6)
-    torch.testing.assert_close(merged_out, full_out, rtol=1e-5, atol=1e-5)
-
-
-def test_per_shard_topk_is_not_global_topk_equivalent() -> None:
-    """Documents the CSA/indexer hazard.
-
-    If each CP rank independently keeps its local top1, merging the resulting
-    O/LSE attends two keys here, while global top1 should attend only key 0.
-    Runtime use of merge_lse_output must therefore only happen after the
-    candidate key set has already been globally partitioned.
-    """
-    q = torch.ones(1, 1, 1)
-    k = torch.tensor([[[10.0]], [[9.0]]])
-    v = torch.tensor([[[0.0]], [[10.0]]])
-
-    global_top1_mask = torch.tensor([[True, False]])
-    full_top1_out, _ = _dense_attn(q, k, v, global_top1_mask)
-    merged_local_top1_out, _ = _merge_split_attention(
-        q,
-        k,
-        v,
-        [torch.tensor([0]), torch.tensor([1])],
-    )
-
-    assert float((merged_local_top1_out - full_top1_out).abs().max().item()) > 1.0
+    def test_varlen_batch_compressed_rr_and_replicated_swa_logical_shards(self) -> None:
+        torch.manual_seed(15)
+        cp_size, block_size, ratio, win, pfxs, inps = 4, 2, 4, 4, [7, 3], [3, 2]
+        tots = [p + i for p, i in zip(pfxs, inps)]
+        rids = [r for r, ln in enumerate(inps) for _ in range(ln)]
+        qpos = [p for pr, ln in zip(pfxs, inps) for p in range(pr, pr + ln)]
+        keys = [
+            (kind, r, pos)
+            for r, tot in enumerate(tots)
+            for kind, lim in (("cmp", tot // ratio), ("swa", tot))
+            for pos in range(lim)
+        ]
+        q, k, v = (
+            torch.randn(len(qpos), 3, 8),
+            torch.randn(len(keys), 3, 8),
+            torch.randn(len(keys), 3, 8),
+        )
+        fmask = torch.zeros((len(qpos), len(keys)), dtype=torch.bool)
+        rmasks = [torch.zeros_like(fmask) for _ in range(cp_size)]
+        for row, (req, qp) in enumerate(zip(rids, qpos)):
+            mcmp, swa_s = min((qp + 1) // ratio, tots[req] // ratio), max(
+                0, qp - win + 1
+            )
+            for col, (kind, kr, kp) in enumerate(keys):
+                if kr == req and (
+                    (kind == "cmp" and kp < mcmp)
+                    or (kind == "swa" and swa_s <= kp <= qp)
+                ):
+                    own = (
+                        (kp // block_size) % cp_size if kind == "cmp" else kp % cp_size
+                    )
+                    fmask[row, col] = rmasks[own][row, col] = True
+        union = torch.zeros_like(fmask)
+        for m in rmasks:
+            self.assertFalse((union & m).any())
+            union |= m
+        self.assertTrue(eq(union, fmask))
+        fo, fl = _dense_attn(q, k, v, fmask)
+        pairs = [_dense_attn(q, k, v, m) for m in rmasks]
+        mo, ml = MERGE.merge_lse_output(
+            torch.stack([p[0] for p in pairs]), torch.stack([p[1] for p in pairs])
+        )
+        close(ml, fl, rtol=1e-6, atol=1e-6)
+        close(mo, fo, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
-    failures = 0
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"ok  {name}")
-            except Exception as exc:  # noqa: BLE001
-                failures += 1
-                print(f"FAIL {name}: {exc!r}")
-    sys.exit(1 if failures else 0)
+    unittest.main()

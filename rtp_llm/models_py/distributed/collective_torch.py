@@ -3,10 +3,12 @@ from __future__ import annotations
 import gc
 import hashlib
 import logging
+import math
 import os
 import re
+import threading
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -37,6 +39,204 @@ _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
 _canonical_p2p = None
+
+
+class _GrowOnlyHolder:
+    """Thread-safe container holding an immutable ``(buffer, generation)`` pair."""
+
+    __slots__ = ("_state",)
+
+    def __init__(self, buf: torch.Tensor, gen: int) -> None:
+        self._state: Tuple[torch.Tensor, int] = (buf, int(gen))
+
+    def snapshot(self) -> Tuple[torch.Tensor, int]:
+        return self._state
+
+    def update(self, buf: torch.Tensor, gen: int) -> Tuple[torch.Tensor, int]:
+        self._state = (buf, int(gen))
+        return self._state
+
+    def __getitem__(self, idx: int) -> Any:
+        return self._state[idx]
+
+
+_GROW_ONLY_BUFFER_LOCK = threading.Lock()
+_GROW_ONLY_BUFFERS: Dict[
+    Tuple[Tuple[str, Optional[int]], int, str], _GrowOnlyHolder
+] = {}
+_GROW_ONLY_CLEAR_EPOCH: int = 0
+_GROW_ONLY_MAX_CACHE_BYTES: int = 512 << 20
+_GROW_ONLY_MAX_TOTAL_BYTES: int = 1024 << 20
+_GROW_ONLY_SLOW_GROWTH_THRESHOLD: int = 64 << 20
+
+
+def _normalize_buffer_device_key(
+    device: Union[torch.device, str],
+) -> Tuple[torch.device, Tuple[str, Optional[int]]]:
+    dev = torch.device(device)
+    if dev.index is None and dev.type not in ("cpu", "meta"):
+        if dev.type == "cuda":
+            idx = int(torch.cuda.current_device())
+            return torch.device("cuda", idx), ("cuda", idx)
+        try:
+            idx = int(torch.get_device_module(dev.type).current_device())
+            return torch.device(dev.type, idx), (dev.type, idx)
+        except (AttributeError, RuntimeError, ValueError):
+            pass
+    return dev, (dev.type, dev.index)
+
+
+def _buffer_stream_id(dev: torch.device) -> int:
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return int(torch.cuda.current_stream(dev).cuda_stream)
+    if dev.type not in ("cpu", "meta", "cuda"):
+        try:
+            return int(
+                torch.get_device_module(dev.type).current_stream(dev).cuda_stream
+            )
+        except (AttributeError, RuntimeError, ValueError):
+            pass
+    return 0
+
+
+def _record_buffer_stream(buf: torch.Tensor) -> None:
+    if buf.is_cuda and buf.numel() > 0:
+        buf.record_stream(torch.cuda.current_stream(buf.device))
+
+
+def _is_stream_capturing(dev: torch.device) -> bool:
+    return dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _evict_grow_only_holder(
+    cache_key: Tuple[Tuple[str, Optional[int]], int, str],
+    holder: Optional[_GrowOnlyHolder],
+    dev: torch.device,
+) -> None:
+    if holder is None:
+        return
+    cur_buf, cur_gen = holder.snapshot()
+    _record_buffer_stream(cur_buf)
+    holder.update(torch.empty(0, device=dev, dtype=torch.uint8), int(cur_gen) + 1)
+    _GROW_ONLY_BUFFERS.pop(cache_key, None)
+
+
+def _compute_grow_only_cap(aligned_req: int, cur_cap: int, max_cap: int) -> int:
+    if cur_cap == 0:
+        grown = aligned_req
+    elif cur_cap <= _GROW_ONLY_SLOW_GROWTH_THRESHOLD:
+        grown = cur_cap * 2
+    else:
+        grown = (cur_cap + (cur_cap >> 2) + 15) & ~15
+    return min(max(aligned_req, grown), max_cap & ~15)
+
+
+def acquire_grow_only_u8_holder(
+    device: Union[torch.device, str],
+    slot_key: str,
+    nbytes: int,
+    *,
+    check_capture: bool = True,
+) -> Tuple[torch.Tensor, Optional[_GrowOnlyHolder], int]:
+    """Return ``(slice_u8, holder, gen)`` for zero-overhead plan caching."""
+    nbytes = int(nbytes)
+    if nbytes < 0:
+        raise ValueError(f"negative nbytes={nbytes}")
+    dev, dev_key = _normalize_buffer_device_key(device)
+    if nbytes == 0:
+        return torch.empty(0, device=dev, dtype=torch.uint8), None, 0
+    capturing = _is_stream_capturing(dev)
+    if check_capture and capturing:
+        return torch.empty(nbytes, device=dev, dtype=torch.uint8), None, -1
+    cache_key = (dev_key, _buffer_stream_id(dev), slot_key)
+    with _GROW_ONLY_BUFFER_LOCK:
+        holder = (
+            _GROW_ONLY_BUFFERS[cache_key] if cache_key in _GROW_ONLY_BUFFERS else None
+        )
+        cur_cap = 0
+        if holder is not None:
+            cur_buf, cur_gen = holder.snapshot()
+            cur_cap = int(cur_buf.numel())
+            if cur_cap >= nbytes:
+                return cur_buf[:nbytes], holder, int(cur_gen)
+            if capturing:
+                # Never resize or evict an existing cached buffer during stream capture.
+                return torch.empty(nbytes, device=dev, dtype=torch.uint8), None, -1
+        aligned_req = (nbytes + 15) & ~15
+        other_bytes = sum(
+            int(h.snapshot()[0].numel())
+            for k, h in _GROW_ONLY_BUFFERS.items()
+            if k[0] == dev_key and k != cache_key
+        )
+        max_cap = min(
+            _GROW_ONLY_MAX_CACHE_BYTES, _GROW_ONLY_MAX_TOTAL_BYTES - other_bytes
+        )
+        if aligned_req > max_cap:
+            _evict_grow_only_holder(cache_key, holder, dev)
+            return (
+                torch.empty(aligned_req, device=dev, dtype=torch.uint8)[:nbytes],
+                None,
+                -1,
+            )
+        aligned_cap = _compute_grow_only_cap(aligned_req, cur_cap, max_cap)
+        if holder is None:
+            new_buf, new_gen = (
+                torch.empty(aligned_cap, device=dev, dtype=torch.uint8),
+                1,
+            )
+            holder = _GrowOnlyHolder(new_buf, new_gen)
+            _GROW_ONLY_BUFFERS[cache_key] = holder
+        else:
+            # Publish (empty, cur_gen+1) before reallocating so readers invalidate
+            # and HBM never overlaps, then publish (new_buf, cur_gen+2).
+            cur_buf, cur_gen = holder.snapshot()
+            cur_gen_i = int(cur_gen)
+            _record_buffer_stream(cur_buf)
+            holder.update(torch.empty(0, device=dev, dtype=torch.uint8), cur_gen_i + 1)
+            del cur_buf
+            try:
+                new_buf = torch.empty(aligned_cap, device=dev, dtype=torch.uint8)
+            except Exception:
+                _GROW_ONLY_BUFFERS.pop(cache_key, None)
+                raise
+            _, new_gen = holder.update(new_buf, cur_gen_i + 2)
+        return new_buf[:nbytes], holder, int(new_gen)
+
+
+def acquire_grow_only_buffer(
+    device: Union[torch.device, str],
+    slot_key: str,
+    shape: Tuple[int, ...] | List[int] | torch.Size,
+    dtype: torch.dtype = torch.uint8,
+    *,
+    check_capture: bool = True,
+) -> torch.Tensor:
+    """Return a contiguous 16B-aligned grow-only view for ``(device, slot_key)``."""
+    shape_tuple = tuple(int(dim) for dim in shape)
+    if any(dim < 0 for dim in shape_tuple):
+        raise ValueError(f"negative dimension in shape {shape_tuple}")
+    byte_slice = acquire_grow_only_u8_holder(
+        device,
+        slot_key,
+        math.prod(shape_tuple) * int(dtype.itemsize),
+        check_capture=check_capture,
+    )[0]
+    return byte_slice.view(dtype).view(shape_tuple)
+
+
+def clear_grow_only_buffers() -> None:
+    """Release all cached grow-only collective staging buffers."""
+    global _GROW_ONLY_CLEAR_EPOCH
+    with _GROW_ONLY_BUFFER_LOCK:
+        _GROW_ONLY_CLEAR_EPOCH += 1
+        for holder in _GROW_ONLY_BUFFERS.values():
+            cur_buf, cur_gen = holder.snapshot()
+            _record_buffer_stream(cur_buf)
+            holder.update(
+                torch.empty(0, device=cur_buf.device, dtype=torch.uint8),
+                int(cur_gen) + 1,
+            )
+        _GROW_ONLY_BUFFERS.clear()
 
 
 def _get_rocm_rccl():
@@ -863,6 +1063,13 @@ def destroy_distributed_environment():
     _parallelism_config = None
     _cpu_tp_broadcaster_base_path = None
     _initialized = False
+    clear_grow_only_buffers()
+    try:
+        from rtp_llm.config.cuda_graph import clear_pre_capture_hooks
+
+        clear_pre_capture_hooks()
+    except ImportError:
+        pass
     gc.collect()
 
 
@@ -1027,12 +1234,39 @@ def all_reduce(
     return target
 
 
+def _validate_all_gather_output(output: torch.Tensor, tensor: torch.Tensor) -> None:
+    if output.dtype != tensor.dtype:
+        raise ValueError(
+            f"all_gather_into output dtype {output.dtype} does not match "
+            f"input dtype {tensor.dtype}"
+        )
+    if output.device != tensor.device:
+        raise ValueError(
+            f"all_gather_into output device {output.device} does not match "
+            f"input device {tensor.device}"
+        )
+    if not output.is_contiguous():
+        raise ValueError("all_gather_into output must be contiguous")
+    if output.dim() != tensor.dim() or list(output.shape[1:]) != list(tensor.shape[1:]):
+        raise ValueError(
+            f"all_gather_into output shape {list(output.shape)} is incompatible "
+            f"with input shape {list(tensor.shape)}"
+        )
+
+
 def _all_gather_impl(
     tensor: torch.Tensor,
     group: Group,
     output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Gather through the configured fast path or a caller-provided output."""
+    if tensor.dim() < 1:
+        raise ValueError(
+            f"all_gather requires tensor with dim >= 1, got shape {list(tensor.shape)}"
+        )
+    if output is not None:
+        _validate_all_gather_output(output, tensor)
+
     rocm_rccl = _get_rocm_rccl()
     if rocm_rccl is not None:
         rocm_rccl.ensure_capture_comm_ready(group == Group.TP)
@@ -1154,6 +1388,10 @@ __all__ = [
     "broadcast",
     "all_reduce",
     "all_gather",
+    "all_gather_into",
+    "acquire_grow_only_buffer",
+    "acquire_grow_only_u8_holder",
+    "clear_grow_only_buffers",
     "reduce_scatter",
     "barrier",
 ]

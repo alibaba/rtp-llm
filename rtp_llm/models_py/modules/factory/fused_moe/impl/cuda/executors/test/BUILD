@@ -293,8 +293,6 @@ cuda13_sm100_py_test(
 cuda13_sm100_py_test(
     name = "mega_moe_routed_only_execution_test",
     srcs = ["mega_moe_routed_only_execution_test.py"],
-    # DeepGEMM uses $HOME/.deep_gemm; reuse the existing per-user JIT cache.
-    env_inherit = ["HOME"],
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
@@ -390,6 +388,15 @@ cuda13_sm100_py_test(
         "//rtp_llm/models_py:modules",
     ],
     only_x86 = True,
+)
+
+cuda13_sm100_py_test(
+    name = "mega_gate_sm100_test",
+    srcs = ["mega_gate_sm100_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
 )
 
 # Constructor synchronization is a CPU-only contract; exercise it in normal UT.

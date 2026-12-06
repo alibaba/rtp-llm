@@ -1,4 +1,4 @@
-"""Rank-local loading for PPU DSV4's separate packed FP4 expert tensors."""
+"""Rank-local loading for PPU DSV4 separate packed FP4 expert tensors."""
 
 import torch
 
@@ -22,27 +22,33 @@ class PpuRoutedWeight(MoeAtomicWeight):
             or load_config.merge_lora
             or self.stacked_ckpt_keys
         ):
-            return super()._load_raw_tensor(tensor_source, layer_id, device, load_config)
-        if (len(self.weights) != 1 or self.weights[0].merge_fun is not identity
-                or self.process_fun is not stack_):
+            return super()._load_raw_tensor(
+                tensor_source, layer_id, device, load_config
+            )
+        w = self.weights[0] if len(self.weights) == 1 else None
+        if w is None or w.merge_fun is not identity or self.process_fun is not stack_:
             raise ValueError("PPU routed TP loading requires separate expert tensors")
-
-        experts = list(load_config.get_selected_experts(layer_id, self.config.expert_num))
+        experts = list(
+            load_config.get_selected_experts(layer_id, self.config.expert_num)
+        )
         if not experts:
             raise ValueError("PPU routed TP loading requires at least one expert")
-        output = None
-        expert_shape = None
+        out, exp_shape = None, None
         dtype = self.data_type or load_config.compute_dtype
-        for index, expert in enumerate(experts):
-            name = self._ckpt_name(self.weights[0], layer_id, expert)
+        for idx, eid in enumerate(experts):
+            name = self._ckpt_name(w, layer_id, eid)
             tensor = identity(tensor_source.load_tensor(name, dtype))
-            if tensor.ndim != 2 or (expert_shape is not None and tensor.shape != expert_shape):
+            if tensor.ndim != 2 or (
+                exp_shape is not None and tensor.shape != exp_shape
+            ):
                 raise ValueError(f"PPU routed expert shape mismatch: {name}")
-            expert_shape = tensor.shape
+            exp_shape = tensor.shape
             # Slice before device transfer; only rank-local storage lives on PPU.
             shard = super()._split(tensor.unsqueeze(0), load_config)[self.name][0]
-            if output is None:
-                output = torch.empty((len(experts), *shard.shape), dtype=dtype, device=device)
-            output[index].view(torch.uint8).copy_(shard.view(torch.uint8))
+            if out is None:
+                out = torch.empty(
+                    (len(experts), *shard.shape), dtype=dtype, device=device
+                )
+            out[idx].view(torch.uint8).copy_(shard.view(torch.uint8))
             del tensor, shard
-        return {self.name: PreShardedTensor(output)}
+        return {self.name: PreShardedTensor(out)}

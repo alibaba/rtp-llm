@@ -50,6 +50,13 @@ def optional_tensor(value: Any) -> Optional[torch.Tensor]:
     return value if value.numel() > 0 else None
 
 
+def _prefer_device_tensor(device_value: Any, host_value: Any) -> Optional[torch.Tensor]:
+    dev_tensor = optional_tensor(device_value)
+    if dev_tensor is not None:
+        return dev_tensor
+    return optional_tensor(host_value)
+
+
 def device_metadata_tensor(attention_inputs: Any, name: str) -> Optional[torch.Tensor]:
     """Prefer framework-owned device metadata over its host mirror.
 
@@ -57,29 +64,29 @@ def device_metadata_tensor(attention_inputs: Any, name: str) -> Optional[torch.T
     to the host field keeps eager and unit-test callers compatible, while the
     preferred path avoids introducing a host-to-device copy inside capture.
     """
+    if attention_inputs is None:
+        return None
     if name == "prefix_lengths":
         try:
-            device_value = optional_tensor(attention_inputs.prefix_lengths_device)
+            dev_val = attention_inputs.prefix_lengths_device
         except AttributeError:
-            device_value = None
-        if device_value is not None:
-            return device_value
+            dev_val = None
         try:
-            return optional_tensor(attention_inputs.prefix_lengths)
+            host_val = attention_inputs.prefix_lengths
         except AttributeError:
-            return None
+            host_val = None
+        return _prefer_device_tensor(dev_val, host_val)
     if name == "input_lengths":
         try:
-            device_value = optional_tensor(attention_inputs.input_lengths_device)
+            dev_val = attention_inputs.input_lengths_device
         except AttributeError:
-            device_value = None
-        if device_value is not None:
-            return device_value
+            dev_val = None
         try:
-            return optional_tensor(attention_inputs.input_lengths)
+            host_val = attention_inputs.input_lengths
         except AttributeError:
-            return None
-    raise ValueError(f"Unsupported DSpARK length field: {name}")
+            host_val = None
+        return _prefer_device_tensor(dev_val, host_val)
+    raise ValueError(f"Unsupported attention metadata field: {name!r}")
 
 
 def map_context_rows(
@@ -285,7 +292,7 @@ class DSparkProposerMixin:
         )
         if lengths_source is None:
             lengths_source = input_lengths
-        batch_size = int(input_lengths.numel()) if input_lengths is not None else 0
+        batch_size = int(lengths_source.numel()) if lengths_source is not None else 0
         hidden = optional_tensor(getattr(inputs, "input_hiddens", None))
 
         def _empty_outputs() -> PyModelOutputs:

@@ -6,6 +6,13 @@ namespace rtp_llm {
 
 bool shouldSkipHostBlockTableMirrorD2H(const py::object& attn_pyobj) {
     py::gil_scoped_acquire gil;
+    auto                   check_single = [](const py::handle& obj) -> bool {
+        if (!obj || obj.is_none() || !py::hasattr(obj, "skip_host_block_table_mirror_d2h")) {
+            return false;
+        }
+        py::object attr = obj.attr("skip_host_block_table_mirror_d2h");
+        return (PyCallable_Check(attr.ptr()) ? attr() : attr).cast<bool>();
+    };
     if (!attn_pyobj || attn_pyobj.is_none()) {
         return false;
     }
@@ -15,16 +22,13 @@ bool shouldSkipHostBlockTableMirrorD2H(const py::object& attn_pyobj) {
             return false;
         }
         for (auto item : impls) {
-            auto val = item.second;
-            if (!val || val.is_none() || !py::hasattr(val, "skip_host_block_table_mirror_d2h")
-                || !val.attr("skip_host_block_table_mirror_d2h").cast<bool>()) {
+            if (!check_single(item.second)) {
                 return false;
             }
         }
         return true;
     }
-    return py::hasattr(attn_pyobj, "skip_host_block_table_mirror_d2h")
-           && attn_pyobj.attr("skip_host_block_table_mirror_d2h").cast<bool>();
+    return check_single(attn_pyobj);
 }
 
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs) {

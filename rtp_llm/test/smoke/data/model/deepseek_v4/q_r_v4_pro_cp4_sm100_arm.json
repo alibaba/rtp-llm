@@ -22,7 +22,8 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "The capital of France is **Paris**."
+                            "content": "The capital of France is **Paris**.",
+                            "partial": false
                         },
                         "finish_reason": "stop"
                     }
@@ -31,6 +32,21 @@
                     "prompt_tokens": 11,
                     "total_tokens": 20,
                     "completion_tokens": 9
+                },
+                "id": "chat-",
+                "object": "chat.completion",
+                "model": "",
+                "aux_info": {
+                    "iter_count": 9,
+                    "input_len": 11,
+                    "output_len": 9,
+                    "step_output_len": 9,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         },
@@ -54,7 +70,7 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "That equals 4.",
+                            "content": "That equals **4**.",
                             "partial": false
                         },
                         "finish_reason": "stop"
@@ -64,6 +80,21 @@
                     "prompt_tokens": 8,
                     "total_tokens": 14,
                     "completion_tokens": 6
+                },
+                "id": "chat-",
+                "object": "chat.completion",
+                "model": "",
+                "aux_info": {
+                    "iter_count": 6,
+                    "input_len": 8,
+                    "output_len": 6,
+                    "step_output_len": 6,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         }

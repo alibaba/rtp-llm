@@ -159,6 +159,26 @@ class CudaFp8GEMMLinear(LinearBase):
             return True
         return False
 
+    def quantize_input(
+        self,
+        input: torch.Tensor,
+        input_scales: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize activations using the backing DeepGEMM FP8 quantizer."""
+        return self._deepgemm_linear.quantize_input(input, input_scales)
+
+    def forward_quantized(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        apply_bias: bool = True,
+    ) -> torch.Tensor:
+        """Run GEMM on pre-quantized FP8 activations via DeepGEMM."""
+        return self._deepgemm_linear.forward_quantized(
+            input_fp8, input_scales, out=out, apply_bias=apply_bias
+        )
+
     def forward(
         self,
         input: torch.Tensor,
@@ -200,16 +220,6 @@ class CudaFp8GEMMLinear(LinearBase):
         if self._should_use_flashinfer(input):
             return None
         return self._deepgemm_linear.forward_with_bias_gelu_quantized(input)
-
-    def forward_quantized(
-        self,
-        input: torch.Tensor,
-        input_scales: torch.Tensor,
-        apply_bias: bool = True,
-    ) -> torch.Tensor:
-        return self._deepgemm_linear.forward_quantized(
-            input, input_scales, apply_bias=apply_bias
-        )
 
     def forward_quantized_with_bias_gelu_quantized(
         self, input: torch.Tensor, input_scales: torch.Tensor

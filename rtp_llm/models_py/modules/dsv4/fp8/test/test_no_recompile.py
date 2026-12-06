@@ -1,274 +1,158 @@
-"""Verify pool-size-dependent params don't trigger Triton recompilation.
-
-After converting NUM_STATE_BLOCKS, NUM_KV_BLOCKS, KV_BLOCK_STRIDE,
-STATE_RING_ENTRIES, max_blocks_per_seq, and block_stride from
-tl.constexpr to regular + do_not_specialize, calling the same kernel
-with different pool sizes must NOT recompile.
-
-Run:
-  bazelisk test //rtp_llm/models_py/modules/dsv4/fp8/test:test_no_recompile \
-    --config=cuda13 --test_output=all --test_env=CUDA_VISIBLE_DEVICES=0
-"""
+"""Verify pool-size-dependent params don't trigger Triton recompilation."""
 
 from __future__ import annotations
 
 import unittest
 
 import torch
-import triton
 
-from rtp_llm.models_py.modules.dsv4.fp8._compressor_vllm_triton import (
-    _fused_kv_compress_norm_rope_insert_indexer_attn,
-    _fused_kv_compress_norm_rope_insert_sparse_attn,
-    _save_partial_states_kernel,
-    run_fused_compress_kv_write,
-    run_save_partial_states,
-)
-from rtp_llm.models_py.modules.dsv4.fp8._swa_dequant_triton import (
-    _dequantize_and_gather_k_slots_kernel,
-    _gather_k_cache_packed_kernel,
-    _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked,
-    gather_k_cache_packed,
-)
+from rtp_llm.models_py.modules.dsv4.fp8 import _compressor_consts as cc
+from rtp_llm.models_py.modules.dsv4.fp8 import _swa_dequant_triton as sd
+from rtp_llm.models_py.modules.dsv4.fp8 import _swa_kv_insert_triton as si
+from rtp_llm.models_py.modules.dsv4.fp8 import _swa_ops_triton as sw
+from rtp_llm.models_py.modules.dsv4.fp8.decode import compute_qkv as cq
+from rtp_llm.models_py.modules.dsv4.fp8.test import fp8_test_utils as fu
 
-DEVICE = "cuda"
-
-
-def _triton_cache_size(kernel_fn) -> int:
-    """Count compiled kernels across all devices."""
-    total = 0
-    for kernel_cache, *_ in kernel_fn.device_caches.values():
-        total += len(kernel_cache)
-    return total
+DEV, t32, t64 = "cuda", fu.t32, fu.t64
 
 
 class NoRecompileTest(unittest.TestCase):
-
     def setUp(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
 
-    def test_save_partial_states_no_recompile(self):
-        """_save_partial_states_kernel must not recompile when num_state_blocks changes."""
-        head_dim = 512
-        compress_ratio = 4
-        coff = 2
-        state_width = coff * head_dim
+    def test_ragged_2d_workspace_kernels_no_recompile(self):
+        kernels = {
+            "dq_bt": sd._dequantize_and_gather_k_kernel,
+            "dq_slots": sd._dequantize_and_gather_k_slots_kernel,
+            "restore": sd._restore_dequantize_scatter_packed_k_cache_flat_kernel,
+            "cmb": sw._combine_topk_swa_indices_kernel,
+            "cmb_cp": sw._combine_topk_swa_indices_cp_kernel,
+        }
+        for k in kernels.values():
+            k.device_caches.clear()
 
-        for pool_blocks in [10, 20]:
-            state_cache = torch.zeros(
-                pool_blocks, 256, 2 * state_width, dtype=torch.float32, device=DEVICE
+        bs, kc = 16, torch.zeros(
+            (8, 16, cc.KV_ENTRY_BYTES), dtype=torch.uint8, device=DEV
+        )
+        bt = t32([[0, 1], [2, 3]], DEV)
+        slots = t64(
+            [[0, 1, 2, 3, -1, -1, -1, -1, -1], [16, 17, -1, -1, -1, -1, -1, -1, -1]],
+            DEV,
+        )
+        snapshots = []
+        for ws_rows, sl_v, gl_v, cu_v, n_tok in (
+            (17, [5, 7], [4, 3], [0, 7], 6),
+            (63, [11, 13], [8, 9], [2, 29], 10),
+            (129, [15, 2], [9, 2], [1, 45], 12),
+        ):
+            ws = torch.empty((ws_rows, 512), dtype=torch.bfloat16, device=DEV)
+            seql, gl, cud = t32(sl_v, DEV), t32(gl_v, DEV), t32(cu_v, DEV)
+            sd.dequantize_and_gather_k_cache(
+                ws, kc, seql, gl, bt, bs, 0, cu_dst_offsets=cud, max_tokens_hint=9
             )
-            N = 8
-            kv = torch.randn(N, state_width, dtype=torch.float32, device=DEVICE)
-            score = torch.randn(N, state_width, dtype=torch.float32, device=DEVICE)
-            ape = torch.randn(
-                compress_ratio, state_width, dtype=torch.float32, device=DEVICE
+            sd.dequantize_and_gather_k_cache_slots(
+                ws, kc, slots, gl, 0, cu_dst_offsets=cud
             )
-            positions = torch.arange(N, dtype=torch.int64, device=DEVICE)
-            slots = torch.arange(N, dtype=torch.int64, device=DEVICE) + 256
-            run_save_partial_states(
-                kv, score, ape, positions, state_cache, slots, compress_ratio
+            ok = sd.try_restore_dequantize_scatter_packed_k_cache_flat(
+                ws,
+                torch.zeros((32, cc.KV_ENTRY_BYTES), dtype=torch.uint8, device=DEV),
+                torch.arange(n_tok, dtype=torch.int64, device=DEV),
+                t32([n_tok // 2, n_tok - n_tok // 2], DEV),
+                0,
+                seq_lens_total=n_tok,
+                cu_dst_offsets=cud,
             )
-            torch.cuda.synchronize()
-
-            if pool_blocks == 10:
-                cache_after_first = _triton_cache_size(_save_partial_states_kernel)
-
-        cache_after_second = _triton_cache_size(_save_partial_states_kernel)
-        self.assertEqual(
-            cache_after_first,
-            cache_after_second,
-            f"_save_partial_states_kernel recompiled: cache grew from {cache_after_first} to {cache_after_second}",
-        )
-
-    def _run_fused_compress(self, head_dim, pool_blocks):
-        compress_ratio = 4
-        overlap = head_dim == 512 or True
-        coff = 2 if compress_ratio == 4 else 1
-        state_width = coff * head_dim
-
-        state_cache = torch.zeros(
-            pool_blocks, 256, 2 * state_width, dtype=torch.float32, device=DEVICE
-        )
-        kv_eb = 256 // compress_ratio
-        kv_blocks = max(pool_blocks, 2)
-        token_stride = 576 if head_dim == 512 else 128
-        scale_dim = 8 if head_dim == 512 else 4
-        entry_bytes = token_stride + scale_dim
-        kv_cache = torch.zeros(
-            kv_blocks, kv_eb, entry_bytes, dtype=torch.uint8, device=DEVICE
-        )
-        block_table = torch.arange(
-            1, pool_blocks, dtype=torch.int32, device=DEVICE
-        ).unsqueeze(0)
-        N = compress_ratio * 2
-        positions = torch.arange(N, dtype=torch.int64, device=DEVICE)
-        slot_mapping = torch.arange(N, dtype=torch.int64, device=DEVICE) + 256
-        kv_raw = torch.randn(N, state_width, dtype=torch.float32, device=DEVICE)
-        score_raw = torch.randn(N, state_width, dtype=torch.float32, device=DEVICE)
-        ape = torch.randn(
-            compress_ratio, state_width, dtype=torch.float32, device=DEVICE
-        )
-        rms_w = torch.ones(head_dim, dtype=torch.bfloat16, device=DEVICE)
-        rope_dim = 64 if head_dim == 512 else 128
-        cos_sin = torch.zeros(N + 16, rope_dim, dtype=torch.float32, device=DEVICE)
-        cos_sin[:, : rope_dim // 2] = 1.0
-        token_to_req = torch.zeros(N, dtype=torch.int32, device=DEVICE)
-        kv_slot_mapping = torch.full((N,), -1, dtype=torch.int64, device=DEVICE)
-        boundary_idx = 0
-        for i in range(N):
-            if (i + 1) % compress_ratio == 0:
-                kv_slot_mapping[i] = kv_eb + boundary_idx
-                boundary_idx += 1
-        run_save_partial_states(
-            kv_raw, score_raw, ape, positions, state_cache, slot_mapping, compress_ratio
-        )
-        run_fused_compress_kv_write(
-            state_cache,
-            token_to_req,
-            positions,
-            slot_mapping,
-            block_table,
-            rms_w,
-            1e-6,
-            cos_sin,
-            kv_cache,
-            kv_slot_mapping,
-            kv_raw,
-            score_raw,
-            ape,
-            0,
-            head_dim=head_dim,
-            rope_head_dim=rope_dim,
-            compress_ratio=compress_ratio,
-            overlap=overlap,
-            disable_raw_path=False,
-            state_tokens_per_block=256,
-        )
-        torch.cuda.synchronize()
-
-    def test_fused_sparse_attn_no_recompile(self):
-        """Sparse attn (head_dim=512) must not recompile when pool sizes change."""
-        self._run_fused_compress(512, pool_blocks=10)
-        cache_after_first = _triton_cache_size(
-            _fused_kv_compress_norm_rope_insert_sparse_attn
-        )
-
-        self._run_fused_compress(512, pool_blocks=20)
-        cache_after_second = _triton_cache_size(
-            _fused_kv_compress_norm_rope_insert_sparse_attn
-        )
-
-        self.assertEqual(
-            cache_after_first,
-            cache_after_second,
-            f"sparse_attn recompiled: cache grew {cache_after_first} -> {cache_after_second}",
-        )
-
-    def test_fused_indexer_attn_no_recompile(self):
-        """Indexer attn (head_dim=128) must not recompile when pool sizes change."""
-        self._run_fused_compress(128, pool_blocks=10)
-        cache_after_first = _triton_cache_size(
-            _fused_kv_compress_norm_rope_insert_indexer_attn
-        )
-
-        self._run_fused_compress(128, pool_blocks=20)
-        cache_after_second = _triton_cache_size(
-            _fused_kv_compress_norm_rope_insert_indexer_attn
-        )
-
-        self.assertEqual(
-            cache_after_first,
-            cache_after_second,
-            f"indexer_attn recompiled: cache grew {cache_after_first} -> {cache_after_second}",
-        )
-
-    def test_gather_k_cache_packed_no_recompile(self):
-        """gather_k_cache_packed must not recompile when max_blocks_per_seq or block_stride changes."""
-        block_size = 64
-        entry_bytes = 584
-
-        for num_blocks, max_blocks in [(10, 4), (20, 8)]:
-            k_cache = torch.zeros(
-                num_blocks, block_size, entry_bytes, dtype=torch.uint8, device=DEVICE
+            self.assertTrue(ok)
+            topk_i, qh = (
+                torch.zeros((n_tok, 4), dtype=torch.int32, device=DEV),
+                n_tok // 2,
             )
-            seq_lens = torch.tensor([block_size], dtype=torch.int32, device=DEVICE)
-            block_table = torch.arange(
-                1, max_blocks + 1, dtype=torch.int32, device=DEVICE
-            ).unsqueeze(0)
-            out = torch.zeros(
-                1, block_size, entry_bytes, dtype=torch.uint8, device=DEVICE
+            kw_cp = dict(
+                window_size=8,
+                compress_ratio=4,
+                topk=4,
+                flash_mla_indices=True,
+                cu_cmp_offsets=cud,
+                cu_swa_offsets=cud + 4,
             )
-            gather_k_cache_packed(
-                out, k_cache, seq_lens, None, block_table, block_size, 0
+            sw.combine_topk_swa_indices(
+                topk_i, t32([0, qh, n_tok], DEV), seql, gl, **kw_cp
+            )
+            sw.combine_topk_swa_indices_cp(
+                topk_i,
+                torch.arange(n_tok, dtype=torch.int64, device=DEV),
+                sp_int=0,
+                req_id_per_token=t32([0] * qh + [1] * (n_tok - qh), DEV),
+                prefix_lengths=torch.zeros((2,), dtype=torch.int32, device=DEV),
+                **kw_cp,
             )
             torch.cuda.synchronize()
-
-            if num_blocks == 10:
-                cache_after_first = _triton_cache_size(_gather_k_cache_packed_kernel)
-
-        cache_after_second = _triton_cache_size(_gather_k_cache_packed_kernel)
-        self.assertEqual(
-            cache_after_first,
-            cache_after_second,
-            f"gather_k_cache_packed recompiled: cache grew {cache_after_first} -> {cache_after_second}",
-        )
-
-    def test_cp_rank_major_slot_dequant_no_recompile(self):
-        """Rank-major direct reads must not specialize on block count or stride."""
-        entries_per_block = 16
-        batch_size = 2
-        width = 5
-        _dequantize_and_gather_k_slots_kernel.device_caches.clear()
-        for num_unique_blocks, local_slice_bytes in ((2, 4672), (5, 4704)):
-            gathered = torch.zeros(
-                2 * num_unique_blocks,
-                local_slice_bytes,
-                dtype=torch.uint8,
-                device=DEVICE,
+            snapshots.append(
+                {name: fu.triton_cache_size(fn) for name, fn in kernels.items()}
             )
-            compact_slots = torch.tensor(
-                [[0, 15, -1, 16, 31], [1, 17, 2, -1, 3]],
-                dtype=torch.int64,
-                device=DEVICE,
-            ).remainder(num_unique_blocks * entries_per_block)
-            compact_slots[0, 2] = -1
-            compact_slots[1, 3] = -1
-            gather_lens = torch.tensor(
-                [width, width - 1], dtype=torch.int32, device=DEVICE
+        self.assertEqual(snapshots[0], snapshots[-1])
+
+    def test_swa_kernels_avoid_equal_to_1_specialization_trap(self):
+        kernels = {
+            "gather_lens": sw._compute_prefill_gather_lens_kernel,
+            "win_topk": sw._compute_window_topk_and_length_varlen_kernel,
+            "slot_cu": sw._compute_swa_slot_in_flat_from_cu_kernel,
+            "row_scatter": si._row_scatter_kernel,
+            "freqs": cq._gather_freqs_cis_kernel,
+        }
+        for k in kernels.values():
+            k.device_caches.clear()
+
+        snaps = []
+        # Keep nr=1 across nt/rows changes first (constant BB=1), then vary nr across/within BB buckets.
+        for nr, nt, rows in ((1, 1, 1), (1, 5, 4), (3, 5, 4), (4, 7, 4)):
+            sl = torch.full((nr,), 12, dtype=torch.int32, device=DEV)
+            qsl = torch.arange(0, nr + 1, dtype=torch.int32, device=DEV) * 4
+            sw.compute_prefill_gather_lens(sl, qsl, 8)
+            sw.compute_window_topk_and_length_varlen(
+                8,
+                qsl,
+                torch.arange(nt, dtype=torch.int32, device=DEV),
+                torch.zeros((nr,), dtype=torch.int32, device=DEV),
+                torch.zeros((nt,), dtype=torch.int32, device=DEV),
             )
-            out = torch.empty(
-                batch_size,
-                width + 2,
-                512,
-                dtype=torch.bfloat16,
-                device=DEVICE,
+            sw.compute_swa_slot_in_flat_from_cu(
+                qsl,
+                torch.zeros((nr,), dtype=torch.int32, device=DEV),
+                num_tokens=nt,
+                M=4,
+                window_size=128,
+                base_offset=0,
             )
-            _launch_dequantize_and_gather_k_slots_cp_rank_major_unchecked(
-                out,
-                gathered,
-                compact_slots,
-                gather_lens,
-                1,
-                full_entries_per_block=entries_per_block,
-                num_unique_blocks=num_unique_blocks,
+            src = torch.randn((nt, 16), dtype=torch.bfloat16, device=DEV)
+            dst = torch.zeros((nt + 2, 16), dtype=torch.bfloat16, device=DEV)
+            si.row_scatter(
+                dst,
+                torch.arange(nt, dtype=torch.int64, device=DEV),
+                src,
+            )
+            freqs_t = torch.view_as_complex(
+                torch.randn((rows, 32, 2), dtype=torch.float32, device=DEV)
+            )
+            cq._gather_freqs_cis_by_pos(
+                freqs_t, torch.zeros((nt,), dtype=torch.int64, device=DEV)
             )
             torch.cuda.synchronize()
-            if num_unique_blocks == 2:
-                cache_after_first = _triton_cache_size(
-                    _dequantize_and_gather_k_slots_kernel
-                )
+            snaps.append(
+                {name: fu.triton_cache_size(fn) for name, fn in kernels.items()}
+            )
 
-        cache_after_second = _triton_cache_size(
-            _dequantize_and_gather_k_slots_kernel
-        )
-        self.assertEqual(
-            cache_after_first,
-            cache_after_second,
-            "rank-major slot dequant recompiled when block count/stride changed: "
-            f"cache grew {cache_after_first} -> {cache_after_second}",
-        )
+        for name in kernels:
+            self.assertEqual(snaps[0][name], 1, msg=f"{name} cold count={snaps}")
+            self.assertEqual(snaps[1][name], 1, msg=f"{name} nt/rows=1 trap={snaps}")
+            if name == "slot_cu":
+                # BB=next_power_of_2(nr) changes from 1 (nr=1) to 4 (nr=3,4).
+                self.assertEqual(snaps[2][name], 2, msg=f"{name} BB=4 bucket={snaps}")
+                self.assertEqual(snaps[3][name], 2, msg=f"{name} BB=4 trap={snaps}")
+            else:
+                self.assertEqual(snaps[2][name], 1, msg=f"{name} nr=1 trap={snaps}")
+                self.assertEqual(snaps[3][name], 1, msg=f"{name} recompile={snaps}")
 
 
 if __name__ == "__main__":

@@ -1,181 +1,75 @@
-"""DSV4 SWA prefill ops — vLLM-aligned Triton kernels.
-
-Two kernels vendored verbatim (signature + math) from vLLM:
-
-* ``compute_prefill_gather_lens`` — vLLM
-  ``vllm/v1/attention/backends/mla/sparse_swa.py:_compute_prefill_metadata_kernel``.
-  Per request: ``gather_len = query_len + min(prefix_len, window_size - 1)``.
-  Drives ``dequantize_and_gather_k_cache``'s gather amount so every prefill
-  query has its full SWA window in the BF16 workspace.
-
-* ``combine_topk_swa_indices`` — vLLM ``cache_utils.py:445``. Per query
-  token, lays out a ``[combined_topk]`` int32 row of:
-    - first ``topk_len`` entries: compressed-attn indices, offset by
-      ``M * batch_idx`` so they land in this batch's slice of the gathered
-      workspace
-    - next ``swa_len`` entries: SWA window indices into the same workspace
-      (shifted by ``N`` to skip the compressed segment)
-  + a parallel ``[num_tokens]`` int32 ``combined_lens`` so
-  ``flash_mla_sparse_fwd``'s ``topk_length`` masks the right tail.
-
-The paged SWA write helper in this module builds flat slot ids for the current
-ring layout; SWA reads consume those flat slots in ``_swa_dequant_triton.py``.
-"""
+"""DSV4 prefill SWA Triton helpers: gather lens, slot mappings, combine top-k + SWA."""
 
 from __future__ import annotations
-
-from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-# Mirror vLLM's combined-topk row alignment (kernel tile width).
-_SPARSE_PREFILL_TOPK_ALIGNMENT = 128
+from rtp_llm.models_py.modules.dsv4.fp8._kv_cache_utils import fast_launch
 
-# Production caps request batching at MAX_BATCH_SIZE=1024.  Pinning the
-# gather-lens tile to one bucket keeps batch-shape changes from creating new
-# Triton keys after startup warmup.
-_GATHER_LENS_FIXED_BLOCK_SIZE = 1024
+_SPARSE_PREFILL_TOPK_ALIGNMENT, _CB_T, _CB_C = 128, 16, 64
+_K_CBT, _K_CBC = tl.constexpr(16), tl.constexpr(64)
 
 
-# ---------------------------------------------------------------------------
-# 1) Per-request gather_len = query_len + min(prefix_len, window_size - 1)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=["num_prefills", "num_decodes", "window_size"])
+@triton.jit(do_not_specialize=["nr"])
 def _compute_prefill_gather_lens_kernel(
-    # Outputs
-    prefill_gather_lens_ptr,
-    # Inputs
-    seq_lens_ptr,
-    query_start_loc_ptr,
-    num_prefills,
-    num_decodes,
-    window_size,
-    BLOCK_SIZE: tl.constexpr,
+    slp, qsp, glp, nr, W: tl.constexpr, BM: tl.constexpr
 ):
-    """Single-pass compute of per-prefill ``gather_len``.
-
-    For prefill request ``i`` (offset by ``num_decodes`` in the merged
-    decode+prefill batch view):
-        query_len  = qsl[num_decodes+i+1] - qsl[num_decodes+i]
-        prefix_len = seq_len - query_len             # already-cached tokens
-        gather_len = query_len + min(prefix_len, window_size - 1)
-
-    The ``window_size - 1`` cap is the SWA invariant: the earliest prefill
-    query at sequence position p reuses at most win-1 prefix tokens
-    (positions p-win+1 .. p-1), so gathering more than that is wasted.
-    """
-    offset = tl.arange(0, BLOCK_SIZE)
-    mask = offset < num_prefills
-
-    seq_len = tl.load(seq_lens_ptr + num_decodes + offset, mask=mask)
-    qsl_start = tl.load(query_start_loc_ptr + num_decodes + offset, mask=mask)
-    qsl_end = tl.load(query_start_loc_ptr + num_decodes + offset + 1, mask=mask)
-
-    query_len = qsl_end - qsl_start
-    prefix_len = seq_len - query_len
-    gather_len = query_len + tl.minimum(prefix_len, window_size - 1)
-
-    tl.store(prefill_gather_lens_ptr + offset, gather_len, mask=mask)
+    o = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
+    m = o < nr
+    sl = tl.load(slp + o, mask=m, other=0)
+    ql = tl.load(qsp + o + 1, mask=m, other=0) - tl.load(qsp + o, mask=m, other=0)
+    v = (ql + tl.minimum(tl.maximum(sl - ql, 0), tl.maximum(W - 1, 0))).to(tl.int32)
+    tl.store(glp + o, v, mask=m)
 
 
 def compute_prefill_gather_lens(
-    seq_lens: torch.Tensor,  # [num_decodes + num_prefills] int32 — total seq lens
-    query_start_loc: torch.Tensor,  # [num_decodes + num_prefills + 1] int32
-    num_prefills: int,
-    num_decodes: int,
-    window_size: int,
+    seq_lens: torch.Tensor, query_start_loc: torch.Tensor, window_size: int
 ) -> torch.Tensor:
-    """Return ``[num_prefills]`` int32 ``gather_lens``.
-
-    Args:
-      seq_lens: total token count per request (decodes + prefills, in that order).
-      query_start_loc: cumulative new-token offsets; length = batch_size + 1.
-      num_prefills:  count of prefill requests in the merged batch.
-      num_decodes:   count of decode requests preceding the prefills.
-      window_size:   SWA window (≥1).
-    """
-    assert seq_lens.dtype == torch.int32 and query_start_loc.dtype == torch.int32, (
-        f"seq_lens and query_start_loc must be int32, got {seq_lens.dtype} / "
-        f"{query_start_loc.dtype}"
-    )
-    assert num_prefills >= 0 and num_decodes >= 0 and window_size >= 1
-    out = torch.empty(num_prefills, dtype=torch.int32, device=seq_lens.device)
-    if num_prefills == 0:
+    assert seq_lens.dtype == query_start_loc.dtype == torch.int32 and window_size >= 1
+    assert seq_lens.dim() == query_start_loc.dim() == 1
+    nr = int(seq_lens.numel())
+    assert int(query_start_loc.numel()) == nr + 1
+    out = torch.empty(nr, dtype=torch.int32, device=seq_lens.device)
+    if nr == 0:
         return out
-    if num_prefills > _GATHER_LENS_FIXED_BLOCK_SIZE:
-        raise ValueError(
-            f"num_prefills={num_prefills} exceeds fixed BLOCK_SIZE="
-            f"{_GATHER_LENS_FIXED_BLOCK_SIZE}; bump _GATHER_LENS_FIXED_BLOCK_SIZE."
-        )
-    block_size = _GATHER_LENS_FIXED_BLOCK_SIZE
-    _compute_prefill_gather_lens_kernel[(1,)](
-        out,
-        seq_lens,
-        query_start_loc,
-        num_prefills,
-        num_decodes,
-        window_size,
-        BLOCK_SIZE=block_size,
-    )
+    if not seq_lens.is_cuda:
+        ql = query_start_loc[1:] - query_start_loc[:-1]
+        px = (seq_lens - ql).clamp(min=0, max=max(window_size - 1, 0))
+        return out.copy_((ql + px).to(torch.int32))
+    sl, qs = seq_lens.contiguous(), query_start_loc.contiguous()
+    g, w_ = (triton.cdiv(nr, 128),), int(window_size)
+    fast_launch(_compute_prefill_gather_lens_kernel, g, sl, qs, out, nr, W=w_, BM=128)
     return out
 
 
-# ---------------------------------------------------------------------------
-# 1b) Per-token flat SWA window indices + topk length
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(do_not_specialize=["nt"])
 def _compute_window_topk_and_length_varlen_kernel(
-    topk_idxs_ptr,  # [num_tokens, window_size] int32
-    topk_length_ptr,  # [num_tokens] int32
-    cu_seqlens_ptr,  # [B+1] int32
-    position_ids_ptr,  # [num_tokens] int32/int64
-    prefix_lengths_ptr,  # [B] int32
-    req_id_per_token_ptr,  # [num_tokens] int32
-    num_tokens,
-    window_size: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_W: tl.constexpr,
+    tk_p,
+    tl_p,
+    cu_p,
+    pos_p,
+    pfx_p,
+    req_p,
+    nt,
+    W: tl.constexpr,
+    BT: tl.constexpr,
+    BW: tl.constexpr,
 ):
-    """Build varlen SWA cold-path topk metadata in one launch.
-
-    For token ``t`` in request ``b``:
-
-      local_pos = position_ids[t] - prefix_lengths[b]
-      topk_length[t] = min(local_pos + 1, window_size)
-      topk_idxs[t, j] = cu_seqlens[b] + max(0, local_pos-window+1) + j
-                       or -1 when j exceeds the causal window.
-
-    This is the fused equivalent of ``_get_window_topk_idxs_varlen`` plus the
-    ``topk_length_kv_full`` math in ``_build_swa_prefill_meta_varlen``.
-    """
-    rows = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
-    cols = tl.arange(0, BLOCK_W)
-    row_mask = rows < num_tokens
-    col_mask = cols < window_size
-
-    req = tl.load(req_id_per_token_ptr + rows, mask=row_mask, other=0).to(tl.int64)
-    pos = tl.load(position_ids_ptr + rows, mask=row_mask, other=0).to(tl.int32)
-    prefix = tl.load(prefix_lengths_ptr + req, mask=row_mask, other=0).to(tl.int32)
-    req_start = tl.load(cu_seqlens_ptr + req, mask=row_mask, other=0).to(tl.int32)
-
-    local_pos = pos - prefix
-    win_start = tl.maximum(local_pos - window_size + 1, 0)
-    topk_len = tl.minimum(local_pos + 1, window_size)
-    tl.store(topk_length_ptr + rows, topk_len, mask=row_mask)
-
-    idx = req_start[:, None] + win_start[:, None] + cols[None, :]
-    valid = (win_start[:, None] + cols[None, :]) <= local_pos[:, None]
-    out = tl.where(valid, idx, -1)
+    rows, cols = tl.program_id(0) * BT + tl.arange(0, BT), tl.arange(0, BW)
+    rm, cm = rows < nt, cols < W
+    req = tl.load(req_p + rows, mask=rm, other=0).to(tl.int64)
+    pos = tl.load(pos_p + rows, mask=rm, other=0).to(tl.int32)
+    pfx = tl.load(pfx_p + req, mask=rm, other=0).to(tl.int32)
+    rs = tl.load(cu_p + req, mask=rm, other=0).to(tl.int32)
+    lp = pos - pfx
+    ws = tl.maximum(lp - W + 1, 0)
+    tl.store(tl_p + rows, tl.minimum(lp + 1, W), mask=rm)
+    idx = rs[:, None] + ws[:, None] + cols[None, :]
+    out = tl.where((ws[:, None] + cols[None, :]) <= lp[:, None], idx, -1)
     tl.store(
-        topk_idxs_ptr + rows[:, None] * window_size + cols[None, :],
-        out,
-        mask=row_mask[:, None] & col_mask[None, :],
+        tk_p + rows[:, None] * W + cols[None, :], out, mask=rm[:, None] & cm[None, :]
     )
 
 
@@ -185,492 +79,227 @@ def compute_window_topk_and_length_varlen(
     position_ids: torch.Tensor,
     prefix_lengths: torch.Tensor,
     req_id_per_token: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(topk_idxs, topk_length)`` for varlen SWA prefill.
-
-    ``topk_idxs`` matches ``_get_window_topk_idxs_varlen``'s int32
-    ``[num_tokens, window_size]`` flat-KV indices. ``topk_length`` matches the
-    per-token ``min(local_pos + 1, window_size)`` vector consumed by
-    ``flash_mla_sparse_fwd`` on the SWA ``kv_full`` fallback path.
-
-    CPU / unsupported inputs fall back to the same torch expression shape so
-    unit tests and dry paths can run without Triton.
-    """
-    window_size = int(window_size)
-    cu_seqlens = cu_seqlens.reshape(-1)
-    position_ids = position_ids.reshape(-1)
-    prefix_lengths = prefix_lengths.reshape(-1)
-    req_id_per_token = req_id_per_token.reshape(-1)
-    assert window_size >= 1
-    assert position_ids.numel() == req_id_per_token.numel()
-
-    device = position_ids.device
-    num_tokens = int(position_ids.numel())
-    topk_idxs = torch.empty((num_tokens, window_size), dtype=torch.int32, device=device)
-    topk_length = torch.empty(num_tokens, dtype=torch.int32, device=device)
-    if num_tokens == 0:
-        return topk_idxs, topk_length
-
-    if not position_ids.is_cuda:
-        req_id_idx = req_id_per_token.to(device=device, dtype=torch.long)
-        cu_i32 = cu_seqlens.to(device=device, dtype=torch.int32)
-        prefix_i32 = prefix_lengths.to(device=device, dtype=torch.int32)
-        pos_i32 = position_ids.to(device=device, dtype=torch.int32)
-        prefix_per_token = prefix_i32.gather(0, req_id_idx)
-        req_start_in_flat = cu_i32.gather(0, req_id_idx)
-        local_query_pos = pos_i32 - prefix_per_token
-        offsets = torch.arange(window_size, device=device, dtype=torch.int32)
-        win_start = (local_query_pos.unsqueeze(1) - window_size + 1).clamp_min(0)
-        local_idx = win_start + offsets
-        topk_idxs.copy_(
-            torch.where(
-                local_idx > local_query_pos.unsqueeze(1),
-                torch.full_like(local_idx, -1),
-                req_start_in_flat.unsqueeze(1) + local_idx,
-            ).contiguous()
-        )
-        topk_length.copy_(torch.clamp(local_query_pos + 1, max=window_size))
-        return topk_idxs, topk_length
-
-    if cu_seqlens.dtype != torch.int32 or cu_seqlens.device != device:
-        cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32).contiguous()
-    if prefix_lengths.dtype != torch.int32 or prefix_lengths.device != device:
-        prefix_lengths = prefix_lengths.to(
-            device=device, dtype=torch.int32
-        ).contiguous()
-    if req_id_per_token.dtype != torch.int32 or req_id_per_token.device != device:
-        req_id_per_token = req_id_per_token.to(
-            device=device, dtype=torch.int32
-        ).contiguous()
-    if not cu_seqlens.is_contiguous():
-        cu_seqlens = cu_seqlens.contiguous()
-    if not position_ids.is_contiguous():
-        position_ids = position_ids.contiguous()
-    if not prefix_lengths.is_contiguous():
-        prefix_lengths = prefix_lengths.contiguous()
-    if not req_id_per_token.is_contiguous():
-        req_id_per_token = req_id_per_token.contiguous()
-
-    block_t = 16
-    block_w = max(1, triton.next_power_of_2(window_size))
-    _compute_window_topk_and_length_varlen_kernel[
-        ((num_tokens + block_t - 1) // block_t,)
-    ](
-        topk_idxs,
-        topk_length,
-        cu_seqlens,
-        position_ids,
-        prefix_lengths,
-        req_id_per_token,
-        num_tokens,
-        window_size=window_size,
-        BLOCK_T=block_t,
-        BLOCK_W=block_w,
-    )
-    return topk_idxs, topk_length
+) -> tuple[torch.Tensor, torch.Tensor]:
+    w, cu = int(window_size), cu_seqlens.reshape(-1)
+    pos, pf = position_ids.reshape(-1), prefix_lengths.reshape(-1)
+    rq = req_id_per_token.reshape(-1)
+    assert w >= 1 and pos.numel() == rq.numel()
+    dev, nt = pos.device, int(pos.numel())
+    ti = torch.empty((nt, w), dtype=torch.int32, device=dev)
+    tl_ = torch.empty(nt, dtype=torch.int32, device=dev)
+    if nt == 0:
+        return ti, tl_
+    if not pos.is_cuda:
+        ri = rq.to(device=dev, dtype=torch.long)
+        cu_i, pf_i, ps_i = (t.to(device=dev, dtype=torch.int32) for t in (cu, pf, pos))
+        lp = ps_i - pf_i.gather(0, ri)
+        ws = (lp.unsqueeze(1) - w + 1).clamp_min(0)
+        li = ws + torch.arange(w, device=dev, dtype=torch.int32)
+        base = cu_i.gather(0, ri).unsqueeze(1) + li
+        ti.copy_(torch.where(li > lp.unsqueeze(1), -1, base))
+        tl_.copy_(torch.clamp(lp + 1, max=w))
+        return ti, tl_
+    cu, pf, rq = [
+        t.to(device=dev, dtype=torch.int32).contiguous() for t in (cu, pf, rq)
+    ]
+    bt, bw = 16, max(1, triton.next_power_of_2(w))
+    a, g = (ti, tl_, cu, pos.contiguous(), pf, rq, nt), (triton.cdiv(nt, bt),)
+    kw = {"W": w, "BT": bt, "BW": bw}
+    fast_launch(_compute_window_topk_and_length_varlen_kernel, g, *a, **kw)
+    return ti, tl_
 
 
-# ---------------------------------------------------------------------------
-# 2) Per-token SWA paged slot_mapping (write side)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=["num_reqs", "max_blocks_per_seq"])
+@triton.jit(do_not_specialize=["nr", "w", "btr", "btc", "mb", "eb", "tpb", "rg"])
 def _compute_swa_slot_mapping_kernel(
-    # Output
-    slot_mapping_ptr,  # [num_tokens] int64
-    # Inputs
-    block_table_ptr,  # [num_reqs, max_blocks_per_seq] int32
-    query_start_loc_ptr,  # [num_reqs+1] int32 — chunk-local cumulative
-    seq_lens_ptr,  # [num_reqs] int32 — total seq len per req (sp + S_local)
-    # Constants
-    num_reqs,
-    max_blocks_per_seq,
-    pool_entries_per_block: tl.constexpr,
-    tokens_per_block_for_block_table: tl.constexpr,
-    ring_entries: tl.constexpr,
-    BLOCK_M: tl.constexpr,  # tokens per program
+    out,
+    bt,
+    a1,
+    a2,
+    sq,
+    nr,
+    w,
+    btr,
+    btc,
+    mb,
+    eb,
+    tpb,
+    rg,
+    MD: tl.constexpr,
+    BM: tl.constexpr,
 ):
-    """One program per (request, BLOCK_M chunk-of-tokens).
+    i = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
+    if MD == 2:
+        inr = i < w
+        rq = tl.load(a1 + i, mask=inr, other=-1).to(tl.int64)
+        rp = tl.load(a2 + i, mask=inr, other=-1).to(tl.int64)
+        vr = inr & (rq >= 0) & (rq < nr)
+        b = tl.where(vr, rq, 0)
+        sl = tl.load(sq + b, mask=vr, other=0).to(tl.int64)
+        pos, pv, oo, om = tl.maximum(rp, 0), vr & (rp >= 0) & (rp < sl), i, inr
+    else:
+        b = tl.program_id(1).to(tl.int64)
+        if b >= nr:
+            return
+        sl = tl.load(sq + b).to(tl.int64)
+        if MD == 1:
+            g = tl.load(a1 + b).to(tl.int64)
+            ap = (sl - g) + i
+            pv = (i < g) & (ap >= 0)
+            pos, oo, om = tl.where(pv, ap, 0), b * w + i, i < w
+        else:
+            qs = tl.load(a1 + b).to(tl.int64)
+            ql = tl.load(a1 + b + 1).to(tl.int64) - qs
+            pos, pv, oo, om = (sl - ql) + i, i < ql, qs + i, i < ql
+    bs = pos // tpb
+    ic = pv & (bs < mb)
+    off_b = b * btr + tl.where(ic, bs, 0) * btc
+    bid = tl.load(bt + off_b, mask=ic, other=-1).to(tl.int64)
+    ro, ok = pos % rg, ic & (bid > 0)
+    if MD != 1:
+        ok = ok & ((pos + rg) >= tl.minimum((bs + 1) * tpb, sl))
+    tl.store(out + oo, tl.where(ok, bid * eb + ro.to(tl.int64), -1), mask=om)
 
-    For request ``b``, chunk-local token index ``i`` (= absolute token
-    in flattened ``[T]`` view at ``query_start[b] + i``):
 
-        global_pos    = (seq_len[b] - query_len[b]) + i
-        block_in_seq  = global_pos // tokens_per_block_for_block_table
-        in_block      = global_pos % ring_entries
-        block_id      = block_table[b, block_in_seq]
-        slot          = -1                       if block_id <= 0
-                        block_id * pool_entries_per_block + in_block otherwise
-
-    SWA paged-write semantics: only the final ``ring_entries`` positions before
-    each physical block boundary or request end are writable. Earlier tokens in
-    the same physical block map to ``-1`` so concurrent prefill writes do not
-    race on the small ring.
-    """
-    batch_idx = tl.program_id(0).to(tl.int64)
-    chunk_idx = tl.program_id(1)
-
-    if batch_idx >= num_reqs:
-        return
-
-    query_start = tl.load(query_start_loc_ptr + batch_idx)
-    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
-    query_len = query_end - query_start
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
-    sp = seq_len - query_len  # absolute pos of first new token
-
-    chunk_start = chunk_idx * BLOCK_M
-    i = chunk_start + tl.arange(0, BLOCK_M)  # [BLOCK_M] chunk-local
-    valid_token = i < query_len
-    global_pos = sp + i  # [BLOCK_M] absolute
-
-    block_in_seq = global_pos // tokens_per_block_for_block_table
-    in_block = global_pos % ring_entries
-
-    in_capacity = block_in_seq < max_blocks_per_seq
-    safe_block_in_seq = tl.where(in_capacity, block_in_seq, 0)
-
-    bt_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
-    block_id = tl.load(bt_row_ptr + safe_block_in_seq, mask=valid_token, other=-1)
-
-    block_end = (block_in_seq + 1) * tokens_per_block_for_block_table
-    effective_end = tl.minimum(block_end, seq_len)
-    tail_write = (global_pos + ring_entries) >= effective_end
-    valid = (block_id > 0) & in_capacity & valid_token & tail_write
-    slot = tl.where(
-        valid,
-        block_id.to(tl.int64) * pool_entries_per_block + in_block.to(tl.int64),
-        tl.full((BLOCK_M,), -1, dtype=tl.int64),
-    )
-
-    out_ptr = slot_mapping_ptr + query_start.to(tl.int64) + i.to(tl.int64)
-    tl.store(out_ptr, slot, mask=valid_token)
+def _sm(shape, bt, a1, seq, w, eb, tpb, rg, a2=None, md=0):
+    eb, tpb, rg = int(eb), int(tpb), int(rg)
+    assert bt.dtype == seq.dtype == torch.int32 and eb >= 1 and tpb >= 1 and rg >= 1
+    out, nr = torch.empty(shape, dtype=torch.long, device=bt.device), int(seq.shape[0])
+    if nr > 0 and w > 0:
+        g = (triton.cdiv(w, 256), 1) if md == 2 else (max(1, triton.cdiv(w, 256)), nr)
+        b0, b1 = int(bt.stride(0)), int(bt.stride(1))
+        mb, a2p = int(bt.shape[1]), (a1 if a2 is None else a2)
+        a = (out, bt, a1, a2p, seq, nr, w, b0, b1, mb, eb, tpb, rg)
+        fast_launch(_compute_swa_slot_mapping_kernel, g, *a, MD=md, BM=256)
+    return out
 
 
 def compute_swa_slot_mapping(
-    block_table: torch.Tensor,  # [num_reqs, max_blocks_per_seq] int32
-    query_start_loc: torch.Tensor,  # [num_reqs+1] int32 — chunk-local cumulative
-    seq_lens: torch.Tensor,  # [num_reqs] int32 — total seq len = sp + query_len
-    num_tokens: int,  # total tokens across all reqs (= query_start_loc[-1])
-    *,
-    pool_entries_per_block: int,
-    tokens_per_block_for_block_table: int,
-    ring_entries: int,
-) -> torch.Tensor:
-    """Build ``[num_tokens]`` int64 slot_mapping for SWA paged FP8 write.
-
-    New layout parameters are intentionally split:
-      * ``pool_entries_per_block``: SWA pool tensor second dimension.
-      * ``tokens_per_block_for_block_table``: raw-token coverage of a
-        block-table row.
-      * ``ring_entries``: in-block modulo domain.
-
-    Only the final ``ring_entries`` tokens of each physical block/request tail
-    are written. This matches state-ring writes and avoids ring collisions when
-    physical blocks are much larger than the SWA ring.
-    """
-    assert (
-        block_table.dtype == torch.int32
-    ), f"block_table must be int32, got {block_table.dtype}"
-    assert (
-        query_start_loc.dtype == torch.int32 and seq_lens.dtype == torch.int32
-    ), "query_start_loc and seq_lens must be int32"
-    pool_entries_per_block = int(pool_entries_per_block)
-    tokens_per_block_for_block_table = int(tokens_per_block_for_block_table)
-    ring_entries = int(ring_entries)
-    assert pool_entries_per_block >= 1
-    assert tokens_per_block_for_block_table >= 1
-    assert ring_entries >= 1
-    device = block_table.device
-    slot_mapping = torch.empty(num_tokens, dtype=torch.long, device=device)
-    if num_tokens == 0:
-        return slot_mapping
-
-    num_reqs = int(seq_lens.shape[0])
-    max_blocks_per_seq = int(block_table.shape[1])
-    BLOCK_M = 256
-    num_chunks = max(1, (num_tokens + BLOCK_M - 1) // BLOCK_M)
-    grid = (num_reqs, num_chunks)
-    _compute_swa_slot_mapping_kernel[grid](
-        slot_mapping,
-        block_table,
-        query_start_loc,
-        seq_lens,
-        num_reqs,
-        max_blocks_per_seq=max_blocks_per_seq,
-        pool_entries_per_block=pool_entries_per_block,
-        tokens_per_block_for_block_table=tokens_per_block_for_block_table,
-        ring_entries=ring_entries,
-        BLOCK_M=BLOCK_M,
-    )
-    return slot_mapping
-
-
-@triton.jit(do_not_specialize=["num_tokens", "num_reqs", "max_blocks_per_seq"])
-def _compute_swa_slot_mapping_from_positions_kernel(
-    slot_mapping_ptr,  # [num_tokens] int64
-    block_table_ptr,  # [num_reqs, max_blocks_per_seq] int32
-    req_id_per_token_ptr,  # [num_tokens] int32; -1 means padding/hole
-    positions_ptr,  # [num_tokens] int32; absolute token positions
-    seq_lens_ptr,  # [num_reqs] int32; committed request ends (exclusive)
-    num_tokens,
-    num_reqs,
-    max_blocks_per_seq,
-    pool_entries_per_block: tl.constexpr,
-    tokens_per_block_for_block_table: tl.constexpr,
-    ring_entries: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    """Map independent token positions to the final writable SWA ring tails."""
-    offsets = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    in_token_range = offsets < num_tokens
-
-    req_id = tl.load(req_id_per_token_ptr + offsets, mask=in_token_range, other=-1).to(
-        tl.int64
-    )
-    position = tl.load(positions_ptr + offsets, mask=in_token_range, other=-1).to(
-        tl.int64
-    )
-    valid_req = in_token_range & (req_id >= 0) & (req_id < num_reqs)
-    safe_req_id = tl.where(valid_req, req_id, 0)
-    seq_len = tl.load(seq_lens_ptr + safe_req_id, mask=valid_req, other=0).to(tl.int64)
-    valid_position = valid_req & (position >= 0) & (position < seq_len)
-
-    block_in_seq = position // tokens_per_block_for_block_table
-    in_capacity = (
-        valid_position & (block_in_seq >= 0) & (block_in_seq < max_blocks_per_seq)
-    )
-    safe_block_in_seq = tl.where(in_capacity, block_in_seq, 0)
-    block_table_offset = safe_req_id * max_blocks_per_seq + safe_block_in_seq
-    block_id = tl.load(
-        block_table_ptr + block_table_offset, mask=in_capacity, other=-1
-    ).to(tl.int64)
-
-    block_end = (block_in_seq + 1) * tokens_per_block_for_block_table
-    effective_end = tl.minimum(block_end, seq_len)
-    tail_write = (position + ring_entries) >= effective_end
-    valid = in_capacity & (block_id > 0) & tail_write
-    slot = tl.where(
-        valid,
-        block_id * pool_entries_per_block + (position % ring_entries),
-        tl.full((BLOCK_M,), -1, dtype=tl.int64),
-    )
-    tl.store(slot_mapping_ptr + offsets, slot, mask=in_token_range)
-
-
-def compute_swa_slot_mapping_from_positions(
-    block_table: torch.Tensor,  # [num_reqs, max_blocks_per_seq] int32
-    req_id_per_token: torch.Tensor,  # [num_tokens] int32; -1 means padding/hole
-    positions: torch.Tensor,  # [num_tokens] int32; absolute token positions
-    seq_lens: torch.Tensor,  # [num_reqs] int32; committed request ends
-    num_tokens: int,
-    pool_entries_per_block: int,
-    tokens_per_block_for_block_table: int,
-    ring_entries: int,
-) -> torch.Tensor:
-    """Build SWA write slots directly from each token's request and position.
-
-    A token is writable only when it belongs to the final ``ring_entries``
-    positions before either its physical block boundary or its request's
-    committed end. Invalid request ids, invalid positions, unallocated blocks,
-    and older generations of the same ring slot map to ``-1``.
-    """
-    assert block_table.ndim == 2
-    assert seq_lens.ndim == 1
-    assert block_table.dtype == torch.int32
-    assert req_id_per_token.dtype == torch.int32
-    assert positions.dtype == torch.int32
-    assert seq_lens.dtype == torch.int32
-    assert block_table.shape[0] == seq_lens.numel()
-    assert 0 <= num_tokens <= min(req_id_per_token.numel(), positions.numel())
-    assert (
-        block_table.device
-        == req_id_per_token.device
-        == positions.device
-        == seq_lens.device
-    )
-
-    block_table = block_table.contiguous()
-    req_id_per_token = req_id_per_token.reshape(-1).contiguous()
-    positions = positions.reshape(-1).contiguous()
-    seq_lens = seq_lens.contiguous()
-
-    pool_entries_per_block = int(pool_entries_per_block)
-    tokens_per_block_for_block_table = int(tokens_per_block_for_block_table)
-    ring_entries = int(ring_entries)
-    assert pool_entries_per_block >= 1
-    assert tokens_per_block_for_block_table >= 1
-    assert ring_entries >= 1
-    assert ring_entries <= pool_entries_per_block
-
-    slot_mapping = torch.empty(num_tokens, dtype=torch.long, device=block_table.device)
-    if num_tokens == 0:
-        return slot_mapping
-
-    num_reqs = int(seq_lens.numel())
-    max_blocks_per_seq = int(block_table.shape[1])
-    BLOCK_M = 256
-    grid = ((num_tokens + BLOCK_M - 1) // BLOCK_M,)
-    _compute_swa_slot_mapping_from_positions_kernel[grid](
-        slot_mapping,
-        block_table,
-        req_id_per_token,
-        positions,
-        seq_lens,
-        num_tokens,
-        num_reqs,
-        max_blocks_per_seq,
-        pool_entries_per_block=pool_entries_per_block,
-        tokens_per_block_for_block_table=tokens_per_block_for_block_table,
-        ring_entries=ring_entries,
-        BLOCK_M=BLOCK_M,
-    )
-    return slot_mapping
-
-
-@triton.jit(do_not_specialize=["num_reqs", "max_blocks_per_seq"])
-def _compute_swa_cp_sliced_slot_mapping_kernel(
-    slot_mapping_ptr,
-    block_table_ptr,
-    query_start_loc_ptr,
-    seq_lens_ptr,
-    num_reqs,
-    max_blocks_per_seq,
-    tokens_per_block_for_block_table: tl.constexpr,
-    local_entries_per_block: tl.constexpr,
-    full_entries_per_block: tl.constexpr,
-    cp_rank: tl.constexpr,
-    cp_size: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    batch_idx = tl.program_id(0).to(tl.int64)
-    chunk_idx = tl.program_id(1)
-
-    if batch_idx >= num_reqs:
-        return
-
-    query_start = tl.load(query_start_loc_ptr + batch_idx)
-    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
-    query_len = query_end - query_start
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
-    sp = seq_len - query_len
-
-    chunk_start = chunk_idx * BLOCK_M
-    i = chunk_start + tl.arange(0, BLOCK_M)
-    valid_token = i < query_len
-    global_pos = sp + i
-
-    block_in_seq = global_pos // tokens_per_block_for_block_table
-    ring_offset = global_pos % full_entries_per_block
-    owner_rank = ring_offset // local_entries_per_block
-    local_offset = ring_offset - owner_rank * local_entries_per_block
-    owned_by_rank = owner_rank == cp_rank
-
-    in_capacity = block_in_seq < max_blocks_per_seq
-    safe_block_in_seq = tl.where(in_capacity, block_in_seq, 0)
-
-    bt_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
-    block_id = tl.load(bt_row_ptr + safe_block_in_seq, mask=valid_token, other=-1)
-
-    block_end = (block_in_seq + 1) * tokens_per_block_for_block_table
-    effective_end = tl.minimum(block_end, seq_len)
-    tail_write = (global_pos + full_entries_per_block) >= effective_end
-    valid = (block_id > 0) & in_capacity & valid_token & owned_by_rank & tail_write
-    slot = tl.where(
-        valid,
-        block_id.to(tl.int64) * local_entries_per_block + local_offset.to(tl.int64),
-        tl.full((BLOCK_M,), -1, dtype=tl.int64),
-    )
-
-    out_ptr = slot_mapping_ptr + query_start.to(tl.int64) + i.to(tl.int64)
-    tl.store(out_ptr, slot, mask=valid_token)
-
-
-def compute_swa_cp_sliced_slot_mapping(
     block_table: torch.Tensor,
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,
     num_tokens: int,
     *,
+    pool_entries_per_block: int,
     tokens_per_block_for_block_table: int,
-    local_entries_per_block: int,
-    cp_rank: int,
-    cp_size: int,
+    ring_entries: int,
 ) -> torch.Tensor:
-    """Build SWA slot mapping for CP-sliced fixed/SWA blocks.
-
-    ``tokens_per_block_for_block_table`` is the logical/cache-key block size.
-    ``local_entries_per_block * cp_size`` is the full SWA ring size. These are
-    intentionally separate: logical block rows and SWA ring entries need not
-    match or divide each other.
-    """
-    assert (
-        block_table.dtype == torch.int32
-    ), f"block_table must be int32, got {block_table.dtype}"
-    assert (
-        query_start_loc.dtype == torch.int32 and seq_lens.dtype == torch.int32
-    ), "query_start_loc and seq_lens must be int32"
-    tokens_per_block_for_block_table = int(tokens_per_block_for_block_table)
-    local_entries_per_block = int(local_entries_per_block)
-    cp_rank = int(cp_rank)
-    cp_size = int(cp_size)
-    assert cp_size > 1 and 0 <= cp_rank < cp_size
-    assert tokens_per_block_for_block_table >= 1 and local_entries_per_block >= 1
-    full_entries_per_block = local_entries_per_block * cp_size
-
-    device = block_table.device
-    slot_mapping = torch.empty(num_tokens, dtype=torch.long, device=device)
-    if num_tokens == 0:
-        return slot_mapping
-
-    num_reqs = int(seq_lens.shape[0])
-    max_blocks_per_seq = int(block_table.shape[1])
-    BLOCK_M = 256
-    num_chunks = max(1, (num_tokens + BLOCK_M - 1) // BLOCK_M)
-    grid = (num_reqs, num_chunks)
-    _compute_swa_cp_sliced_slot_mapping_kernel[grid](
-        slot_mapping,
-        block_table,
-        query_start_loc,
-        seq_lens,
-        num_reqs,
-        max_blocks_per_seq=max_blocks_per_seq,
-        tokens_per_block_for_block_table=tokens_per_block_for_block_table,
-        local_entries_per_block=local_entries_per_block,
-        full_entries_per_block=full_entries_per_block,
-        cp_rank=cp_rank,
-        cp_size=cp_size,
-        BLOCK_M=BLOCK_M,
-    )
-    return slot_mapping
+    assert query_start_loc.dtype == torch.int32
+    a = (block_table, query_start_loc, seq_lens, num_tokens)
+    eb, tpb = pool_entries_per_block, tokens_per_block_for_block_table
+    return _sm((num_tokens,), *a, eb, tpb, ring_entries)
 
 
-# ---------------------------------------------------------------------------
-# 2b) Per-token workspace slot_in_flat metadata
-# ---------------------------------------------------------------------------
+def compute_swa_slot_mapping_from_positions(
+    block_table: torch.Tensor,
+    req_id_per_token: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_tokens: int,
+    pool_entries_per_block: int,
+    tokens_per_block_for_block_table: int,
+    ring_entries: int,
+) -> torch.Tensor:
+    rq, ps, bt, sq = req_id_per_token, positions, block_table, seq_lens
+    assert bt.ndim == 2 and sq.ndim == 1 and rq.dtype == ps.dtype == torch.int32
+    assert bt.shape[0] == sq.numel() and 0 <= num_tokens <= min(rq.numel(), ps.numel())
+    assert bt.device == rq.device == ps.device == sq.device
+    assert 1 <= int(ring_entries) <= int(pool_entries_per_block)
+    eb, tpb, rg = pool_entries_per_block, tokens_per_block_for_block_table, ring_entries
+    bt_c, rq_c = bt.contiguous(), rq.reshape(-1).contiguous()
+    sq_c, ps_c = sq.contiguous(), ps.reshape(-1).contiguous()
+    return _sm((num_tokens,), bt_c, rq_c, sq_c, num_tokens, eb, tpb, rg, ps_c, md=2)
 
 
-@triton.jit(do_not_specialize=["num_tokens", "M", "base_offset"])
+def compute_suffix_pool_slot_mapping(
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    *,
+    entries_per_block: int,
+    tokens_per_block_for_block_table: int,
+    ring_entries: int,
+    max_gather: int,
+) -> torch.Tensor:
+    dev = block_table.device
+    sl, gl = seq_lens.reshape(-1).contiguous(), gather_lens.reshape(-1).contiguous()
+    B = int(sl.numel())
+    assert int(gl.numel()) == B
+    if B == 0 or max_gather <= 0:
+        return torch.empty((B, 0), dtype=torch.long, device=dev)
+    if int(block_table.shape[1]) <= 0:
+        return torch.full((B, max_gather), -1, dtype=torch.long, device=dev)
+    assert int(block_table.shape[0]) >= B
+    eb, tpb, rg = entries_per_block, tokens_per_block_for_block_table, ring_entries
+    return _sm((B, max_gather), block_table, gl, sl, max_gather, eb, tpb, rg, md=1)
+
+
+@triton.jit(do_not_specialize=["nt", "M", "bo"])
 def _compute_swa_slot_in_flat_kernel(
-    out_ptr,  # [num_tokens] int64
-    position_ids_ptr,  # [num_tokens] int64/int32 absolute positions
-    req_id_per_token_ptr,  # [num_tokens] int64/int32
-    prefix_lengths_ptr,  # [B] int64/int32
-    num_tokens,
+    out,
+    pos,
+    req,
+    pfx,
+    cu,
+    nt,
     M,
-    base_offset,
-    window_size: tl.constexpr,
-    BLOCK_M: tl.constexpr,
+    bo,
+    W: tl.constexpr,
+    BM: tl.constexpr,
+    HC: tl.constexpr,
 ):
-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask = rows < num_tokens
-    req = tl.load(req_id_per_token_ptr + rows, mask=mask, other=0).to(tl.int64)
-    pos = tl.load(position_ids_ptr + rows, mask=mask, other=0).to(tl.int64)
-    prefix = tl.load(prefix_lengths_ptr + req, mask=mask, other=0).to(tl.int64)
-    p = tl.minimum(prefix, window_size - 1)
-    slot = req * M + base_offset + p + (pos - prefix)
-    tl.store(out_ptr + rows, slot, mask=mask)
+    o = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
+    m = o < nt
+    rq = tl.load(req + o, mask=m, other=0).to(tl.int64)
+    p = tl.load(pos + o, mask=m, other=0).to(tl.int64)
+    px = tl.load(pfx + rq, mask=m, other=0).to(tl.int64)
+    b0 = rq * M.to(tl.int64) + bo.to(tl.int64)
+    b = tl.load(cu + rq, mask=m, other=0).to(tl.int64) if HC else b0
+    tl.store(out + o, b + tl.minimum(px, W - 1) + (p - px), mask=m)
+
+
+@triton.jit(do_not_specialize=["nt", "M", "window_size", "bo", "num_reqs"])
+def _compute_swa_slot_in_flat_from_cu_kernel(
+    out,
+    cu,
+    pfx,
+    csw,
+    nt,
+    M,
+    window_size,
+    bo,
+    num_reqs,
+    BB: tl.constexpr,
+    BM: tl.constexpr,
+    HC: tl.constexpr,
+):
+    o, bq = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM), tl.arange(0, BB)
+    m, bm = o < nt, bq < num_reqs
+    st = tl.load(cu + bq, mask=bm, other=0).to(tl.int64)
+    en = tl.load(cu + bq + 1, mask=bm, other=0).to(tl.int64)
+    gp = o + tl.load(cu).to(tl.int64)
+    rq = tl.sum(((gp[:, None] >= en[None, :]) & bm[None, :]).to(tl.int64), axis=1)
+    rs = tl.sum(tl.where(rq[:, None] == bq[None, :], st[None, :], 0), axis=1)
+    px = tl.load(pfx + rq, mask=m, other=0).to(tl.int64)
+    b0 = rq * M.to(tl.int64) + bo.to(tl.int64)
+    b = tl.load(csw + rq, mask=m, other=0).to(tl.int64) if HC else b0
+    tl.store(out + o, b + tl.minimum(px, window_size - 1) + (gp - rs), mask=m)
+
+
+def _norm_1d(t, dev, ml, i32=False):
+    if t is None:
+        return None
+    r = t.reshape(-1)
+    assert r.device == dev and int(r.numel()) >= ml
+    assert not i32 or r.dtype == torch.int32
+    return r if r.is_contiguous() else r.contiguous()
+
+
+def _flat_cpu(out, rq, loff, pfx, cu_s, M, W, b0):
+    d = out.device
+    s_l = cu_s.to(device=d, dtype=torch.long) if cu_s is not None else None
+    sb = s_l.gather(0, rq) if s_l is not None else rq * int(M) + int(b0)
+    cl = torch.clamp_max(pfx.to(device=d, dtype=torch.long), int(W) - 1).gather(0, rq)
+    return out.copy_(sb + cl + loff)
 
 
 def compute_swa_slot_in_flat(
@@ -678,97 +307,29 @@ def compute_swa_slot_in_flat(
     req_id_per_token: torch.Tensor,
     prefix_lengths: torch.Tensor,
     *,
-    M: int,
+    M: int = 0,
     window_size: int,
     base_offset: int = 0,
+    cu_swa_offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Build ``req * M + base + min(prefix, win-1) + (pos-prefix)``.
-
-    This replaces a small eager chain of casts, gathers, arithmetic and
-    ``contiguous`` when building SWA workspace metadata.
-    """
-    position_ids = position_ids.reshape(-1)
-    req_id_per_token = req_id_per_token.reshape(-1)
-    prefix_lengths = prefix_lengths.reshape(-1)
-    assert position_ids.numel() == req_id_per_token.numel()
-    num_tokens = int(position_ids.numel())
-    device = position_ids.device
-    out = torch.empty(num_tokens, dtype=torch.long, device=device)
-    if num_tokens == 0:
+    pos = position_ids.reshape(-1)
+    req, pfx = req_id_per_token.reshape(-1), prefix_lengths.reshape(-1)
+    assert pos.numel() == req.numel()
+    nt, dev = int(pos.numel()), pos.device
+    cu_s = _norm_1d(cu_swa_offsets, dev, int(pfx.numel()))
+    out = torch.empty(nt, dtype=torch.long, device=dev)
+    if nt == 0:
         return out
-
-    if not position_ids.is_cuda:
-        req = req_id_per_token.to(device=device, dtype=torch.long)
-        pos = position_ids.to(device=device, dtype=torch.long)
-        prefix = prefix_lengths.to(device=device, dtype=torch.long)
-        p = torch.clamp_max(prefix, int(window_size) - 1)
-        out.copy_(
-            (
-                req * int(M)
-                + int(base_offset)
-                + p.gather(0, req)
-                + (pos - prefix.gather(0, req))
-            ).contiguous()
-        )
-        return out
-
-    if not position_ids.is_contiguous():
-        position_ids = position_ids.contiguous()
-    if not req_id_per_token.is_contiguous():
-        req_id_per_token = req_id_per_token.contiguous()
-    if not prefix_lengths.is_contiguous():
-        prefix_lengths = prefix_lengths.contiguous()
-    block_m = 256
-    _compute_swa_slot_in_flat_kernel[(triton.cdiv(num_tokens, block_m),)](
-        out,
-        position_ids,
-        req_id_per_token,
-        prefix_lengths,
-        num_tokens,
-        int(M),
-        int(base_offset),
-        window_size=int(window_size),
-        BLOCK_M=block_m,
-    )
+    if not pfx.is_cuda:
+        rl = req.to(device=dev, dtype=torch.long)
+        px_l = pfx.to(device=dev, dtype=torch.long).gather(0, rl)
+        lo = pos.to(device=dev, dtype=torch.long) - px_l
+        return _flat_cpu(out, rl, lo, pfx, cu_s, M, window_size, base_offset)
+    pc, rc, xc = pos.contiguous(), req.contiguous(), pfx.contiguous()
+    a = (out, pc, rc, xc, cu_s, nt, int(M), int(base_offset))
+    g, kw = (triton.cdiv(nt, 256),), {"W": int(window_size), "BM": 256}
+    fast_launch(_compute_swa_slot_in_flat_kernel, g, *a, **kw, HC=cu_s is not None)
     return out
-
-
-@triton.jit(
-    do_not_specialize=[
-        "num_tokens",
-        "M",
-        "base_offset",
-        "window_size",
-        "num_reqs",
-    ]
-)
-def _compute_swa_slot_in_flat_from_cu_kernel(
-    out_ptr,  # [num_tokens] int64
-    cu_seqlens_ptr,  # [B+1] int32/int64 full-view starts
-    prefix_lengths_ptr,  # [B] int32/int64
-    num_tokens,
-    M,
-    base_offset,
-    window_size,
-    num_reqs,
-    BLOCK_B: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-    mask = rows < num_tokens
-    b = tl.arange(0, BLOCK_B)
-    ends = tl.load(
-        cu_seqlens_ptr + 1 + b,
-        mask=b < num_reqs,
-        other=num_tokens,
-    ).to(tl.int64)
-    req = tl.sum(tl.where(rows[:, None] >= ends[None, :], 1, 0), axis=1).to(tl.int64)
-    req = tl.minimum(req, num_reqs - 1)
-    start = tl.load(cu_seqlens_ptr + req, mask=mask, other=0).to(tl.int64)
-    prefix = tl.load(prefix_lengths_ptr + req, mask=mask, other=0).to(tl.int64)
-    p = tl.minimum(prefix, window_size - 1)
-    slot = req * M + base_offset + p + (rows - start)
-    tl.store(out_ptr + rows, slot, mask=mask)
 
 
 def compute_swa_slot_in_flat_from_cu(
@@ -776,376 +337,195 @@ def compute_swa_slot_in_flat_from_cu(
     prefix_lengths: torch.Tensor,
     *,
     num_tokens: int,
-    M: int,
+    M: int = 0,
     window_size: int,
     base_offset: int = 0,
+    cu_swa_offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Build ``slot_in_flat`` for a full-view CP workspace from cu-seqlens."""
-    cu_seqlens = cu_seqlens.reshape(-1)
-    prefix_lengths = prefix_lengths.reshape(-1)
-    assert cu_seqlens.numel() == prefix_lengths.numel() + 1
-    num_tokens = int(num_tokens)
-    device = cu_seqlens.device
-    out = torch.empty(num_tokens, dtype=torch.long, device=device)
-    if num_tokens == 0:
+    cu, pfx = cu_seqlens.reshape(-1), prefix_lengths.reshape(-1)
+    assert cu.numel() == pfx.numel() + 1
+    nt, dev, nr = int(num_tokens), cu.device, int(pfx.numel())
+    if cu.is_cuda and nt > 0 and nr > 1024:
+        m = f"num_reqs={nr} exceeds compute_swa_slot_in_flat_from_cu limit"
+        raise ValueError(m)
+    cu_s = _norm_1d(cu_swa_offsets, dev, nr)
+    out = torch.empty(nt, dtype=torch.long, device=dev)
+    if nt == 0:
         return out
-
-    if not cu_seqlens.is_cuda:
-        cu = cu_seqlens.to(device=device, dtype=torch.long)
-        prefix = prefix_lengths.to(device=device, dtype=torch.long)
-        req = torch.bucketize(
-            torch.arange(num_tokens, device=device, dtype=torch.long),
-            cu[1:],
-            right=True,
-        ).clamp(max=prefix.numel() - 1)
-        p = torch.clamp_max(prefix, int(window_size) - 1)
-        local_pos = torch.arange(
-            num_tokens, device=device, dtype=torch.long
-        ) - cu.gather(0, req)
-        out.copy_(
-            (
-                req * int(M) + int(base_offset) + p.gather(0, req) + local_pos
-            ).contiguous()
-        )
-        return out
-
-    if not cu_seqlens.is_contiguous():
-        cu_seqlens = cu_seqlens.contiguous()
-    if not prefix_lengths.is_contiguous():
-        prefix_lengths = prefix_lengths.contiguous()
-    num_reqs = int(prefix_lengths.numel())
-    if num_reqs > 1024:
-        raise ValueError(
-            f"num_reqs={num_reqs} exceeds compute_swa_slot_in_flat_from_cu limit"
-        )
-    block_b = max(1, triton.next_power_of_2(num_reqs))
-    block_m = 256
-    _compute_swa_slot_in_flat_from_cu_kernel[(triton.cdiv(num_tokens, block_m),)](
-        out,
-        cu_seqlens,
-        prefix_lengths,
-        num_tokens,
-        int(M),
-        int(base_offset),
-        int(window_size),
-        num_reqs,
-        BLOCK_B=block_b,
-        BLOCK_M=block_m,
-    )
+    if not pfx.is_cuda:
+        g = torch.arange(nt, device=dev, dtype=torch.long)
+        cu_l = cu.to(device=dev, dtype=torch.long)
+        rl = torch.bucketize(g, cu_l[1:], right=True).clamp(max=nr - 1)
+        lo = g - cu_l.gather(0, rl)
+        return _flat_cpu(out, rl, lo, pfx, cu_s, M, window_size, base_offset)
+    cc, xc, g = cu.contiguous(), pfx.contiguous(), (triton.cdiv(nt, 256),)
+    a = (out, cc, xc, cu_s, nt, int(M), int(window_size), int(base_offset), nr)
+    kw = {"BB": max(1, triton.next_power_of_2(nr)), "BM": 256, "HC": cu_s is not None}
+    fast_launch(_compute_swa_slot_in_flat_from_cu_kernel, g, *a, **kw)
     return out
 
 
-# ---------------------------------------------------------------------------
-# 3) Combine compressed-attn topk + SWA window indices into one row per query
-# ---------------------------------------------------------------------------
+@triton.jit
+def _v4_tile(r64, s, c0, lim, AL: tl.constexpr):
+    if AL:
+        c = tl.max_contiguous(tl.multiple_of(c0 + tl.arange(0, _K_CBC), [4]), [_K_CBC])
+        oo = tl.max_contiguous(
+            tl.multiple_of(r64 * s + c[None, :], [1, 4]), [1, _K_CBC]
+        )
+        return c, (c // 4) < (lim // 4), oo
+    c = c0 + tl.arange(0, _K_CBC)
+    return c, c < lim, r64 * s + c[None, :]
 
 
-@triton.jit(
-    do_not_specialize=[
-        "combined_indices_stride",
-        "topk_indices_stride",
-        "M",
-        "N",
-        "TOP_K",
-    ]
-)
+@triton.jit(do_not_specialize=["ci_s", "tk_s", "nt", "nrs", "M", "N", "TK", "CTK"])
 def _combine_topk_swa_indices_kernel(
-    combined_indices_ptr,
-    combined_indices_stride,
-    combined_lens_ptr,
-    topk_indices_ptr,
-    topk_indices_stride,
-    query_start_loc_ptr,
-    seq_lens_ptr,
-    gather_lens_ptr,
+    ci,
+    ci_s,
+    cl,
+    tk,
+    tk_s,
+    a1,
+    a2,
+    a3,
+    cc,
+    cs,
+    nt,
+    nrs,
     M,
     N,
-    TOP_K,
-    COMPRESS_RATIO: tl.constexpr,
-    WINDOW_SIZE: tl.constexpr,
-    PADDED_TOP_K: tl.constexpr,
-    PADDED_WINDOW_SIZE: tl.constexpr,
+    TK,
+    CR: tl.constexpr,
+    W: tl.constexpr,
+    CTK,
+    CP: tl.constexpr,
+    SR: tl.constexpr,
+    DN: tl.constexpr,
+    HT: tl.constexpr,
+    AI: tl.constexpr,
+    AO: tl.constexpr,
+    HCC: tl.constexpr,
+    HCS: tl.constexpr,
 ):
-    """Per-query layout of ``[combined_topk]`` row in the gathered workspace.
+    rows = tl.program_id(0) * _K_CBT + tl.arange(0, _K_CBT)
+    rm = rows < nt
+    if CP:
+        pos, in_r = tl.load(a1 + rows, mask=rm, other=0).to(tl.int32), rm
+        sr_l = tl.load(a2 + rows, mask=rm, other=0).to(tl.int32)
+        sr = tl.zeros((_K_CBT,), tl.int32) if SR else sr_l
+        px_l = tl.load(a3 + sr, mask=rm, other=0).to(tl.int32)
+        pfx = tl.full((_K_CBT,), nrs, tl.int32) if SR else px_l
+        gap = pfx - tl.minimum(pfx, W - 1)
+    else:
+        base = tl.load(a1).to(tl.int32)
+        lo, hi = tl.zeros((_K_CBT,), tl.int32), tl.full((_K_CBT,), nrs, tl.int32)
+        while tl.max((lo < hi).to(tl.int32), axis=0) != 0:
+            act, mid = lo < hi, (lo + hi) >> 1
+            left = (tl.load(a1 + tl.minimum(mid + 1, nrs)).to(tl.int32) - base) > rows
+            hi, lo = tl.where(act & left, mid, hi), tl.where(act & ~left, mid + 1, lo)
+        in_r, sr = rm & (lo < nrs), tl.where(rm & (lo < nrs), lo, 0)
+        qs = tl.load(a1 + sr).to(tl.int32) - base
+        qe = tl.load(a1 + sr + 1).to(tl.int32) - base
+        sl, gl = tl.load(a2 + sr).to(tl.int32), tl.load(a3 + sr).to(tl.int32)
+        pos, gap = (sl - (qe - qs)) + (rows - qs), sl - gl
+    if SR:
+        cb = tl.full((_K_CBT,), tl.load(cc).to(tl.int32) if HCC else 0, tl.int32)
+        sb = tl.full((_K_CBT,), tl.load(cs).to(tl.int32) if HCS else N, tl.int32)
+    else:
+        cb = tl.load(cc + sr).to(tl.int32) if HCC else sr * M
+        sb = tl.load(cs + sr).to(tl.int32) if HCS else sr * M + N
+    tlen = tl.where(in_r, tl.minimum((pos + 1) // CR, TK), 0)
+    slen = tl.where(in_r, tl.minimum(pos + 1, W), 0)
+    swb, clen = sb + pos - gap - slen + 1 - tlen, tlen + slen
+    tl.store(cl + rows, clen.to(tl.int32), mask=in_r)
+    mtk, mc = tl.max(tlen, axis=0), tl.max(clen, axis=0)
+    r64 = rows[:, None].to(tl.int64)
+    c_s = ci_s.to(tl.int64) * (4 if AO else 1)
+    i_s = tk_s.to(tl.int64) * (4 if AI else 1)
+    neg1 = tl.full((_K_CBT, _K_CBC), -1, dtype=tl.int32)
+    for c0 in range(0, CTK, _K_CBC):
+        cols, cm, oo = _v4_tile(r64, c_s, c0, CTK, AO)
+        sm = rm[:, None] & cm[None, :]
+        if c0 >= mc:
+            tl.store(ci + oo, neg1, mask=sm)
+        else:
+            col = cols[None, :]
+            it, sw = col < tlen[:, None], (col >= tlen[:, None]) & (col < clen[:, None])
+            val = tl.where(sw, swb[:, None] + col, -1).to(tl.int32)
+            if DN:
+                val = tl.where(it, cb[:, None] + col.to(tl.int32), val).to(tl.int32)
+            elif HT and c0 < mtk:
+                _, icm, io = _v4_tile(r64, i_s, c0, TK, AI)
+                kv = tl.load(tk + io, mask=in_r[:, None] & icm[None, :], other=0)
+                val = tl.where(it, cb[:, None] + kv.to(tl.int32), val).to(tl.int32)
+            tl.store(ci + oo, val, mask=sm)
 
-    Workspace layout for a single batch slice (length ``M``):
-        [0, N)              — compressed-attn region
-        [N, N + gather_len) — SWA region (last ``gather_len`` tokens)
-        [N + gather_len, M) — pad / unused
 
-    For query at absolute sequence position ``pos``:
-        topk_len = min((pos+1) // COMPRESS_RATIO, TOP_K)   # 0 for SWA-only
-        swa_len  = min(pos+1, WINDOW_SIZE)
-        row[:topk_len]                   = topk_indices[token, :topk_len] + M*batch
-        row[topk_len:topk_len+swa_len]   = M*batch + N + (pos - swa_len + 1
-                                                          - gather_start) + arange
-            where gather_start = seq_len - gather_len
-    """
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
+_combine_topk_swa_indices_cp_kernel = _combine_topk_swa_indices_kernel
 
-    # query_start_loc is a global tensor (across all decodes + prefills);
-    # rebase to chunk-local offsets so the index math works on the local
-    # ``topk_indices_ptr`` slice.
-    base = tl.load(query_start_loc_ptr)
-    query_start = tl.load(query_start_loc_ptr + batch_idx) - base
-    query_end = tl.load(query_start_loc_ptr + batch_idx + 1) - base
-    query_len = query_end - query_start
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
-    gather_len = tl.load(gather_lens_ptr + batch_idx)
-    start_pos = seq_len - query_len  # absolute sequence pos of first new query
-    gather_start = seq_len - gather_len  # first absolute pos in gathered region
 
-    for token_idx in range(query_start + worker_id, query_end, num_workers):
-        token_idx_in_query = token_idx - query_start
-        pos = start_pos + token_idx_in_query
-        # Both the C4A indexer and the C128A metadata builder emit
-        # min((pos + 1) // compress_ratio, topk_tokens) valid entries —
-        # this matches that. Caller passes TOP_K=0 for SWA-only layers
-        # to zero out the compressed contribution.
-        topk_len = tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K)
-        swa_len = tl.minimum(pos + 1, WINDOW_SIZE)
-
-        # Promote the row index once. Long-context HCA prefill of a 1.1M-token
-        # query can reach token_idx ~ 274092 with strides 8565 / 9600, so the
-        # default int32 ``token_idx * stride`` wraps at ~2.35-2.63B and writes
-        # off-allocation (sticky CUDA_ERROR_ILLEGAL_ADDRESS at the next sync).
-        # Same wrap, same fix as the CP variant kernel below.
-        token_idx_i64 = token_idx.to(tl.int64)
-
-        offset = tl.arange(0, PADDED_TOP_K)
-        mask = offset < topk_len
-        topk_indices = tl.load(
-            topk_indices_ptr + token_idx_i64 * topk_indices_stride + offset,
-            mask=mask,
-        )
-        tl.store(
-            combined_indices_ptr + token_idx_i64 * combined_indices_stride + offset,
-            topk_indices + M * batch_idx,
-            mask=mask,
-        )
-
-        # Triton ``arange`` requires a power-of-2 range; use the padded
-        # tile but mask down to the real ``swa_len`` (≤ WINDOW_SIZE) so
-        # callers can pass any window_size.
-        offset = tl.arange(0, PADDED_WINDOW_SIZE)
-        # SWA workspace indices for positions [pos - swa_len + 1, pos]:
-        # buffer index = N + (position - gather_start), then offset by
-        # this batch's slice (M * batch_idx).
-        tl.store(
-            combined_indices_ptr
-            + token_idx_i64 * combined_indices_stride
-            + topk_len
-            + offset,
-            M * batch_idx + N + offset + pos - swa_len + 1 - gather_start,
-            mask=offset < swa_len,
-        )
-
-        combined_len = topk_len + swa_len
-        tl.store(combined_lens_ptr + token_idx, combined_len)
+def _cmb(tk, aux, dims, flags, cu, outs):
+    a1, a2, a3 = aux
+    nt, nrs, w, cr, topk, M, N = dims
+    cp, sr, dn, fml, ef = flags
+    cu_c, cu_s = cu
+    oi, ol = outs
+    al = _SPARSE_PREFILL_TOPK_ALIGNMENT
+    ctk = triton.cdiv(topk + w, al) * al
+    sh, dev = (nt, 1, ctk) if fml else (nt, ctk), tk.device
+    mk = lambda s: torch.empty(s, dtype=torch.int32, device=dev)
+    ci = oi.view(sh) if oi is not None else mk(sh)
+    cl = ol.view(nt) if ol is not None else mk(nt)
+    if nt == 0 or (not cp and nrs == 0):
+        if ef and nt > 0:
+            ci.fill_(-1)
+        return ci, cl
+    mo = int(a3.numel()) if (cp and not sr) else (1 if cp else nrs)
+    cu_c, cu_s = _norm_1d(cu_c, dev, mo, True), _norm_1d(cu_s, dev, mo, True)
+    os0, is0 = int(ci.stride(0)), int(tk.stride(0))
+    ao = ctk % 4 == 0 and os0 % 4 == 0 and (ci.data_ptr() % 16) == 0
+    ai = not dn and topk > 0 and topk % 4 == 0
+    ai = ai and is0 % 4 == 0 and (tk.data_ptr() % 16) == 0
+    cs0, ks0 = (os0 // 4 if ao else os0), (is0 // 4 if ai else is0)
+    cc, cs = (a1 if cu_c is None else cu_c), (a1 if cu_s is None else cu_s)
+    m_, n_, tk_, cr_ = int(M), int(N), int(topk), int(cr)
+    w_, ct_, dn_, ht_ = int(w), int(ctk), bool(dn), int(topk) > 0
+    hcc, hcs, g = cu_c is not None, cu_s is not None, (triton.cdiv(nt, _CB_T),)
+    a = (ci, cs0, cl, tk, ks0, a1, a2, a3, cc, cs, nt, nrs, m_, n_)
+    k1 = {"TK": tk_, "CR": cr_, "W": w_, "CTK": ct_, "CP": cp, "SR": sr}
+    k2 = {"DN": dn_, "HT": ht_, "AI": ai, "AO": ao, "HCC": hcc, "HCS": hcs}
+    fast_launch(_combine_topk_swa_indices_kernel, g, *a, **k1, **k2, num_warps=4)
+    return ci, cl
 
 
 def combine_topk_swa_indices(
-    topk_indices: torch.Tensor,  # [num_tokens, topk] int32 — compressed-attn indices
-    query_start_loc: torch.Tensor,  # [num_reqs + 1] int32 — chunk-local start locs
-    seq_lens: torch.Tensor,  # [num_reqs] int32 — total seq len per request
-    gather_lens: torch.Tensor,  # [num_reqs] int32 — from compute_prefill_gather_lens
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
     window_size: int,
     compress_ratio: int,
     topk: int,
-    M: int,
-    N: int,
+    M: int = 0,
+    N: int = 0,
     *,
     flash_mla_indices: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Build ``(combined_indices, combined_lens)`` for ``flash_mla_sparse_fwd``.
-
-    Returns:
-      combined_indices: ``[num_tokens, combined_topk]`` int32; ``combined_topk
-        = align(topk + window_size, 128)``. Sentinel ``-1`` in unused tail.
-      combined_lens:   ``[num_tokens]`` int32 — pass to ``flash_mla_sparse_fwd``
-        as ``topk_length``.
-
-    Args mirror vLLM signature exactly. ``M`` is the per-batch workspace
-    stride (``N + window_size + max_num_batched_tokens``). ``N`` is the
-    compressed-region size (``ceil(max_model_len / compress_ratio)``); pass
-    ``N=0`` and ``topk=0`` for SWA-only layers.
-    """
-    assert (
-        topk_indices.dtype == torch.int32
-    ), f"topk_indices must be int32, got {topk_indices.dtype}"
-    assert (
-        query_start_loc.dtype == torch.int32 and seq_lens.dtype == torch.int32
-    ), "query_start_loc and seq_lens must be int32"
-    assert gather_lens.dtype == torch.int32, "gather_lens must be int32"
+    cu_cmp_offsets: torch.Tensor | None = None,
+    cu_swa_offsets: torch.Tensor | None = None,
+    dense_arange_topk: bool = False,
+    out_indices: torch.Tensor | None = None,
+    out_lens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tk, qs, sl, gl = topk_indices, query_start_loc, seq_lens, gather_lens
+    assert tk.dtype == qs.dtype == sl.dtype == gl.dtype == torch.int32 and tk.dim() == 2
+    nt, nr = int(tk.shape[0]), int(sl.shape[0])
+    assert nt == 0 or dense_arange_topk or int(tk.shape[1]) >= int(topk)
+    assert int(qs.shape[0]) == nr + 1 and int(gl.shape[0]) == nr
     assert window_size >= 1 and compress_ratio >= 1
-    assert int(topk_indices.shape[-1]) >= int(
-        topk
-    ), f"topk_indices width {topk_indices.shape[-1]} < topk {topk}"
-
-    num_tokens = int(topk_indices.shape[0])
-    num_reqs = int(seq_lens.shape[0])
-    combined_topk = (
-        (topk + window_size + _SPARSE_PREFILL_TOPK_ALIGNMENT - 1)
-        // _SPARSE_PREFILL_TOPK_ALIGNMENT
-        * _SPARSE_PREFILL_TOPK_ALIGNMENT
-    )
-    combined_indices_shape = (
-        (num_tokens, 1, combined_topk)
-        if flash_mla_indices
-        else (num_tokens, combined_topk)
-    )
-    combined_indices = torch.full(
-        combined_indices_shape,
-        fill_value=-1,
-        dtype=torch.int32,
-        device=topk_indices.device,
-    )
-    combined_lens = torch.empty(
-        num_tokens, dtype=torch.int32, device=topk_indices.device
-    )
-
-    if num_tokens == 0 or num_reqs == 0:
-        return combined_indices, combined_lens
-
-    # ``PADDED_TOP_K`` is the constexpr ``tl.arange`` tile for the
-    # compressed-attn part; pad to power-of-2 ≥ topk_indices.shape[-1] so the
-    # SIMD load mask lines up. SWA-only layers pass topk_indices.shape[-1] == 0
-    # → use 1.
-    padded_top_k = max(1, triton.next_power_of_2(int(topk_indices.shape[-1])))
-    # Same constraint for the SWA arange tile — Triton requires arange ranges
-    # to be power-of-2; mask inside the kernel handles the real ``window_size``.
-    padded_window_size = max(1, triton.next_power_of_2(int(window_size)))
-    NUM_WORKERS = 128
-    _combine_topk_swa_indices_kernel[(num_reqs, NUM_WORKERS)](
-        combined_indices,
-        combined_indices.stride(0),
-        combined_lens,
-        topk_indices,
-        topk_indices.stride(0),
-        query_start_loc,
-        seq_lens,
-        gather_lens,
-        M,
-        N,
-        TOP_K=topk,
-        COMPRESS_RATIO=compress_ratio,
-        WINDOW_SIZE=window_size,
-        PADDED_TOP_K=padded_top_k,
-        PADDED_WINDOW_SIZE=padded_window_size,
-    )
-    return combined_indices, combined_lens
-
-
-@triton.jit(
-    do_not_specialize=[
-        "combined_indices_stride",
-        "topk_indices_stride",
-        "num_tokens",
-        "sp_int",
-        "M",
-        "N",
-        "TOP_K",
-        "COMBINED_TOPK",
-    ]
-)
-def _combine_topk_swa_indices_cp_kernel(
-    combined_indices_ptr,
-    combined_indices_stride,
-    combined_lens_ptr,
-    topk_indices_ptr,
-    topk_indices_stride,
-    global_positions_ptr,
-    req_id_per_token_ptr,
-    prefix_lengths_ptr,
-    num_tokens,
-    sp_int,
-    M,
-    N,
-    TOP_K,
-    COMPRESS_RATIO: tl.constexpr,
-    WINDOW_SIZE: tl.constexpr,
-    COMBINED_TOPK,
-    BLOCK_T: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-):
-    """CP-aware fused combine.
-
-    Unlike the generic vLLM kernel, CP cannot derive ``pos`` from
-    contiguous query row ids because rank-local rows are zigzagged. This
-    kernel consumes explicit per-row ``global_positions`` and optionally
-    per-row request ids / per-request prefixes for varlen B>1.
-    """
-    block_t = tl.program_id(0)
-    block_c = tl.program_id(1)
-    rows = block_t * BLOCK_T + tl.arange(0, BLOCK_T)
-    cols = block_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    row_mask = rows < num_tokens
-    col_mask = cols < COMBINED_TOPK
-
-    gp = tl.load(global_positions_ptr + rows, mask=row_mask, other=0).to(tl.int64)
-    if IS_VARLEN:
-        req = tl.load(req_id_per_token_ptr + rows, mask=row_mask, other=0).to(tl.int64)
-        prefix = tl.load(prefix_lengths_ptr + req, mask=row_mask, other=0).to(tl.int64)
-        req_base = req * M
-    else:
-        prefix = tl.full((BLOCK_T,), sp_int, tl.int64)
-        req_base = tl.zeros((BLOCK_T,), tl.int64)
-
-    p = tl.minimum(prefix, WINDOW_SIZE - 1)
-    gather_start = prefix - p
-    topk_len = tl.minimum((gp + 1) // COMPRESS_RATIO, TOP_K)
-    swa_len = tl.minimum(gp + 1, WINDOW_SIZE)
-    combined_len = topk_len + swa_len
-
-    col = cols[None, :]
-    # int64 row indexing — long-context CP4 HCA L3 prefill of a 1.1M-token
-    # query gives ``num_tokens`` ≈ 274092 and ``topk_indices_stride`` = 8565
-    # (dense ``arange(N)`` materialised on the meta builder side). The
-    # default int32 ``row * topk_indices_stride`` therefore overflows at
-    # ~2.35B, producing a sticky CUDA_ERROR_ILLEGAL_ADDRESS that surfaces
-    # at the next sync (typically caught at ``_ws_sync('combine_topk_cp')``
-    # in ``Attention._attn_via_workspace``). Same wrap exists on
-    # ``combined_indices_stride`` (9600) at ~2.63B. Promote the row
-    # broadcast once and reuse for both pointer expressions.
-    row = rows[:, None].to(tl.int64)
-    in_topk = col < topk_len[:, None]
-    in_swa = (col >= topk_len[:, None]) & (col < combined_len[:, None])
-
-    topk_val = tl.load(
-        topk_indices_ptr + row * topk_indices_stride + col,
-        mask=row_mask[:, None] & col_mask[None, :] & in_topk,
-        other=0,
-    ).to(tl.int64)
-    swa_off = col - topk_len[:, None]
-    swa_val = (
-        req_base[:, None]
-        + N
-        + gp[:, None]
-        - gather_start[:, None]
-        - swa_len[:, None]
-        + 1
-        + swa_off
-    )
-    out_val = tl.where(
-        in_topk,
-        req_base[:, None] + topk_val,
-        tl.where(in_swa, swa_val, -1),
-    ).to(tl.int32)
-
-    tl.store(
-        combined_indices_ptr + row * combined_indices_stride + col,
-        out_val,
-        mask=row_mask[:, None] & col_mask[None, :],
-    )
-
-    tl.store(
-        combined_lens_ptr + rows,
-        combined_len.to(tl.int32),
-        mask=row_mask & (block_c == 0),
-    )
+    dims = (nt, nr, window_size, compress_ratio, topk, M, N)
+    fl = (False, False, dense_arange_topk, flash_mla_indices, True)
+    cu = (cu_cmp_offsets, cu_swa_offsets)
+    outs = (out_indices, out_lens)
+    return _cmb(tk, (qs, sl, gl), dims, fl, cu, outs)
 
 
 def combine_topk_swa_indices_cp(
@@ -1155,105 +535,30 @@ def combine_topk_swa_indices_cp(
     window_size: int,
     compress_ratio: int,
     topk: int,
-    M: int,
-    N: int,
+    M: int = 0,
+    N: int = 0,
     req_id_per_token: torch.Tensor | None = None,
     prefix_lengths: torch.Tensor | None = None,
     *,
     flash_mla_indices: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """CP-aware fused combine for ``flash_mla_sparse_fwd``.
-
-    This is the kernel equivalent of
-    ``cp.combine_topk_swa_indices_cp_varlen`` / ``_b1``. It consumes
-    explicit rank-local CP global positions, so it works for zigzag CP
-    where contiguous query-row math is invalid.
-    """
-    assert (
-        topk_indices.dtype == torch.int32
-    ), f"topk_indices must be int32, got {topk_indices.dtype}"
-    assert topk_indices.dim() == 2, f"topk_indices must be 2D, got {topk_indices.shape}"
+    dense_arange_topk: bool = False,
+    cu_cmp_offsets: torch.Tensor | None = None,
+    cu_swa_offsets: torch.Tensor | None = None,
+    out_indices: torch.Tensor | None = None,
+    out_lens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tk, gp_in = topk_indices, global_positions
+    assert tk.dtype == torch.int32 and tk.dim() == 2
     assert window_size >= 1 and compress_ratio >= 1
-
-    num_tokens = int(global_positions.numel())
-    combined_topk = (
-        (topk + window_size + _SPARSE_PREFILL_TOPK_ALIGNMENT - 1)
-        // _SPARSE_PREFILL_TOPK_ALIGNMENT
-        * _SPARSE_PREFILL_TOPK_ALIGNMENT
-    )
-    combined_indices_shape = (
-        (num_tokens, 1, combined_topk)
-        if flash_mla_indices
-        else (num_tokens, combined_topk)
-    )
-    combined_indices = torch.empty(
-        combined_indices_shape,
-        dtype=torch.int32,
-        device=topk_indices.device,
-    )
-    combined_lens = torch.empty(
-        num_tokens, dtype=torch.int32, device=topk_indices.device
-    )
-    if num_tokens == 0:
-        return combined_indices, combined_lens
-
-    assert (
-        topk_indices.shape[0] == num_tokens
-    ), f"topk rows {topk_indices.shape[0]} != positions {num_tokens}"
-    assert int(topk_indices.shape[1]) >= int(
-        topk
-    ), f"topk_indices width {topk_indices.shape[1]} < topk {topk}"
-    # Note: do NOT force ``topk_indices.contiguous()`` here. HCA passes a
-    # [T_total, N] broadcast view (stride 0 on dim 0) of arange(N) as a
-    # ~9-32 GiB peak-memory optimization at 1M ctx; the kernel reads via
-    # ``ptr + row*stride + col`` and a 0-stride broadcast is bit-equal to
-    # the materialized version. A force-contiguous here defeats the
-    # optimization and reintroduces the alloc.
-    global_positions = global_positions.reshape(-1).contiguous()
-
-    assert (req_id_per_token is None) == (prefix_lengths is None), (
-        "req_id_per_token and prefix_lengths must be passed together for "
-        "CP varlen combine"
-    )
-    is_varlen = req_id_per_token is not None
-    if is_varlen:
-        req_id_per_token = req_id_per_token.reshape(-1).contiguous()
-        prefix_lengths = prefix_lengths.reshape(-1).contiguous()
-        assert (
-            req_id_per_token.numel() == num_tokens
-        ), f"req_id_per_token rows {req_id_per_token.numel()} != positions {num_tokens}"
-        req_ptr = req_id_per_token
-        prefix_ptr = prefix_lengths
-    else:
-        req_ptr = global_positions
-        prefix_ptr = global_positions
-
-    BLOCK_T = 16
-    BLOCK_C = 128
-    grid = (
-        triton.cdiv(num_tokens, BLOCK_T),
-        triton.cdiv(combined_topk, BLOCK_C),
-    )
-    _combine_topk_swa_indices_cp_kernel[grid](
-        combined_indices,
-        combined_indices.stride(0),
-        combined_lens,
-        topk_indices,
-        topk_indices.stride(0),
-        global_positions,
-        req_ptr,
-        prefix_ptr,
-        num_tokens,
-        int(sp_int),
-        int(M),
-        int(N),
-        TOP_K=int(topk),
-        COMPRESS_RATIO=int(compress_ratio),
-        WINDOW_SIZE=int(window_size),
-        COMBINED_TOPK=int(combined_topk),
-        BLOCK_T=BLOCK_T,
-        BLOCK_C=BLOCK_C,
-        IS_VARLEN=bool(is_varlen),
-        num_warps=4,
-    )
-    return combined_indices, combined_lens
+    nt, is_v = int(gp_in.numel()), req_id_per_token is not None
+    if nt > 0:
+        assert tk.shape[0] == nt and int(tk.shape[1]) >= int(topk)
+        assert is_v == (prefix_lengths is not None)
+    gp = gp_in.reshape(-1).contiguous() if nt > 0 else gp_in
+    rp = gp if not (nt > 0 and is_v) else req_id_per_token.reshape(-1).contiguous()
+    px = gp if not (nt > 0 and is_v) else prefix_lengths.reshape(-1).contiguous()
+    assert nt == 0 or not is_v or rp.numel() == nt
+    dims = (nt, int(sp_int), window_size, compress_ratio, topk, M, N)
+    fl = (True, (nt > 0 and not is_v), dense_arange_topk, flash_mla_indices, False)
+    cu, outs = (cu_cmp_offsets, cu_swa_offsets), (out_indices, out_lens)
+    return _cmb(tk, (gp, rp, px), dims, fl, cu, outs)

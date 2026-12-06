@@ -1,175 +1,157 @@
-"""Fused RMSNorm + partial RoPE Triton kernel for DeepSeek-V4 decode.
-
-Audit doc §7.4 P0 (row 1): replaces the 2-launch torch RMSNorm + eager
-``apply_rotary_emb_batched`` sequence on the Q/KV decode/prefill path
-with a single Triton launch. Correctness and perf (1.25-1.75x vs the
-eager baseline across T in {64,128,256,4096,65536}) are validated in
-``rtp_llm/models_py/modules/dsv4/test/test_fused_rmsnorm_rope.py`` —
-that UT is the source of truth for both kernel and wrapper.
-"""
+"""Fused RMSNorm + partial RoPE Triton kernel for DeepSeek-V4."""
 
 from __future__ import annotations
 
-import os
+import functools
 
 import torch
 import triton
 import triton.language as tl
 
-_BLACKWELL_GROUP_HEADS8_MIN_FREQ = 65536
+try:
+    from rtp_llm.models_py.triton_kernels.fast_launch import fast_launch
+except ImportError:  # pragma: no cover
+
+    def fast_launch(jit_fn, grid, *args, **kwargs):
+        return jit_fn[grid](*args, **kwargs)
 
 
-def _is_blackwell_device(device: torch.device | int | None = None) -> bool:
+@functools.lru_cache(maxsize=16)
+def _get_dummy_rmsnorm_weight(device: torch.device) -> torch.Tensor:
+    return torch.empty(1, dtype=torch.float32, device=device)
+
+
+@functools.cache
+def _get_cuda_rmsnorm_rope_op():
     try:
-        major, _ = torch.cuda.get_device_capability(device)
+        from rtp_llm.ops import rtp_llm_ops
+
+        return rtp_llm_ops.dsv4_fused_rmsnorm_rope
     except Exception:
-        return False
-    return major >= 10
+        return None
 
 
-# ---------------------------------------------------------------------------
-# Candidate fused kernel — RMSNorm over last D + partial RoPE on last RD dims.
-# ---------------------------------------------------------------------------
 @triton.jit
+def _load_cs(
+    freqs_ptr,
+    pos_ptr,
+    fidx,
+    fs_b,
+    fs_k,
+    max_pos,
+    cs_idx,
+    mask,
+    HAS_POS: tl.constexpr,
+    INVERSE: tl.constexpr,
+):
+    ridx = (
+        tl.maximum(tl.minimum(tl.load(pos_ptr + fidx).to(tl.int64), max_pos - 1), 0)
+        if HAS_POS
+        else fidx
+    )
+    fb = freqs_ptr + ridx * fs_b + cs_idx * fs_k
+    sin = tl.load(fb + 1, mask=mask, other=0.0)
+    return tl.load(fb, mask=mask, other=1.0), (-sin if INVERSE else sin)
+
+
+@triton.jit(do_not_specialize=["max_pos"])
 def _fused_rmsnorm_rope_kernel(
     x_ptr,
     w_ptr,
-    freqs_ri_ptr,
+    freqs_ptr,
+    pos_ptr,
     out_ptr,
-    x_stride_n,
-    out_stride_n,
-    freq_stride_n: tl.constexpr,
-    freqs_stride_b,
-    freqs_stride_k,
+    xs_n,
+    os_n,
+    fsn: tl.constexpr,
+    fs_b,
+    fs_k,
+    max_pos,
     D: tl.constexpr,
     RD: tl.constexpr,
-    RD_HALF: tl.constexpr,
-    NOPE_OFFSET: tl.constexpr,
+    RDH: tl.constexpr,
+    NOPE_OFF: tl.constexpr,
     INVERSE: tl.constexpr,
     EPS: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    BD: tl.constexpr,
+    BRD: tl.constexpr,
+    BRDH: tl.constexpr,
+    EVEN_NOPE: tl.constexpr,
+    GH: tl.constexpr,
 ):
-    # Cast pid to int64 BEFORE the row-stride multiply: the prefill Q
-    # site flattens [B, S, H, D] to [B*S*H, D], so N can exceed 2^22 and
-    # ``pid * x_stride_n`` silently overflows int32 (e.g. S=65600 H=64
-    # D=512: max pid * stride = 4198399 * 512 = 2.15B > INT32_MAX →
-    # CUDA_ERROR_ILLEGAL_ADDRESS).  Same pitfall as v4_rmsnorm.
     pid = tl.program_id(0).to(tl.int64)
-    # Tokens per freq slot — decouples the kernel from decode/prefill layout:
-    #   decode Q  [B, 1, H, D] + freqs [B, RD/2]     -> freq_stride_n = H
-    #   decode KV [B, 1,    D] + freqs [B, RD/2]     -> freq_stride_n = 1
-    #   prefill Q [1, S, H, D] + freqs [S, RD/2]     -> freq_stride_n = H
-    #   prefill KV[1, S,    D] + freqs [S, RD/2]     -> freq_stride_n = 1
-    freq_idx = pid // freq_stride_n
-
-    d_off = tl.arange(0, BLOCK_D)
-    d_mask = d_off < D
-
-    x_row = x_ptr + pid * x_stride_n
-    x = tl.load(x_row + d_off, mask=d_mask, other=0.0).to(tl.float32)
-
-    var = tl.sum(x * x, axis=0) / D
-    inv = tl.rsqrt(var + EPS)
-    y = x * inv
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + d_off, mask=d_mask, other=0.0).to(tl.float32)
-        y = y * w
-
-    out_row = out_ptr + pid * out_stride_n
-    nope_mask = d_mask & (d_off < NOPE_OFFSET)
-    tl.store(out_row + d_off, y, mask=nope_mask)
-
-    pair_off = tl.arange(0, RD_HALF)
-    real_off = NOPE_OFFSET + 2 * pair_off
-    imag_off = real_off + 1
-
-    real = tl.load(x_row + real_off).to(tl.float32) * inv
-    imag = tl.load(x_row + imag_off).to(tl.float32) * inv
-    if HAS_WEIGHT:
-        w_real = tl.load(w_ptr + real_off).to(tl.float32)
-        w_imag = tl.load(w_ptr + imag_off).to(tl.float32)
-        real = real * w_real
-        imag = imag * w_imag
-
-    freq_base = freqs_ri_ptr + freq_idx * freqs_stride_b + pair_off * freqs_stride_k
-    cos = tl.load(freq_base)
-    sin = tl.load(freq_base + 1)
-    if INVERSE:
-        sin = -sin
-
-    new_real = real * cos - imag * sin
-    new_imag = real * sin + imag * cos
-
-    tl.store(out_row + real_off, new_real)
-    tl.store(out_row + imag_off, new_imag)
-
-
-@triton.jit
-def _fused_rmsnorm_rope_group_heads_kernel(
-    x_ptr,
-    w_ptr,
-    freqs_ri_ptr,
-    out_ptr,
-    x_stride_n,
-    out_stride_n,
-    freq_stride_n: tl.constexpr,
-    freqs_stride_b,
-    freqs_stride_k,
-    D: tl.constexpr,
-    RD: tl.constexpr,
-    RD_HALF: tl.constexpr,
-    NOPE_OFFSET: tl.constexpr,
-    INVERSE: tl.constexpr,
-    EPS: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    GROUP_HEADS: tl.constexpr,
-):
-    freq_idx = tl.program_id(0).to(tl.int64)
-    head_tile = tl.program_id(1).to(tl.int64)
-    row_start = freq_idx * freq_stride_n + head_tile * GROUP_HEADS
-
-    h_off = tl.arange(0, GROUP_HEADS)
-    d_off = tl.arange(0, BLOCK_D)
-    rows = row_start + h_off
-    x_rows = x_ptr + rows[:, None] * x_stride_n
-    out_rows = out_ptr + rows[:, None] * out_stride_n
-    d_mask = d_off < D
-    x = tl.load(x_rows + d_off[None, :], mask=d_mask[None, :], other=0.0).to(tl.float32)
-
-    var = tl.sum(x * x, axis=1) / D
-    inv = tl.rsqrt(var + EPS)
+    fidx, rows, doff = pid // (fsn // GH), pid * GH + tl.arange(0, GH), tl.arange(0, BD)
+    dm = doff < D
+    x_rows, out_rows = x_ptr + rows[:, None] * xs_n, out_ptr + rows[:, None] * os_n
+    x = tl.load(x_rows + doff[None, :], mask=dm[None, :], other=0.0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, axis=1) / D + EPS)
     y = x * inv[:, None]
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + d_off, mask=d_off < D, other=0.0).to(tl.float32)
-        y = y * w[None, :]
-
-    nope_mask = d_mask & (d_off < NOPE_OFFSET)
-    tl.store(out_rows + d_off[None, :], y, mask=nope_mask[None, :])
-
-    pair_off = tl.arange(0, RD_HALF)
-    real_off = NOPE_OFFSET + 2 * pair_off
-    imag_off = real_off + 1
-
-    real = tl.load(x_rows + real_off[None, :]).to(tl.float32) * inv[:, None]
-    imag = tl.load(x_rows + imag_off[None, :]).to(tl.float32) * inv[:, None]
-    if HAS_WEIGHT:
-        w_real = tl.load(w_ptr + real_off).to(tl.float32)
-        w_imag = tl.load(w_ptr + imag_off).to(tl.float32)
-        real = real * w_real[None, :]
-        imag = imag * w_imag[None, :]
-
-    freq_base = freqs_ri_ptr + freq_idx * freqs_stride_b + pair_off * freqs_stride_k
-    cos = tl.load(freq_base)
-    sin = tl.load(freq_base + 1)
-    if INVERSE:
-        sin = -sin
-
-    new_real = real * cos[None, :] - imag * sin[None, :]
-    new_imag = real * sin[None, :] + imag * cos[None, :]
-    tl.store(out_rows + real_off[None, :], new_real)
-    tl.store(out_rows + imag_off[None, :], new_imag)
+    if HAS_W:
+        y = y * tl.load(w_ptr + doff, mask=dm, other=0.0).to(tl.float32)[None, :]
+    if RD == 0:
+        tl.store(out_rows + doff[None, :], y, mask=dm[None, :])
+    elif EVEN_NOPE:
+        NP: tl.constexpr = BD // 2
+        rp = tl.arange(0, NP) - (NOPE_OFF // 2)
+        ir = (rp >= 0) & (rp < RDH)
+        c, s = _load_cs(
+            freqs_ptr,
+            pos_ptr,
+            fidx,
+            fs_b,
+            fs_k,
+            max_pos,
+            tl.where(ir, rp, 0),
+            ir,
+            HAS_POS,
+            INVERSE,
+        )
+        ye, yo = tl.split(tl.reshape(y, (GH, NP, 2)))
+        r1 = tl.where(ir[None, :], ye * c[None, :] - yo * s[None, :], ye)
+        r2 = tl.where(ir[None, :], ye * s[None, :] + yo * c[None, :], yo)
+        tl.store(out_rows + doff[None, :], tl.interleave(r1, r2), mask=dm[None, :])
+    else:
+        if NOPE_OFF > 0:
+            tl.store(
+                out_rows + doff[None, :], y, mask=(dm & (doff < NOPE_OFF))[None, :]
+            )
+        po, ro = tl.arange(0, BRDH), tl.arange(0, BRD)
+        c, s = _load_cs(
+            freqs_ptr,
+            pos_ptr,
+            fidx,
+            fs_b,
+            fs_k,
+            max_pos,
+            po,
+            po < RDH,
+            HAS_POS,
+            INVERSE,
+        )
+        rm = ro < RD
+        yr = (
+            tl.load(x_rows + (NOPE_OFF + ro)[None, :], mask=rm[None, :], other=0.0).to(
+                tl.float32
+            )
+            * inv[:, None]
+        )
+        if HAS_W:
+            yr = (
+                yr
+                * tl.load(w_ptr + NOPE_OFF + ro, mask=rm, other=0.0).to(tl.float32)[
+                    None, :
+                ]
+            )
+        ye, yo = tl.split(tl.reshape(yr, (GH, BRDH, 2)))
+        tl.store(
+            out_rows + (NOPE_OFF + ro)[None, :],
+            tl.interleave(
+                ye * c[None, :] - yo * s[None, :], ye * s[None, :] + yo * c[None, :]
+            ),
+            mask=rm[None, :],
+        )
 
 
 def fused_rmsnorm_rope(
@@ -183,135 +165,124 @@ def fused_rmsnorm_rope(
     out: torch.Tensor | None = None,
     inplace: bool = False,
     group_heads: int | None = None,
+    position_ids: torch.Tensor | None = None,
+    _allow_cuda: bool = True,
 ) -> torch.Tensor:
-    """Fused RMSNorm-over-last-dim + partial RoPE on the final ``rope_head_dim`` cols.
-
-    ``x``          may be ``[B, S, D]`` (single-head, e.g. KV) or
-                   ``[B, S, H, D]`` (multi-head, e.g. Q).
-    ``freqs_cis``  complex64 with any leading shape whose total element count
-                   N_freq divides the number of tokens in ``x``.  Supports:
-                     - decode per-request:  ``[B, RD/2]``
-                     - prefill per-position:``[S, RD/2]`` or ``[B, S, RD/2]``
-                     - batched decode:      ``[B, 1, RD/2]``
-                   Mapping: each freq slot covers ``N_tokens // N_freq``
-                   consecutive tokens in the ravelled x layout.
-
-    Returns a tensor of the same shape & dtype as ``x``.  By default a new
-    output tensor is allocated.  ``out`` can provide a preallocated contiguous
-    output buffer, ``out`` may alias ``x``, and ``inplace=True`` writes back
-    into ``x``.  ``group_heads`` groups Q-style rows sharing the same frequency
-    slot; valid values are 1, 2, 4, and 8.
-    """
-    assert x.is_cuda
-    assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    assert x.is_contiguous()
-    assert freqs_cis.is_contiguous()
+    """Fused RMSNorm-over-last-dim + partial RoPE on the final ``rope_head_dim`` cols."""
+    assert (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.is_contiguous()
+        and freqs_cis.is_contiguous()
+    )
     assert not (out is not None and inplace), "out and inplace are mutually exclusive"
-    orig_shape = x.shape
-    D = orig_shape[-1]
-    RD = rope_head_dim
-    assert RD % 2 == 0 and RD <= D
+    orig_shape, D = x.shape, x.shape[-1]
+    assert rope_head_dim % 2 == 0 and rope_head_dim <= D
     x_flat = x.view(-1, D)
     N = x_flat.shape[0]
     if inplace:
         out_flat = x_flat
     elif out is not None:
-        assert out.shape == x.shape
-        assert out.dtype == x.dtype and out.is_cuda and out.is_contiguous()
+        assert (
+            out.shape == x.shape
+            and out.dtype == x.dtype
+            and out.is_cuda
+            and out.is_contiguous()
+        )
         out_flat = out.view(-1, D)
     else:
         out_flat = torch.empty_like(x_flat)
     if N == 0:
         return out_flat.view(*orig_shape)
-
     if weight is not None:
-        assert weight.shape == (D,) and weight.is_contiguous()
-        assert weight.is_cuda and weight.dtype in (
-            torch.bfloat16,
-            torch.float16,
-            torch.float32,
+        assert (
+            weight.shape == (D,)
+            and weight.is_contiguous()
+            and weight.is_cuda
+            and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
         )
-        w = weight
-        has_weight = True
+    if position_ids is not None:
+        assert freqs_cis.dim() == 2
+        pf = position_ids.reshape(-1).to(device=x.device)
+        pf = (
+            pf if pf.dtype in (torch.int32, torch.int64) else pf.to(torch.int32)
+        ).contiguous()
+        N_freq, freqs_ri, has_pos = pf.shape[0], torch.view_as_real(freqs_cis), True
+        max_pos = freqs_ri.shape[0]
+        assert N % N_freq == 0 and freqs_ri.shape[1:] == (rope_head_dim // 2, 2)
     else:
-        w = torch.empty(1, dtype=torch.float32, device=x.device)
-        has_weight = False
-
-    freqs_flat = freqs_cis.view(-1, freqs_cis.shape[-1])
-    N_freq = freqs_flat.shape[0]
-    assert N % N_freq == 0, f"N_tokens={N} not divisible by N_freq={N_freq}"
-    freq_stride_n = N // N_freq
-    freqs_ri = torch.view_as_real(freqs_flat)
-    assert freqs_ri.shape == (N_freq, RD // 2, 2)
-
-    BLOCK_D = triton.next_power_of_2(D)
-    assert BLOCK_D <= 4096
-
-    if group_heads is not None:
-        selected_group_heads = group_heads
-    else:
-        selected_group_heads = 1
-        if _is_blackwell_device(x.device):
-            group_heads8_min_freq = int(
-                os.environ.get(
-                    "DSV4_RMSNORM_ROPE_GROUP_HEADS8_MIN_FREQ",
-                    str(_BLACKWELL_GROUP_HEADS8_MIN_FREQ),
-                )
-            )
-            selected_group_heads = 8 if N_freq >= group_heads8_min_freq else 4
-    if selected_group_heads not in (1, 2, 4, 8):
-        raise ValueError(
-            f"invalid group_heads={selected_group_heads}; "
-            "expected 1, 2, 4, or 8"
+        pf, max_pos, has_pos = None, 1, False
+        freqs_ri = torch.view_as_real(freqs_cis.view(-1, freqs_cis.shape[-1]))
+        N_freq = freqs_ri.shape[0]
+        assert N % N_freq == 0 and freqs_ri.shape == (N_freq, rope_head_dim // 2, 2)
+    fsn = N // N_freq
+    if (
+        _allow_cuda
+        and group_heads is None
+        and (op := _get_cuda_rmsnorm_rope_op()) is not None
+    ):
+        ok_ptrs = (
+            (x_flat.data_ptr() & 15) == 0
+            and (out_flat.data_ptr() & 15) == 0
+            and (weight is None or (weight.data_ptr() & 15) == 0)
         )
-    can_group_heads = (
-        selected_group_heads in (2, 4, 8)
-        and not inplace
-        and freq_stride_n % selected_group_heads == 0
-        and D <= 512
+        if (
+            x.dtype == torch.bfloat16
+            and (weight is None or weight.dtype in (torch.bfloat16, torch.float32))
+            and D <= 1024
+            and (D % 8) == 0
+            and ok_ptrs
+            and (rope_head_dim != 64 or (freqs_ri.data_ptr() & 15) == 0)
+        ):
+            op(x_flat, weight, freqs_ri, pf, out_flat, fsn, rope_head_dim, eps, inverse)
+            return out_flat.view(*orig_shape)
+    BD, BRD = triton.next_power_of_2(D), triton.next_power_of_2(max(rope_head_dim, 2))
+    assert BD <= 4096
+    gh = (
+        group_heads
+        if group_heads is not None
+        else next(
+            (g for g in (8, 4, 2) if D <= 512 and g * D <= 2048 and fsn % g == 0), 1
+        )
     )
-    if can_group_heads:
-        grid = (N_freq, freq_stride_n // selected_group_heads)
-        _fused_rmsnorm_rope_group_heads_kernel[grid](
-            x_flat,
-            w,
-            freqs_ri,
-            out_flat,
-            x_flat.stride(0),
-            out_flat.stride(0),
-            freq_stride_n=freq_stride_n,
-            freqs_stride_b=freqs_ri.stride(0),
-            freqs_stride_k=freqs_ri.stride(1),
-            D=D,
-            RD=RD,
-            RD_HALF=RD // 2,
-            NOPE_OFFSET=D - RD,
-            INVERSE=inverse,
-            EPS=eps,
-            HAS_WEIGHT=has_weight,
-            BLOCK_D=BLOCK_D,
-            GROUP_HEADS=selected_group_heads,
-            num_warps=4 if BLOCK_D <= 512 else 8,
-        )
-    else:
-        _fused_rmsnorm_rope_kernel[(N,)](
-            x_flat,
-            w,
-            freqs_ri,
-            out_flat,
-            x_flat.stride(0),
-            out_flat.stride(0),
-            freq_stride_n=freq_stride_n,
-            freqs_stride_b=freqs_ri.stride(0),
-            freqs_stride_k=freqs_ri.stride(1),
-            D=D,
-            RD=RD,
-            RD_HALF=RD // 2,
-            NOPE_OFFSET=D - RD,
-            INVERSE=inverse,
-            EPS=eps,
-            HAS_WEIGHT=has_weight,
-            BLOCK_D=BLOCK_D,
-            num_warps=4 if BLOCK_D <= 512 else 8,
-        )
+    if gh not in (1, 2, 4, 8):
+        raise ValueError(f"invalid group_heads={gh}; expected 1, 2, 4, or 8")
+    if gh > 1 and (D > 512 or fsn % gh != 0):
+        gh = 1
+    wt = weight if weight is not None else _get_dummy_rmsnorm_weight(x.device)
+    nw = 8 if (BD > 512 or (gh > 1 and gh * BD >= 4096)) else 4
+    fast_launch(
+        _fused_rmsnorm_rope_kernel,
+        (N // gh,),
+        x_flat,
+        wt,
+        freqs_ri,
+        pf,
+        out_flat,
+        x_flat.stride(0),
+        out_flat.stride(0),
+        fsn=fsn,
+        fs_b=freqs_ri.stride(0),
+        fs_k=freqs_ri.stride(1),
+        max_pos=max_pos,
+        D=D,
+        RD=rope_head_dim,
+        RDH=rope_head_dim // 2,
+        NOPE_OFF=D - rope_head_dim,
+        INVERSE=inverse,
+        EPS=eps,
+        HAS_W=weight is not None,
+        HAS_POS=has_pos,
+        BD=BD,
+        BRD=BRD,
+        BRDH=BRD // 2,
+        EVEN_NOPE=(rope_head_dim > 0) and (D % 2) == 0,
+        GH=gh,
+        num_warps=nw,
+        num_stages=1,
+    )
     return out_flat.view(*orig_shape)
+
+
+def _fused_rmsnorm_rope_triton(*args, **kwargs) -> torch.Tensor:
+    return fused_rmsnorm_rope(*args, _allow_cuda=False, **kwargs)

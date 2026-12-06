@@ -267,6 +267,11 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             self._block_m(tokens),
         )
 
+    def _shared_fp8_scale_stage_target(
+        self, tokens: int
+    ) -> tuple[torch.Tensor, int] | None:
+        return self._mega_buf.shared_l1_acts_sf, self._block_m(tokens)
+
     def _run_kernel(self, y, tokens, expert_load=None):
         import deep_gemm
 
@@ -280,7 +285,9 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             }
         )
         if expert_load is not None:
-            kwargs["cumulative_local_expert_recv_stats"] = expert_load.expert_token_counts
+            kwargs["cumulative_local_expert_recv_stats"] = (
+                expert_load.expert_token_counts
+            )
         getattr(deep_gemm, self._kernel_name)(
             y,
             (self._mega_l1_w, self._mega_l1_sf),

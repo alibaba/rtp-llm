@@ -230,6 +230,16 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             and 1 <= self.cfg.n_activated_experts <= 32
         )
 
+    @property
+    def supports_mega_gate(self) -> bool:
+        if not self.supports_gate_pack or self.cfg.dim <= 0 or self.cfg.dim % 512 != 0:
+            return False
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+            is_bf16_mega_gate_available,
+        )
+
+        return is_bf16_mega_gate_available()
+
     @classmethod
     def check_conditions(cls, checker: Any, config) -> None:
         prepared = getattr(config, "mega_moe_policy", None) is not None
@@ -262,12 +272,9 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
         """Keep the MegaMoE-resident weights and register the symm-mem buffer."""
         import deep_gemm
-        import torch.distributed as dist
 
-        cfg = self.cfg
-        D = cfg.dim
-        inter = _mega_intermediate_size(cfg)
-        device = self._transform_routed_weights(layer_weights, deep_gemm, inter)
+        inter = _mega_intermediate_size(self.cfg)
+        self._transform_routed_weights(layer_weights, deep_gemm, inter)
 
         self._setup_buffer_and_warmup()
 
@@ -612,6 +619,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             num_sms,
             tuple(token_counts),
             self.supports_gate_pack,
+            self.supports_mega_gate,
         )
         if warmup_key in _MEGA_MOE_JIT_WARMED_KEYS:
             return
@@ -715,6 +723,14 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 )
                 torch.cuda.synchronize(device)
         dist.barrier()
+        if (
+            self.supports_mega_gate
+            and device.type == "cuda"
+            and self._mega_buf is not None
+        ):
+            for token_count in token_counts:
+                self._pack_x_inputs(x[:token_count], token_count)
+                torch.cuda.synchronize(device)
 
     def _validate_capacity(self, tokens: int) -> None:
         if self.includes_shared_expert:
@@ -733,8 +749,13 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 "MegaMoE buffer sizing."
             )
 
-    def _launch(self, y: torch.Tensor, tokens: int, device: torch.device,
-                expert_load: Optional[ExpertLoadContext] = None) -> None:
+    def _launch(
+        self,
+        y: torch.Tensor,
+        tokens: int,
+        device: torch.device,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ) -> None:
         import deep_gemm
 
         sync_cuda_graph_warmup_ranks(
@@ -743,13 +764,19 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         )
         self._run_kernel(y, tokens, expert_load)
 
-    def _run_kernel(self, y: torch.Tensor, tokens: int,
-                    expert_load: Optional[ExpertLoadContext] = None) -> None:
+    def _run_kernel(
+        self,
+        y: torch.Tensor,
+        tokens: int,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ) -> None:
         import deep_gemm
 
         kwargs = {"assume_all_topk_valid": True} if self._fp8_routed else {}
         if expert_load is not None:
-            kwargs["cumulative_local_expert_recv_stats"] = expert_load.expert_token_counts
+            kwargs["cumulative_local_expert_recv_stats"] = (
+                expert_load.expert_token_counts
+            )
         getattr(deep_gemm, self._kernel_name)(
             y,
             (self._mega_l1_w, self._mega_l1_sf),
@@ -762,8 +789,12 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             **kwargs,
         )
 
-    def forward(self, x, weights, indices, expert_load: Optional[ExpertLoadContext] = None) -> torch.Tensor:
-        return self._forward_impl(x, weights, indices, inputs_prepacked=False, expert_load=expert_load)
+    def forward(
+        self, x, weights, indices, expert_load: Optional[ExpertLoadContext] = None
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            x, weights, indices, inputs_prepacked=False, expert_load=expert_load
+        )
 
     def _pack_inputs(self, x, weights, indices, tokens: int) -> None:
         self._input_packer.pack(x, weights, indices, self._mega_buf, tokens)
@@ -771,8 +802,21 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
     def _stage_kernel_inputs(self, tokens: int, *, inputs_prepacked: bool) -> None:
         """Recipe hook for shared-expert activation scales."""
 
-    def _forward_impl(self, x, weights, indices, *, inputs_prepacked: bool,
-                      expert_load: Optional[ExpertLoadContext] = None):
+    def _shared_fp8_scale_stage_target(
+        self, tokens: int
+    ) -> tuple[torch.Tensor, int] | None:
+        """Optional destination buffer and tile size for inline gate-pack staging."""
+        return None
+
+    def _forward_impl(
+        self,
+        x,
+        weights,
+        indices,
+        *,
+        inputs_prepacked: bool,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ):
         tokens = int(x.size(0))
         self._validate_capacity(tokens)
         if not inputs_prepacked:
@@ -809,8 +853,12 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             buf.topk_weights[:tokens],
         )
 
-    def forward_prepacked(self, x: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None) -> torch.Tensor:
-        return self._forward_impl(x, None, None, inputs_prepacked=True, expert_load=expert_load)
+    def forward_prepacked(
+        self, x: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            x, None, None, inputs_prepacked=True, expert_load=expert_load
+        )
 
     def _clone_mega_buffer(self):
         return get_or_create_mega_clone_buffer(
@@ -843,11 +891,28 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 setattr(clone, name, torch.empty_like(value))
         return clone
 
+    def _resolve_output_buffer(
+        self, x: torch.Tensor, tokens: int, out: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        y = self._mega_y
+        if (
+            out is not None
+            and y is not None
+            and out.is_contiguous()
+            and out.device == x.device
+            and out.dtype == y.dtype
+            and out.shape == (tokens, y.size(1))
+            and (out.numel() == 0 or out.data_ptr() % 16 == 0)
+        ):
+            return out
+        return y[:tokens]
+
     def forward_gate_pack(
         self,
         x: torch.Tensor,
         gate_payload: ExpertGatePayload,
         expert_load: Optional[ExpertLoadContext] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Route and pack directly into the MegaMoE symmetric buffer."""
 
@@ -860,6 +925,8 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         )
 
         buf = self._mega_buf
+        shared_stage = self._shared_fp8_scale_stage_target(tokens)
+        out_shared_l1_sf, shared_l1_block_m = shared_stage or (None, None)
         fused_pack_mega_moe_gate_inputs(
             x,
             gate_payload.scores,
@@ -874,8 +941,60 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             bias=gate_payload.bias,
             input_ids=gate_payload.input_ids,
             tid2eid=gate_payload.tid2eid,
+            out_shared_l1_sf=out_shared_l1_sf,
+            shared_l1_block_m=shared_l1_block_m,
         )
-        self._stage_kernel_inputs(tokens, inputs_prepacked=True)
-        y = self._mega_y[:tokens]
+        if shared_stage is None:
+            self._stage_kernel_inputs(tokens, inputs_prepacked=True)
+        y = self._resolve_output_buffer(x, tokens, out)
         self._launch(y, tokens, x.device, expert_load)
         return y, buf.topk_weights[:tokens], buf.topk_idx[:tokens]
+
+    def _pack_x_inputs(self, x: torch.Tensor, tokens: int) -> None:
+        from rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack import (
+            fused_pack_mega_moe_x_inputs,
+        )
+
+        buf = self._mega_buf
+        shared_stage = self._shared_fp8_scale_stage_target(tokens)
+        out_shared_l1_sf, shared_l1_block_m = shared_stage or (None, None)
+        fused_pack_mega_moe_x_inputs(
+            x,
+            buf.x[:tokens],
+            buf.x_sf[:tokens],
+            out_shared_l1_sf=out_shared_l1_sf,
+            shared_l1_block_m=shared_l1_block_m,
+        )
+        if shared_stage is None:
+            self._stage_kernel_inputs(tokens, inputs_prepacked=True)
+
+    def forward_mega_gate(
+        self,
+        x: torch.Tensor,
+        gate: Any,
+        input_ids: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run ``deep_gemm.bf16_mega_gate`` directly into ``buf`` + x-pack + MegaMoE."""
+        if not self.supports_mega_gate:
+            raise RuntimeError(
+                "MegaMoE bf16_mega_gate requires fused packer and deep_gemm.bf16_mega_gate"
+            )
+        tokens = int(x.size(0))
+        self._validate_capacity(tokens)
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+            run_bf16_mega_gate,
+        )
+
+        buf = self._mega_buf
+        out_idx = buf.topk_idx[:tokens]
+        out_weights = buf.topk_weights[:tokens]
+        if tokens > 0:
+            chunk_rows = int(gate._prefill_gate_chunk_rows or 0)
+            run_bf16_mega_gate(
+                gate, x, input_ids, out=(out_idx, out_weights), chunk_rows=chunk_rows
+            )
+        self._pack_x_inputs(x, tokens)
+        y = self._resolve_output_buffer(x, tokens, out)
+        self._launch(y, tokens, x.device)
+        return y, out_weights, out_idx

@@ -8,408 +8,181 @@ from typing import Optional, Tuple
 import torch
 
 try:
+    from rtp_llm.models_py.triton_kernels.fast_launch import fast_launch
+except ImportError:
+
+    def fast_launch(jit_fn, grid, *args, **kwargs):
+        return jit_fn[grid](*args, **kwargs)
+
+
+try:
     import triton
     import triton.language as tl
 
     _TRITON_AVAILABLE = True
-except Exception as exc:  # pragma: no cover - CPU-only environments
-    if not (isinstance(exc, ModuleNotFoundError) and exc.name == "triton"):
+except ModuleNotFoundError as exc:
+    if exc.name != "triton":
         logging.getLogger(__name__).warning(
-            "DSV4 CP metadata fusion is unavailable; using the Torch fallback: %s: %s",
-            type(exc).__name__,
-            exc,
+            "DSV4 CP metadata fusion unavailable: %s", exc
         )
-    triton = None
-    tl = None
+    triton = tl = None
+    _TRITON_AVAILABLE = False
+except Exception as exc:
+    logging.getLogger(__name__).warning("DSV4 CP metadata fusion unavailable: %s", exc)
+    triton = tl = None
     _TRITON_AVAILABLE = False
 
-
-_MAX_BATCH = 64
-_BLOCK_SIZE = 256
-_FORWARD_B64_LOOP_UNROLL = 2
+_MAX_BATCH, _BLOCK_SIZE, _FORWARD_B64_LOOP_UNROLL = 64, 256, 2
 
 
 if _TRITON_AVAILABLE:
 
-    @triton.jit(do_not_specialize=["batch_size"])
-    def _cp_forward_metadata_step(
-        lengths_ptr,
-        chunk_lengths_ptr,
-        prefixes_ptr,
-        offsets,
-        local_mask,
-        unpad_mask,
-        relative,
-        batch_size,
-        req_idx,
-        cp_size,
-        local_start,
-        padded_start,
-        real_start,
-        padded_position,
-        local_position,
-        global_position,
-        request_id,
-        restore_position,
-        cu_value,
-    ):
-        req_valid = req_idx < batch_size
-        req_len = tl.load(lengths_ptr + req_idx, mask=req_valid, other=0).to(tl.int64)
-        req_chunk = tl.load(chunk_lengths_ptr + req_idx, mask=req_valid, other=0).to(
-            tl.int64
-        )
-        prefix = tl.load(prefixes_ptr + req_idx, mask=req_valid, other=0).to(tl.int64)
-        padded_len = req_chunk * cp_size
-
-        is_local_request = (
-            local_mask
-            & req_valid
-            & (offsets >= local_start)
-            & (offsets < local_start + req_chunk)
-        )
-        max_real_position = tl.maximum(req_len - 1, 0)
-        clamped_relative = tl.minimum(relative, max_real_position)
-        padded_position = tl.where(
-            is_local_request, padded_start + relative, padded_position
-        )
-        local_position = tl.where(is_local_request, clamped_relative, local_position)
-        global_position = tl.where(
-            is_local_request,
-            prefix + clamped_relative,
-            global_position,
-        )
-        request_id = tl.where(is_local_request, req_idx, request_id)
-
-        is_unpad_request = (
-            unpad_mask
-            & req_valid
-            & (offsets >= real_start)
-            & (offsets < real_start + req_len)
-        )
-        restore_position = tl.where(
-            is_unpad_request,
-            padded_start + offsets - real_start,
-            restore_position,
-        )
-        cu_value += tl.where(req_valid & (req_idx < offsets), req_len, 0)
-        return (
-            local_start + req_chunk,
-            padded_start + padded_len,
-            real_start + req_len,
-            padded_position,
-            local_position,
-            global_position,
-            request_id,
-            restore_position,
-            cu_value,
-        )
-
-    @triton.jit(
-        do_not_specialize=[
-            "total_tokens",
-            "total_local_kv",
-            "cp_size",
-            "owner_block_size",
-        ]
-    )
-    def _cp_restore_b1_kernel(
-        out_ptr,
-        total_tokens,
-        total_local_kv,
-        cp_size,
-        owner_block_size,
-        BLOCK: tl.constexpr,
-    ):
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
-            tl.int64
-        )
-        mask = offsets < total_tokens
-        block_idx = offsets // owner_block_size
-        owner = block_idx % cp_size
-        local_block_idx = block_idx // cp_size
-        local_pos = local_block_idx * owner_block_size + offsets % owner_block_size
-        restore = owner * total_local_kv + local_pos
-        tl.store(out_ptr + offsets, restore, mask=mask)
-
-    @triton.jit(
-        do_not_specialize=[
-            "total_tokens",
-            "total_local_kv",
-            "cp_size",
-            "owner_block_size",
-            "batch_size",
-        ]
-    )
+    @triton.jit(do_not_specialize=["tt", "tlk", "cs", "obs", "bs"])
     def _cp_restore_varlen_kernel(
-        lengths_ptr,
-        out_ptr,
-        total_tokens,
-        total_local_kv,
-        cp_size,
-        owner_block_size,
-        batch_size,
-        BATCH_BLOCK: tl.constexpr,
-        BLOCK: tl.constexpr,
+        lp, op, tt, tlk, cs, obs, bs, BB: tl.constexpr, B: tl.constexpr
     ):
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
-            tl.int64
+        off = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
+        m, vbox = off < tt, cs * obs
+        gs = tl.zeros((B,), dtype=tl.int64)
+        ls = tl.zeros((B,), dtype=tl.int64)
+        pos = tl.zeros((B,), dtype=tl.int64)
+        rls = tl.zeros((B,), dtype=tl.int64)
+        for rid in tl.static_range(0, BB):
+            v = rid < bs
+            rl = tl.load(lp + rid, mask=v, other=0).to(tl.int64)
+            ir = m & v & (off >= gs) & (off < gs + rl)
+            pos, rls = tl.where(ir, off - gs, pos), tl.where(ir, ls, rls)
+            gs += rl
+            ls += ((rl + vbox - 1) // vbox) * obs
+        blk = pos // obs
+        tl.store(
+            op + off, (blk % cs) * tlk + rls + (blk // cs) * obs + pos % obs, mask=m
         )
-        mask = offsets < total_tokens
-        global_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        local_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        position = tl.zeros((BLOCK,), dtype=tl.int64)
-        request_local_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        virtual_block_size = cp_size * owner_block_size
 
-        for req_id in tl.static_range(0, BATCH_BLOCK):
-            req_valid = req_id < batch_size
-            req_len = tl.load(lengths_ptr + req_id, mask=req_valid, other=0).to(
-                tl.int64
-            )
-            is_request = (
-                mask
-                & req_valid
-                & (offsets >= global_start)
-                & (offsets < global_start + req_len)
-            )
-            position = tl.where(is_request, offsets - global_start, position)
-            request_local_start = tl.where(is_request, local_start, request_local_start)
-            padded_local_len = (
-                (req_len + virtual_block_size - 1) // virtual_block_size
-            ) * owner_block_size
-            global_start += req_len
-            local_start += padded_local_len
-
-        block_idx = position // owner_block_size
-        owner = block_idx % cp_size
-        local_block_idx = block_idx // cp_size
-        local_pos = local_block_idx * owner_block_size + position % owner_block_size
-        restore = owner * total_local_kv + request_local_start + local_pos
-        tl.store(out_ptr + offsets, restore, mask=mask)
-
-    @triton.jit(do_not_specialize=["total_tokens"])
-    def _cp_positions_b1_kernel(
-        prefixes_ptr,
-        positions_ptr,
-        request_ids_ptr,
-        total_tokens,
-        BLOCK: tl.constexpr,
-    ):
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
-            tl.int64
-        )
-        mask = offsets < total_tokens
-        prefix = tl.load(prefixes_ptr).to(tl.int64)
-        tl.store(positions_ptr + offsets, prefix + offsets, mask=mask)
-        tl.store(request_ids_ptr + offsets, 0, mask=mask)
-
-    @triton.jit(do_not_specialize=["total_tokens", "batch_size"])
+    @triton.jit(do_not_specialize=["tt", "bs"])
     def _cp_positions_varlen_kernel(
-        lengths_ptr,
-        prefixes_ptr,
-        positions_ptr,
-        request_ids_ptr,
-        total_tokens,
-        batch_size,
-        BATCH_BLOCK: tl.constexpr,
-        BLOCK: tl.constexpr,
+        lp, pp, pos_p, rid_p, tt, bs, BB: tl.constexpr, B: tl.constexpr
     ):
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
-            tl.int64
-        )
-        mask = offsets < total_tokens
-        global_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        position = tl.zeros((BLOCK,), dtype=tl.int64)
-        request_id = tl.zeros((BLOCK,), dtype=tl.int64)
+        off = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
+        m = off < tt
+        gs = tl.zeros((B,), dtype=tl.int64)
+        pos = tl.zeros((B,), dtype=tl.int64)
+        rid = tl.zeros((B,), dtype=tl.int64)
+        for rx in tl.static_range(0, BB):
+            v = rx < bs
+            rl = tl.load(lp + rx, mask=v, other=0).to(tl.int64)
+            pf = tl.load(pp + rx, mask=v, other=0).to(tl.int64)
+            ir = m & v & (off >= gs) & (off < gs + rl)
+            pos, rid = tl.where(ir, pf + off - gs, pos), tl.where(ir, rx, rid)
+            gs += rl
+        tl.store(pos_p + off, pos, mask=m)
+        tl.store(rid_p + off, rid, mask=m)
 
-        for req_idx in tl.static_range(0, BATCH_BLOCK):
-            req_valid = req_idx < batch_size
-            req_len = tl.load(lengths_ptr + req_idx, mask=req_valid, other=0).to(
-                tl.int64
-            )
-            prefix = tl.load(prefixes_ptr + req_idx, mask=req_valid, other=0).to(
-                tl.int64
-            )
-            is_request = (
-                mask
-                & req_valid
-                & (offsets >= global_start)
-                & (offsets < global_start + req_len)
-            )
-            position = tl.where(is_request, prefix + offsets - global_start, position)
-            request_id = tl.where(is_request, req_idx, request_id)
-            global_start += req_len
-
-        tl.store(positions_ptr + offsets, position, mask=mask)
-        tl.store(request_ids_ptr + offsets, request_id, mask=mask)
-
-    @triton.jit(
-        do_not_specialize=[
-            "chunk_length",
-            "seq_len_full",
-            "cp_size",
-            "batch_size",
-        ]
-    )
+    @triton.jit(do_not_specialize=["cl", "sf", "cs", "bs"])
     def _cp_forward_metadata_kernel(
-        lengths_ptr,
-        chunk_lengths_ptr,
-        prefixes_ptr,
-        padding_mask_ptr,
-        restore_indices_ptr,
-        shuffle_indices_ptr,
-        relative_positions_ptr,
-        global_positions_ptr,
-        request_ids_ptr,
-        local_is_real_ptr,
-        unpad_restore_ptr,
-        cu_seqlens_ptr,
-        prefixes_out_ptr,
-        chunk_length,
-        seq_len_full,
-        cp_size,
-        batch_size,
-        BATCH_BLOCK: tl.constexpr,
-        B64_LOOP_UNROLL: tl.constexpr,
-        BLOCK: tl.constexpr,
+        lp,
+        cp,
+        pp,
+        pmp,
+        rip,
+        sip,
+        rp,
+        gp,
+        ridp,
+        lrp,
+        urp,
+        cup,
+        pop,
+        cl,
+        sf,
+        cs,
+        bs,
+        BB: tl.constexpr,
+        UNR: tl.constexpr,
+        B: tl.constexpr,
     ):
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
-            tl.int64
-        )
-        local_mask = offsets < chunk_length
-        unpad_mask = offsets < seq_len_full
-
-        local_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        padded_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        real_start = tl.zeros((BLOCK,), dtype=tl.int64)
-        padded_position = tl.zeros((BLOCK,), dtype=tl.int64)
-        local_position = tl.zeros((BLOCK,), dtype=tl.int64)
-        global_position = tl.zeros((BLOCK,), dtype=tl.int64)
-        request_id = tl.zeros((BLOCK,), dtype=tl.int32)
-        restore_position = tl.zeros((BLOCK,), dtype=tl.int64)
-        cu_value = tl.zeros((BLOCK,), dtype=tl.int64)
-        relative = tl.load(shuffle_indices_ptr + offsets, mask=local_mask, other=0).to(
-            tl.int64
-        )
-
-        if BATCH_BLOCK == 64:
-            for req_idx in tl.range(
-                0,
-                batch_size,
-                loop_unroll_factor=B64_LOOP_UNROLL,
-            ):
-                (
-                    local_start,
-                    padded_start,
-                    real_start,
-                    padded_position,
-                    local_position,
-                    global_position,
-                    request_id,
-                    restore_position,
-                    cu_value,
-                ) = _cp_forward_metadata_step(
-                    lengths_ptr,
-                    chunk_lengths_ptr,
-                    prefixes_ptr,
-                    offsets,
-                    local_mask,
-                    unpad_mask,
-                    relative,
-                    batch_size,
-                    req_idx,
-                    cp_size,
-                    local_start,
-                    padded_start,
-                    real_start,
-                    padded_position,
-                    local_position,
-                    global_position,
-                    request_id,
-                    restore_position,
-                    cu_value,
+        off = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
+        lm, um = off < cl, off < sf
+        ls = tl.zeros((B,), dtype=tl.int64)
+        ps = tl.zeros((B,), dtype=tl.int64)
+        rs = tl.zeros((B,), dtype=tl.int64)
+        ppos = tl.zeros((B,), dtype=tl.int64)
+        lpos = tl.zeros((B,), dtype=tl.int64)
+        gpos = tl.zeros((B,), dtype=tl.int64)
+        rpos = tl.zeros((B,), dtype=tl.int64)
+        cu = tl.zeros((B,), dtype=tl.int64)
+        rid = tl.zeros((B,), dtype=tl.int32)
+        rel = tl.load(sip + off, mask=lm, other=0).to(tl.int64)
+        if BB == 64:
+            for r in tl.range(0, bs, loop_unroll_factor=UNR):
+                rv = r < bs
+                rl = tl.load(lp + r, mask=rv, other=0).to(tl.int64)
+                rc = tl.load(cp + r, mask=rv, other=0).to(tl.int64)
+                pf = tl.load(pp + r, mask=rv, other=0).to(tl.int64)
+                isl = lm & rv & (off >= ls) & (off < ls + rc)
+                cr = tl.minimum(rel, tl.maximum(rl - 1, 0))
+                isu = um & rv & (off >= rs) & (off < rs + rl)
+                ls, ps, rs = ls + rc, ps + rc * cs, rs + rl
+                ppos, lpos, gpos = (
+                    tl.where(isl, ps - rc * cs + rel, ppos),
+                    tl.where(isl, cr, lpos),
+                    tl.where(isl, pf + cr, gpos),
                 )
+                rid, rpos = tl.where(isl, r, rid), tl.where(
+                    isu, ps - rc * cs + off - (rs - rl), rpos
+                )
+                cu += tl.where(rv & (r < off), rl, 0)
         else:
-            for req_idx in tl.static_range(0, BATCH_BLOCK):
-                (
-                    local_start,
-                    padded_start,
-                    real_start,
-                    padded_position,
-                    local_position,
-                    global_position,
-                    request_id,
-                    restore_position,
-                    cu_value,
-                ) = _cp_forward_metadata_step(
-                    lengths_ptr,
-                    chunk_lengths_ptr,
-                    prefixes_ptr,
-                    offsets,
-                    local_mask,
-                    unpad_mask,
-                    relative,
-                    batch_size,
-                    req_idx,
-                    cp_size,
-                    local_start,
-                    padded_start,
-                    real_start,
-                    padded_position,
-                    local_position,
-                    global_position,
-                    request_id,
-                    restore_position,
-                    cu_value,
+            for r in tl.static_range(0, BB):
+                rv = r < bs
+                rl = tl.load(lp + r, mask=rv, other=0).to(tl.int64)
+                rc = tl.load(cp + r, mask=rv, other=0).to(tl.int64)
+                pf = tl.load(pp + r, mask=rv, other=0).to(tl.int64)
+                isl = lm & rv & (off >= ls) & (off < ls + rc)
+                cr = tl.minimum(rel, tl.maximum(rl - 1, 0))
+                isu = um & rv & (off >= rs) & (off < rs + rl)
+                ppos, lpos, gpos = (
+                    tl.where(isl, ps + rel, ppos),
+                    tl.where(isl, cr, lpos),
+                    tl.where(isl, pf + cr, gpos),
                 )
-
-        is_real = tl.load(padding_mask_ptr + padded_position, mask=local_mask, other=0)
-        restore = tl.load(
-            restore_indices_ptr + restore_position,
-            mask=unpad_mask,
-            other=0,
-        ).to(tl.int64)
-        tl.store(
-            relative_positions_ptr + offsets,
-            padded_position,
-            mask=local_mask,
-        )
-        tl.store(
-            global_positions_ptr + offsets,
-            global_position,
-            mask=local_mask,
-        )
-        tl.store(request_ids_ptr + offsets, request_id, mask=local_mask)
-        tl.store(local_is_real_ptr + offsets, is_real != 0, mask=local_mask)
-        tl.store(unpad_restore_ptr + offsets, restore, mask=unpad_mask)
-        tl.store(
-            cu_seqlens_ptr + offsets,
-            cu_value.to(tl.int32),
-            mask=offsets < batch_size + 1,
-        )
-        prefix_mask = offsets < batch_size
-        prefix_value = tl.load(prefixes_ptr + offsets, mask=prefix_mask, other=0).to(
-            tl.int64
-        )
-        tl.store(prefixes_out_ptr + offsets, prefix_value, mask=prefix_mask)
+                rid, rpos = tl.where(isl, r, rid), tl.where(isu, ps + off - rs, rpos)
+                ls, ps, rs = ls + rc, ps + rc * cs, rs + rl
+                cu += tl.where(rv & (r < off), rl, 0)
+        tl.store(rp + off, ppos, mask=lm)
+        tl.store(gp + off, gpos, mask=lm)
+        tl.store(ridp + off, rid, mask=lm)
+        tl.store(lrp + off, tl.load(pmp + ppos, mask=lm, other=0) != 0, mask=lm)
+        tl.store(urp + off, tl.load(rip + rpos, mask=um, other=0).to(tl.int64), mask=um)
+        tl.store(cup + off, cu.to(tl.int32), mask=off < bs + 1)
+        pm = off < bs
+        tl.store(pop + off, tl.load(pp + off, mask=pm, other=0).to(tl.int64), mask=pm)
 
 
 def cp_metadata_fusion_supported() -> bool:
     return _TRITON_AVAILABLE
 
 
-def _batch_block(batch_size: int) -> int:
-    """Return the bounded Triton specialization used by a runtime batch."""
-    return int(triton.next_power_of_2(int(batch_size)))
+def _batch_block(bs: int) -> int:
+    return int(triton.next_power_of_2(int(bs)))
+
+
+def _ok_1d(
+    t: torch.Tensor, dev: torch.device, dtypes: tuple = (torch.int32, torch.int64)
+) -> bool:
+    return (
+        t.is_cuda
+        and t.dim() == 1
+        and t.is_contiguous()
+        and t.device == dev
+        and t.dtype in dtypes
+    )
 
 
 def _supported(lengths: torch.Tensor) -> bool:
     return (
-        cp_metadata_fusion_supported()
-        and lengths.is_cuda
-        and lengths.dim() == 1
-        and lengths.dtype in (torch.int32, torch.int64)
-        and lengths.is_contiguous()
+        _TRITON_AVAILABLE
+        and _ok_1d(lengths, lengths.device)
         and 0 < int(lengths.numel()) <= _MAX_BATCH
     )
 
@@ -422,94 +195,64 @@ def try_build_cp_restore_indices(
     total_tokens: int,
     total_local_kv: int,
 ) -> Optional[torch.Tensor]:
-    """Return a one-launch restore tensor, or ``None`` for the torch fallback."""
     if (
         not _supported(lengths)
-        or int(cp_size) <= 0
-        or int(owner_block_size) <= 0
-        or int(total_tokens) < 0
-        or int(total_local_kv) < 0
+        or cp_size <= 0
+        or owner_block_size <= 0
+        or total_tokens < 0
+        or total_local_kv < 0
     ):
         return None
-    total_tokens = int(total_tokens)
-    if total_tokens == 0:
-        return torch.empty(0, dtype=torch.int64, device=lengths.device)
-    out = torch.empty(total_tokens, dtype=torch.int64, device=lengths.device)
-    grid = (triton.cdiv(total_tokens, _BLOCK_SIZE),)
-    batch_size = int(lengths.numel())
-    if batch_size == 1:
-        _cp_restore_b1_kernel[grid](
-            out,
-            total_tokens,
-            int(total_local_kv),
-            int(cp_size),
-            int(owner_block_size),
-            BLOCK=_BLOCK_SIZE,
-            num_warps=4,
-        )
-    else:
-        _cp_restore_varlen_kernel[grid](
+    tt, bs = int(total_tokens), int(lengths.numel())
+    out = torch.empty(tt, dtype=torch.int64, device=lengths.device)
+    if tt > 0:
+        g = (triton.cdiv(tt, _BLOCK_SIZE),)
+        fast_launch(
+            _cp_restore_varlen_kernel,
+            g,
             lengths,
             out,
-            total_tokens,
+            tt,
             int(total_local_kv),
             int(cp_size),
             int(owner_block_size),
-            batch_size,
-            BATCH_BLOCK=_batch_block(batch_size),
-            BLOCK=_BLOCK_SIZE,
+            bs,
+            BB=_batch_block(bs),
+            B=_BLOCK_SIZE,
             num_warps=4,
         )
     return out
 
 
 def try_build_cp_full_prefill_positions(
-    lengths: torch.Tensor,
-    prefixes: torch.Tensor,
-    *,
-    total_tokens: int,
+    lengths: torch.Tensor, prefixes: torch.Tensor, *, total_tokens: int
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Return fused ``(positions, request_ids)``, or ``None`` as fallback."""
     if (
         not _supported(lengths)
-        or not prefixes.is_cuda
-        or prefixes.dim() != 1
+        or not _ok_1d(prefixes, lengths.device)
         or prefixes.numel() != lengths.numel()
-        or prefixes.device != lengths.device
-        or prefixes.dtype not in (torch.int32, torch.int64)
-        or not prefixes.is_contiguous()
         or int(total_tokens) < 0
     ):
         return None
-    total_tokens = int(total_tokens)
-    positions = torch.empty(total_tokens, dtype=torch.int64, device=lengths.device)
-    request_ids = torch.empty_like(positions)
-    if total_tokens == 0:
-        return positions, request_ids
-    grid = (triton.cdiv(total_tokens, _BLOCK_SIZE),)
-    batch_size = int(lengths.numel())
-    if batch_size == 1:
-        _cp_positions_b1_kernel[grid](
-            prefixes,
-            positions,
-            request_ids,
-            total_tokens,
-            BLOCK=_BLOCK_SIZE,
-            num_warps=4,
-        )
-    else:
-        _cp_positions_varlen_kernel[grid](
+    tt, bs = int(total_tokens), int(lengths.numel())
+    pos = torch.empty(tt, dtype=torch.int64, device=lengths.device)
+    rids = torch.empty_like(pos)
+    if tt > 0:
+        g = (triton.cdiv(tt, _BLOCK_SIZE),)
+        fast_launch(
+            _cp_positions_varlen_kernel,
+            g,
             lengths,
             prefixes,
-            positions,
-            request_ids,
-            total_tokens,
-            batch_size,
-            BATCH_BLOCK=_batch_block(batch_size),
-            BLOCK=_BLOCK_SIZE,
+            pos,
+            rids,
+            tt,
+            bs,
+            BB=_batch_block(bs),
+            B=_BLOCK_SIZE,
             num_warps=4,
         )
-    return positions, request_ids
+    return pos, rids
 
 
 def try_build_cp_forward_metadata(
@@ -525,8 +268,7 @@ def try_build_cp_forward_metadata(
     chunk_length: int,
     seq_len_full: int,
 ) -> Optional[Tuple[torch.Tensor, ...]]:
-    """Build all pre-embedding CP metadata with one CUDA launch."""
-    tensors = (
+    l, cl_, pf, pm, ri, si = (
         lengths,
         chunk_lengths,
         prefixes,
@@ -534,92 +276,64 @@ def try_build_cp_forward_metadata(
         restore_indices,
         shuffle_indices,
     )
-    batch_size = int(lengths.numel())
+    bs, cs, cl, sf, dev = (
+        int(l.numel()),
+        int(cp_size),
+        int(chunk_length),
+        int(seq_len_full),
+        l.device,
+    )
+    idt = (torch.int32, torch.int64)
     if (
-        not cp_metadata_fusion_supported()
-        or batch_size <= 0
-        or batch_size > _MAX_BATCH
-        or any(not tensor.is_cuda or tensor.dim() != 1 for tensor in tensors)
-        or any(not tensor.is_contiguous() for tensor in tensors)
-        or any(tensor.device != lengths.device for tensor in tensors[1:])
-        or any(
-            tensor.dtype not in (torch.int32, torch.int64)
-            for tensor in (
-                lengths,
-                chunk_lengths,
-                prefixes,
-                restore_indices,
-                shuffle_indices,
-            )
-        )
-        or padding_mask.dtype not in (torch.bool, torch.int32, torch.int64)
-        or int(chunk_lengths.numel()) != batch_size
-        or int(prefixes.numel()) < batch_size
-        or int(shuffle_indices.numel()) != int(chunk_length)
-        or int(padding_mask.numel()) != int(cp_size) * int(chunk_length)
-        or int(restore_indices.numel()) != int(padding_mask.numel())
-        or int(seq_len_full) > int(padding_mask.numel())
-        or int(cp_size) <= 1
-        or int(cp_rank) < 0
-        or int(cp_rank) >= int(cp_size)
+        not _TRITON_AVAILABLE
+        or not (0 < bs <= _MAX_BATCH)
+        or any(not _ok_1d(t, dev, idt) for t in (l, cl_, pf, ri, si))
+        or not _ok_1d(pm, dev, (torch.bool, *idt))
     ):
         return None
-
-    chunk_length = int(chunk_length)
-    seq_len_full = int(seq_len_full)
-    if chunk_length < 0 or seq_len_full < 0:
+    if (
+        int(cl_.numel()) != bs
+        or int(pf.numel()) < bs
+        or int(si.numel()) != cl
+        or int(pm.numel()) != cs * cl
+        or int(ri.numel()) != cs * cl
+        or sf > cs * cl
+        or cs <= 1
+        or not (0 <= int(cp_rank) < cs)
+        or cl < 0
+        or sf < 0
+    ):
         return None
-    relative_positions = torch.empty(
-        chunk_length, dtype=torch.int64, device=lengths.device
+    i64, i32 = torch.int64, torch.int32
+    rel, gpos = torch.empty(cl, dtype=i64, device=dev), torch.empty(
+        cl, dtype=i64, device=dev
     )
-    global_positions = torch.empty_like(relative_positions)
-    request_ids = torch.empty(chunk_length, dtype=torch.int32, device=lengths.device)
-    local_is_real = torch.empty(chunk_length, dtype=torch.bool, device=lengths.device)
-    unpad_restore = torch.empty(seq_len_full, dtype=torch.int64, device=lengths.device)
-    cu_seqlens = torch.empty(batch_size + 1, dtype=torch.int32, device=lengths.device)
-    prefixes_out = torch.empty(batch_size, dtype=torch.int64, device=lengths.device)
-    total_rows = max(chunk_length, seq_len_full, batch_size + 1)
-    if total_rows == 0:
-        return (
-            relative_positions,
-            global_positions,
-            request_ids,
-            local_is_real,
-            unpad_restore,
-            cu_seqlens,
-            prefixes_out,
+    rids, real = torch.empty(cl, dtype=i32, device=dev), torch.empty(
+        cl, dtype=torch.bool, device=dev
+    )
+    unpad, cu, p_out = (
+        torch.empty(sf, dtype=i64, device=dev),
+        torch.empty(bs + 1, dtype=i32, device=dev),
+        torch.empty(bs, dtype=i64, device=dev),
+    )
+    tot = max(cl, sf, bs + 1)
+    if tot > 0:
+        ins, outs = (l, cl_, pf, pm, ri, si), (rel, gpos, rids, real, unpad, cu, p_out)
+        kw = dict(
+            BB=_batch_block(bs),
+            UNR=_FORWARD_B64_LOOP_UNROLL,
+            B=_BLOCK_SIZE,
+            num_warps=4,
         )
-    batch_block = _batch_block(batch_size)
-    grid = (triton.cdiv(total_rows, _BLOCK_SIZE),)
-    _cp_forward_metadata_kernel[grid](
-        lengths,
-        chunk_lengths,
-        prefixes,
-        padding_mask,
-        restore_indices,
-        shuffle_indices,
-        relative_positions,
-        global_positions,
-        request_ids,
-        local_is_real,
-        unpad_restore,
-        cu_seqlens,
-        prefixes_out,
-        chunk_length,
-        seq_len_full,
-        int(cp_size),
-        batch_size,
-        BATCH_BLOCK=batch_block,
-        B64_LOOP_UNROLL=_FORWARD_B64_LOOP_UNROLL,
-        BLOCK=_BLOCK_SIZE,
-        num_warps=4,
-    )
-    return (
-        relative_positions,
-        global_positions,
-        request_ids,
-        local_is_real,
-        unpad_restore,
-        cu_seqlens,
-        prefixes_out,
-    )
+        fast_launch(
+            _cp_forward_metadata_kernel,
+            (triton.cdiv(tot, _BLOCK_SIZE),),
+            *ins,
+            *outs,
+            cl,
+            sf,
+            cs,
+            bs,
+            **kw,
+        )
+    return rel, gpos, rids, real, unpad, cu, p_out
