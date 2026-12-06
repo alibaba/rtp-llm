@@ -53,6 +53,10 @@ public:
 
     bool updateEplbConfig(const EPLBConfig& config) override;
 
+    int lastExecutedGraphBatch() const override {
+        return last_executed_graph_batch_;
+    }
+
     bool supportsCoordinatedSchedule() const {
         return !useStreamAsync() && !useDropBroadSync() && !useDeviceInput();
     }
@@ -120,8 +124,9 @@ private:
     bool qwen4_decode_lookahead_ = false;
 
     bool                  is_propose_          = false;
-    int                   propose_model_index_ = 0;
-    int                   tp_rank_             = 0;
+    int                   propose_model_index_       = 0;
+    int                   tp_rank_                   = 0;
+    int                   last_executed_graph_batch_ = -1;
     ParallelismConfig     parallelism_config_;
     RoleType              role_type_ = RoleType::PDFUSION;
     std::function<void()> profile_step_start_;

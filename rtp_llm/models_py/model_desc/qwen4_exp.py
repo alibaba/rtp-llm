@@ -1882,7 +1882,41 @@ class Qwen4ExpModel(Qwen35Model):
             capture = getattr(self, "_route_capture", None)
             if capture is not None:
                 capture.begin(inputs.input_ids.numel())
+            step_scope = nullcontext()
+            if (
+                torch.autograd._profiler_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                attn_map = get_attention_inputs_value(inputs)
+                attn0 = (
+                    next(iter(attn_map.values()), None)
+                    if isinstance(attn_map, dict)
+                    else attn_map
+                )
+                is_prefill = bool(getattr(attn0, "is_prefill", False))
+                is_graph = bool(getattr(attn0, "is_s_padded", False))
+                in_len = getattr(attn0, "input_lengths", None)
+                seq_len = getattr(attn0, "sequence_lengths", None)
+                bs = (
+                    int(in_len.numel())
+                    if in_len is not None and isinstance(in_len, torch.Tensor)
+                    else 0
+                )
+                sk_max = (
+                    int(seq_len.max().item())
+                    if seq_len is not None
+                    and isinstance(seq_len, torch.Tensor)
+                    and seq_len.numel() > 0
+                    and seq_len.device.type == "cpu"
+                    else 0
+                )
+                num_tok = int(inputs.input_ids.numel())
+                step_scope = torch.profiler.record_function(
+                    f"rtp_step[mode={'P' if is_prefill else 'D'},"
+                    f"cg={int(is_graph)},b={bs},t={num_tok},sk_max={sk_max}]"
+                )
             with (
+                step_scope,
                 prefill_geometry_scope(self, inputs, fmha_impl),
                 self._mega_moe_prefill_scope(inputs, fmha_impl),
             ):

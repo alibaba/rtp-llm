@@ -686,6 +686,13 @@ size_t KVCacheManager::totalBlocksNum() const {
     return coordinator_manager_->totalBlocksNum();
 }
 
+std::pair<size_t, size_t> KVCacheManager::linearBlocksSummary() const {
+    if (!coordinator_manager_) {
+        return {0, 0};
+    }
+    return coordinator_manager_->linearBlocksSummary();
+}
+
 size_t KVCacheManager::maxAvailableTokensNum() const {
     return coordinator_manager_->maxAvailableTokensNum();
 }

@@ -2561,6 +2561,20 @@ size_t CoordinatorCacheManager::totalBlocksNum() const {
     return total;
 }
 
+std::pair<size_t, size_t> CoordinatorCacheManager::linearBlocksSummary() const {
+    size_t available = 0;
+    size_t total     = 0;
+    const auto& groups = config_.topology().groups();
+    for (size_t group_id = 0; group_id < group_block_pools_.size() && group_id < groups.size(); ++group_id) {
+        if (groups[group_id].policy.group_type != CacheGroupType::LINEAR || !group_block_pools_[group_id]) {
+            continue;
+        }
+        available += group_block_pools_[group_id]->availableBlocksNum();
+        total += group_block_pools_[group_id]->totalBlocksNum();
+    }
+    return {available, total};
+}
+
 size_t CoordinatorCacheManager::maxAvailableTokensNum() const {
     return minTokenCapacity(/*use_available_blocks=*/false, /*full_groups_only=*/true);
 }

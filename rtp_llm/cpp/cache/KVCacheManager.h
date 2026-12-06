@@ -128,6 +128,7 @@ public:
     size_t      reserveBlocksNum() const;
     size_t      availableTokensNum() const;
     size_t      totalBlocksNum() const;
+    std::pair<size_t, size_t> linearBlocksSummary() const;
     size_t      maxAvailableTokensNum() const;
     size_t maxHostBackedPromptTokens() const;
     size_t      backingBytes() const;

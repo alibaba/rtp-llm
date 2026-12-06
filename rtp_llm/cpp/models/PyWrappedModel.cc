@@ -1168,6 +1168,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         }
         const bool can_run_graph = !capture_hidden_states && enable_cuda_graph_ && graph_runner != nullptr
                                    && graph_runner->canRun(py_model_inputs, graph_state);
+        const int executed_graph_batch = can_run_graph ? graph_state.current_real_graph_bs : 0;
         if (!capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
             generation_prefill_cuda_graph_status =
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?
@@ -1176,7 +1177,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         }
         if (can_run_graph) {
             py::gil_scoped_acquire gil;
-            RTP_LLM_PROFILE_SCOPE("py_model.forward(cuda_graph)");
+            RTP_LLM_PROFILE_SCOPE_DYNAMIC("py_model.forward(cuda_graph,b=%ld,graph_bs=%d)",
+                                          static_cast<long>(inputs.input_lengths.size(0)),
+                                          graph_state.current_real_graph_bs);
             RTP_LLM_LOG_DEBUG(
                 "[PyWrappedModel] using CUDA graph forward, is_target_verify=%d, is_prefill=%d, graph_bs=%d",
                 py_model_inputs.attention_inputs.is_target_verify,
@@ -1195,7 +1198,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 inputs.record_execution_id);
         } else {
             py::gil_scoped_acquire gil;
-            RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");
+            RTP_LLM_PROFILE_SCOPE_DYNAMIC("py_model.forward(normal,prefill=%d,b=%ld,t=%ld)",
+                                          static_cast<int>(py_model_inputs.attention_inputs.is_prefill),
+                                          static_cast<long>(inputs.input_lengths.size(0)),
+                                          static_cast<long>(token_ids.numel()));
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d, exec_id=%ld",
                               py_model_inputs.attention_inputs.is_target_verify,
                               py_model_inputs.attention_inputs.is_prefill,
@@ -1215,13 +1221,14 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         cache_store_write_cycle.finish(publish_cache_store);
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
-        auto attach_model_outputs = [&py_model_outputs](GptModelOutputs outputs) {
+        auto attach_model_outputs = [&py_model_outputs, executed_graph_batch](GptModelOutputs outputs) {
             if (py_model_outputs.mtp_target_hidden_states.defined()) {
                 outputs.mtp_target_hidden_states = py_model_outputs.mtp_target_hidden_states;
             }
-            outputs.routed_experts   = py_model_outputs.routed_experts;
-            outputs.qsa_host_row_errors = py_model_outputs.qsa_host_row_errors;
-            outputs.pp_intermediates = py_model_outputs.pp_intermediates;
+            outputs.routed_experts       = py_model_outputs.routed_experts;
+            outputs.qsa_host_row_errors  = py_model_outputs.qsa_host_row_errors;
+            outputs.pp_intermediates     = py_model_outputs.pp_intermediates;
+            outputs.executed_graph_batch = executed_graph_batch;
             return outputs;
         };
         if (!py_model_outputs.pp_intermediates.empty()) {

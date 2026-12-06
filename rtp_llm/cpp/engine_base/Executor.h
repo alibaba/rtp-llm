@@ -133,6 +133,12 @@ public:
         return false;
     }
 
+    // Actual CUDA Graph bucket executed in the most recent process() call
+    // (>0 = captured bucket, 0 = eager, -1 = not recorded).
+    virtual int lastExecutedGraphBatch() const {
+        return -1;
+    }
+
 public:
 };
 

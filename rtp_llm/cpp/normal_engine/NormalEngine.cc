@@ -1328,7 +1328,7 @@ absl::Status NormalEngine::step() try {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     std::vector<std::pair<GenerateStreamPtr, int>> measurement_lengths;
     int     measurement_prefill = 0, measurement_decode = 0, measurement_fake = 0;
-    int64_t measurement_input_tokens = 0;
+    int64_t measurement_input_tokens = 0, measurement_uncached_input_tokens = 0;
     if (schedule_trace) {
         for (const auto& stream : streams) {
             if (stream->isFakeStream()) {
@@ -1339,6 +1339,7 @@ absl::Status NormalEngine::step() try {
             if (stream->isContextStream()) {
                 ++measurement_prefill;
                 measurement_input_tokens += stream->inputLength();
+                measurement_uncached_input_tokens += std::max<int64_t>(0, stream->contextLength());
             } else {
                 ++measurement_decode;
             }
@@ -1349,13 +1350,17 @@ absl::Status NormalEngine::step() try {
     const int64_t model_step_id      = schedule_trace ? ++trace_model_step_id_ : 0;
     if (schedule_trace) {
         const auto observation = scheduler_->lastScheduleObservation();
+        const auto linear_blocks = resource_context_.cache_manager
+                                       ? resource_context_.cache_manager->linearBlocksSummary()
+                                       : std::pair<size_t, size_t>{0, 0};
         RTP_LLM_LOG_INFO("SCHEDULE_TRACE v=1 event=begin run=%s rank=%d control_epoch=%ld model_step_id=%ld "
                          "epoch_scope=%s global_plan=%s start_us=%ld execute_start_us=%ld "
                          "snapshot_valid=%d intent=%s waiting=%ld loading=%ld running=%ld pending=%ld "
                          "kv_available=%ld kv_reserved=%ld reject_batch=%ld reject_tokens=%ld reject_kv=%ld "
                          "committed_prefill=%ld committed_decode=%ld committed_input_tokens=%ld "
                          "waiting_after=%ld loading_after=%ld oldest_waiting_us=%ld "
-                         "prefill=%d decode=%d fake=%d input_tokens=%ld graph_batch=-1 "
+                         "prefill=%d decode=%d fake=%d input_tokens=%ld uncached_input_tokens=%ld "
+                         "linear_available=%ld linear_total=%ld graph_batch=-1 "
                          "ready_prefill=%ld ready_decode=%ld oldest_ready_us=%ld decode_unserved_us=%ld "
                          "ready_mask=%ld commit_mask=%ld prepare_us=%ld control_us=%ld commit_us=%ld "
                          "cadence_adaptive=%ld cadence_reason=%s decode_peak=%ld low_decode_mask=%ld "
@@ -1393,6 +1398,9 @@ absl::Status NormalEngine::step() try {
                          measurement_decode,
                          measurement_fake,
                          measurement_input_tokens,
+                         measurement_uncached_input_tokens,
+                         static_cast<int64_t>(linear_blocks.first),
+                         static_cast<int64_t>(linear_blocks.second),
                          coordinated ? coordinated->lastPrepared().ready_prefill : -1L,
                          coordinated ? coordinated->lastPrepared().ready_decode : -1L,
                          coordinated ? coordinated->lastPrepared().oldest_ready_us : -1L,
@@ -1454,13 +1462,14 @@ absl::Status NormalEngine::step() try {
         }
         const auto completed_us = autil::TimeUtility::currentTimeInMicroSeconds();
         RTP_LLM_LOG_INFO("SCHEDULE_TRACE v=1 event=end run=%s rank=%d control_epoch=%ld model_step_id=%ld "
-                         "end_us=%ld output_tokens=%ld ok=%d timing=host_executor_wall",
+                         "end_us=%ld output_tokens=%ld graph_batch=%d ok=%d timing=host_executor_wall",
                          trace_run_id.c_str(),
                          parallelism_config.dp_rank,
                          control_epoch,
                          model_step_id,
                          completed_us,
                          emitted,
+                         executor_->lastExecutedGraphBatch(),
                          static_cast<int>(status.ok()));
     }
 

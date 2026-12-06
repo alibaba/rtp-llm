@@ -202,6 +202,9 @@ struct GptModelOutputs {
     // the readable fallback reason returned through AuxInfo.
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status{
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
+    // Actual CUDA Graph batch bucket executed by PyWrappedModel::forward
+    // (>0 = captured graph bucket size; 0 = eager forward; -1 = unknown).
+    int executed_graph_batch = -1;
     // Selected context rows; undefined when no handler ran on this step.
     torch::Tensor custom_output;
     // The dispatcher turns handler failures into per-stream execution errors.

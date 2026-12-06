@@ -167,6 +167,7 @@ public:
     virtual size_t               availableTokensNum() const;
     virtual size_t               totalTokensNum() const;
     virtual size_t               totalBlocksNum() const;
+    virtual std::pair<size_t, size_t> linearBlocksSummary() const;
     virtual size_t               maxAvailableTokensNum() const;
     size_t                       maxHostBackedPromptTokens() const;
     virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;

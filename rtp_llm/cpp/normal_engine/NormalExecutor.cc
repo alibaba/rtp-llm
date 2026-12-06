@@ -307,6 +307,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     auto wall_tps_active_guard =
         wall_tps_reporter_.makeActiveGuard(metrics_reporter_ && tp_rank_ == 0 && !warm_up_ && !streams.empty());
     GptModelInputs  model_input;
+    last_executed_graph_batch_ = -1;
     GptModelOutputs model_output;
     bool qsa_forward_failed = false;
     SamplerOutput   sampler_output;
@@ -511,7 +512,8 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         RETURN_IF_STATUS_ERROR(prepareLinearPrefill(model_input, stream_groups, parallelism_config_,
                                                    *cache_manager_, cache_completion, linear_copies));
         lookahead_lease.forward_started = lookahead;
-        model_output = std::move(model_->forward(model_input));
+        model_output               = std::move(model_->forward(model_input));
+        last_executed_graph_batch_ = model_output.executed_graph_batch;
         if (!hisparse) {
             if (!linear_copies.empty()) {
                 cache_manager_->blockBatchCopyByGroup(linear_copies);
