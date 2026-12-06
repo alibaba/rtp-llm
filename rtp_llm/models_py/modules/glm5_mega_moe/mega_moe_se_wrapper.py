@@ -13,17 +13,10 @@ from .mega_moe_wrapper import MegaMoeWrapper
 
 
 class MegaMoeSEWrapper(MegaMoeWrapper):
-    """Consume routed FP4/NVFP4 and shared FP8 checkpoint weights independently."""
+    """Consume routed FP4 and shared FP8 checkpoint weights independently."""
 
     def _get_mega_moe_cls(self):
         return GLM5MegaMoESE
-
-    def _get_nvfp4_mega_moe_cls(self):
-        if type(self) is MegaMoeSEWrapper:
-            from .mega_moe_nvfp4 import GLM5MegaMoENVFP4SE
-
-            return GLM5MegaMoENVFP4SE
-        return None
 
     def __init__(
         self,

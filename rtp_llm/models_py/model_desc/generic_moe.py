@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.quant_config import ModelOptFp4Config
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py import prefill_optimization as _prefill_optimization
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
@@ -272,6 +273,7 @@ class GenericMoeLayer(nn.Module):
             "gc_moe",
             "gc_moe_se",
         ):
+            is_modelopt_nvfp4 = isinstance(quant_config, ModelOptFp4Config)
             if moe_config.moe_strategy == "gc_moe_se":
                 from rtp_llm.models_py.modules.glm5_gc_moe.gc_moe_se_wrapper import (
                     GCMoeSEWrapper,
@@ -285,11 +287,18 @@ class GenericMoeLayer(nn.Module):
 
                 wrapper_cls = GCMoeWrapper
             elif moe_config.moe_strategy == "mega_moe_se":
-                from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_se_wrapper import (
-                    MegaMoeSEWrapper,
-                )
+                if is_modelopt_nvfp4:
+                    from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_nvfp4_wrapper import (
+                        MegaMoeNvfp4SEWrapper,
+                    )
 
-                wrapper_cls = MegaMoeSEWrapper
+                    wrapper_cls = MegaMoeNvfp4SEWrapper
+                else:
+                    from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_se_wrapper import (
+                        MegaMoeSEWrapper,
+                    )
+
+                    wrapper_cls = MegaMoeSEWrapper
             elif moe_config.moe_strategy == "mega_moe_fused":
                 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_fused_wrapper import (
                     MegaMoeFusedWrapper,
@@ -309,11 +318,18 @@ class GenericMoeLayer(nn.Module):
 
                 wrapper_cls = MegaMoeFp8Wrapper
             else:
-                from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_wrapper import (
-                    MegaMoeWrapper,
-                )
+                if is_modelopt_nvfp4:
+                    from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_nvfp4_wrapper import (
+                        MegaMoeNvfp4Wrapper,
+                    )
 
-                wrapper_cls = MegaMoeWrapper
+                    wrapper_cls = MegaMoeNvfp4Wrapper
+                else:
+                    from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_wrapper import (
+                        MegaMoeWrapper,
+                    )
+
+                    wrapper_cls = MegaMoeWrapper
 
             self.fused_moe = wrapper_cls(
                 config,

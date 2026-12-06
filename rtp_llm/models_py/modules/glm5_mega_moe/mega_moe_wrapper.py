@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 
 from rtp_llm.models_py.modules.dsv4.moe.moe_layer import resolve_moe_max_tokens_per_rank
+from rtp_llm.utils.model_weight import W
 
 from .mega_moe import GLM5MegaMoE
 
@@ -57,13 +58,6 @@ class MegaMoeWrapper(nn.Module):
     def _get_mega_moe_cls(self):
         return GLM5MegaMoE
 
-    def _get_nvfp4_mega_moe_cls(self):
-        if type(self) is MegaMoeWrapper:
-            from .mega_moe_nvfp4 import GLM5MegaMoENVFP4
-
-            return GLM5MegaMoENVFP4
-        return None
-
     def __init__(
         self,
         config,
@@ -74,7 +68,6 @@ class MegaMoeWrapper(nn.Module):
         max_generate_batch_size: int = 0,
     ):
         super().__init__()
-        from rtp_llm.utils.model_weight import W
 
         ep_size = parallelism_config.ep_size
         ep_rank = parallelism_config.ep_rank
@@ -156,19 +149,7 @@ class MegaMoeWrapper(nn.Module):
             )
             max_tokens_per_rank = resolved
 
-        has_w1_s2 = weights.get(W.moe_w1_s2) is not None
-        has_w2_s2 = weights.get(W.moe_w2_s2) is not None
-        if has_w1_s2 != has_w2_s2:
-            raise ValueError("Native NVFP4 requires both W1 and W2 projection scales")
-        if has_w1_s2:
-            mega_moe_cls = self._get_nvfp4_mega_moe_cls()
-            if mega_moe_cls is None:
-                raise ValueError(
-                    f"{type(self).__name__} does not support native NVFP4 weights"
-                )
-        else:
-            mega_moe_cls = self._get_mega_moe_cls()
-        self.mega_moe = mega_moe_cls.from_params(
+        self.mega_moe = self._get_mega_moe_cls().from_params(
             layer_id=layer_idx,
             dim=dim,
             moe_inter_dim=moe_inter_dim_raw,
@@ -180,6 +161,12 @@ class MegaMoeWrapper(nn.Module):
             max_tokens_per_rank=max_tokens_per_rank,
         )
 
+        self._setup_routed_weights(weights)
+        torch.cuda.empty_cache()
+
+        self.expert_num = n_routed_experts
+
+    def _setup_routed_weights(self, weights: Dict[str, torch.Tensor]) -> None:
         w1 = weights.pop(W.moe_w1, None)
         w2 = weights.pop(W.moe_w2, None)
         s1 = weights.pop(W.moe_s1, None)
@@ -192,17 +179,7 @@ class MegaMoeWrapper(nn.Module):
                 "quantization without checkpoint scales is not supported."
             )
 
-        if has_w1_s2:
-            self.mega_moe.setup_weights_from_nvfp4(
-                w1,
-                s1,
-                weights.pop(W.moe_w1_s2),
-                w2,
-                s2,
-                weights.pop(W.moe_w2_s2),
-            )
-            del w1, s1, w2, s2
-        elif w1.dtype == torch.int8 and w2.dtype == torch.int8:
+        if w1.dtype == torch.int8 and w2.dtype == torch.int8:
             self.mega_moe.setup_weights_from_fp4(
                 w1_w=w1,
                 w1_s=s1,
@@ -230,9 +207,6 @@ class MegaMoeWrapper(nn.Module):
                 "weights with checkpoint scales. "
                 f"Got moe_w1 dtype={w1.dtype}, moe_w2 dtype={w2.dtype}."
             )
-        torch.cuda.empty_cache()
-
-        self.expert_num = n_routed_experts
 
     def _forward_chunked(
         self,
@@ -277,6 +251,7 @@ class MegaMoeWrapper(nn.Module):
         return output
 
     supports_shared_mega_buf = True
+    supports_fp8_prepack = True
 
     def clone_for_cuda_graph(self, *, share_mega_buf: bool = False) -> "MegaMoeWrapper":
         clone = object.__new__(type(self))
@@ -287,10 +262,6 @@ class MegaMoeWrapper(nn.Module):
         clone.expert_num = self.expert_num
         clone._activation_clamp = self._activation_clamp
         return clone
-
-    @property
-    def supports_fp8_prepack(self) -> bool:
-        return callable(getattr(self.mega_moe, "prepacked_input_views", None))
 
     @property
     def topk_ids_dtype(self) -> torch.dtype:

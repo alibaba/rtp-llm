@@ -125,12 +125,10 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
                 _config(), parallelism, {}, layer_idx=0
             )
 
-    def test_nvfp4_wrapper_dispatch_and_fp8_prepack_contract(self):
+    def test_nvfp4_wrappers_and_fp8_prepack_contract(self):
         from rtp_llm.models_py.modules.glm5_mega_moe import (
-            mega_moe_fp8_se_wrapper,
-            mega_moe_fp8_wrapper,
-            mega_moe_fused_wrapper,
             mega_moe_nvfp4,
+            mega_moe_nvfp4_wrapper,
             mega_moe_wrapper,
         )
 
@@ -154,19 +152,32 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
                 W.ffn_s2: torch.ones((1, 1), dtype=torch.int32),
             }
 
-        # Routed-only MegaMoeWrapper dispatches to real GLM5MegaMoENVFP4.
+        self.assertTrue(mega_moe_wrapper.MegaMoeWrapper.supports_fp8_prepack)
+        self.assertTrue(mega_moe_se_wrapper.MegaMoeSEWrapper.supports_fp8_prepack)
+
+        # Routed-only MegaMoeNvfp4Wrapper binds real GLM5MegaMoENVFP4.
         routed_weights = _nvfp4_routed_weights()
+        expected_routed = (
+            routed_weights[W.moe_w1],
+            routed_weights[W.moe_s1],
+            routed_weights[W.moe_w1_s2],
+            routed_weights[W.moe_w2],
+            routed_weights[W.moe_s2],
+            routed_weights[W.moe_w2_s2],
+        )
         routed_calls = []
         with patch.object(
             mega_moe_nvfp4.GLM5MegaMoENVFP4,
             "setup_weights_from_nvfp4",
             lambda self, *args: routed_calls.append((self, args)),
         ):
-            routed_wrapper = mega_moe_wrapper.MegaMoeWrapper(
+            routed_wrapper = mega_moe_nvfp4_wrapper.MegaMoeNvfp4Wrapper(
                 _config(), _parallelism(), routed_weights, layer_idx=4
             )
         self.assertIs(type(routed_wrapper.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4)
         self.assertEqual(len(routed_calls), 1)
+        for actual, expected in zip(routed_calls[0][1], expected_routed, strict=True):
+            self.assertIs(actual, expected)
         self.assertEqual(len(routed_weights), 0)
         self.assertFalse(routed_wrapper.supports_fp8_prepack)
         with self.assertRaisesRegex(RuntimeError, "must be initialized"):
@@ -178,8 +189,16 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
         self.assertIs(type(routed_clone.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4)
         self.assertFalse(routed_clone.supports_fp8_prepack)
 
-        # MegaMoeSEWrapper dispatches to real GLM5MegaMoENVFP4SE.
+        # MegaMoeNvfp4SEWrapper binds real GLM5MegaMoENVFP4SE + FP8 shared expert.
         se_weights = {**_nvfp4_routed_weights(), **_fp8_shared_weights()}
+        expected_se_routed = (
+            se_weights[W.moe_w1],
+            se_weights[W.moe_s1],
+            se_weights[W.moe_w1_s2],
+            se_weights[W.moe_w2],
+            se_weights[W.moe_s2],
+            se_weights[W.moe_w2_s2],
+        )
         se_calls = {"routed": [], "shared": [], "warmed": 0}
         with (
             patch.object(
@@ -198,11 +217,15 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
                 lambda self: se_calls.__setitem__("warmed", se_calls["warmed"] + 1),
             ),
         ):
-            se_wrapper = mega_moe_se_wrapper.MegaMoeSEWrapper(
+            se_wrapper = mega_moe_nvfp4_wrapper.MegaMoeNvfp4SEWrapper(
                 _config(), _parallelism(), se_weights, layer_idx=5
             )
         self.assertIs(type(se_wrapper.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4SE)
         self.assertEqual(len(se_calls["routed"]), 1)
+        for actual, expected in zip(
+            se_calls["routed"][0][1], expected_se_routed, strict=True
+        ):
+            self.assertIs(actual, expected)
         self.assertEqual(len(se_calls["shared"]), 1)
         self.assertEqual(se_calls["warmed"], 1)
         self.assertEqual(len(se_weights), 0)
@@ -215,27 +238,6 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
         se_clone = se_wrapper.clone_for_cuda_graph(share_mega_buf=True)
         self.assertIs(type(se_clone.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4SE)
         self.assertFalse(se_clone.supports_fp8_prepack)
-
-        # Non-NVFP4 MegaMoeWrapper subclasses must not inherit NVFP4 dispatch.
-        for wrapper_cls in (
-            mega_moe_fp8_wrapper.MegaMoeFp8Wrapper,
-            mega_moe_fp8_se_wrapper.MegaMoeFp8SEWrapper,
-            mega_moe_fused_wrapper.MegaMoeFusedWrapper,
-        ):
-            with self.subTest(wrapper=wrapper_cls.__name__):
-                with self.assertRaisesRegex(
-                    ValueError, "does not support native NVFP4 weights"
-                ):
-                    wrapper_cls(
-                        _config(), _parallelism(), _nvfp4_routed_weights(), layer_idx=5
-                    )
-
-        incomplete = _nvfp4_routed_weights()
-        del incomplete[W.moe_w2_s2]
-        with self.assertRaisesRegex(ValueError, "both W1 and W2 projection scales"):
-            mega_moe_se_wrapper.MegaMoeSEWrapper(
-                _config(), _parallelism(), incomplete, layer_idx=5
-            )
 
 
 class MegaMoeSEBufferCompatibilityTest(unittest.TestCase):

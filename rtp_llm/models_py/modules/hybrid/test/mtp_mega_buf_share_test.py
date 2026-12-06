@@ -25,6 +25,10 @@ from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_fp8_wrapper import (
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_fused_wrapper import (
     MegaMoeFusedWrapper,
 )
+from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_nvfp4_wrapper import (
+    MegaMoeNvfp4SEWrapper,
+    MegaMoeNvfp4Wrapper,
+)
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_se_wrapper import MegaMoeSEWrapper
 from rtp_llm.models_py.modules.glm5_mega_moe.mega_moe_wrapper import MegaMoeWrapper
 
@@ -34,8 +38,8 @@ VARIANTS = (
     (mega_moe_fp8.GLM5MegaMoEFP8, MegaMoeFp8Wrapper),
     (mega_moe_fp8_se.GLM5MegaMoEFP8SE, MegaMoeFp8SEWrapper),
     (mega_moe_fused.GLM5MegaMoEFused, MegaMoeFusedWrapper),
-    (mega_moe_nvfp4.GLM5MegaMoENVFP4, MegaMoeWrapper),
-    (mega_moe_nvfp4.GLM5MegaMoENVFP4SE, MegaMoeSEWrapper),
+    (mega_moe_nvfp4.GLM5MegaMoENVFP4, MegaMoeNvfp4Wrapper),
+    (mega_moe_nvfp4.GLM5MegaMoENVFP4SE, MegaMoeNvfp4SEWrapper),
 )
 ALLOCATORS = (
     (mega_moe, "_get_or_create_cuda_graph_clone_buf"),
