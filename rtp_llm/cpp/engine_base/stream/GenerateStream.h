@@ -630,6 +630,18 @@ public:
         context_position_ids_ = std::move(context_position_ids);
     }
 
+    const std::vector<int32_t>& getEngramPromptTail() const {
+        return engram_prompt_tail_;
+    }
+
+    bool hasEngramPromptTail() const {
+        return !engram_prompt_tail_.empty();
+    }
+
+    void setEngramPromptTail(std::vector<int32_t> engram_prompt_tail) {
+        engram_prompt_tail_ = std::move(engram_prompt_tail);
+    }
+
     int64_t vocabSize() const {
         return vocab_size_;
     }
@@ -1341,6 +1353,7 @@ protected:
     bool return_all_hidden_states_ = false;
 
     std::optional<torch::Tensor> context_position_ids_;
+    std::vector<int32_t>         engram_prompt_tail_;
     PositionIdsStyle             mm_position_ids_style_;
 
     rtp_llm::DataType dtype_;

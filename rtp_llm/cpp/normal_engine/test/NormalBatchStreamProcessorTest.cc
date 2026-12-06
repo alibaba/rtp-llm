@@ -2339,6 +2339,62 @@ TEST_F(NormalBatchStreamProcessorTest, EngramSemanticWindowsViaConfigFlagAndMult
               (std::vector<int32_t>{66, 40, -1, -1}));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, EngramPdRemoteVitUsesSideChannelPromptTailAndFailsLoudlyWhenMissing) {
+    ModelConfig model_config;
+    model_config.max_seq_len                             = 128;
+    model_config.vocab_size                              = 1024;
+    model_config.mm_model_config.is_multimodal           = true;
+    model_config.attn_config.enable_engram_token_windows = true;
+    PDSepConfig decode_pd_config;
+    decode_pd_config.role_type = RoleType::DECODE;
+    NormalBatchStreamProcessor processor(
+        model_config, decode_pd_config, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
+
+    ResourceContext decode_rc;
+    decode_rc.role_type = RoleType::DECODE;
+
+    auto make_pd_decode_stream = [&](bool with_prompt_tail) {
+        auto query                               = std::make_shared<GenerateInput>();
+        query->input_ids                         = hostIntBuffer({10, 900, 901, 20});
+        query->generate_config                   = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation    = true;
+        query->multimodal_token_layout           = MultimodalTokenLayout{{{1, 2}}};
+        query->text_tokens_mask                  = torch::tensor({1, 0, 0, 1}, torch::kInt32);
+        auto stream                              = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, decode_rc, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setIsContextStream(false);
+        // Simulate Prefill first token appended by applyP2PSideChannel (seqLength = 5).
+        stream->complete_token_ids_->data(0)[4] = 55;
+        stream->complete_token_ids_->setSeqLength(5);
+        if (with_prompt_tail) {
+            stream->setEngramPromptTail({10, 111, 112, 20});
+        }
+        return stream;
+    };
+
+    // With engram_prompt_tail installed by P2P side-channel, Decode matches Prefill semantic IDs.
+    auto stream_with_tail = make_pd_decode_stream(/*with_prompt_tail=*/true);
+    {
+        std::list<GenerateStreamPtr> streams{stream_with_tail};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows), (std::vector<int32_t>{55, 20, 112, 111}));
+    }
+
+    // Without engram_prompt_tail, PD Remote ViT decode overlapping media fails loudly instead of diverging.
+    auto stream_missing_tail = make_pd_decode_stream(/*with_prompt_tail=*/false);
+    {
+        std::list<GenerateStreamPtr> streams{stream_missing_tail};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        EXPECT_THROW((void)processor.gatherModelInput(groups, holder), std::exception);
+    }
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
     ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;

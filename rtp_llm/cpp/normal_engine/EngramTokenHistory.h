@@ -34,17 +34,18 @@ inline void fillEngramTokenWindows(const std::vector<int32_t>& history,
 }
 
 // Resolve multimodal prompt positions into semantic vocabulary IDs (when
-// mm_extra_input carries per-media int32 semantic IDs) or -1 sentinel (when
-// text_tokens_mask marks non-text slots without mm_extra_input, e.g. Remote ViT
-// PD decode). Uses prompt-absolute fields on generateInput() so prefix reuse
-// and chunked prefill stay aligned with completeTokenIdsVec().
-inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
-                                           int                      batch_index,
-                                           int                      start_position,
-                                           size_t                   token_count,
-                                           int32_t*                 output) {
-    const auto* history_ptr  = stream->getCompleteTokenIds()->data(batch_index);
-    const auto  history_size = static_cast<size_t>(stream->seqLength());
+// mm_extra_input carries per-media int32 semantic IDs, or when PD Prefill
+// delivered the resolved 4-token prompt tail via engram_prompt_tail) or -1
+// sentinel (when text_tokens_mask marks non-text slots outside PD Remote ViT).
+// Uses prompt-absolute fields on generateInput() so prefix reuse and chunked
+// prefill stay aligned with completeTokenIdsVec().
+inline void fillSemanticEngramTokenWindows(const GenerateStream& stream,
+                                           int                   batch_index,
+                                           int                   start_position,
+                                           size_t                token_count,
+                                           int32_t*              output) {
+    const auto* history_ptr  = stream.getCompleteTokenIds()->data(batch_index);
+    const auto  history_size = static_cast<size_t>(stream.seqLength());
     if (start_position < 0 || static_cast<size_t>(start_position) + token_count > history_size) {
         throw std::invalid_argument("Engram token window exceeds complete request history");
     }
@@ -52,11 +53,14 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
         return;
     }
 
-    const auto& gen_input = stream->generateInput();
-    const bool  has_extra = gen_input && gen_input->mm_extra_input.has_value() && !gen_input->mm_extra_input->empty();
-    const bool  has_mask  = gen_input && gen_input->text_tokens_mask.has_value()
-                          && gen_input->text_tokens_mask->defined() && gen_input->text_tokens_mask->numel() > 0;
-    if (!has_extra && !has_mask) {
+    const auto& gen_input       = stream.generateInput();
+    const bool  has_extra       = gen_input && gen_input->mm_extra_input.has_value()
+                                  && !gen_input->mm_extra_input->empty();
+    const bool  has_prompt_tail = stream.hasEngramPromptTail();
+    const bool  has_mask        = gen_input && gen_input->text_tokens_mask.has_value()
+                                  && gen_input->text_tokens_mask->defined()
+                                  && gen_input->text_tokens_mask->numel() > 0;
+    if (!has_extra && !has_prompt_tail && !has_mask) {
         fillEngramTokenWindows(history_ptr, history_size, start_position, token_count, output);
         return;
     }
@@ -67,7 +71,7 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
 
     if (has_extra) {
         const auto&         extra   = *gen_input->mm_extra_input;
-        const torch::Tensor mm_locs = stream->multimodalLocations();
+        const torch::Tensor mm_locs = stream.multimodalLocations();
         RTP_LLM_CHECK_WITH_INFO(mm_locs.defined() && mm_locs.numel() == static_cast<int64_t>(extra.size()),
                                 "semantic Engram token windows require mm_locs (%ld) to match mm_extra_input (%zu)",
                                 mm_locs.defined() ? mm_locs.numel() : -1L,
@@ -94,7 +98,30 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
                 }
             }
         }
+    } else if (has_prompt_tail) {
+        const auto& tail = stream.getEngramPromptTail();
+        RTP_LLM_CHECK_WITH_INFO(
+            tail.size() == 4, "semantic Engram prompt tail must have 4 entries, got %zu", tail.size());
+        const int prompt_len  = stream.inputLength();
+        const int prompt_end  = std::min(win_end, prompt_len);
+        const int tail_origin = prompt_len - static_cast<int>(tail.size());
+        if (win_start < prompt_end) {
+            RTP_LLM_CHECK_WITH_INFO(
+                win_start >= tail_origin,
+                "semantic Engram prompt tail (origin=%d, prompt_len=%d) does not cover window start %d",
+                tail_origin,
+                prompt_len,
+                win_start);
+            for (int pos = win_start; pos < prompt_end; ++pos) {
+                window_tokens[pos - win_start] = tail[pos - tail_origin];
+            }
+        }
     } else if (has_mask) {
+        const bool pd_remote_vit_decode = !stream.isContextStream()
+                                          && stream.resourceContext().role_type == RoleType::DECODE
+                                          && gen_input->generate_config
+                                          && gen_input->generate_config->pd_separation
+                                          && gen_input->multimodal_token_layout.has_value();
         auto mask_cpu =
             (gen_input->text_tokens_mask->is_cuda() ? gen_input->text_tokens_mask->cpu() : *gen_input->text_tokens_mask)
                 .contiguous();
@@ -105,6 +132,11 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
         const int   mask_end = std::min(win_end, static_cast<int>(mask_cpu.numel()));
         for (int pos = win_start; pos < mask_end; ++pos) {
             if (mask_ptr[pos] == 0) {
+                RTP_LLM_CHECK_WITH_INFO(
+                    !pd_remote_vit_decode,
+                    "PD Remote ViT decode engram window overlaps multimodal prompt at position %d "
+                    "without semantic engram_prompt_tail from Prefill",
+                    pos);
                 window_tokens[pos - win_start] = -1;
             }
         }
@@ -116,6 +148,14 @@ inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
             output[row * 4 + lag] = position >= 0 ? window_tokens[position - win_start] : -1;
         }
     }
+}
+
+inline void fillSemanticEngramTokenWindows(const GenerateStreamPtr& stream,
+                                           int                      batch_index,
+                                           int                      start_position,
+                                           size_t                   token_count,
+                                           int32_t*                 output) {
+    fillSemanticEngramTokenWindows(*stream, batch_index, start_position, token_count, output);
 }
 
 // A verify block begins at the anchor. Its candidate rows override request

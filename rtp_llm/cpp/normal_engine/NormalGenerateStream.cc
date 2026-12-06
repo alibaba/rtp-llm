@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorResourceStore.h"
@@ -685,6 +686,20 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
                 auto pos_cpu = pos_ids.to(torch::kCPU).contiguous();
                 side_data.position_ids.assign(pos_cpu.data_ptr<int32_t>(),
                                               pos_cpu.data_ptr<int32_t>() + pos_cpu.numel());
+            }
+            if (has_engram_token_windows_ && inputLength() > 0 && seqLength() >= inputLength()) {
+                const bool has_mm_extra =
+                    generate_input_ && generate_input_->mm_extra_input.has_value()
+                    && !generate_input_->mm_extra_input->empty();
+                const bool has_text_mask =
+                    generate_input_ && generate_input_->text_tokens_mask.has_value()
+                    && generate_input_->text_tokens_mask->defined()
+                    && generate_input_->text_tokens_mask->numel() > 0;
+                if (has_mm_extra || has_text_mask) {
+                    int32_t tail_row[4] = {-1, -1, -1, -1};
+                    fillSemanticEngramTokenWindows(*this, 0, inputLength() - 1, 1, tail_row);
+                    side_data.engram_prompt_tail = {tail_row[3], tail_row[2], tail_row[1], tail_row[0]};
+                }
             }
             // Executor timing is published after updateOutput. Keep the CPU
             // payload until that step settles so StartLoad carries complete

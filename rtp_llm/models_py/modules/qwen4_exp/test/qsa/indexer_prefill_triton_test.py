@@ -561,18 +561,20 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         args[7][1, 1:] = -1
         args[9][1, 1:] = args[8].shape[0] + 123
         self.assertIsNotNone(self.fused(args))
-        # Shared pages keep the vectorized-writer fallback; strict validation
-        # restores the legacy readback verdict, while the production path
-        # declines aliased pages through the host mirrors (or traps fail-stop
-        # on the async device assert when only device metadata exists).
-        for table_idx in (7, 9):
-            with patch.dict(os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}):
-                args = list(self.inputs([128, 128]))
-                args[table_idx][1, 0] = args[table_idx][0, 0]
-                before_kv, before_state = args[6].clone(), args[8].clone()
-                self.assertIsNone(self.fused(args))
-                torch.testing.assert_close(args[6], before_kv, atol=0, rtol=0)
-                torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
+        # Shared pages keep the vectorized-writer fallback in both production
+        # (non-strict) and strict validation modes without trapping CUDA assert.
+        for strict_flag in ("0", "1"):
+            for table_idx in (7, 9):
+                with patch.dict(
+                    os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": strict_flag}
+                ):
+                    args = list(self.inputs([128, 128]))
+                    args[table_idx][1, 0] = args[table_idx][0, 0]
+                    before_kv, before_state = args[6].clone(), args[8].clone()
+                    self.assertIsNone(self.fused(args))
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(args[6], before_kv, atol=0, rtol=0)
+                    torch.testing.assert_close(args[8], before_state, atol=0, rtol=0)
 
     def test_write_failure_restores_both_snapshots(self):
         args = self.inputs([129, 7])

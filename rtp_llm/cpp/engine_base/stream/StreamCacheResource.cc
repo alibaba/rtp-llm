@@ -254,6 +254,9 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
         stream->setContextPositionIds(
             torch::tensor(payload.position_ids, torch::dtype(torch::kInt32).device(torch::kCPU)));
     }
+    if (!payload.engram_prompt_tail.empty()) {
+        stream->setEngramPromptTail(payload.engram_prompt_tail);
+    }
 }
 
 bool hasLinearCheckpointHole(const BatchKVCacheResource& resource, const CacheConfig& config, int prefix, int length) {

@@ -166,7 +166,12 @@ class Wave10Sm90FusionTest(unittest.TestCase):
             x = torch.randn((rows, 2560), device="cuda", dtype=torch.bfloat16)
             sh = torch.randn((rows, 2560), device="cuda", dtype=torch.bfloat16)
             gate = torch.nn.functional.linear(x, w)
+            torch_ref = (
+                torch.sigmoid(gate.to(torch.float32)) * sh.to(torch.float32)
+            ).to(sh.dtype)
             ref = try_shared_sigmoid_mul(gate, sh)
+            self.assertIsNotNone(ref)
+            torch.testing.assert_close(ref, torch_ref, atol=1e-2, rtol=1e-2)
             act = try_linear_shared_sigmoid_mul(x, w, sh)
             self.assertIsNotNone(act)
             torch.testing.assert_close(act, ref, atol=1e-2, rtol=1e-2)

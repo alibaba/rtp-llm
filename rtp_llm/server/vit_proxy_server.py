@@ -9,7 +9,7 @@ import logging
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent import futures
 from typing import NamedTuple, Optional
 
@@ -39,6 +39,9 @@ from rtp_llm.multimodal.mm_profiler import MMProfiler
 from rtp_llm.multimodal.transport.proxy_router import MMOutputProxyRouter
 from rtp_llm.server.request_headers import dashscope_greennet_metadata
 from rtp_llm.server.vit_rpc_constants import VIT_ERROR_REPORTED_METADATA_KEY
+
+_HASH_WORKER_INSTANCE_METADATA_KEY = "x-rtp-vit-worker-instance"
+_HASH_OWNER_CACHE_CAPACITY = 4096
 
 # Proxy forwarding includes transport and serialization after the worker's
 # preprocessing budget. The margin lets the worker return its own timeout error;
@@ -482,6 +485,9 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
         self._status_probes_lock = threading.Lock()
         self._status_probes_stopped = False
         self._worker_count_metric_lock = threading.Lock()
+        self._hash_owner_lock = threading.Lock()
+        self._hash_worker_by_instance: dict[str, str] = {}
+        self._hash_owner_by_key: OrderedDict[bytes, str] = OrderedDict()
 
     @staticmethod
     def _abort_unavailable(context, details: str):
@@ -954,24 +960,57 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
         routing_key = json.dumps(
             sorted(set(request.keys)), separators=(",", ":")
         ).encode()
+        raw_metadata = dict(context.invocation_metadata() or ())
+        preferred_instance = ""
+        for meta_key, meta_value in raw_metadata.items():
+            if (
+                type(meta_key) is str
+                and meta_key.lower() == _HASH_WORKER_INSTANCE_METADATA_KEY
+                and type(meta_value) is str
+                and meta_value
+            ):
+                preferred_instance = meta_value
+                break
+        forwarded_metadata = dashscope_greennet_metadata(raw_metadata)
         while len(attempted_workers) < len(self.load_balancer.worker_addresses):
             remaining = _resolve_forwarding_timeout_seconds(deadline)
             if remaining is None:
                 self._abort_deadline_exceeded(context, "ViT hash forwarding timed out")
-            candidates = [
+            alive_candidates = [
                 addr
                 for addr in self.load_balancer.get_alive_worker_addresses()
                 if addr not in attempted_workers
             ]
-            if not candidates:
+            # Keep probe and backfill pinned to the same concrete worker even
+            # if the healthy worker set changes between the two RPCs.
+            preferred_address = None
+            with self._hash_owner_lock:
+                if (
+                    preferred_instance
+                    and preferred_instance in self._hash_worker_by_instance
+                ):
+                    mapped = self._hash_worker_by_instance[preferred_instance]
+                    if (
+                        mapped not in attempted_workers
+                        and mapped in self.load_balancer.worker_addresses
+                    ):
+                        preferred_address = mapped
+                if preferred_address is None and routing_key in self._hash_owner_by_key:
+                    sticky = self._hash_owner_by_key[routing_key]
+                    if sticky in alive_candidates:
+                        self._hash_owner_by_key.move_to_end(routing_key)
+                        preferred_address = sticky
+            if preferred_address is not None:
+                address = preferred_address
+            elif alive_candidates:
+                address = max(
+                    alive_candidates,
+                    key=lambda addr: hashlib.sha256(
+                        routing_key + addr.encode()
+                    ).digest(),
+                )
+            else:
                 break
-            # Probe and missing-input submission carry the same complete key set.
-            # Rendezvous selection keeps their worker_instance stable even while
-            # unrelated requests advance the embedding load balancer.
-            address = max(
-                candidates,
-                key=lambda addr: hashlib.sha256(routing_key + addr.encode()).digest(),
-            )
             attempted_workers.add(address)
             self.load_balancer.increment_connections(address)
             try:
@@ -979,14 +1018,28 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
                 call = stub.GetMultimodalHashes.future(
                     request,
                     timeout=remaining,
-                    metadata=dashscope_greennet_metadata(
-                        dict(context.invocation_metadata() or ())
-                    ),
+                    metadata=forwarded_metadata,
                 )
                 if not context.add_callback(call.cancel):
                     call.cancel()
                 response = call.result()
                 self.load_balancer.set_worker_alive(address, True)
+                with self._hash_owner_lock:
+                    self._hash_owner_by_key[routing_key] = address
+                    self._hash_owner_by_key.move_to_end(routing_key)
+                    while len(self._hash_owner_by_key) > _HASH_OWNER_CACHE_CAPACITY:
+                        self._hash_owner_by_key.popitem(last=False)
+                    if response.worker_instance:
+                        stale_instances = [
+                            inst
+                            for inst, owner in self._hash_worker_by_instance.items()
+                            if owner == address and inst != response.worker_instance
+                        ]
+                        for inst in stale_instances:
+                            del self._hash_worker_by_instance[inst]
+                        self._hash_worker_by_instance[response.worker_instance] = (
+                            address
+                        )
                 return response
             except grpc.RpcError as error:
                 if _is_retryable_worker_rpc_error(error):

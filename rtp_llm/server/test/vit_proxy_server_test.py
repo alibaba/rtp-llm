@@ -49,13 +49,14 @@ from rtp_llm.server.vit_rpc_server import MultimodalRpcServer
 
 
 class FakeContext:
-    def __init__(self, time_remaining_values=None):
+    def __init__(self, time_remaining_values=None, metadata=()):
         self.code = None
         self.details = None
         self.time_remaining_values = list(time_remaining_values or [])
+        self._metadata = tuple(metadata)
 
     def invocation_metadata(self):
-        return ()
+        return self._metadata
 
     def add_callback(self, callback):
         return True
@@ -1833,6 +1834,53 @@ class VitProxyHashForwardingTest(TestCase):
         self.assertEqual(
             len({call.args[0] for call in pool.get_stub.call_args_list}), 1
         )
+
+    def test_hash_owner_stays_pinned_after_dead_worker_recovers(self):
+        addresses = ["localhost:9000", "localhost:9001"]
+        stubs = {}
+        for idx, addr in enumerate(addresses):
+            stub = MagicMock()
+            stub.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
+                response=MultimodalHashResponsePB(worker_instance=f"worker-{idx}")
+            )
+            stubs[addr] = stub
+        pool = MagicMock()
+        pool.get_stub.side_effect = lambda addr: stubs[addr]
+        lb = LoadBalancer(addresses)
+        server = VitProxyRpcServer(lb, pool)
+
+        # Determine which worker rendezvous naturally picks for ["a", "b"] on a fresh proxy.
+        probe_pool = MagicMock()
+        probe_pool.get_stub.side_effect = lambda addr: stubs[addr]
+        VitProxyRpcServer(LoadBalancer(addresses), probe_pool).GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        natural = probe_pool.get_stub.call_args_list[-1].args[0]
+        fallback = [addr for addr in addresses if addr != natural][0]
+        lb.set_worker_alive(natural, False)
+
+        probe_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
+
+        # Natural owner recovers before backfill arrives.
+        lb.set_worker_alive(natural, True)
+
+        # Backfill pinned by x-rtp-vit-worker-instance header stays on fallback worker.
+        server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["b"]),
+            FakeContext(
+                metadata=(("x-rtp-vit-worker-instance", probe_resp.worker_instance),)
+            ),
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
+
+        # Same routing key without header also honors sticky alive owner.
+        server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
 
     def test_overload_does_not_fail_over_or_mark_worker_dead(self):
         server, stubs = self._server([FakeGrpcFuture(error=RpcResourceExhausted())])

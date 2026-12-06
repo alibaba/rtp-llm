@@ -537,12 +537,22 @@ py_library(
     testonly = True,
     srcs = [
         "kernels/cuda/qsa/cub_topk.py",
+        "kernels/cuda/qsa/histogram_topk.py",
         "kernels/cuda/qsa/indexer_norm_rope.py",
         "kernels/cuda/qsa/qsa_topk_triton.py",
+        "modules/__init__.py",
+        "modules/base/__init__.py",
+        "modules/base/common/__init__.py",
+        "modules/base/common/zero_centered_rms_norm.py",
+        "modules/qwen4_exp/qsa/__init__.py",
         "modules/qwen4_exp/qsa/prefill_filtered_topk.py",
         "modules/qwen4_exp/qsa/prefill_packed_indexer.py",
     ],
     data = [
+        "kernels/cuda/qsa/histogram.cu",
+        "kernels/cuda/qsa/topk.cuh",
+        "//rtp_llm:device/__init__.py",
+        "//rtp_llm:device/device_type.py",
         "//rtp_llm/libs:frontend_libs",
         "//rtp_llm/libs:libs",
     ],
@@ -552,6 +562,8 @@ py_library(
         "//rtp_llm:numpy",
         "//rtp_llm:ops",
         "//rtp_llm:setuptools",
+        "//rtp_llm:torch_extension_lock",
+        "//rtp_llm/models_py/triton_kernels:common",
     ],
 )
 

@@ -208,6 +208,13 @@ grpc::Status PrefillResultStore::fillStartLoadResponsePayload(const SideChannelD
             pos_pb->add_shape(data.position_ids.size());
             pos_pb->set_int32_data(data.position_ids.data(), data.position_ids.size() * sizeof(int32_t));
         }
+        if (!data.engram_prompt_tail.empty()) {
+            auto& tail_tensor = (*payload->mutable_tensors())["engram_prompt_tail"];
+            auto* tail_pb     = tail_tensor.mutable_tensor();
+            tail_pb->set_data_type(TensorPB::INT32);
+            tail_pb->add_shape(data.engram_prompt_tail.size());
+            tail_pb->set_int32_data(data.engram_prompt_tail.data(), data.engram_prompt_tail.size() * sizeof(int32_t));
+        }
 
         RTP_LLM_LOG_DEBUG("fill response from entry: first_token: %ld, total_reuse: %d, local: %d, remote: %d, "
                           "memory: %d, disk: %d",

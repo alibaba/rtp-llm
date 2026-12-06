@@ -34,12 +34,14 @@ class FusedMoeSkipAllreduceTest(TestCase):
 
         router = Mock(spec=FusedMoeDataRouter)
         router.supports_skip_tp_allreduce = supports_skip
+        router.supports_global_expert_ids = False
         router.prepare.return_value = ExpertForwardPayload(
             expert_x=hidden_states,
             expert_topk_ids=topk_ids,
             expert_topk_weights=topk_weights,
         )
         experts = Mock(spec=FusedMoeExpertExecutor)
+        experts.can_consume_global_expert_ids.return_value = False
         experts.execute.return_value = CombineForwardPayload(
             fused_expert_output=hidden_states.clone()
         )
@@ -270,6 +272,33 @@ class FusedMoeSkipAllreduceTest(TestCase):
         self.assertTrue(
             _extract_extra_finalize_args(router.finalize)[SKIP_TP_ALLREDUCE_ARG]
         )
+
+    def test_forward_uses_global_expert_ids_when_negotiated_and_not_monitoring(self):
+        fused_moe, router, experts, hidden_states, topk_weights, topk_ids = (
+            self._make_fused_moe(False)
+        )
+        router.supports_global_expert_ids = True
+        experts.can_consume_global_expert_ids.return_value = True
+        router.prepare_global_expert_ids.return_value = router.prepare.return_value
+
+        fused_moe(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_load=None,
+        )
+        router.prepare_global_expert_ids.assert_called_once()
+        router.prepare.assert_not_called()
+
+        context = SimpleNamespace(expert_token_counts=torch.zeros(4, dtype=torch.int32))
+        fused_moe(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_load=context,
+        )
+        router.prepare_global_expert_ids.assert_called_once()
+        router.prepare.assert_called_once()
 
 
 if __name__ == "__main__":

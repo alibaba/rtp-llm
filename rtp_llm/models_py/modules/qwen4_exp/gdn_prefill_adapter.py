@@ -41,6 +41,10 @@ def _sm90_cp_available():
 
 
 class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
+    sm90_cp_prefill: bool = True
+    sm90_grouped_prepare: bool = True
+    sm90_cp_extended: bool = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.sm90_cp_prefill = True

@@ -165,6 +165,11 @@ class Qwen4GdnRocmContract(unittest.TestCase):
                     )
                     owner = Qwen4Sm120GdnPrefill.__new__(Qwen4Sm120GdnPrefill)
                     torch.nn.Module.__init__(owner)
+                    owner.sm90_cp_prefill = False
+                    owner.sm90_grouped_prepare = False
+                    owner.sm90_cp_extended = False
+                    owner._ssm_initial_states_cache = None
+                    owner._ssm_initial_states_stream = None
                     owner.local_num_k_heads, owner.local_num_v_heads = H, HV
                     owner.head_k_dim = owner.head_v_dim = D
                     owner.ssm_state_dtype = dtype

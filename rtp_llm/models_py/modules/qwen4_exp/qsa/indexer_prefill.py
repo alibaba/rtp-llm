@@ -7,7 +7,6 @@ import triton
 import triton.language as tl
 
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
-    qsa_assert_valid,
     qsa_strict_validation_enabled,
 )
 from rtp_llm.models_py.kernels.cuda.qsa.abi import (
@@ -195,30 +194,15 @@ def write_zero_prefix_prefill(
                 aliases = aliases | torch.any(
                     (ids[1:] == ids[:-1]) & (ids[1:] != torch.iinfo(torch.int32).max)
                 )
-            if qsa_strict_validation_enabled():
-                verdict = int(
-                    (invalid.to(torch.int32) + 2 * aliases.to(torch.int32)).item()
+            verdict = int(
+                (invalid.to(torch.int32) + 2 * aliases.to(torch.int32)).item()
+            )
+            if verdict & 1:
+                raise ValueError(
+                    "QSA prefill has invalid cu_seqlens or physical block ids"
                 )
-                if verdict & 1:
-                    raise ValueError(
-                        "QSA prefill has invalid cu_seqlens or physical block ids"
-                    )
-                if verdict & 2:
-                    return None
-            else:
-                # Engine/allocator invariants trap the device fail-stop at the next
-                # host synchronization instead of raising here; both asserts are
-                # enqueued before the first pool mutation below. Production eager
-                # callers reach the host-mirror branch above, which still declines
-                # aliased pages (vectorized fallback) without any readback.
-                qsa_assert_valid(
-                    ~invalid,
-                    "QSA prefill has invalid cu_seqlens or physical block ids",
-                )
-                qsa_assert_valid(
-                    ~aliases,
-                    "QSA prefill has aliased physical block ids",
-                )
+            if verdict & 2:
+                return None
         elif host_alias:
             return None
     return _write_prefill_window(

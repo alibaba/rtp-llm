@@ -80,7 +80,12 @@ class DraftPrefillGraphReplay(Mapping):
 
     def supports_device_cuda_graph_inputs(self) -> bool:
         """Allow zero-D2H graph-captured preparation unless strict host validation is requested."""
-        if qsa_strict_validation_enabled() or not self.impls:
+        if (
+            qsa_strict_validation_enabled()
+            or not self.impls
+            or self.position_factor <= 0
+            or self.token_capacity <= 0
+        ):
             return False
         for impl in self.impls.values():
             try:
@@ -115,6 +120,36 @@ class DraftPrefillGraphReplay(Mapping):
                 except AttributeError:
                     cu_is_cuda = False
         if cu_is_cuda:
+            # The draft uses logical Base-RoPE coordinates while the target
+            # transports MRoPE coordinates. Normalize the graph-owned position
+            # buffers in place on device before delegating to each cache group.
+            transported = anchor.combo_position_ids
+            expected_numel = self.token_capacity * self.position_factor
+            if (
+                not torch.is_tensor(transported)
+                or transported.numel() != expected_numel
+            ):
+                raise RuntimeError(
+                    "QSA draft graph transported position capacity changed"
+                )
+            _, _, _, positions, _ = draft_graph_rows(anchor, self.token_capacity)
+            canonical = (
+                positions.to(device=transported.device, dtype=transported.dtype)
+                .unsqueeze(1)
+                .expand(self.token_capacity, self.position_factor)
+                .reshape(-1)
+            )
+            copied = set()
+            for value in groups.values():
+                target = value.combo_position_ids
+                if not torch.is_tensor(target) or target.numel() != expected_numel:
+                    raise RuntimeError(
+                        "QSA draft graph transported position capacity changed"
+                    )
+                ptr = target.data_ptr()
+                if ptr not in copied:
+                    target.copy_(canonical.reshape_as(target))
+                    copied.add(ptr)
             for tag, impl in self.impls.items():
                 impl.prepare_cuda_graph(groups[tag])
             return

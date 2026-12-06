@@ -22,7 +22,9 @@ public:
                        metrics_reporter,
                        extra_reserve_token_num,
                        perf_test),
-        request_id_(query->request_id) {}
+        request_id_(query->request_id),
+        has_engram_token_windows_(model_config.attn_config.enable_engram_token_windows
+                                  || !model_config.attn_config.v41_kv_source_layer_ids.empty()) {}
 
     bool                             beginFrontendMetricsStep() override;
     void                             endFrontendMetricsStep() override;
@@ -52,6 +54,7 @@ private:
     static constexpr size_t kOutputCapacity = 1000;
 
     int64_t                          request_id_{0};
+    bool                             has_engram_token_windows_{false};
     bool                             finished_{false};
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status_{
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};

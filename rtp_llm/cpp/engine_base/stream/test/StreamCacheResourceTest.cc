@@ -4695,4 +4695,21 @@ TEST_F(StreamCacheResourceTest, testFailedP2PLoadRetainsPhysicalLeaseProof) {
     EXPECT_FALSE(stream_->streamCacheResource().p2pReleasePending());
 }
 
+TEST_F(StreamCacheResourceTest, testP2PSideChannelInstallsEngramPromptTail) {
+    prepareResource(/*reuse_cache=*/false, RoleType::DECODE);
+    stream_->generateConfig()->pd_separation = true;
+    stream_->generate_status_->status        = StreamState::LOADING_CACHE;
+
+    PrefillResultStore::SideChannelData data;
+    data.has_first_token    = true;
+    data.first_token_id     = 55;
+    data.engram_prompt_tail = {10, 111, 112, 20};
+    P2PConnectorStartLoadResponsePB response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+    completeP2PSideChannel(std::move(response));
+    ASSERT_FALSE(stream_->hasError());
+    EXPECT_TRUE(stream_->hasEngramPromptTail());
+    EXPECT_EQ(stream_->getEngramPromptTail(), (std::vector<int32_t>{10, 111, 112, 20}));
+}
+
 }  // namespace rtp_llm

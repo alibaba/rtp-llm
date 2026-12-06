@@ -314,6 +314,16 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
                 side_channel_payload.position_ids.assign(data, data + count);
             }
         }
+
+        auto it_engram_tail = payload.tensors().find("engram_prompt_tail");
+        if (it_engram_tail != payload.tensors().end() && it_engram_tail->second.has_tensor()) {
+            const auto& tensor_pb = it_engram_tail->second.tensor();
+            if (tensor_pb.data_type() == TensorPB::INT32 && !tensor_pb.int32_data().empty()) {
+                const auto* data  = reinterpret_cast<const int32_t*>(tensor_pb.int32_data().data());
+                size_t      count = tensor_pb.int32_data().size() / sizeof(int32_t);
+                side_channel_payload.engram_prompt_tail.assign(data, data + count);
+            }
+        }
     }
 
     RTP_LLM_LOG_DEBUG("DecodeLoadHelper::Result: parsed side-channel payload, first_token: %ld, total_reuse: %d",

@@ -440,6 +440,9 @@ def _should_use_aiter_flydsl_gdn_prefill(
 
 
 class Qwen3NextGatedDeltaNetBase(torch.nn.Module):
+    _ssm_initial_states_cache: Optional[torch.Tensor] = None
+    _ssm_initial_states_stream = None
+
     def __init__(
         self,
         linear_attn_config: LinearAttentionConfig,

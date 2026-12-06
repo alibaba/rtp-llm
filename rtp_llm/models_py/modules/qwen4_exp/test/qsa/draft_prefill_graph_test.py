@@ -226,6 +226,9 @@ class DraftPrefillGraphTest(unittest.TestCase):
         delegate.supports_device_cuda_graph_inputs.return_value = True
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(hook.supports_device_cuda_graph_inputs())
+            hook.position_factor = 0
+            self.assertFalse(hook.supports_device_cuda_graph_inputs())
+            hook.position_factor = 3
         with patch.dict(
             os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}, clear=True
         ):
@@ -236,6 +239,9 @@ class DraftPrefillGraphTest(unittest.TestCase):
 
     def test_device_view_prepare_skips_host_mirror_validation(self):
         hook, groups, delegate = self._replay()
+        anchor = groups["full"]
+        storage = anchor.combo_position_ids.data_ptr()
+        anchor.combo_position_ids.fill_(999)
         fake_cuda = SimpleNamespace(is_cuda=True)
         for group in groups.values():
             group.input_lengths = fake_cuda
@@ -243,6 +249,12 @@ class DraftPrefillGraphTest(unittest.TestCase):
             group.cu_seqlens = fake_cuda
         with patch.dict(os.environ, {}, clear=True):
             hook.prepare_cuda_graph(groups)
+        expected = [7, 127, 128, 129, 130] + [0] * 7
+        torch.testing.assert_close(
+            anchor.combo_position_ids,
+            torch.tensor(expected, dtype=torch.int32).repeat_interleave(3),
+        )
+        self.assertEqual(anchor.combo_position_ids.data_ptr(), storage)
         delegate.prepare_cuda_graph.assert_called_once_with(groups["full"])
 
 

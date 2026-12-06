@@ -24,14 +24,17 @@ def _shared_sigmoid_mul(
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     offsets = row * H + columns
     valid = columns < H
+    # shared was produced earlier by the shared expert; gate is produced by the
+    # immediately preceding gate projection kernel. Overlap the earlier load
+    # with the predecessor under SM90 PDL and wait before reading gate.
+    values = tl.load(shared + offsets, valid, other=0).to(tl.float32)
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     logits = tl.load(gate + row).to(tl.float32)
     # torch.sigmoid returns BF16 before the separate BF16 multiply. Keeping
     # that intermediate rounding is required before the TP all-reduce.
     probability = tl.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     probability = probability.to(tl.bfloat16).to(tl.float32)
-    if PDL:
-        tl.extra.cuda.gdc_wait()
-    values = tl.load(shared + offsets, valid, other=0).to(tl.float32)
     if PDL:
         tl.extra.cuda.gdc_launch_dependents()
     tl.store(output + offsets, probability * values, valid)

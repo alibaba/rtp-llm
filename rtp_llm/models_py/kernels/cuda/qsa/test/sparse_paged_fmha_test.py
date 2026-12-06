@@ -476,25 +476,45 @@ class SparsePagedLongQueryGridTest(unittest.TestCase):
         inputs, expected, has_count = self.inputs(query_len, tp2_geometry=tp2_geometry)
         q, cache, table, lengths, selected = inputs
         selected_width = int(selected.shape[2]) - int(has_count)
-        try:
-            grouped_supported = module._grouped_split_supported
-        except AttributeError:
-            grouped = False
+        chunk_sm120 = (
+            torch.version.hip is None
+            and torch.cuda.get_device_capability(q.device) == (12, 0)
+            and query_len >= 16
+            and int(q.shape[3]) == 256
+            and int(cache.shape[2]) in (1, 2)
+            and int(q.shape[1]) % int(cache.shape[2]) == 0
+            and int(q.shape[1]) // int(cache.shape[2]) in (3, 6, 12)
+            and selected_width == 2051
+        )
+        if chunk_sm120:
+            import rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa as chunk_module
+
+            kernel = chunk_module._chunk_paged_gqa
+            expected_grid = (int(q.shape[0]) * query_len, int(cache.shape[2]))
+            expected_splits = None
         else:
-            grouped = grouped_supported(
-                q, cache, selected, page_size=64, selected_width=selected_width
-            )
-        if grouped:
-            _, _, _, splits = module._grouped_split_config(
-                int(q.shape[0]) * query_len, int(cache.shape[2]), selected_width
-            )
-            kernel = module._sparse_paged_grouped_split_kernel
-            expected_grid = (int(q.shape[0]) * query_len * splits, int(cache.shape[2]))
-            expected_splits = splits
-        else:
-            kernel = module._sparse_paged_online_split_kernel
-            expected_grid = (query_len * 8, q.shape[0], q.shape[1])
-            expected_splits = 8
+            try:
+                grouped_supported = module._grouped_split_supported
+            except AttributeError:
+                grouped = False
+            else:
+                grouped = grouped_supported(
+                    q, cache, selected, page_size=64, selected_width=selected_width
+                )
+            if grouped:
+                _, _, _, splits = module._grouped_split_config(
+                    int(q.shape[0]) * query_len, int(cache.shape[2]), selected_width
+                )
+                kernel = module._sparse_paged_grouped_split_kernel
+                expected_grid = (
+                    int(q.shape[0]) * query_len * splits,
+                    int(cache.shape[2]),
+                )
+                expected_splits = splits
+            else:
+                kernel = module._sparse_paged_online_split_kernel
+                expected_grid = (query_len * 8, q.shape[0], q.shape[1])
+                expected_splits = 8
         with patch.object(kernel, "run", wraps=kernel.run) as invoked:
             actual = sparse_paged_gqa_attn(
                 *inputs, page_size=64, selected_has_count=has_count
@@ -502,7 +522,8 @@ class SparsePagedLongQueryGridTest(unittest.TestCase):
             torch.cuda.synchronize()
         self.assertEqual(invoked.call_count, 1)
         self.assertEqual(tuple(invoked.call_args.kwargs["grid"]), expected_grid)
-        self.assertEqual(invoked.call_args.kwargs["NUM_SPLITS"], expected_splits)
+        if expected_splits is not None:
+            self.assertEqual(invoked.call_args.kwargs["NUM_SPLITS"], expected_splits)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_long_query_split_grid_boundaries(self):

@@ -846,6 +846,87 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await client.close()
             await server.stop(0)
 
+    async def test_grpc_partial_backfill_retries_full_inputs_on_worker_instance_drift(
+        self,
+    ):
+        item_a = MultimodalInput(
+            "https://example/image-a",
+            1,
+            torch.empty(0),
+            MMPreprocessConfig(-1, -1, -1, -1, -1, -1, -1, [], -1),
+        )
+        item_b = MultimodalInput(
+            "https://example/image-b",
+            1,
+            torch.empty(0),
+            MMPreprocessConfig(-1, -1, -1, -1, -1, -1, -1, [], -1),
+        )
+        req = GenerateInput(
+            456,
+            torch.tensor([1, 99, 2, 99, 3], dtype=torch.int32),
+            [item_a, item_b],
+            GenerateConfig(mm_timeout_ms=2000),
+        )
+        keys = multimodal_cache_keys(req)
+        self.assertEqual(len(keys), 2)
+        payloads, seen_headers = [], []
+
+        class DriftService(MultimodalRpcServiceServicer):
+            async def GetMultimodalHashes(self, request, context):
+                payloads.append(request)
+                seen_headers.append(dict(context.invocation_metadata()))
+                if not request.HasField("inputs"):
+                    # Phase 1 probe on w1: key[0] hits, key[1] misses.
+                    res = MultimodalHashResponsePB(worker_instance="w1")
+                    res.entries.add(
+                        key=keys[0],
+                        hash_hit=True,
+                        split_size=[2],
+                        feature_hashes=struct.pack("<2i", -10, 11),
+                    )
+                    res.entries.add(key=keys[1], hash_hit=False)
+                    return res
+                if len(request.inputs.multimodal_inputs) == 1:
+                    # Phase 2 partial backfill drifted to w2, which only knows key[1].
+                    res = MultimodalHashResponsePB(worker_instance="w2")
+                    res.entries.add(key=keys[0], hash_hit=False)
+                    res.entries.add(
+                        key=keys[1],
+                        hash_hit=True,
+                        split_size=[2],
+                        feature_hashes=struct.pack("<2i", -20, 21),
+                    )
+                    return res
+                # Phase 3 full-media retry on w2 computes both keys cleanly.
+                res = hash_response(keys, [[-10, 11], [-20, 21]])
+                res.worker_instance = "w2"
+                return res
+
+        server = grpc.aio.server()
+        add_MultimodalRpcServiceServicer_to_server(DriftService(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        vit = self.vit.model_copy(update={"grpc_port": port, "http_port": 1})
+        client = MasterClient()
+        try:
+            data = await client.get_vit_cache_metadata(vit, keys, input=req)
+            self.assertIsNotNone(data)
+            self.assertEqual(data["worker_instance"], "w2")
+            self.assertEqual(len(payloads), 3)
+            self.assertFalse(payloads[0].HasField("inputs"))
+            self.assertEqual(len(payloads[1].inputs.multimodal_inputs), 1)
+            self.assertEqual(seen_headers[1]["x-rtp-vit-worker-instance"], "w1")
+            self.assertEqual(len(payloads[2].inputs.multimodal_inputs), 2)
+            self.assertNotIn("x-rtp-vit-worker-instance", seen_headers[2])
+            self.assertTrue(all(e["hit"] for e in data["entries"]))
+            self.assertEqual(
+                [list(e["feature_hashes"]) for e in data["entries"]],
+                [[-10, 11], [-20, 21]],
+            )
+        finally:
+            await client.close()
+            await server.stop(0)
+
 
 class MMCacheApiTest(unittest.TestCase):
     def test_submit_on_metadata_miss_returns_hashes_even_with_caches_disabled(self):
