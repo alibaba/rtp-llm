@@ -1882,6 +1882,42 @@ class VitProxyHashForwardingTest(TestCase):
         )
         self.assertEqual(pool.get_stub.call_args_list[-1].args[0], fallback)
 
+    def test_dead_pinned_worker_instance_fails_over_without_extra_rpc(self):
+        addresses = ["localhost:9000", "localhost:9001"]
+        stubs = {}
+        for idx, addr in enumerate(addresses):
+            stub = MagicMock()
+            stub.GetMultimodalHashes.future.return_value = FakeGrpcFuture(
+                response=MultimodalHashResponsePB(worker_instance=f"worker-{idx}")
+            )
+            stubs[addr] = stub
+        pool = MagicMock()
+        pool.get_stub.side_effect = lambda addr: stubs[addr]
+        lb = LoadBalancer(addresses)
+        server = VitProxyRpcServer(lb, pool)
+
+        probe_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["a", "b"]), FakeContext()
+        )
+        pinned_addr = pool.get_stub.call_args_list[-1].args[0]
+        other_addr = [addr for addr in addresses if addr != pinned_addr][0]
+
+        # Pinned worker dies before backfill arrives; proxy should route straight
+        # to the alive worker without incurring a doomed RPC on the dead worker.
+        lb.set_worker_alive(pinned_addr, False)
+        stubs[pinned_addr].GetMultimodalHashes.future.reset_mock()
+        stubs[other_addr].GetMultimodalHashes.future.reset_mock()
+
+        backfill_resp = server.GetMultimodalHashes(
+            MultimodalHashRequestPB(keys=["b"]),
+            FakeContext(
+                metadata=(("x-rtp-vit-worker-instance", probe_resp.worker_instance),)
+            ),
+        )
+        stubs[pinned_addr].GetMultimodalHashes.future.assert_not_called()
+        stubs[other_addr].GetMultimodalHashes.future.assert_called_once()
+        self.assertNotEqual(backfill_resp.worker_instance, probe_resp.worker_instance)
+
     def test_overload_does_not_fail_over_or_mark_worker_dead(self):
         server, stubs = self._server([FakeGrpcFuture(error=RpcResourceExhausted())])
         context = FakeContext()

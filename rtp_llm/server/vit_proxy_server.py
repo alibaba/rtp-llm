@@ -981,8 +981,8 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
                 for addr in self.load_balancer.get_alive_worker_addresses()
                 if addr not in attempted_workers
             ]
-            # Keep probe and backfill pinned to the same concrete worker even
-            # if the healthy worker set changes between the two RPCs.
+            # Keep probe and backfill pinned to the same concrete worker while
+            # it remains alive, even if other workers recover between the two RPCs.
             preferred_address = None
             with self._hash_owner_lock:
                 if (
@@ -990,10 +990,7 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
                     and preferred_instance in self._hash_worker_by_instance
                 ):
                     mapped = self._hash_worker_by_instance[preferred_instance]
-                    if (
-                        mapped not in attempted_workers
-                        and mapped in self.load_balancer.worker_addresses
-                    ):
+                    if mapped in alive_candidates:
                         preferred_address = mapped
                 if preferred_address is None and routing_key in self._hash_owner_by_key:
                     sticky = self._hash_owner_by_key[routing_key]

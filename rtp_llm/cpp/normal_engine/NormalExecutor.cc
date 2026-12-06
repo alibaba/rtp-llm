@@ -876,7 +876,16 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
                 const auto           history_size = static_cast<int>(stream->completeTokenIdsVec(0).size());
                 if (history_size > 0) {
                     int32_t row[4] = {-1, -1, -1, -1};
-                    fillSemanticEngramTokenWindows(stream, 0, history_size - 1, 1, row);
+                    auto    status = fillSemanticEngramTokenWindows(stream, 0, history_size - 1, 1, row);
+                    if (!status.ok()) {
+                        RTP_LLM_LOG_WARNING("[normal-device-state] skip engram publish for stream=%ld: %s",
+                                            stream->streamId(),
+                                            status.ToString().c_str());
+                        stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{});
+                        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, std::string(status.message()));
+                        batch_idx_out += 1;
+                        continue;
+                    }
                     tail[0] = row[0];
                     tail[1] = row[1];
                     tail[2] = row[2];

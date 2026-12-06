@@ -257,6 +257,27 @@ class DraftPrefillGraphTest(unittest.TestCase):
         self.assertEqual(anchor.combo_position_ids.data_ptr(), storage)
         delegate.prepare_cuda_graph.assert_called_once_with(groups["full"])
 
+    def test_device_view_prepare_rejects_mismatched_positions_capacity(self):
+        hook, groups, delegate = self._replay()
+        fake_cuda = SimpleNamespace(is_cuda=True)
+        for group in groups.values():
+            group.input_lengths = fake_cuda
+            group.prefix_lengths = fake_cuda
+            group.cu_seqlens = fake_cuda
+        short_positions = torch.zeros(hook.token_capacity - 1, dtype=torch.int32)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "rtp_llm.models_py.model_desc.qwen4_exp_runtime.draft_prefill_graph.draft_graph_rows",
+                return_value=(None, None, None, short_positions, None),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "device positions capacity changed"
+            ):
+                hook.prepare_cuda_graph(groups)
+        delegate.prepare_cuda_graph.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

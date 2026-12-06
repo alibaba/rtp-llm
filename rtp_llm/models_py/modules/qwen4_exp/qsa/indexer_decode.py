@@ -13,6 +13,12 @@ from rtp_llm.models_py.kernels.cuda.qsa.indexer_decode import _write_decode_key
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import IndexerCacheUndo
 from rtp_llm.models_py.utils.device_capability import cached_device_capability
 
+try:
+    _ = tl.gather
+    _HAS_TL_GATHER = True
+except AttributeError:
+    _HAS_TL_GATHER = False
+
 
 def supports_raw_key_layout(raw_keys: torch.Tensor) -> bool:
     """Read the SM90 projection's row-strided key view without copying it."""
@@ -57,7 +63,8 @@ def is_supported(
         except AttributeError:
             arch = ""
         if not (
-            arch.split(":", 1)[0] == "gfx942"
+            _HAS_TL_GATHER
+            and arch.split(":", 1)[0] == "gfx942"
             and kv_tokens_per_block == state_tokens_per_block == 128
             and 1 <= batch <= 16
         ):

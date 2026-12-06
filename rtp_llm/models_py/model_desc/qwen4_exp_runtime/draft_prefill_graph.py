@@ -102,8 +102,9 @@ class DraftPrefillGraphReplay(Mapping):
         lengths = anchor.input_lengths
         prefixes = anchor.prefix_lengths
         # Under device_attention_preparation the graph runner captures this hook
-        # with device-resident views. Refresh only the device RoPE page offsets
-        # without host mirrors or capture-illegal CPU/.item() checks.
+        # with device-resident views. Normalize combo_position_ids in place on
+        # device and refresh device RoPE page offsets without host mirrors or
+        # capture-illegal CPU/.item() checks.
         cu_is_cuda = False
         if (
             lengths.is_cuda
@@ -133,6 +134,13 @@ class DraftPrefillGraphReplay(Mapping):
                     "QSA draft graph transported position capacity changed"
                 )
             _, _, _, positions, _ = draft_graph_rows(anchor, self.token_capacity)
+            if (
+                not torch.is_tensor(positions)
+                or positions.numel() != self.token_capacity
+            ):
+                raise RuntimeError(
+                    "QSA draft graph device positions capacity changed"
+                )
             canonical = (
                 positions.to(device=transported.device, dtype=transported.dtype)
                 .unsqueeze(1)

@@ -2385,13 +2385,41 @@ TEST_F(NormalBatchStreamProcessorTest, EngramPdRemoteVitUsesSideChannelPromptTai
         EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows), (std::vector<int32_t>{55, 20, 112, 111}));
     }
 
-    // Without engram_prompt_tail, PD Remote ViT decode overlapping media fails loudly instead of diverging.
+    // Short multimodal prompt (1 <= prompt_len < 4): Prefill packs -1 sentinels at the left of tail.
+    {
+        auto query                            = std::make_shared<GenerateInput>();
+        query->input_ids                      = hostIntBuffer({10, 900});
+        query->generate_config                = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation = true;
+        query->multimodal_token_layout        = MultimodalTokenLayout{{{1, 1}}};
+        query->text_tokens_mask               = torch::tensor({1, 0}, torch::kInt32);
+        auto short_stream                     = std::make_shared<NormalGenerateStream>(
+            query, model_config, RuntimeConfig{}, decode_rc, nullptr);
+        short_stream->generate_status_->status = StreamState::RUNNING;
+        short_stream->setIsContextStream(false);
+        short_stream->complete_token_ids_->data(0)[2] = 55;
+        short_stream->complete_token_ids_->setSeqLength(3);
+        short_stream->setEngramPromptTail({-1, -1, 10, 111});
+
+        std::list<GenerateStreamPtr> streams{short_stream};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows), (std::vector<int32_t>{55, 111, 10, -1}));
+    }
+
+    // Without engram_prompt_tail, PD Remote ViT decode overlapping media returns an error status
+    // and marks the offending stream errored instead of throwing out of the engine loop.
     auto stream_missing_tail = make_pd_decode_stream(/*with_prompt_tail=*/false);
     {
         std::list<GenerateStreamPtr> streams{stream_missing_tail};
         StreamGroups                 groups(streams);
         TensorHolder                 holder;
-        EXPECT_THROW((void)processor.gatherModelInput(groups, holder), std::exception);
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        EXPECT_FALSE(inputs.ok());
+        EXPECT_TRUE(stream_missing_tail->hasError());
     }
 }
 

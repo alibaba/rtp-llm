@@ -142,6 +142,43 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                                                           payload.frontend_context_token_num_with_cache,
                                                           payload.frontend_context_execute_time_us,
                                                           payload.frontend_context_execute_time_with_cache_us);
+    if (!payload.engram_prompt_tail.empty()) {
+        if (payload.engram_prompt_tail.size() != 4) {
+            stream->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
+                                           "P2P side channel has invalid engram_prompt_tail length: "
+                                               + std::to_string(payload.engram_prompt_tail.size()));
+            return;
+        }
+        stream->setEngramPromptTail(payload.engram_prompt_tail);
+    } else if (stream->hasEngramTokenWindows() && stream->resourceContext().role_type == RoleType::DECODE) {
+        const auto& gen_input = stream->generateInput();
+        const bool  has_mm_extra =
+            gen_input && gen_input->mm_extra_input.has_value() && !gen_input->mm_extra_input->empty();
+        if (!has_mm_extra && gen_input && gen_input->generate_config && gen_input->generate_config->pd_separation
+            && gen_input->multimodal_token_layout.has_value() && gen_input->text_tokens_mask.has_value()
+            && gen_input->text_tokens_mask->defined() && gen_input->text_tokens_mask->numel() > 0) {
+            auto mask_cpu =
+                (gen_input->text_tokens_mask->is_cuda() ? gen_input->text_tokens_mask->cpu() :
+                                                          *gen_input->text_tokens_mask)
+                    .contiguous();
+            if (mask_cpu.scalar_type() != torch::kInt32) {
+                mask_cpu = mask_cpu.to(torch::kInt32).contiguous();
+            }
+            const auto* mask_ptr   = mask_cpu.data_ptr<int32_t>();
+            const int   prompt_len = stream->inputLength();
+            const int   tail_start = std::max(0, prompt_len - (payload.has_first_token ? 3 : 4));
+            const int   mask_end   = std::min(prompt_len, static_cast<int>(mask_cpu.numel()));
+            for (int pos = tail_start; pos < mask_end; ++pos) {
+                if (mask_ptr[pos] == 0) {
+                    stream->reportErrorWithoutLock(
+                        ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
+                        "PD Remote ViT decode missing semantic engram_prompt_tail from Prefill at position "
+                            + std::to_string(pos));
+                    return;
+                }
+            }
+        }
+    }
     if (payload.has_first_token) {
         const auto output_tensor = [&](const char* name) {
             const auto it = payload.first_token_tensors.find(name);
@@ -253,9 +290,6 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
     if (!payload.position_ids.empty()) {
         stream->setContextPositionIds(
             torch::tensor(payload.position_ids, torch::dtype(torch::kInt32).device(torch::kCPU)));
-    }
-    if (!payload.engram_prompt_tail.empty()) {
-        stream->setEngramPromptTail(payload.engram_prompt_tail);
     }
 }
 

@@ -630,6 +630,10 @@ public:
         context_position_ids_ = std::move(context_position_ids);
     }
 
+    virtual bool hasEngramTokenWindows() const {
+        return false;
+    }
+
     const std::vector<int32_t>& getEngramPromptTail() const {
         return engram_prompt_tail_;
     }

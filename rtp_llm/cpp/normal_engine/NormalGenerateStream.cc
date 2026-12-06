@@ -697,7 +697,11 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
                     && generate_input_->text_tokens_mask->numel() > 0;
                 if (has_mm_extra || has_text_mask) {
                     int32_t tail_row[4] = {-1, -1, -1, -1};
-                    fillSemanticEngramTokenWindows(*this, 0, inputLength() - 1, 1, tail_row);
+                    auto    tail_status = fillSemanticEngramTokenWindows(*this, 0, inputLength() - 1, 1, tail_row);
+                    if (!tail_status.ok()) {
+                        reportErrorWithoutLock(ErrorCode::EXECUTION_EXCEPTION, std::string(tail_status.message()));
+                        return;
+                    }
                     side_data.engram_prompt_tail = {tail_row[3], tail_row[2], tail_row[1], tail_row[0]};
                 }
             }

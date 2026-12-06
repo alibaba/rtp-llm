@@ -288,6 +288,15 @@ models_py_test(
     deps = _REFERENCE_DEPS,
 )
 
+py_test(
+    name = "indexer_decode_triton_rocm_test",
+    srcs = ["qsa/indexer_decode_triton_test.py"],
+    main = "qsa/indexer_decode_triton_test.py",
+    deps = ["//rtp_llm:testlib"] + _REFERENCE_DEPS,
+    tags = ["rocm"],
+    exec_properties = {"gpu": "MI308X-ROCM7"},
+)
+
 models_py_test(
     name = "indexer_prefill_triton_test",
     src = "qsa/indexer_prefill_triton_test.py",

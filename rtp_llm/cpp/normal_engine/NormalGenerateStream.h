@@ -30,6 +30,9 @@ public:
     void                             endFrontendMetricsStep() override;
     bool                             publishFrontendMetrics(const FrontendMetricUpdate& update) override;
     bool                             hasPendingFrontendMetrics() const override;
+    bool                             hasEngramTokenWindows() const override {
+        return has_engram_token_windows_;
+    }
     bool                             hasOutput() override;
     ErrorResult<GenerateOutputs>     nextOutput(int64_t wait_timeout_ms = 0) override;
     void                             updateOutput(const StreamUpdateInfo& update_info) override;

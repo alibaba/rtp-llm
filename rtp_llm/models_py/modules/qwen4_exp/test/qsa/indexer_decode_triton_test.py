@@ -481,6 +481,43 @@ class IndexerDecodeTritonTest(unittest.TestCase):
         torch.testing.assert_close(state, initial_state, rtol=0, atol=0)
         torch.testing.assert_close(kv, initial_kv, rtol=0, atol=0)
 
+    def test_hip_admission_requires_tl_gather(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from rtp_llm.models_py.modules.qwen4_exp.qsa import indexer_decode
+
+        if self.PAGE_SIZE != 128:
+            self.skipTest("ROCm admission contract is qualified only for page128")
+        tensors = self._case([127])
+        args = (*tensors[:5], *tensors[5:])
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-"),
+            ),
+        ):
+            with patch.object(indexer_decode, "_HAS_TL_GATHER", False):
+                self.assertFalse(
+                    indexer_decode.is_supported(
+                        *args,
+                        kv_tokens_per_block=128,
+                        state_tokens_per_block=128,
+                        ratio=4,
+                    )
+                )
+            with patch.object(indexer_decode, "_HAS_TL_GATHER", True):
+                self.assertTrue(
+                    indexer_decode.is_supported(
+                        *args,
+                        kv_tokens_per_block=128,
+                        state_tokens_per_block=128,
+                        ratio=4,
+                    )
+                )
+
     @unittest.skipUnless(torch.version.hip is not None, "ROCm contract")
     def test_rocm_single_token_graph_mask_page_and_undo(self):
         from types import SimpleNamespace

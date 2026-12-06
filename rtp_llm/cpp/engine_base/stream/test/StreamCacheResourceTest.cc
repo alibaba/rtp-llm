@@ -4712,4 +4712,76 @@ TEST_F(StreamCacheResourceTest, testP2PSideChannelInstallsEngramPromptTail) {
     EXPECT_EQ(stream_->getEngramPromptTail(), (std::vector<int32_t>{10, 111, 112, 20}));
 }
 
+TEST_F(StreamCacheResourceTest, testP2PSideChannelRejectsMissingAndInvalidEngramPromptTail) {
+    prepareResource(/*reuse_cache=*/false, RoleType::DECODE);
+    auto make_engram_decode_stream = [&]() {
+        ResourceContext rc;
+        rc.cache_manager = cache_manager_;
+        rc.reuse_cache   = false;
+        rc.role_type     = RoleType::DECODE;
+
+        auto query                            = std::make_shared<GenerateInput>();
+        query->input_ids                      = torch::tensor(std::vector<int32_t>{10, 900, 901, 20}, torch::kInt32);
+        query->generate_config                = std::make_shared<GenerateConfig>();
+        query->generate_config->pd_separation = true;
+        query->multimodal_token_layout        = MultimodalTokenLayout{{{1, 2}}};
+        query->text_tokens_mask               = torch::tensor(std::vector<int32_t>{1, 0, 0, 1}, torch::kInt32);
+
+        ModelConfig model_config;
+        model_config.attn_config.tokens_per_block            = 2;
+        model_config.attn_config.enable_engram_token_windows = true;
+        model_config.vocab_size                              = 1024;
+        model_config.max_seq_len                             = 2048;
+
+        auto stream = std::make_shared<NormalGenerateStream>(query, model_config, RuntimeConfig{}, rc, nullptr);
+        stream->generate_status_->status = StreamState::LOADING_CACHE;
+        return stream;
+    };
+
+    // Case 1: PD Remote ViT Engram stream missing engram_prompt_tail fails at load time
+    // without publishing the first token or entering the engine decode loop.
+    stream_ = make_engram_decode_stream();
+    {
+        PrefillResultStore::SideChannelData data;
+        data.has_first_token = true;
+        data.first_token_id  = 55;
+        P2PConnectorStartLoadResponsePB response;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+        completeP2PSideChannel(std::move(response));
+        EXPECT_TRUE(stream_->hasError());
+        EXPECT_EQ(stream_->statusInfo().code(), ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED);
+        EXPECT_EQ(stream_->seqLength(), stream_->inputLength());
+    }
+
+    // Case 2: Wrong-length engram_prompt_tail inside P2PSideChannelPayload is also rejected
+    // before applying the first token.
+    stream_ = make_engram_decode_stream();
+    {
+        PrefillResultStore::SideChannelData data;
+        data.has_first_token = true;
+        data.first_token_id  = 55;
+        P2PConnectorStartLoadResponsePB response;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+        auto result = std::make_shared<DecodeLoadHelper::Result>();
+        result->response.Swap(&response);
+        result->complete(true);
+        ASSERT_TRUE(result->success());
+        result->side_channel_payload.engram_prompt_tail = {10, 111};
+        auto broadcast = std::make_shared<P2PBroadcastClient::Result>("speculative-handoff");
+        auto context   = std::make_shared<P2PConnectorAsyncReadContext>(std::make_shared<KVCacheResource>(),
+                                                                      broadcast,
+                                                                      result,
+                                                                      std::make_shared<P2PConnectorMetricsCollector>(),
+                                                                      0,
+                                                                      true);
+        context->checkDone();
+        ASSERT_TRUE(context->success());
+        stream_->streamCacheResource().p2p_load_context_ = context;
+        ASSERT_TRUE(stream_->streamCacheResource().loadCacheDone());
+        EXPECT_TRUE(stream_->hasError());
+        EXPECT_EQ(stream_->statusInfo().code(), ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED);
+        EXPECT_EQ(stream_->seqLength(), stream_->inputLength());
+    }
+}
+
 }  // namespace rtp_llm

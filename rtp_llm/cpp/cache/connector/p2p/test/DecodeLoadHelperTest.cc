@@ -592,4 +592,72 @@ TEST_F(DecodeLoadHelperTest, Cancel_Idempotent) {
 
 }
 
+TEST(DecodeLoadHelperSideChannelTest, EngramPromptTailValidation) {
+    auto make_base_result = []() {
+        auto  result  = std::make_shared<DecodeLoadHelper::Result>();
+        auto* payload = result->response.mutable_payload();
+        payload->set_has_first_generate_token(true);
+        payload->set_first_generate_token_id(55);
+        return result;
+    };
+
+    // Valid 4 x int32 (16 bytes) succeeds and unpacks via memcpy.
+    {
+        auto    result  = make_base_result();
+        auto*   payload = result->response.mutable_payload();
+        auto&   entry   = (*payload->mutable_tensors())["engram_prompt_tail"];
+        auto*   pb      = entry.mutable_tensor();
+        int32_t vals[4] = {10, 111, 112, 20};
+        pb->set_data_type(TensorPB::INT32);
+        pb->add_shape(4);
+        pb->set_int32_data(vals, sizeof(vals));
+        result->complete(true);
+        EXPECT_TRUE(result->success());
+        EXPECT_EQ(result->side_channel_payload.engram_prompt_tail, (std::vector<int32_t>{10, 111, 112, 20}));
+    }
+
+    // Truncated non-multiple-of-4 byte payload (6 bytes) fails cleanly as parse error.
+    {
+        auto  result  = make_base_result();
+        auto* payload = result->response.mutable_payload();
+        auto& entry   = (*payload->mutable_tensors())["engram_prompt_tail"];
+        auto* pb      = entry.mutable_tensor();
+        pb->set_data_type(TensorPB::INT32);
+        pb->add_shape(4);
+        pb->set_int32_data(std::string(6, '\x01'));
+        result->complete(true);
+        EXPECT_FALSE(result->success());
+        EXPECT_EQ(result->error_code, ErrorCode::EXECUTION_EXCEPTION);
+    }
+
+    // Wrong element count (2 x int32 = 8 bytes) fails cleanly as parse error.
+    {
+        auto    result  = make_base_result();
+        auto*   payload = result->response.mutable_payload();
+        auto&   entry   = (*payload->mutable_tensors())["engram_prompt_tail"];
+        auto*   pb      = entry.mutable_tensor();
+        int32_t vals[2] = {10, 111};
+        pb->set_data_type(TensorPB::INT32);
+        pb->add_shape(2);
+        pb->set_int32_data(vals, sizeof(vals));
+        result->complete(true);
+        EXPECT_FALSE(result->success());
+        EXPECT_EQ(result->error_code, ErrorCode::EXECUTION_EXCEPTION);
+    }
+
+    // Wrong data_type (FP32) fails cleanly as parse error.
+    {
+        auto  result  = make_base_result();
+        auto* payload = result->response.mutable_payload();
+        auto& entry   = (*payload->mutable_tensors())["engram_prompt_tail"];
+        auto* pb      = entry.mutable_tensor();
+        pb->set_data_type(TensorPB::FP32);
+        pb->add_shape(4);
+        pb->set_int32_data(std::string(16, '\x00'));
+        result->complete(true);
+        EXPECT_FALSE(result->success());
+        EXPECT_EQ(result->error_code, ErrorCode::EXECUTION_EXCEPTION);
+    }
+}
+
 }  // namespace rtp_llm

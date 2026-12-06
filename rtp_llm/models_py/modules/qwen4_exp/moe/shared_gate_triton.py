@@ -20,16 +20,15 @@ def _shared_sigmoid_mul(
     BLOCK: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     offsets = row * H + columns
     valid = columns < H
-    # shared was produced earlier by the shared expert; gate is produced by the
-    # immediately preceding gate projection kernel. Overlap the earlier load
-    # with the predecessor under SM90 PDL and wait before reading gate.
-    values = tl.load(shared + offsets, valid, other=0).to(tl.float32)
+    # Wait for the preceding kernel under SM90 PDL before reading either
+    # shared or gate so arbitrary callers cannot race on shared either.
     if PDL:
         tl.extra.cuda.gdc_wait()
+    values = tl.load(shared + offsets, valid, other=0).to(tl.float32)
     logits = tl.load(gate + row).to(tl.float32)
     # torch.sigmoid returns BF16 before the separate BF16 multiply. Keeping
     # that intermediate rounding is required before the TP all-reduce.
@@ -51,7 +50,7 @@ def _linear_shared_sigmoid_mul(
     STEPS: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for step in tl.static_range(STEPS):
@@ -64,12 +63,11 @@ def _linear_shared_sigmoid_mul(
     probability = probability.to(tl.bfloat16).to(tl.float32)
     if PDL:
         tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     for step in tl.static_range(STEPS):
         off = step * BLOCK + cols
         values = tl.load(shared + row * H + off).to(tl.float32)
         tl.store(output + row * H + off, (probability * values).to(tl.bfloat16))
-    if PDL:
-        tl.extra.cuda.gdc_launch_dependents()
 
 
 def is_supported(gate, shared, out=None):
