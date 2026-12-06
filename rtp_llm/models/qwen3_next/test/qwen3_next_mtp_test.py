@@ -218,7 +218,10 @@ class Qwen35DenseMTPTest(unittest.TestCase):
                     with patch("rtp_llm.model_factory.build_model_config"):
                         config = ModelFactory.create_propose_model_config(
                             engine_config,
-                            SimpleNamespace(max_seq_len=4096),
+                            SimpleNamespace(
+                                max_seq_len=4096,
+                                moe_prefill_max_tokens_per_rank=None,
+                            ),
                             ModelArgs(),
                         )
 

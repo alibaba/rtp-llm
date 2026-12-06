@@ -78,6 +78,7 @@ cc_library(
         "//rtp_llm/cpp/engine_base/stream:generate_types",
         "//rtp_llm/cpp/engine_base:worker_status_info",
         "//rtp_llm/cpp/engine_base:profiler",
+        "//rtp_llm/cpp/engine_base/schedulers:pdfusion_schedule_coordinator",
         "//rtp_llm/cpp/engine_base/schedulers:schedulers",
         "//rtp_llm/cpp/engine_base/stream:stream",
         "//rtp_llm/cpp/engine_base/system_prompt:system_prompt",

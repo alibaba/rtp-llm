@@ -705,6 +705,9 @@ GenerateStreamPtr MtpExecutor::createMinFakeDecodeStream(int                    
         .accept_len_gpu               = std::move(accept_len_gpu),
         .accept_tokens_gpu            = std::move(accept_tokens_gpu),
         .next_seq_len_gpu             = std::move(next_seq_len_gpu),
+        .next_position_ids_gpu        = is_dspark ?
+                                            torch::zeros({model_config.attn_config.rope_config.index_factor}, int32_gpu) :
+                                            torch::Tensor(),
         .propose_tokens_gpu           = std::move(propose_tokens_gpu),
         .last_hidden_states_gpu       = is_dspark ? torch::Tensor() : sp_buffer->hidden_states,
         .draft_all_probs_gpu          = is_dspark ? torch::Tensor() : sp_buffer->all_probs,
@@ -747,6 +750,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     draft_vocab_size_          = propose_params->getEngineInitParams().model_config_.vocab_size;
     is_block_draft_            = isBlockDraftType(propose_params->sp_type);
     is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
+    is_eagle_                  = propose_params->sp_type == SP_TYPE_EAGLE;
     const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
     const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
     // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
@@ -3399,6 +3403,26 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
     reject_mixed_execution_modes(decode_streams);
 }
 
+void MtpExecutor::drainAsyncBookkeeping() {
+    std::exception_ptr first_error;
+    auto               drain = [&](AsyncRunner& runner) {
+        try {
+            runner.sync(cuda_graph::graphGetCurrentStream());
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    };
+    drain(target_verify_prepare_runner_);
+    drain(draft_prefill_prepare_runner_);
+    drain(spec_logits_verify_async_runner_);
+    drain(spec_bookkeeping_runner_);
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
 void MtpExecutor::beginProfiledWork() {
     if (!profile_work_started_ && before_model_forward_) {
         before_model_forward_();
@@ -3453,15 +3477,24 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
     }
     GenerateStream::flushMtpCacheSnapshotUploads(streams, upload_stream);
     prepareStreams(streams, prefill_streams, decode_streams);
+    if (schedule_output.coordinated) {
+        RTP_LLM_CHECK_WITH_INFO(prefill_streams.empty() != decode_streams.empty(),
+                                "coordinated MTP requires exactly one globally selected phase");
+    }
 
     // step forward
     int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
-    if (role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION) {
+    if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)
+        && (!schedule_output.coordinated || !prefill_streams.empty())) {
+        if (schedule_output.coordinated && !prefill_streams.empty()) {
+            drainAsyncBookkeeping();
+        }
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
     }
 
-    if (role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION) {
+    if ((role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION)
+        && (!schedule_output.coordinated || !decode_streams.empty())) {
         THROW_IF_STATUS_ERROR(decodeStep(decode_streams, metrics_collector));
     }
 

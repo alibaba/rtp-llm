@@ -9,6 +9,7 @@
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
@@ -52,6 +53,8 @@ public:
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
+
+    void drainAsyncBookkeeping() override;
 
     void setModelForwardCallbacks(std::function<void()> before, std::function<void()> after) {
         before_model_forward_ = std::move(before);
@@ -108,6 +111,17 @@ public:
                                                             int64_t                             physical_width,
                                                             int64_t                             kernel_width,
                                                             int64_t                             max_accept_length);
+
+    bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
+        return propose_step_ >= 1 && !is_eagle_
+               && (is_block_draft_ ? (!is_dflash_ && propose_step_ <= kMaxCoordinatedDSparkTokens)
+                                   : propose_step_ <= kMaxCoordinatedMtpTokens)
+               && (allow_decode_async ? (!useDropBroadSync()
+                                         || (useStreamAsync() && useDeviceInput() && useAsyncDeviceState())) :
+                                        (!useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState()
+                                         && !useAsyncPrepare() && !useAsyncDraftPreparePostRejection()
+                                         && !useDeviceInput()));
+    }
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
@@ -358,6 +372,7 @@ private:
     bool is_dspark_      = false;
     bool is_block_draft_ = false;
     bool is_dflash_      = false;
+    bool is_eagle_       = false;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;

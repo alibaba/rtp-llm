@@ -164,6 +164,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
         target_config = SimpleNamespace(
             num_layers=43,
             capture_aux_hidden_layer_ids=None,
+            moe_prefill_max_tokens_per_rank=None,
         )
         draft_config = SimpleNamespace(
             dspark_noise_token_id=128799,

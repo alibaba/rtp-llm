@@ -29,6 +29,7 @@ from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
     ProfilingDebugLoggingConfig,
+    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
@@ -446,15 +447,32 @@ class ModelFactory:
         """
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
 
+        from rtp_llm.config.pdfusion_coordination import (
+            is_pdfusion_cadence_adaptive_enabled,
+        )
+
+        scheduler_config = engine_config.runtime_config.fifo_scheduler_config
+        if (
+            is_pdfusion_cadence_adaptive_enabled()
+            and engine_config.pd_sep_config.role_type == RoleType.PDFUSION
+        ):
+            # A legacy request-count setting must not resize the adaptive token
+            # budget. Without an explicit budget retain one sequence's capacity.
+            if scheduler_config.max_batch_tokens_size == 0:
+                scheduler_config.max_batch_tokens_size = model_config.max_seq_len
+            # Keep warmup/workspace metadata large enough for token-packed batches.
+            scheduler_config.max_context_batch_size = max(
+                1, engine_config.runtime_config.max_generate_batch_size
+            )
+
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(
-            fifo_scheduler_config=engine_config.runtime_config.fifo_scheduler_config,
+            fifo_scheduler_config=scheduler_config,
             max_seq_len=model_config.max_seq_len,
             role_type=engine_config.pd_sep_config.role_type,
             use_batch_decode_scheduler=engine_config.runtime_config.use_batch_decode_scheduler,
             seq_size_per_block=model_config.attn_config.tokens_per_block,
         )
-        scheduler_config = engine_config.runtime_config.fifo_scheduler_config
         # Generic MoE executors allocate their fixed-capacity communication
         # buffers while the Python model is constructed. Preserve the finalized
         # scheduler prefill bound on the model config so those buffers cover a
@@ -523,8 +541,14 @@ class ModelFactory:
         # Drafts share the target's PP topology but must load all their own layers.
         # is_mtp marks this role for MTP, EAGLE and DSpARK.
         propose_model_config.is_mtp = True
-        # Ensure max_seq_len matches main model
+        # Ensure max_seq_len and prefill MoE token budget match main model
         propose_model_config.max_seq_len = model_config.max_seq_len
+        try:
+            prefill_cap = model_config.moe_prefill_max_tokens_per_rank
+        except AttributeError:
+            prefill_cap = None
+        if prefill_cap is not None:
+            propose_model_config.moe_prefill_max_tokens_per_rank = prefill_cap
         propose_model_config.quantization = sp_config.quantization
 
         logging.info(

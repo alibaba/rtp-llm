@@ -27,13 +27,15 @@ public:
 
     absl::StatusOr<ScheduleOutput> schedule() override;
 
+    ScheduleObservation lastScheduleObservation() override;
+
     // for test
     using FIFOSchedulerBase::runningStreamsSize;
     using FIFOSchedulerBase::waitingStreamsSize;
     int64_t pendingDecodeStreamsSize();
     int64_t decodeSincePrefillForTest();
 
-private:
+protected:
     enum class RoundType {
         PREFILL,
         DECODE
@@ -44,6 +46,9 @@ private:
     }
     bool      evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                     const GenerateStreamPtr&            new_stream) override;
+    bool      evaluatePrefillMemory(const std::list<GenerateStreamPtr>& streams,
+                                    const GenerateStreamPtr&            new_stream,
+                                    bool                                packed_tokens);
     bool      waitPredicate() override;
     void      cancelExtraStreams() override;
     int64_t   extraOnflightStreams() const override;
@@ -56,16 +61,21 @@ private:
     // force_single_prefill admits at most one waiting candidate per prefill
     // round; this keeps the single slot reachable by the block-holding
     // candidates instead of a retry-failing fresh one.
-    void      prioritizeBlockHoldingWaitingStreams();
+    void prioritizeBlockHoldingWaitingStreams();
+
+    void                admitWaitingForCoordination(const std::list<GenerateStreamPtr>& ready_reservations = {});
+    void                observeCommitted(const std::list<GenerateStreamPtr>& streams, bool prefill);
+    const bool          current_kv_admission_;
+    const bool          trace_enabled_;
+    ScheduleObservation observation_;
 
     struct AdmissionPeakState;
-    void buildAdmissionPeakState();
+    void buildAdmissionPeakState(const std::list<GenerateStreamPtr>& ready_reservations = {});
     bool tryAddToWeightedAdmissionPeakState(const GenerateStreamPtr& new_stream);
     bool tryAddToAdmissionPeakState(const GenerateStreamPtr& new_stream,
                                     int64_t                  initial_capacity,
                                     int64_t                  lifecycle_capacity);
 
-private:
     // new_streams_ keeps the admitted prefill cohort across chunks. The flag marks that the cohort
     // returned by the previous schedule round must be classified before it can be scheduled again.
     bool                         has_unclassified_prefill_batch_ = false;

@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -20,7 +21,13 @@ from rtp_llm.models.qwen_v2_moe import Qwen2Moe
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
-from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.ops import (
+    HWKernelConfig,
+    MoeConfig,
+    ParallelismConfig,
+    RoleType,
+    SpeculativeType,
+)
 from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import W
 
@@ -75,6 +82,35 @@ class _RoutedOnlyTensorSource(TensorSource):
 
 
 class MoeConfigPropagationTest(unittest.TestCase):
+    def test_adaptive_prefill_capacity_ignores_legacy_count(self):
+        for count in (1, 4):
+            for budget, expected in ((0, 4096), (7000, 7000)):
+                with self.subTest(count=count, budget=budget), patch.dict(
+                    os.environ, {"PDFUSION_CADENCE_ADAPTIVE": "1"}
+                ):
+                    model = ModelConfig()
+                    model.max_seq_len = 4096
+                    model.model_name = "adaptive-test"
+                    scheduler = SimpleNamespace(
+                        max_context_batch_size=count,
+                        max_batch_tokens_size=budget,
+                        prefill_chunk_size=0,
+                    )
+                    engine = SimpleNamespace(
+                        runtime_config=SimpleNamespace(
+                            fifo_scheduler_config=scheduler,
+                            max_generate_batch_size=8,
+                            model_name="",
+                            use_batch_decode_scheduler=False,
+                        ),
+                        pd_sep_config=SimpleNamespace(role_type=RoleType.PDFUSION),
+                        parallelism_config=ParallelismConfig(),
+                    )
+                    ModelFactory.update_engine_config_from_model_config(engine, model)
+                    self.assertEqual(scheduler.max_context_batch_size, 8)
+                    self.assertEqual(scheduler.max_batch_tokens_size, expected)
+                    self.assertEqual(model.moe_prefill_max_tokens_per_rank, expected)
+
     def test_scheduler_prefill_batch_capacity_reaches_generic_moe(self):
         for configured_cap, expected_cap in ((0, 12288), (7000, 7000)):
             with self.subTest(configured_cap=configured_cap):
@@ -110,6 +146,69 @@ class MoeConfigPropagationTest(unittest.TestCase):
                 )
                 self.assertEqual(adapter.prefill_max_tokens_per_rank, expected_cap)
                 self.assertEqual(adapter.max_tokens_per_rank, expected_cap)
+
+    def test_create_propose_model_config_propagates_prefill_capacity(self):
+        main_config = ModelConfig()
+        main_config.max_seq_len = 8192
+        main_config.moe_prefill_max_tokens_per_rank = 16384
+        draft_config = ModelConfig()
+
+        class FakeDraftModel:
+            @staticmethod
+            def _create_config(_ckpt_path):
+                return draft_config
+
+            @staticmethod
+            def _apply_kv_cache_config(_cfg, _kv):
+                return None
+
+            @staticmethod
+            def _post_build_model_config(_cfg):
+                return None
+
+        engine_config = SimpleNamespace(
+            sp_config=SimpleNamespace(
+                type=SpeculativeType.MTP,
+                checkpoint_path="/tmp/fake_draft",
+                model_type="fake_draft",
+                quantization="",
+            ),
+            kv_cache_config=SimpleNamespace(),
+            profiling_debug_logging_config=SimpleNamespace(),
+        )
+        model_args = SimpleNamespace(
+            tokenizer_path="/tmp/fake_tok",
+            act_type="bf16",
+            enable_fp32_lm_head=False,
+        )
+
+        with patch.object(
+            ModelFactory, "get_model_cls", return_value=FakeDraftModel
+        ), patch("rtp_llm.model_factory.build_model_config"):
+            result = ModelFactory.create_propose_model_config(
+                engine_config=engine_config,
+                model_config=main_config,
+                model_args=model_args,
+            )
+
+        self.assertIs(result, draft_config)
+        self.assertEqual(result.max_seq_len, 8192)
+        self.assertEqual(result.moe_prefill_max_tokens_per_rank, 16384)
+
+        duck_draft = ModelConfig()
+        FakeDraftModel._create_config = staticmethod(lambda _ckpt_path: duck_draft)
+        with patch.object(
+            ModelFactory, "get_model_cls", return_value=FakeDraftModel
+        ), patch("rtp_llm.model_factory.build_model_config"):
+            duck_result = ModelFactory.create_propose_model_config(
+                engine_config=engine_config,
+                model_config=SimpleNamespace(max_seq_len=4096),
+                model_args=model_args,
+            )
+
+        self.assertIs(duck_result, duck_draft)
+        self.assertEqual(duck_result.max_seq_len, 4096)
+        self.assertIsNone(duck_result.moe_prefill_max_tokens_per_rank)
 
     def test_declared_prefill_capacity_reaches_adapter(self):
         config = ModelConfig()
