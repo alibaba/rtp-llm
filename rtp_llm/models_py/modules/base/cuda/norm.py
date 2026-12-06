@@ -131,6 +131,8 @@ class FusedQKRMSNorm(nn.Module):
 
 
 class AddBiasResLayerNorm(BaseAddBiasResLayerNorm):
+    supports_quantized_output = True
+
     def __init__(self, weight: torch.Tensor, beta: torch.Tensor, eps: float = 1e-6):
         super().__init__(weight, beta, eps)
 

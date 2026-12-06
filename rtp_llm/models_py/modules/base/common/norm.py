@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import ClassVar, Optional, Tuple
 
 import torch
 from torch import nn
@@ -39,6 +39,8 @@ class BaseResNorm(nn.Module):
 
 
 class BaseAddBiasResLayerNorm(torch.nn.Module):
+    supports_quantized_output: ClassVar[bool] = False
+
     def __init__(self, weight: torch.Tensor, beta: torch.Tensor, eps: float = 1e-6):
         super().__init__()
         self.weight = weight
@@ -49,6 +51,13 @@ class BaseAddBiasResLayerNorm(torch.nn.Module):
         self, hidden_states: torch.Tensor, residual: torch.Tensor, bias: torch.Tensor
     ) -> torch.Tensor:
         raise NotImplementedError()
+
+    def forward_quantized(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor, bias: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not emit quantized output"
+        )
 
 
 class BaseLayerNorm(torch.nn.Module):

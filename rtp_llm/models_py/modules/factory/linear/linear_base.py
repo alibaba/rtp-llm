@@ -4,7 +4,7 @@ Defines the unified interface for all Linear strategies.
 """
 
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
@@ -22,7 +22,8 @@ class LinearBase(nn.Module, ABC):
 
     supports_deferred_bias = False
     supports_fused_bias_gelu_quant = False
-    supports_prequantized_activation = False
+    supports_prequantized_activation: ClassVar[bool] = False
+    scale_ue8m0: bool = False
     fused_activation_quant_format: Optional[str] = None
 
     @property

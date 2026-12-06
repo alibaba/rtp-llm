@@ -4,11 +4,13 @@
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include <c10/core/DeviceGuard.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/util/ScopeExit.h>
 #include <exception>
 #include <algorithm>
 #include <c10/core/impl/VirtualGuardImpl.h>
+#include <set>
 #include <utility>
 
 using namespace std;
@@ -17,14 +19,15 @@ namespace rtp_llm {
 EmbeddingEngine::EmbeddingEngine(const EngineInitParams& params, py::object handler):
     model_config_(params.model_config_),
     parallelism_config(params.parallelism_config),
+    device_index_(params.parallelism_config.world_rank % params.parallelism_config.local_world_size),
     concurrency_config(params.concurrency_config),
     metrics_reporter_(params.metrics_reporter),
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
-    {
-        size_t device_id = params.parallelism_config.world_rank % params.parallelism_config.local_world_size;
-        rtp_llm::initRuntime(device_id);
-    }
+    rtp_llm::initRuntime(device_index_);
+#if USING_CUDA || USING_ROCM
+    const c10::DeviceGuard device_guard(torch::Device(torch::kCUDA, device_index_));
+#endif
     warmupNoBlockCopy();
     executor_.reset(new EmbeddingExecutor(params, handler));
     scheduler_.reset(
@@ -68,6 +71,10 @@ absl::Status EmbeddingEngine::stop() {
 void EmbeddingEngine::loop() {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
+#if USING_CUDA || USING_ROCM
+    // The caller that initialized the runtime and this worker have separate current devices.
+    const c10::DeviceGuard device_guard(torch::Device(torch::kCUDA, device_index_));
+#endif
     c10::InferenceMode inference_guard(true);
     auto               stop_profiler = c10::make_scope_exit([this] { step_profiler_.stop(); });
     while (running_) {
@@ -90,11 +97,28 @@ std::shared_ptr<EmbeddingOutput> EmbeddingEngine::decode(th::Tensor             
     auto input = std::make_shared<EmbeddingInput>(
         token_ids, token_type_ids, input_lengths, request_id, multimodal_features, input_embeddings);
 #if USING_CUDA || USING_ROCM
-    if (inputs_on_current_stream && executor_->canOverlapTensorOutput()) {
-        input->allow_stream_overlap = true;
-        if ((multimodal_features && !multimodal_features->features.empty())
-            || (input_embeddings && input_embeddings->is_cuda())) {
-            input->producer_ready = runtimeCreateEvent();
+    if (inputs_on_current_stream) {
+        input->allow_stream_overlap = executor_->canOverlapTensorOutput();
+        std::set<c10::DeviceIndex> producer_devices;
+        if (input_embeddings && input_embeddings->is_cuda()) {
+            producer_devices.insert(input_embeddings->get_device());
+        }
+        if (multimodal_features) {
+            for (const auto& feature : multimodal_features->features) {
+                if (feature.defined() && feature.is_cuda()) {
+                    producer_devices.insert(feature.get_device());
+                }
+            }
+        }
+        for (const auto device : producer_devices) {
+            const c10::DeviceGuard guard(torch::Device(torch::kCUDA, device));
+            auto                   event = runtimeCreateEvent();
+            if (device == device_index_) {
+                input->producer_ready = std::move(event);
+            } else {
+                // A peer copy may read on the remote source device's own stream.
+                event->synchronize();
+            }
         }
     }
 #endif
@@ -128,17 +152,6 @@ absl::Status EmbeddingEngine::step() {
     const bool overlap = std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
         return stream->embeddingInput()->allow_stream_overlap;
     });
-    if (overlap) {
-        for (const auto& stream : streams) {
-            const auto& event = stream->embeddingInput()->producer_ready;
-            if (event) {
-                c10::impl::VirtualGuardImpl guard(event->device_type());
-                event->block(guard.getStream(guard.getDevice()));
-            }
-        }
-    } else {
-        cudaSyncAndCheck();
-    }
     if (!step_profiler_.enabled()) {
         for (const auto& stream : streams) {
             if (stream && stream->genTimeline()) {
@@ -153,12 +166,23 @@ absl::Status EmbeddingEngine::step() {
     {
         [[maybe_unused]] auto profile_step = step_profiler_.stepScope();
         try {
+            if (overlap) {
+                for (const auto& stream : streams) {
+                    const auto& event = stream->embeddingInput()->producer_ready;
+                    if (event) {
+                        c10::impl::VirtualGuardImpl guard(event->device_type());
+                        event->block(guard.getStream(guard.getDevice()));
+                    }
+                }
+            } else {
+                // A legacy caller can enqueue tensors from any stream on the model device.
+                // This also waits for opted-in producers when both kinds share a batch.
+                cudaSyncAndCheck();
+            }
             auto status = executor_->process(streams, overlap);
             if (!status.ok()) {
                 // A failed batch can still have queued reads of RPC-owned inputs.
-                if (overlap) {
-                    cudaSyncAndCheck();
-                }
+                cudaSyncAndCheck();
                 for (auto& stream : streams) {
                     stream->setError(status.ToString());
                     RTP_LLM_LOG_WARNING("error_stream_info: length: %d, exception: %s",
@@ -167,9 +191,7 @@ absl::Status EmbeddingEngine::step() {
                 }
             }
         } catch (const exception& e) {
-            if (overlap) {
-                cudaSyncAndCheck();
-            }
+            cudaSyncAndCheck();
             std::string error_msg = e.what();
             RTP_LLM_LOG_WARNING("run engine failed, stream size: %d, error: %s", streams.size(), error_msg.c_str());
             for (auto& stream : streams) {
@@ -181,11 +203,7 @@ absl::Status EmbeddingEngine::step() {
                 abort();
             }
         }
-        if (overlap) {
-            cudaCheckLastError();
-        } else {
-            cudaSyncAndCheck();
-        }
+        cudaCheckLastError();
     }
     return absl::OkStatus();
 }

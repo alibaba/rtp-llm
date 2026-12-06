@@ -100,6 +100,28 @@ class FusedBiasGeluTest(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(actual_s, expected_s))
 
+    def test_fp16_quantizes_groups_independently(self):
+        # Eight groups per row, with each maximum on a different reduction lane.
+        groups = torch.arange(8, device="cuda")
+        value = torch.zeros((3, 1024), device="cuda", dtype=torch.float16)
+        value.view(3, 8, 128)[:, groups, groups] = (28 * (1 << groups)).half()
+        bias = torch.zeros_like(value[0])
+        quantized = torch.empty_like(value, dtype=torch.float8_e4m3fn)
+        scales = create_per_token_group_quant_fp8_output_scale(
+            value.shape, value.device, 128, True, True, True
+        )
+
+        rtp_llm_ops.fused_bias_gelu_quant_fp8(value, bias, quantized, scales)
+
+        expected = torch.zeros_like(value)
+        expected.view(3, 8, 128)[:, groups, groups] = 448
+        self.assertTrue(torch.equal(quantized.float(), expected.float()))
+        # GELU(28 * 2**g) equals its input in FP16, so scales are 2**(g - 4).
+        expected_codes = (123 + groups).to(torch.uint8).expand(3, -1)
+        self.assertTrue(
+            torch.equal(scales.contiguous().view(torch.uint8), expected_codes)
+        )
+
     def test_quantized_layernorm_preserves_rounding_across_warps(self):
         torch.manual_seed(113)
         for dtype in (torch.float16, torch.bfloat16):
