@@ -15,6 +15,7 @@ struct PDFusionPreparedState {
     int64_t waiting = 0, loading = 0, kv_available = 0, stopped = 0;
     int64_t last_model_us = 0;
     int64_t draining      = 0;
+    int64_t rl_pause_ready = 0;
 };
 using PDFusionRankStates = std::array<PDFusionPreparedState, kPDFusionMaxRanks>;
 

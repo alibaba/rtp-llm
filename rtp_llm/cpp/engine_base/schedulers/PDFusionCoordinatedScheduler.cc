@@ -382,6 +382,10 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
             observation_.oldest_waiting_us,
             std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - stream->schedulerEnqueueTimeUs()));
     }
+    if (local_rl_pause_requested_ && waiting_streams_.empty() && loading_cache_streams_.empty()
+        && running_streams_.empty() && pending_decode_streams_.empty() && new_streams_.empty()) {
+        state.rl_pause_ready = 1;
+    }
     return state;
 }
 std::list<GenerateStreamPtr> PDFusionCoordinatedScheduler::commitLocal(int64_t epoch, PDFusionPlan plan) {
@@ -485,6 +489,14 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
         last_prepared_      = local;
         const auto prepared = nowUs();
         const auto states   = coordinator_->exchange(epoch_, PDFusionScheduleCoordinator::Phase::PREPARE, local);
+        bool       all_pause_ready = true;
+        for (int rank = 0; rank < rank_count_; ++rank) {
+            if (!states[rank].rl_pause_ready) {
+                all_pause_ready = false;
+                break;
+            }
+        }
+        all_rl_pause_ready_ = all_pause_ready;
         plan_               = cadence_.choose(states);
         const auto            planned      = nowUs();
         auto                  streams      = commitLocal(epoch_, plan_);
@@ -524,7 +536,9 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
         model_started_us_ = final_real_count_ ? nowUs() : 0;
         if (!final_real_count_) {
             completeModelStep();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!all_rl_pause_ready_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         return ScheduleOutput{std::move(streams), {}, true};
     } catch (const std::exception& error) {

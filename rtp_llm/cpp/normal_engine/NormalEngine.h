@@ -102,6 +102,7 @@ private:
     void initRlMode(const EngineInitParams& params);
 
     absl::Status rlCheckpoint();
+    absl::Status rlEnterPausedState();
     bool         rlAdmitStreamLocked(const GenerateStreamPtr& stream);
 
     bool isMTPEagle() override;

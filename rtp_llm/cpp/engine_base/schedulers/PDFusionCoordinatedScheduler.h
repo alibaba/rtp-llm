@@ -57,6 +57,13 @@ public:
     bool prefillAdmissionAllowed() const {
         return prefill_admit_allowed_;
     }
+    void setLocalRlPauseRequested(bool requested) {
+        std::lock_guard<std::mutex> guard(lock_);
+        local_rl_pause_requested_ = requested;
+    }
+    bool allRlPauseReady() const {
+        return all_rl_pause_ready_;
+    }
 
 private:
     bool        observeDrainMarker();
@@ -85,6 +92,8 @@ private:
     int64_t                                      last_model_us_ = 0, model_started_us_ = 0;
     int64_t                                      last_decode_complete_us_ = 0;
     bool                                         allow_async_             = false;
+    bool                                         local_rl_pause_requested_ = false;
+    bool                                         all_rl_pause_ready_       = false;
     bool                                         prefill_admit_allowed_ = true;
     std::string                                  drain_file_;
     bool                                         draining_ = false;

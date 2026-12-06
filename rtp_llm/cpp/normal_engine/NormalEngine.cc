@@ -1261,7 +1261,11 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
-    if (rl_.enabled) {
+    auto*       coordinated = dynamic_cast<PDFusionCoordinatedScheduler*>(scheduler_.get());
+    const bool  fused_rl_vote =
+        rl_.enabled && rl_.world_vote && coordinated != nullptr && parallelism_config.tp_size == 1
+        && parallelism_config.pp_size == 1;
+    if (rl_.enabled && !fused_rl_vote) {
         RETURN_IF_STATUS_ERROR(rlCheckpoint());
         if (!running_) {
             return absl::OkStatus();
@@ -1273,7 +1277,6 @@ absl::Status NormalEngine::step() try {
     }
 
     const bool  schedule_trace = runtime_config.fifo_scheduler_config.pdfusion_schedule_trace;
-    auto*       coordinated    = dynamic_cast<PDFusionCoordinatedScheduler*>(scheduler_.get());
     const auto& fifo           = runtime_config.fifo_scheduler_config;
     const auto& trace_run_id =
         coordinated && (fifo.pdfusion_trace_run_id.empty() || fifo.pdfusion_trace_run_id == "unset") ?
@@ -1284,9 +1287,17 @@ absl::Status NormalEngine::step() try {
     ScheduleOutput schedule_output;
     auto&          streams = schedule_output.streams;
     if (parallelism_config.tp_rank == 0) {
+        if (fused_rl_vote) {
+            std::lock_guard<std::mutex> lock(rl_.mutex);
+            coordinated->setLocalRlPauseRequested(rl_.pause_requested);
+        }
         {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
+        }
+        if (fused_rl_vote && coordinated->allRlPauseReady()) {
+            RETURN_IF_STATUS_ERROR(rlEnterPausedState());
+            return absl::OkStatus();
         }
         if (coordinated) {
             control_epoch = coordinated->controlEpoch();
@@ -1717,6 +1728,10 @@ absl::Status NormalEngine::rlCheckpoint() {
     if (!decision.item<int64_t>()) {
         return absl::OkStatus();
     }
+    return rlEnterPausedState();
+}
+
+absl::Status NormalEngine::rlEnterPausedState() {
     RETURN_IF_STATUS_ERROR(executor_->quiesce());
     std::unique_lock<std::mutex> lock(rl_.mutex);
     rl_.pause_requested = true;
