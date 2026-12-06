@@ -5,7 +5,7 @@ This allows Router and Executor classes to work with specific config objects.
 
 from typing import Optional
 
-from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.model_config import ModelConfig, get_padded_expert_num
 from rtp_llm.config.quant_config import QuantizationConfig
 from rtp_llm.ops import MoeConfig, ParallelismConfig
 
@@ -50,9 +50,11 @@ class MoEConfigAdapter:
         self.local_rank = parallelism_config.local_rank
 
         self.expert_num = model_config.expert_num
-        self.physical_expert_num = int(
-            model_config.eplb_config.phy_exp_num(self.expert_num)
-        )
+        ep_size = max(self.ep_size, 1)
+        self.physical_expert_num = get_padded_expert_num(model_config, ep_size)
+        self.n_local_experts = self.physical_expert_num // ep_size
+        self.local_expert_start = self.ep_rank * self.n_local_experts
+        self.local_expert_end = self.local_expert_start + self.n_local_experts
         self.has_redundant_experts = self.physical_expert_num != self.expert_num
         self.moe_k = model_config.moe_k
         self.moe_topk_group = model_config.moe_topk_group
@@ -86,14 +88,6 @@ class MoEConfigAdapter:
             self.n_shared_experts = shared_inter_size // routed_inter_size
         self.has_shared_expert_gate = False
         self.swiglu_limit = float(model_config.swiglu_limit)
-        if self.physical_expert_num % max(self.ep_size, 1) != 0:
-            raise ValueError(
-                f"physical_expert_num={self.physical_expert_num} must be "
-                f"divisible by ep_size={self.ep_size}"
-            )
-        self.n_local_experts = self.physical_expert_num // max(self.ep_size, 1)
-        self.local_expert_start = self.ep_rank * self.n_local_experts
-        self.local_expert_end = self.local_expert_start + self.n_local_experts
         # Decode concurrency and prefill sequence length are independent
         # capacity requirements. A configured low-latency decode limit must
         # not shrink buffers needed by a longer prefill request.

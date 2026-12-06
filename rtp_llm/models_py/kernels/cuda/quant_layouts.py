@@ -18,6 +18,7 @@ import torch
 
 FP4_BLOCK = 32
 FP8_BLOCK = 128
+_FP4_TRANSFORM_BATCH_BYTES = 64 << 20
 
 # FP4 E2M1 lookup: raw nibble -> fp32 value.
 _FP4_LUT = torch.tensor(
@@ -82,6 +83,37 @@ def prepare_fp4_weight_scale_for_deepgemm(
     return deep_gemm.transform_sf_into_required_layout(
         scale_fp32, mn, k, (1, FP4_BLOCK), num_groups
     )
+
+
+def transform_fp4_mega_weights_in_batches(l1, l2, reuse_inputs, transform_batch):
+    """Bound DeepGEMM's gate/up interleave workspace by batching experts."""
+    w13, s13 = l1
+    w2, s2 = l2
+    num_experts = w13.size(0)
+    experts_per_batch = max(1, _FP4_TRANSFORM_BATCH_BYTES // w13[0].nbytes)
+    if num_experts <= experts_per_batch:
+        return transform_batch(l1, l2)
+
+    # Padding and FP8 quantization produce private buffers. Checkpoint
+    # tensors can be shared, so preserve their contents for other users.
+    if reuse_inputs:
+        out_w13, out_s13, out_s2 = w13, s13, s2
+    else:
+        out_w13 = torch.empty_like(w13)
+        out_s13 = torch.empty_like(s13)
+        out_s2 = torch.empty_like(s2)
+        # The final output stays live alongside two W13 batch temporaries.
+        experts_per_batch = min(experts_per_batch, max(1, num_experts // 3))
+    for start in range(0, num_experts, experts_per_batch):
+        batch = slice(start, start + experts_per_batch)
+        (weight, scale1), (_, scale2) = transform_batch(
+            (w13[batch], s13[batch]), (w2[batch], s2[batch])
+        )
+        out_w13[batch].copy_(weight)
+        out_s13[batch].copy_(scale1)
+        out_s2[batch].copy_(scale2)
+        del weight, scale1, scale2
+    return (out_w13, out_s13), (w2, out_s2)
 
 
 def prepare_fp8_weight_scale_for_deepgemm(

@@ -6,6 +6,7 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/models_py/distributed:collective_torch",
         "//rtp_llm/models_py/distributed:deepep_wrapper",
+        "//rtp_llm/models_py/distributed:moriep_wrapper",
     ],
     timeout = "short",
 )

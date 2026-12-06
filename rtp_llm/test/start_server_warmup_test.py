@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from rtp_llm import start_backend_server, start_server
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import PyEnvConfigs
-from rtp_llm.ops import RoleType
+from rtp_llm.ops import RoleType, VitSeparation
 from rtp_llm.utils.backend_restart import RestartOutcome
 from rtp_llm.utils.drain_flag import DrainFlag
 
@@ -42,8 +42,18 @@ class ServiceDrainingPropagationTest(unittest.TestCase):
                 patch.object(start_server, "start_vit_server_impl")
             )
             previous = None
-            for role in (RoleType.PDFUSION, RoleType.PDFUSION, RoleType.VIT):
+            for role, separation, expected in (
+                (RoleType.PDFUSION, VitSeparation.VIT_SEPARATION_LOCAL, starters),
+                (RoleType.PDFUSION, VitSeparation.VIT_SEPARATION_ROLE, [vit]),
+                (RoleType.VIT, VitSeparation.VIT_SEPARATION_LOCAL, [vit]),
+                (RoleType.FRONTEND, VitSeparation.VIT_SEPARATION_LOCAL, starters[1:]),
+            ):
                 configs.role_config.role_type = role
+                configs.vit_config.vit_separation = separation
+                self.assertEqual(configs.runs_backend, starters[0] in expected)
+                self.assertEqual(configs.role_config.role_type, role)
+                for starter in [vit, *starters]:
+                    starter.reset_mock()
                 start_server.start_server(configs)
                 manager_class.return_value.request_failure_shutdown.assert_not_called()
                 event = manager_class.call_args.kwargs["service_draining"]
@@ -51,11 +61,11 @@ class ServiceDrainingPropagationTest(unittest.TestCase):
                 self.assertIsInstance(event, DrainFlag)
                 self.assertIsNot(event, previous)
                 self.assertFalse(event.is_set())
-                if role == RoleType.VIT:
-                    self.assertIs(vit.call_args.args[2], event)
-                else:
-                    for starter in starters:
-                        self.assertIs(starter.call_args.args[3], event)
+                for starter in [vit, *starters]:
+                    if starter in expected:
+                        self.assertIs(starter.call_args.args[2 if starter is vit else 3], event)
+                    else:
+                        starter.assert_not_called()
                 event.set()
                 previous = event
 

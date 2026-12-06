@@ -426,7 +426,7 @@ class ScrVipTest(unittest.TestCase):
             server_config=SimpleNamespace(ip="10.0.0.3"),
             distribute_config=SimpleNamespace(),
         )
-        backend._distributed_server = SimpleNamespace(gang_info=self.reader)
+        backend._topology = SimpleNamespace(gang_info=self.reader)
         backend._engine_config = SimpleNamespace(
             runtime_config=runtime,
             parallelism_config=self.pc,
@@ -444,7 +444,6 @@ class ScrVipTest(unittest.TestCase):
                     "HIPPO_SLAVE_IP": "10.99.0.3",
                 },
             ),
-            patch("rtp_llm.server.backend_manager.get_world_info", return_value=world),
             patch.object(network, "validate_device"),
         ):
             for real_ip in ("10.1.0.3", "10.2.0.3"):

@@ -9,11 +9,14 @@ from unittest.mock import patch
 import torch
 
 from rtp_llm.config.output_vocab_config import OUTPUT_TOKENS_FILENAME
-from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, PreShardedTensor
+from rtp_llm.config.server_config_setup import set_parallelism_config
+from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig, PreShardedTensor
 from rtp_llm.model_loader.load_config import LoadConfig
+from rtp_llm.model_loader.loader import ModelLoader
 from rtp_llm.model_loader.model_weight_info import (
     ModelDeployWeightInfo,
     ModelWeightInfo,
+    ModelWeights,
     select_output_vocab_rows,
 )
 from rtp_llm.model_loader.offline_modelopt_fp4_quant_weight import (
@@ -24,6 +27,7 @@ from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import OnlineMegaMoeF
 from rtp_llm.model_loader.tensor_source import TensorCollector
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.base_model import BaseModel
+from rtp_llm.ops import EPLBConfig, ParallelismConfig, TaskType
 from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
@@ -558,9 +562,6 @@ def make_minimal_configs(
         kv_cache_dtype="AUTO",
         use_mla=False,
     )
-    eplb_config = SimpleNamespace(
-        enable_eplb=lambda: False, phy_exp_num=lambda expert_num: expert_num
-    )
     model_config = SimpleNamespace(
         model_type="test",
         qk_norm=False,
@@ -574,7 +575,7 @@ def make_minimal_configs(
         isGatedActivation=lambda: False,
         expert_num=0,
         moe_n_group=0,
-        eplb_config=eplb_config,
+        eplb_config=EPLBConfig(),
         moe_k=0,
         moe_layer_index=[],
         moe_style=None,
@@ -630,6 +631,118 @@ class ModelDeployLayerRangeTest(unittest.TestCase):
                 )
                 self.assertEqual(weights_info.layer_range, expected)
                 self.assertEqual(load_config.layer_range, expected)
+
+
+class ExpertPlacementTest(unittest.TestCase):
+    def _loader(
+        self,
+        logical,
+        ep,
+        minimum,
+        phy2log_path="",
+        local_world_size=1,
+        tp_size=1,
+        pp_size=1,
+        world_rank=None,
+    ):
+        model, _, hw = make_minimal_configs()
+        parallel = ParallelismConfig()
+        parallel.dp_size = parallel.ep_size = ep
+        parallel.tp_size, parallel.pp_size = tp_size, pp_size
+        parallel.local_world_size = local_world_size
+        parallel.world_size = tp_size * ep * pp_size
+        parallel.pp_stage_layer_counts = [1] * pp_size
+        set_parallelism_config(parallel, ep - 1 if world_rank is None else world_rank)
+        model.num_layers = pp_size
+        model.expert_num = logical
+        model.moe_style = int(logical > 0)
+        model.moe_layer_index = list(range(model.num_layers)) if logical else []
+        model.eplb_config.redundant_expert = minimum
+        model.task_type = TaskType.LANGUAGE_MODEL
+        model.compute_dtype = torch.float16
+        model.phy2log_path = phy2log_path
+        weights_info = ModelDeployWeightInfo(model, parallel, hw, object())
+        with patch.object(weights_info, "create_model_weight_info"), patch(
+            "rtp_llm.device.get_current_device"
+        ):
+            return ModelLoader(model, weights_info, None, make_database([]))
+
+    def test_loader_resolves_replicas_for_each_models_ep_group(self):
+        for logical, ep, local, minimum, physical, last_rank in (
+            (384, 32, 4, 0, 384, range(372, 384)),
+            (384, 28, 4, 0, 392, [*range(378, 384), *range(8)]),
+            (384, 28, 4, 64, 448, range(48, 64)),
+            (384, 4, 4, 64, 448, [*range(288, 384), *range(16)]),
+            (128, 28, 4, 64, 196, range(61, 68)),
+            (384, 1, 1, 64, 448, [*range(384), *range(64)]),
+            (4, 2, 1, 64, 68, [2, 3] * 17),
+        ):
+            with self.subTest(logical=logical, ep=ep, local=local, minimum=minimum):
+                loader = self._loader(logical, ep, minimum, local_world_size=local)
+                cfg = loader.get_load_config()
+                self.assertEqual(
+                    loader.model_config.eplb_config.redundant_expert, physical - logical
+                )
+                self.assertEqual(cfg.phy_exp_num, physical)
+                self.assertEqual(cfg.phy2log is None, physical == logical)
+                weight = MoeAtomicWeight(
+                    W.moe_w2,
+                    [CkptWeightInfo("expert.{expert_id}")],
+                    torch.stack,
+                    config=MoeConfig(expert_num=logical),
+                )
+                source = TensorCollector(weight.get_tensor_names(0, cfg), cfg.database)
+                for expert_id in set(last_rank):
+                    source.store_tensor(f"expert.{expert_id}", torch.tensor(expert_id))
+                loaded = weight._load_raw_tensor(source, 0, "cpu", cfg)
+                self.assertEqual(loaded[W.moe_w2].tolist(), list(last_rank))
+
+    def test_loader_selects_replicas_from_same_node_in_ep_group(self):
+        for tp, pp, ep, local, rank, expected in (
+            (16, 1, 1, 8, 15, [0, 1, 0]),
+            # Stage 0 spans 4+2 ranks on two nodes; stage 1 spans 2+4.
+            (1, 2, 6, 4, 3, [6, 7, 0]),
+            (1, 2, 6, 4, 7, [2, 3, 0]),
+        ):
+            with self.subTest(ep=ep, world_rank=rank):
+                loader = self._loader(
+                    2 * ep,
+                    ep,
+                    ep,
+                    local_world_size=local,
+                    tp_size=tp,
+                    pp_size=pp,
+                    world_rank=rank,
+                )
+                cfg = loader.get_load_config()
+                self.assertEqual(
+                    cfg.get_selected_experts(cfg.layer_range.start, 2 * ep), expected
+                )
+
+    def test_explicit_placement_drives_loading_and_routing(self):
+        for mapping in ([1, 0], [1, 0, 1, 0], [1, 1, 0, 1]):
+            with self.subTest(mapping=mapping), tempfile.NamedTemporaryFile("w") as f:
+                json.dump([mapping], f)
+                f.flush()
+                loader = self._loader(2, 2, len(mapping) - 2, f.name)
+                cfg = loader.get_load_config()
+                self.assertEqual(
+                    list(cfg.get_selected_experts(0, 2)), mapping[len(mapping) // 2 :]
+                )
+                weights = ModelWeights(1, "cpu", torch.float16)
+                loader._init_expert_routing_tables(weights, "cpu")
+                routes = weights.weights[0][W.log2phy]
+                counts = weights.weights[0][W.logic_expert_cnt]
+                for expert in range(2):
+                    slots = [
+                        slot for slot, value in enumerate(mapping) if value == expert
+                    ]
+                    self.assertEqual(counts[expert].item(), len(slots))
+                    padding = [-1] * (1 + cfg.phy_exp_num - cfg.expert_num - len(slots))
+                    self.assertEqual(routes[expert].tolist(), slots + padding)
+
+    def test_dense_model_skips_expert_placement(self):
+        self.assertIsNone(self._loader(0, 3, 0).get_load_config().phy2log)
 
 
 class EplbNodeCountTest(unittest.TestCase):

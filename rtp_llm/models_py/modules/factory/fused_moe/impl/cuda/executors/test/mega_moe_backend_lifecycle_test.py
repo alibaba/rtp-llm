@@ -96,7 +96,7 @@ class MegaMoeLifecycleTest(unittest.TestCase):
                     **{
                         **vars(model.cfg),
                         "ep_size": 4,
-                        "n_routed_experts": 256,
+                        "n_routed_experts": 192,
                         "physical_expert_num": 256,
                         "n_local_experts": 64,
                         "n_activated_experts": 8,

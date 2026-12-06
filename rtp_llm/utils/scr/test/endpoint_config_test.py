@@ -40,7 +40,7 @@ class ScrEndpointConfigTest(unittest.TestCase):
         self.configs.role_config.role_type = role_type
         backend = BackendManager.__new__(BackendManager)
         backend.py_env_configs = self.configs
-        backend._distributed_server = Mock()
+        backend._topology = Mock()
         backend._engine_config = SimpleNamespace(
             runtime_config=SimpleNamespace(),
             parallelism_config=self.configs.parallelism_config,
@@ -49,8 +49,6 @@ class ScrEndpointConfigTest(unittest.TestCase):
         backend._world_info = self.world
         backend.engine = Mock()
         with patch(
-            "rtp_llm.server.backend_manager.get_world_info", return_value=self.world
-        ), patch(
             "rtp_llm.utils.scr.runtime_fixup.get_restore_runtime_identity",
             return_value=self.context,
         ):

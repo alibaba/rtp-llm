@@ -28,28 +28,9 @@ except Exception:  # pragma: no cover - CPU-only import
 
 if triton is not None:
 
-    @triton.jit
-    def _map_eplb_ids(
-        logical_ids,
-        token_index,
-        valid,
-        to_physical_map_ptr,
-        logical_count_ptr,
-        ep_rank,
-        map_stride: tl.constexpr,
-    ):
-        valid = valid & (logical_ids >= 0)
-        logical = tl.maximum(logical_ids, 0).to(tl.int64)
-        count = tl.load(logical_count_ptr + logical, mask=valid, other=1).to(tl.uint32)
-        # Match DeepGEMM's uint32 arithmetic, including wraparound. Top-k
-        # columns share the current invocation's local token index.
-        rotation = ep_rank.to(tl.uint32) + token_index.to(tl.uint32) * 23333
-        replica = rotation % count
-        return tl.load(
-            to_physical_map_ptr + logical * map_stride + replica.to(tl.int64),
-            mask=valid,
-            other=-1,
-        ).to(tl.int64)
+    from rtp_llm.models_py.triton_kernels.moe.expert_replica import (
+        map_logical_to_physical as _map_eplb_ids,
+    )
 
     @triton.jit
     def _pack_x_block(

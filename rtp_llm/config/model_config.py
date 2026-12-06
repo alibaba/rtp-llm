@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
+
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -1243,6 +1244,12 @@ def update_tokenizer_special_tokens(special_tokens, tokenizer: Any) -> None:
 # ============================================================================
 
 
+def get_padded_expert_num(model_config: ModelConfig, ep_size: int) -> int:
+    """Return the smallest multiple of ep_size covering all experts and requested replicas."""
+    slots = model_config.eplb_config.phy_exp_num(model_config.expert_num)
+    return (slots + ep_size - 1) // ep_size * ep_size
+
+
 def apply_layer_num_override(model_config: ModelConfig, num_layers: int) -> None:
     """Apply a debug layer-count reduction while preserving per-layer metadata."""
     old_num_layers = model_config.num_layers
@@ -1299,6 +1306,17 @@ def build_model_config(
         embedding_config: Optional EmbeddingConfig (for check_task_type)
         quantization_config: Optional QuantizationConfig (for quantization settings)
     """
+    redundant_expert = model_config.eplb_config.redundant_expert
+    if model_config.expert_num < 0 or redundant_expert < 0:
+        raise ValueError(
+            f"expert_num ({model_config.expert_num}) and redundant_expert "
+            f"({redundant_expert}) must be nonnegative"
+        )
+    if model_config.expert_num == 0 and redundant_expert:
+        raise ValueError(
+            "a model without routed experts requires redundant_expert == 0"
+        )
+
     model_config.ckpt_path = model_args.ckpt_path
     model_config.tokenizer_path = model_args.tokenizer_path
     model_config.model_type = model_args.model_type

@@ -91,7 +91,7 @@ class MoriEPWrapperConfig:
             scale_type_size=0,  # 0 = no quantization scale
             max_token_type_size=torch.tensor([], dtype=torch_dtype).element_size(),
             max_num_inp_token_per_rank=max_num_tokens,
-            num_experts_per_rank=model_config.expert_num // parallelism_config.ep_size,
+            num_experts_per_rank=config_adapter.n_local_experts,
             num_experts_per_token=model_config.moe_k,
             use_external_inp_buf=True,
             kernel_type=mori_kernel_type,

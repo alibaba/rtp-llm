@@ -21,6 +21,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se
 from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.shared_fp8_scale import (
     shared_fp8_scale_row_indices,
 )
+from rtp_llm.utils.model_weight import W
 
 PACKAGE = "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors"
 RECIPES = {
@@ -62,6 +63,7 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
             n_activated_experts=2,
             ep_size=2,
             ep_rank=0,
+            tp_size=1,
             local_expert_start=0,
             max_tokens_per_rank=8,
             warmup_include_capacity=False,
@@ -259,6 +261,48 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
                 executor._maybe_warmup_jit_once()
         self.assertEqual([e.warmup_jit.call_count for e in executors], [1, 1, 0, 1, 1])
 
+    def test_gate_pack_warmup_uses_layer_mapping_with_zero_redundancy(self):
+        executor = self.executor(prepared=False)
+        counts = torch.ones(4, dtype=torch.int32)
+        permutation = torch.tensor([[1], [0], [3], [2]], dtype=torch.int32)
+        padded = torch.full((4, 2), -1, dtype=torch.int32)
+        padded[:, :1] = permutation
+        kernel_module = "rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack"
+        env = {"MODEL_WARM_UP": "1", "MEGA_MOE_JIT_WARMUP_TOKENS": "1"}
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(PACKAGE + ".mega_moe._MEGA_MOE_JIT_WARMED_KEYS", set())
+            )
+            stack.enter_context(patch.dict(os.environ, env))
+            stack.enter_context(patch("deep_gemm.get_num_sms", return_value=132))
+            stack.enter_context(
+                patch("torch.cuda.is_current_stream_capturing", return_value=False)
+            )
+            stack.enter_context(patch("torch.cuda.synchronize"))
+            stack.enter_context(patch("torch.distributed.barrier"))
+            stack.enter_context(patch.object(executor, "_launch"))
+            pack = stack.enter_context(
+                patch(kernel_module + ".fused_pack_mega_moe_gate_inputs")
+            )
+            for stride, mapping in enumerate((None, permutation, padded)):
+                with self.subTest(mapping_stride=stride):
+                    if mapping is not None:
+                        executor.weights = {
+                            W.log2phy: mapping,
+                            W.logic_expert_cnt: counts,
+                        }
+                    pack.reset_mock()
+                    executor._maybe_warmup_jit_once()
+                    self.assertEqual(pack.call_count, 2)
+                    for call in pack.call_args_list:
+                        self.assertIs(call.kwargs["logical_to_physical"], mapping)
+                        self.assertIs(
+                            call.kwargs["logical_count"],
+                            counts if mapping is not None else None,
+                        )
+                    executor._maybe_warmup_jit_once()
+                    self.assertEqual(pack.call_count, 2)
+
     def test_fp8_recipes_reject_fp4_weights_before_allocating(self):
         for recipe in ("mega_moe_fp8", "mega_moe_fp8_se"):
             with self.subTest(recipe=recipe):
@@ -302,8 +346,6 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
         torch.testing.assert_close(prepared_scales[0], expected)
 
     def test_native_setup_releases_checkpoint_stacks_before_arena_allocation(self):
-        from rtp_llm.utils.model_weight import W
-
         executor = self.executor(prepared=False)
         executor.cfg.moe_w1_layout = "gate_up"
         weights = {
@@ -339,6 +381,23 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
             executor.setup_weights(weights)
         self.assertEqual(len(scale_calls), 2)
 
+    def test_fp8_checkpoint_uses_legacy_fused_fp4_layout(self):
+        executor = self.executor("mega_moe_fused")
+        l1 = (torch.zeros(2, 16, 8, dtype=torch.int8), torch.zeros(2, 16, 1))
+        l2 = (torch.zeros(2, 16, 4, dtype=torch.int8), torch.zeros(2, 16, 1))
+        with patch(
+            "rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.weights.prepare_fp8_as_fp4_mega_weights",
+            return_value=(l1, l2),
+        ), patch(
+            "deep_gemm.transform_weights_for_mega_moe_fused",
+            return_value=(l1, l2),
+            create=True,
+        ) as transform, patch.object(
+            executor, "_setup_buffer_and_warmup"
+        ):
+            executor.setup_weights_from_fp8(*(None,) * 6)
+        transform.assert_called_once_with(l1, l2)
+
     def test_native_shared_weights_keep_the_strict_ue8m0_contract(self):
         w1 = torch.empty(1024, 128, dtype=torch.float8_e4m3fn)
         w2 = torch.empty(128, 512, dtype=torch.float8_e4m3fn)
@@ -365,6 +424,76 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
         self.assertEqual(requant.call_count, 2)
         self.assertEqual(prepared._num_shared_experts, 1)
         self.assertIs(prepared._shared_l1_sf, packed_scale)
+
+    def test_fp4_expert_batches_preserve_deepgemm_layout(self):
+        from deep_gemm import transform_weights_for_mega_moe
+
+        self.assert_fp4_batches_match_full_transform(
+            MegaMoeExecutor, transform_weights_for_mega_moe
+        )
+
+    def test_legacy_fused_fp4_expert_batches_preserve_deepgemm_layout(self):
+        try:
+            from deep_gemm import transform_weights_for_mega_moe_fused
+        except ImportError:
+            self.skipTest("DeepGEMM does not provide the legacy fused FP4 layout")
+
+        self.assert_fp4_batches_match_full_transform(
+            MegaMoeFusedBackend, transform_weights_for_mega_moe_fused
+        )
+
+    def assert_fp4_batches_match_full_transform(self, executor_cls, transform):
+        experts, inter, hidden = 7, 256, 512
+        generator = torch.Generator().manual_seed(321)
+        w13 = torch.randint(
+            -128,
+            127,
+            (experts, 2 * inter, hidden // 2),
+            dtype=torch.int8,
+            generator=generator,
+        )
+        w2 = torch.randint(
+            -128,
+            127,
+            (experts, hidden, inter // 2),
+            dtype=torch.int8,
+            generator=generator,
+        )
+
+        def scales(rows, columns):
+            return torch.randint(
+                0,
+                2**31 - 1,
+                (experts, columns // 128, rows),
+                dtype=torch.int32,
+                generator=generator,
+            ).transpose(1, 2)
+
+        s13, s2 = scales(2 * inter, hidden), scales(hidden, inter)
+        original = (w13, s13, w2, s2)
+        snapshot = [t.clone() for t in original]
+        expected = transform((w13.clone(), s13.clone()), (w2.clone(), s2.clone()))
+        # Two experts per call exercises a final, shorter batch.
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.quant_layouts._FP4_TRANSFORM_BATCH_BYTES",
+            2 * w13[0].nbytes,
+        ):
+            for reuse_inputs in (False, True):
+                with self.subTest(reuse_inputs=reuse_inputs):
+                    actual = executor_cls._transform_fp4_weights(
+                        (w13, s13), (w2, s2), reuse_inputs=reuse_inputs
+                    )
+                    for t, ref, output in zip(
+                        original, (*expected[0], *expected[1]), (*actual[0], *actual[1])
+                    ):
+                        self.assertEqual(output.stride(), ref.stride())
+                        self.assertTrue(torch.equal(output, ref))
+                        self.assertEqual(
+                            output.data_ptr() == t.data_ptr(), reuse_inputs or t is w2
+                        )
+                    if not reuse_inputs:
+                        for t, before in zip(original, snapshot):
+                            self.assertTrue(torch.equal(t, before))
 
     def test_fp4_layouts_produce_identical_kernel_weights(self):
         gate = (

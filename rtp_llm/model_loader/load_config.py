@@ -1,10 +1,9 @@
 import enum
-import json
 import logging
 from typing import Any, List, Optional, Union
 
 import torch
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, field_validator
 
 from rtp_llm.ops import VitSeparation
 from rtp_llm.utils.database import BaseDatabase
@@ -84,12 +83,6 @@ class LoadConfig(BaseModel):
             )
         return value
 
-    @model_validator(mode="after")
-    def _set_default_phy2log(self) -> "LoadConfig":
-        # phy2log should be set during LoadConfig creation, not in validator
-        # Validator removed - phy2log must be provided explicitly
-        return self
-
     def get_selected_experts(self, layer_id: int, expert_num):
         selected_experts = range(expert_num)
         if self.phy2log:
@@ -126,75 +119,66 @@ class LoadConfig(BaseModel):
         logging.debug("update layer %s phy2log %s", layer_id, layer_phy2log)
 
     @staticmethod
+    def load_phy2log(
+        phy2log_path: str, layer_num: int, expert_num: int, phy_exp_num: int
+    ) -> List[List[int]]:
+        with open(phy2log_path, "rb") as f:
+            phy2log = TypeAdapter(list[list[int]]).validate_json(f.read(), strict=True)
+        check_with_info(
+            len(phy2log) == layer_num,
+            f"phy2log must contain {layer_num} layers",
+        )
+        logical_ids = set(range(expert_num))
+        for layer_id, mapping in enumerate(phy2log):
+            check_with_info(
+                len(mapping) == phy_exp_num,
+                f"phy2log[{layer_id}] must contain {phy_exp_num} physical slots",
+            )
+            check_with_info(
+                set(mapping) == logical_ids,
+                f"phy2log[{layer_id}] must cover exactly the logical expert IDs in [0, {expert_num})",
+            )
+        return phy2log
+
+    @staticmethod
     def create_redundant_expert(
         layer_num: int,
         expert_num: int,
         phy_exp_num: int,
-        ep_size: int,
-        num_nodes: int,
-        phy2log_path: Optional[str] = None,
-    ):
-        """Build the initial expert mapping for an EP group."""
-        expert_num = expert_num
+        ep_world_ranks: range,
+        local_world_size: int,
+    ) -> List[List[int]]:
+        """Place replicas across the loader's evenly sized EP shards."""
+        ep_size = len(ep_world_ranks)
         redundant_expert = phy_exp_num - expert_num
-        expert_num_per_ep = expert_num // ep_size
-
         check_with_info(
-            redundant_expert <= expert_num,
-            f"redundant_expert:{redundant_expert} must less or equal than expert_num:{expert_num}",
+            expert_num > 0 and redundant_expert > 0,
+            "redundant placement requires positive expert counts, got "
+            f"expert_num={expert_num}, redundant_expert={redundant_expert}",
         )
+
         check_with_info(
             phy_exp_num % ep_size == 0,
             f"phy_exp_num:{phy_exp_num} must be divisible by ep_size:{ep_size}",
         )
-
-        layer_num = layer_num
-
-        phy2log: List[List[int]] = []
-
-        if phy2log_path:
-            with open(phy2log_path, "r") as f:
-                phy2log = json.load(f)
-                check_with_info(
-                    len(phy2log) == layer_num,
-                    f"phy2log len {len(phy2log)} != layer_num {layer_num}",
-                )
-                check_with_info(
-                    len(phy2log[0]) == phy_exp_num,
-                    f"phy2log[0] len {len(phy2log[0])} != phy_exp_num {phy_exp_num}",
-                )
-        elif redundant_expert == 0:
-            phy2log = [list(range(expert_num)) for _ in range(layer_num)]
-        elif redundant_expert % ep_size == 0:
-            check_with_info(
-                num_nodes > 0 and ep_size % num_nodes == 0,
-                f"ep_size {ep_size} must be divisible by num_nodes {num_nodes} "
-                "for node-local redundant expert placement",
-            )
-            rank_per_node = ep_size // num_nodes
+        if redundant_expert % ep_size == 0:
+            expert_num_per_ep = expert_num // ep_size
             redundant_expert_per_ep = redundant_expert // ep_size
-            for _ in range(layer_num):
-                layer_phy2log: List[int] = []
-                for ep_rank in range(ep_size):
-                    node_id = ep_rank // rank_per_node
-                    layer_phy2log.extend(
-                        range(
-                            ep_rank * expert_num_per_ep,
-                            (ep_rank + 1) * expert_num_per_ep,
-                        )
-                    )
-                    for i in range(redundant_expert_per_ep):
-                        redundant_ep_id = (
-                            ep_rank + 1
-                        ) % rank_per_node + node_id * rank_per_node
-                        expert_id = redundant_ep_id * expert_num_per_ep + i
-                        layer_phy2log.append(expert_id)
-                phy2log.append(layer_phy2log)
+            placement = []
+            for ep_rank, world_rank in enumerate(ep_world_ranks):
+                first_expert = ep_rank * expert_num_per_ep
+                placement.extend(range(first_expert, first_expert + expert_num_per_ep))
+                local_rank = world_rank % local_world_size
+                next_rank = ep_rank + 1
+                if local_rank + 1 == local_world_size or next_rank == ep_size:
+                    # The EP group can start partway through this host.
+                    next_rank = max(0, ep_rank - local_rank)
+                placement.extend(
+                    next_rank * expert_num_per_ep + i % expert_num_per_ep
+                    for i in range(redundant_expert_per_ep)
+                )
         else:
-            for _ in range(layer_num):
-                layer_phy2log: List[int] = list(range(expert_num))
-                layer_phy2log.extend(list(range(redundant_expert)))
-                phy2log.append(layer_phy2log)
+            placement = [slot % expert_num for slot in range(phy_exp_num)]
 
-        logging.debug("phy2log: %s", phy2log)
-        return phy2log
+        logging.debug("Initial expert placement: %s", placement)
+        return [placement.copy() for _ in range(layer_num)]
