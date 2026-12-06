@@ -1176,6 +1176,11 @@ void MasterScheduleResultKernel::reportResultMetrics(
            context._resultCleanupDispatchDelayUs);
     report("master.schedule_result_finish_ms", context._resultFinishUs);
     report("master.schedule_round_total_ms", context._roundTotalUs);
+    const auto capacityRejected = context.getResultCapacityRejectedCount();
+    reporter->report(capacityRejected, "master.schedule_result_capacity_rejected_count",
+                     kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(capacityRejected, "master.schedule_result_capacity_rejected_qps",
+                     kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
 }
 
 void MasterScheduleResultKernel::reportResultTiming(NaviSchedScheduleContext &context,

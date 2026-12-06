@@ -1501,6 +1501,11 @@ bool NaviSchedScheduleContext::prepareResult(int64_t queuePredictionTimeUs)
     return completeResultPreparation();
 }
 
+size_t NaviSchedScheduleContext::getResultCapacityRejectedCount() const
+{
+    return _resultCapacityRejectedCount;
+}
+
 bool NaviSchedScheduleContext::beginResultPreparation(int64_t queuePredictionTimeUs)
 {
     // The Master reserves this round after the first result preparation.  Reusing
@@ -1543,6 +1548,7 @@ bool NaviSchedScheduleContext::beginResultPreparation(int64_t queuePredictionTim
                                       inflightRequests)
                 : 0;
         if (selectedRequestCounts[nodeIndex] >= remainingCapacity) {
+            ++_resultCapacityRejectedCount;
             _selectedNodeIndexes[requestIndex] = INVALID_NODE_INDEX;
             _decisions[requestIndex].reason = "rate_limited";
             continue;

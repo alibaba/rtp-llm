@@ -350,6 +350,7 @@ private:
     bool getReplayMatch(size_t storageRequestIndex, size_t storageNodeIndex,
                         int64_t &matchedBlockCount) const;
     bool prepareResult(int64_t queuePredictionTimeUs);
+    size_t getResultCapacityRejectedCount() const;
     bool beginResultPreparation(int64_t queuePredictionTimeUs);
     bool prepareResultNode(size_t nodeIndex, bool reuseAssignedCache = true);
     bool completeResultPreparation();
@@ -463,6 +464,7 @@ private:
     bool _scheduleViewActive = false;
     bool _prepared = false;
     bool _resultPrepared = false;
+    size_t _resultCapacityRejectedCount = 0;
 };
 
 using NaviSchedScheduleContextPtr = std::shared_ptr<NaviSchedScheduleContext>;
