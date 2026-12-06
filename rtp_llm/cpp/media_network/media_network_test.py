@@ -658,6 +658,29 @@ class MediaNetworkTest(unittest.TestCase):
             self.assertEqual(self.fetch(path)[1], "body_transport")
         self.assertEqual(self.fetch("/tiny-gzip", limit=1)[:3], (200, "", b"x"))
 
+    def test_fresh_service_connections(self):
+        peers = []
+
+        class KeepAlive(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def reply(self, *args, **kwargs):
+                peers.append(self.client_address)
+                super().reply(*args, **kwargs)
+
+        self.server.RequestHandlerClass = KeepAlive
+        for method in ("GET", "PUT", "POST", "GET"):
+            options = (
+                {}
+                if method == "GET"
+                else dict(media=False, body=b"jpeg", fresh_connection=True)
+            )
+            self.assertEqual(
+                self.fetch("/binary", method=method, **options)[:2], (200, "")
+            )
+        self.assertEqual(peers[0], peers[3])
+        self.assertEqual(len(set(peers)), 3)
+
     def test_service_body(self):
         for method in ("PUT", "POST"):
             self.assertEqual(
