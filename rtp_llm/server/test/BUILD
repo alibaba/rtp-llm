@@ -33,7 +33,6 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/server:server",
     ],
-    tags = ["manual"],
 )
 
 py_test(
