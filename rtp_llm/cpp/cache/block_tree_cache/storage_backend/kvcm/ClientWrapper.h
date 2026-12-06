@@ -15,6 +15,7 @@
 #include <thread>
 #include "kvcm_client/meta_client.h"
 #include "kvcm_client/transfer_client.h"
+#include "rtp_llm/cpp/cache/CacheBlockOrigin.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/ClientFactory.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMConfig.h"
 
@@ -62,7 +63,8 @@ public:
                                                                kv_cache_manager::QueryType             query_type,
                                                                const std::vector<int64_t>&             keys,
                                                                const kv_cache_manager::BlockMask&      block_mask,
-                                                               const kv_cache_manager::ForwardContext& forward_context);
+                                                               const kv_cache_manager::ForwardContext& forward_context,
+                                                               std::vector<std::string>* key_metas = nullptr);
 
     virtual std::pair<bool, kv_cache_manager::WriteLocation>
     getWriteLocation(const std::string&              unique_id,
@@ -71,7 +73,8 @@ public:
                      const std::vector<int64_t>&     tokens,
                      const std::vector<std::string>& location_spec_group_names,
                      int64_t                         write_timeout_seconds,
-                     int32_t                         min_replica_count = 0);
+                     int32_t                         min_replica_count = 0,
+                     const std::vector<CacheBlockOrigin>& block_origins = {});
 
     virtual bool removeCache(const std::string& unique_id, const std::string& trace_id,
                              const std::vector<int64_t>& keys, const std::vector<int64_t>& tokens,
@@ -81,7 +84,8 @@ public:
                                const std::vector<int64_t>& keys, const std::vector<int64_t>& tokens,
                                const kv_cache_manager::BlockMask& block_mask,
                                const std::vector<std::string>& location_spec_names,
-                               kv_cache_manager::StorageType backend_type);
+                               kv_cache_manager::StorageType backend_type,
+                               std::vector<std::vector<std::string>>* key_metas = nullptr);
     virtual std::pair<bool, kv_cache_manager::HostCacheState>
     getHostCacheState(const std::string& unique_id, const std::string& trace_id,
                       kv_cache_manager::QueryType query_type, const std::vector<int64_t>& keys,

@@ -67,7 +67,8 @@ public:
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     const std::vector<CacheBlockOrigin>& block_origins = {});
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
@@ -117,7 +118,8 @@ private:
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         const std::vector<CacheBlockOrigin>&     block_origins);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);

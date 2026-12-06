@@ -27,6 +27,7 @@ struct BlockTreeMatchResult {
     std::vector<MultiNodeResource>                      matched_device_resources;
     std::shared_ptr<LoadAsyncContext>                   async_context;
     std::vector<BlockTreeCacheReuseTimeMetrics>         reuse_time_metrics;
+    std::vector<CacheBlockOrigin>                                block_origins;
 };
 
 // Owns matching and the complete lower-tier-to-device load workflow.

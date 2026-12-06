@@ -18,6 +18,7 @@ config_setting(
 )
 
 kvcm_backend_implementation_deps = [
+    ":cache_key_meta",
     ":client",
     ":sdk_buffer_safety",
     "//rtp_llm/cpp/cache:batch_kv_cache_resource",
@@ -39,6 +40,13 @@ kvcm_backend_implementation_deps = [
     "@local_config_cuda//cuda:cuda_headers",
     "@local_config_cuda//cuda:cudart",
 ]
+
+cc_library(
+    name = "cache_key_meta",
+    hdrs = ["CacheKeyMeta.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//rtp_llm/cpp/cache:cache_block_origin"],
+)
 
 cc_library(
     name = "kvcm_storage_backend",
@@ -87,7 +95,9 @@ cc_library(
     copts = copts(),
     visibility = ["//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:__subpackages__"],
     deps = [
+        ":cache_key_meta",
         ":config",
+        "//rtp_llm/cpp/cache:cache_block_origin",
         ":subscriber",
         ":sdk_buffer_safety",
         "//rtp_llm/cpp/cache/events:kvcm_discovery_proto",

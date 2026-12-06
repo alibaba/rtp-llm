@@ -71,6 +71,8 @@ public:
     size_t matchedBlocks(Tier tier, size_t prefix) const;
     void   setLocalMatchLengths(size_t device_blocks, size_t device_host_blocks);
     size_t deviceReadyBlocks() const;
+    // Read after successful settlement; the vector is positional from localMatchedBlocks().
+    const std::vector<CacheBlockOrigin>& remoteBlockOrigins() const { return remote_block_origins_; }
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;
 
@@ -154,6 +156,7 @@ private:
     const size_t                            local_matched_blocks_{0};
     size_t                                  matched_blocks_{0};
     size_t                                  backend_matched_blocks_{0};
+    std::vector<CacheBlockOrigin>           remote_block_origins_;
     std::array<size_t, 3>                   matched_blocks_by_tier_{};
     std::unordered_map<size_t, Tier>        reuse_tier_by_path_;
     size_t                                  matched_device_host_blocks_{0};

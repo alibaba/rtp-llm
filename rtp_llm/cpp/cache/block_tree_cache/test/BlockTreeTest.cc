@@ -557,6 +557,20 @@ TEST(BlockTreeTest, InsertFillsOnlyCompleteEmptyIdleGroupsOnExistingNode) {
     EXPECT_EQ(node->group_set_resources[1].device_blocks, (BlockIndicesType{30}));
 }
 
+TEST(BlockTreeTest, PartialReplacementPreservesProducersOfRetainedGroups) {
+    using Origin = CacheBlockOrigin;
+    BlockTree tree(makeGroupSets(2));
+    auto first = make2DResources(2, 1, 10);
+    first[0][1].device_blocks.clear();
+    auto node = tree.insertNode({100}, first, true, false, {Origin::Prefill}).path.at(0);
+    EXPECT_EQ(node->blockOrigin(), Origin::Prefill);
+
+    tree.insertNode({100}, make2DResources(2, 1, 20), false, false, {Origin::Decode});
+    EXPECT_EQ(node->group_set_resources[0].origin, Origin::Prefill);
+    EXPECT_EQ(node->group_set_resources[1].origin, Origin::Decode);
+    EXPECT_EQ(node->blockOrigin(), Origin::Unknown);
+}
+
 TEST(BlockTreeTest, InsertAggregatesAdoptedGroupSetsPerNode) {
     BlockTree                                  tree(makeGroupSets(2));
     std::vector<std::vector<GroupSetResource>> original(1, std::vector<GroupSetResource>(2));
@@ -589,7 +603,11 @@ TEST(BlockTreeTest, InsertReplacesIdleLowerTierFullResourcesAndKeepsSuffix) {
         ASSERT_TRUE(pool->canReclaimCacheBlock(first_block));
         ASSERT_TRUE(pool->canReclaimCacheBlock(second_block));
 
-        const auto result = tree.insertNode({100, 200, 300}, make2DResources(1, 3, 20), true, false);
+        using Origin = CacheBlockOrigin;
+        const auto result = tree.insertNode({100, 200, 300}, make2DResources(1, 3, 20), true, false,
+                                            {Origin::Prefill, Origin::Decode, Origin::Prefill});
+        EXPECT_EQ(original.path[0]->blockOrigin(), Origin::Prefill);
+        EXPECT_EQ(original.path[1]->blockOrigin(), Origin::Decode);
 
         EXPECT_FALSE(result.hard_stop);
         ASSERT_EQ(result.path.size(), 3u);

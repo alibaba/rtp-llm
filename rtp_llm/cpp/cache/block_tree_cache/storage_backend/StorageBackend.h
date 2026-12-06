@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/BlockInfo.h"
+#include "rtp_llm/cpp/cache/CacheBlockOrigin.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageCompletionAdmission.h"
@@ -40,6 +41,8 @@ struct StorageBlockHandle {
 
 struct StorageBackendMatchMeta {
     virtual ~StorageBackendMatchMeta() = default;
+    // Aligned to the matched remote suffix. An empty vector means unknown.
+    std::vector<CacheBlockOrigin> block_origins;
 };
 
 enum class StorageQuarantineReason {
@@ -133,6 +136,8 @@ struct StorageRequest {
     std::shared_ptr<const DecodePeerBlocks> decode_peer_blocks;
     std::shared_ptr<const void> source_owner;
     std::shared_ptr<StorageCompletionAdmission> completion_admission;
+    // Aligned to keys on writes, in canonical (logical) block units.
+    std::vector<CacheBlockOrigin> block_origins;
 
     bool empty() const {
         for (const auto& key_handles : handles) {

@@ -503,6 +503,13 @@ message MultimodalCacheSpanPB {
     repeated sint32 row_hashes = 2;
 }
 
+message CacheReuseOriginPrefixPB {
+    int64 reused_tokens = 1;
+    int32 block_tokens = 2;
+    // One byte per complete adopted block: 0 unknown, 1 prefill, 2 decode.
+    bytes origins = 3;
+}
+
 message GenerateRequestPB {
     RemoteStage stage = 1;
     int64 request_id = 2;
@@ -518,6 +525,8 @@ message GenerateRequestPB {
     repeated MultimodalCacheSpanPB multimodal_cache_spans = 12;
     reserved 13;
     reserved "prefill_kv_handoff";
+    // Advisory history for GENERATE. The receiver establishes the load boundary locally.
+    CacheReuseOriginPrefixPB prefill_reuse_origins = 14;
 }
 
 // In the TP case, the decode master broadcasts to decode workers.

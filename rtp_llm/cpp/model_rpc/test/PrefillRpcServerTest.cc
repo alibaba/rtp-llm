@@ -298,6 +298,8 @@ TEST_F(PrefillRpcServerTest, GenerateHandoffDoesNotSendRemovedBoundaryField) {
                 // Model output: three prompt tokens have KV, token 7 was just sampled.
                 stream->complete_token_ids_->data(0)[3] = 7;
                 stream->complete_token_ids_->setSeqLength(4);
+                stream->streamCacheResource().prefill_handoff_origins_ =
+                    CacheReuseOriginPrefix{2, 1, std::string("\x02\x01", 2)};
                 if (mode != "not_ready") {
                     stream->reportEvent(StreamEvents::NeedRemoteGenerate);
                 }
@@ -317,6 +319,10 @@ TEST_F(PrefillRpcServerTest, GenerateHandoffDoesNotSendRemovedBoundaryField) {
                 EXPECT_EQ(handoff.request_id(), 42);
                 EXPECT_EQ(handoff.client_id(), "prefill");
                 EXPECT_EQ(handoff.first_generate_token_id(), 7);
+                ASSERT_TRUE(handoff.has_prefill_reuse_origins());
+                EXPECT_EQ(handoff.prefill_reuse_origins().reused_tokens(), 2);
+                EXPECT_EQ(handoff.prefill_reuse_origins().block_tokens(), 1);
+                EXPECT_EQ(handoff.prefill_reuse_origins().origins(), std::string("\x02\x01", 2));
                 EXPECT_EQ(GenerateRequestPB::descriptor()->FindFieldByNumber(13), nullptr);
             },
             [&] {

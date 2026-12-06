@@ -139,6 +139,8 @@ struct InsertInfo {
     bool                    is_resident;
     Tier                    target_tier{Tier::DEVICE};
     std::optional<int64_t>  request_id{std::nullopt};
+    int64_t                 prefill_computed_end{-1};
+    bool                    from_decode_handoff{false};
 };
 
 }  // namespace rtp_llm

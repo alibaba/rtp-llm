@@ -739,7 +739,7 @@ TEST_F(PrefillCompletionRpcTest, PublicationBoundaryComesFromSuccessfulLocalLoad
         GenerateStreamPtr stream;
     };
 
-    for (const std::string mode : {"valid", "legacy", "disabled", "no_loaded_boundary", "conflicting"}) {
+    for (const std::string mode : {"valid", "legacy", "malformed_origins", "disabled", "no_loaded_boundary", "conflicting"}) {
         SCOPED_TRACE(mode);
         autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", mode == "disabled" ? "0" : "1");
         ::rtp_llm::test::withDecodePublicationStartup([&] {
@@ -779,6 +779,11 @@ TEST_F(PrefillCompletionRpcTest, PublicationBoundaryComesFromSuccessfulLocalLoad
         if (mode == "legacy") {
             const auto wire = request.SerializeAsString() + std::string("\x6a\x02\x08\x00", 4);
             ASSERT_TRUE(request.ParseFromString(wire));
+        } else {
+            auto* origins = request.mutable_prefill_reuse_origins();
+            origins->set_reused_tokens(mode == "malformed_origins" ? 99 : 1);
+            origins->set_block_tokens(1);
+            origins->set_origins(std::string("\x02", 1));
         }
         EXPECT_TRUE(rpc->Write(request));
         rpc->WritesDone();
@@ -791,12 +796,19 @@ TEST_F(PrefillCompletionRpcTest, PublicationBoundaryComesFromSuccessfulLocalLoad
         EXPECT_EQ(status.ok(), accepted) << status.error_message();
         EXPECT_EQ(service.stream->outputTokenLen(), accepted ? 1 : 0);
         const auto& boundary = service.stream->kvCache().prefillComputedEnd();
-        if (mode == "valid" || mode == "legacy") {
+        if (mode == "valid" || mode == "legacy" || mode == "malformed_origins") {
             EXPECT_EQ(boundary, 3);
         } else if (mode == "conflicting") {
             EXPECT_EQ(boundary, 2);
         } else {
             EXPECT_FALSE(boundary);
+        }
+        if (mode == "valid" || mode == "disabled") {
+            EXPECT_EQ(CacheBlockOrigin::Decode, service.stream->kvCache().handoffBlockOrigin(0, 1));
+            EXPECT_EQ(CacheBlockOrigin::Prefill, service.stream->kvCache().handoffBlockOrigin(1, 1));
+        } else if (mode == "legacy" || mode == "malformed_origins") {
+            EXPECT_EQ(CacheBlockOrigin::Unknown, service.stream->kvCache().handoffBlockOrigin(1, 1));
+            EXPECT_EQ(CacheBlockOrigin::Decode, service.stream->kvCache().handoffBlockOrigin(3, 1));
         }
         if (!accepted) {
             EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);

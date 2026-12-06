@@ -1,6 +1,16 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
 
 cc_test(
+    name = "cache_key_meta_test",
+    srcs = ["CacheKeyMetaTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:cache_key_meta",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "sdk_buffer_safety_test",
     srcs = ["SdkBufferSafetyTest.cc"],
     copts = copts(),
