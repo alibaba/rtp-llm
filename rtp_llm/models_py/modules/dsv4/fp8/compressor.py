@@ -438,6 +438,13 @@ class _CompressorNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
 
 
+def _read_offload_plan(owner: Any) -> Any:
+    try:
+        return owner.offload_plan
+    except AttributeError:
+        return None
+
+
 class CompressorFP8(PoolBackedModule):
     """FP8 KV cache compressor — vLLM-aligned per-token state pool path.
 
@@ -635,7 +642,7 @@ class CompressorFP8(PoolBackedModule):
                 "DSV4 FP8 compressor requires fused Triton metadata preparation"
             )
         pool_rows = 0
-        plan = self.offload_plan
+        plan = _read_offload_plan(self)
         if plan is not None:
             pool_rows = plan.runtime.total_rows
         elif self._kv_pool_view is not None:
@@ -821,7 +828,7 @@ class CompressorFP8(PoolBackedModule):
         slot = block_id * kv_eb + in_block
         valid = boundary & in_capacity & (block_id >= 0)
         if self._kv_pool_view is not None:
-            plan = self.offload_plan
+            plan = _read_offload_plan(self)
             pool_rows = (
                 plan.runtime.total_rows
                 if plan is not None
@@ -915,7 +922,7 @@ class CompressorFP8(PoolBackedModule):
                 )
 
         with record_function_range("dsv4.fp8.compressor.launch.compress_kv_write"):
-            plan = self.offload_plan
+            plan = _read_offload_plan(self)
             kv_pool = self._kv_pool_view
             kv_slots = meta.kv_slots
             if plan is not None:

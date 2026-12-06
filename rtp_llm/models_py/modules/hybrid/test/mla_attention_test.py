@@ -288,7 +288,8 @@ class SparseMlaRoutingTest(TestCase):
         op.kv_restore_unpad_indices = torch.tensor([0, 2])
         op.kv_lora_rank = 1
         op.kv_cache_sharded = False
-        op.mla_params = object()
+        op.rank_major_slot_mapping = None
+        op.mla_params = SimpleNamespace(slot_mapping=None)
         op.attn_inputs = default_inputs
         op.write_cache_store_impl = None
         events = []
@@ -329,7 +330,12 @@ class SparseMlaRoutingTest(TestCase):
 
         self.assertIsNone(topk)
         self.assertTrue(torch.equal(output, torch.zeros((2, 2))))
-        self.assertEqual(events, ["gather", "gather", "write", "publish"])
+        expected_events = (
+            ["gather", "write", "publish"]
+            if cp_impl.cp_opt_enabled()
+            else ["gather", "gather", "write", "publish"]
+        )
+        self.assertEqual(events, expected_events)
         kernel.assert_not_called()
         written = op.kv_cache_write_op.forward.call_args.args
         self.assertIs(written[2], self.default_cache)

@@ -47,7 +47,12 @@ class GptModelBase(nn.Module):
 
         @functools.wraps(orig_forward)
         def _wrapped_forward(self, *args: Any, **kwargs: Any):
-            if not self.offload_plans or self._in_offload_forward:
+            try:
+                offload_plans = self.offload_plans
+                in_offload_forward = self._in_offload_forward
+            except AttributeError:
+                return orig_forward(self, *args, **kwargs)
+            if not offload_plans or in_offload_forward:
                 return orig_forward(self, *args, **kwargs)
             inputs = (
                 args[0] if args else (kwargs["inputs"] if "inputs" in kwargs else None)

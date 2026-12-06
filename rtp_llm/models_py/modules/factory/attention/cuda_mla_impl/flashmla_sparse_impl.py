@@ -494,8 +494,16 @@ class SparseMlaImpl(MlaImplBase):
         self.kv_lora_rank = attn_configs.kv_lora_rank
         self.rope_head_dim = attn_configs.rope_head_dim
         self.nope_head_dim = attn_configs.nope_head_dim
+        try:
+            is_target_verify = bool(attn_inputs.is_target_verify)
+        except AttributeError:
+            is_target_verify = False
+        try:
+            is_draft_extend = bool(attn_inputs.is_draft_extend)
+        except AttributeError:
+            is_draft_extend = False
         self.is_prefill = attn_inputs.is_prefill and not (
-            attn_inputs.is_target_verify or attn_inputs.is_draft_extend
+            is_target_verify or is_draft_extend
         )
         self.parallelism_config = parallelism_config
         self._offload_write_ids = None

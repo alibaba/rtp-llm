@@ -243,9 +243,12 @@ class GenericMoeLayer(nn.Module):
         expert_load: Optional[ExpertLoadContext] = None,
         before_routed_moe=None,
     ) -> torch.Tensor:
-        experts_output = self._forward_routed(
-            hidden_states, expert_load, before_routed_moe=before_routed_moe
-        )
+        if before_routed_moe is not None:
+            experts_output = self._forward_routed(
+                hidden_states, expert_load, before_routed_moe=before_routed_moe
+            )
+        else:
+            experts_output = self._forward_routed(hidden_states, expert_load)
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
@@ -432,11 +435,15 @@ class GenericMoeDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
         if isinstance(self.mlp, GenericMoeLayer):
-            hidden_states = self.mlp(
-                hidden_states,
-                expert_load=expert_load,
-                before_routed_moe=_offload_routed_moe_quiesce(self.self_attn),
-            )
+            quiesce = _offload_routed_moe_quiesce(self.self_attn)
+            if quiesce is not None:
+                hidden_states = self.mlp(
+                    hidden_states,
+                    expert_load=expert_load,
+                    before_routed_moe=quiesce,
+                )
+            else:
+                hidden_states = self.mlp(hidden_states, expert_load=expert_load)
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -548,13 +555,26 @@ class GenericMoeModel(GptModelBase):
             return False
         return str(moe_config.moe_strategy or "").strip() in MEGA_MOE_STRATEGIES
 
+    @staticmethod
+    def _has_enabled_offload_desc(descs: Any) -> bool:
+        if not descs:
+            return False
+        for layer in descs:
+            for desc in layer:
+                try:
+                    policy = desc.offload
+                except AttributeError:
+                    policy = None
+                if policy is not None and policy.enabled:
+                    return True
+        return False
+
     def _initialize_sparse_offload(self) -> None:
-        descs = self.config.kv_cache_spec_descs
-        if not any(
-            desc.offload is not None and desc.offload.enabled
-            for layer in descs
-            for desc in layer
-        ):
+        try:
+            descs = self.config.kv_cache_spec_descs
+        except AttributeError:
+            descs = None
+        if not self._has_enabled_offload_desc(descs):
             self.release_sparse_kv_offload()
             return
         from rtp_llm.models_py.modules.offload.plan import (

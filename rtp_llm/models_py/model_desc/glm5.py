@@ -476,7 +476,11 @@ class Glm5MoeDecoderLayer(nn.Module):
         return clone
 
     def _offload_routed_moe_quiesce(self):
-        return _offload_routed_moe_quiesce(self.self_attn)
+        try:
+            attn = self.self_attn
+        except AttributeError:
+            return None
+        return _offload_routed_moe_quiesce(attn)
 
     def _fwd_mlp_or_moe(
         self,
@@ -506,24 +510,37 @@ class Glm5MoeDecoderLayer(nn.Module):
                 group_size=128,
                 scale_ue8m0=self.mlp.shared_expert.up_proj.scale_ue8m0,
             )
-            hidden_states = self.mlp(
-                bf16_hs,
-                x_fp8=fp8_hs,
-                x_scale=scale,
-                expert_load=expert_load,
-                before_routed_moe=self._offload_routed_moe_quiesce(),
-            )
+            quiesce = self._offload_routed_moe_quiesce()
+            if quiesce is not None:
+                hidden_states = self.mlp(
+                    bf16_hs,
+                    x_fp8=fp8_hs,
+                    x_scale=scale,
+                    expert_load=expert_load,
+                    before_routed_moe=quiesce,
+                )
+            else:
+                hidden_states = self.mlp(
+                    bf16_hs,
+                    x_fp8=fp8_hs,
+                    x_scale=scale,
+                    expert_load=expert_load,
+                )
         # Fallback: use the standard norm path and let MLP/MoE prepare its inputs.
         else:
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
             if isinstance(self.mlp, GenericMoeLayer):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    expert_load=expert_load,
-                    before_routed_moe=self._offload_routed_moe_quiesce(),
-                )
+                quiesce = self._offload_routed_moe_quiesce()
+                if quiesce is not None:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        expert_load=expert_load,
+                        before_routed_moe=quiesce,
+                    )
+                else:
+                    hidden_states = self.mlp(hidden_states, expert_load=expert_load)
             else:
                 hidden_states = self.mlp(hidden_states)
         return hidden_states, residual

@@ -1128,15 +1128,28 @@ class DeepSeekV4Model(GptModelBase):
 
         return True
 
+    @staticmethod
+    def _has_enabled_offload_desc(descs: Any) -> bool:
+        if not descs:
+            return False
+        for layer in descs:
+            for desc in layer:
+                try:
+                    policy = desc.offload
+                except AttributeError:
+                    policy = None
+                if policy is not None and policy.enabled:
+                    return True
+        return False
+
     def _initialize_sparse_offload(self) -> None:
         if self.kv_cache is None:
             return
-        descs = self.config.kv_cache_spec_descs
-        if not any(
-            desc.offload is not None and desc.offload.enabled
-            for layer in descs
-            for desc in layer
-        ):
+        try:
+            descs = self.config.kv_cache_spec_descs
+        except AttributeError:
+            descs = None
+        if not self._has_enabled_offload_desc(descs):
             self.release_sparse_kv_offload()
             return
         from rtp_llm.models_py.modules.offload.plan import (

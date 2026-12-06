@@ -826,6 +826,13 @@ class PrefillQKV(NamedTuple):
     kv_full: torch.Tensor
 
 
+def _read_offload_plan(owner: Any) -> Any:
+    try:
+        return owner.offload_plan
+    except AttributeError:
+        return None
+
+
 class AttentionFP8(nn.Module):
     offload_plan: Any = None
 
@@ -1249,7 +1256,7 @@ class AttentionFP8(nn.Module):
         """
         if self._kv_cache is None:
             return None
-        plan = self.offload_plan
+        plan = _read_offload_plan(self)
         if attn_type == "csa_kv" and plan is not None:
             payload = plan.storage.resident_planes[0]
             return payload.as_strided(
@@ -1360,7 +1367,7 @@ class AttentionFP8(nn.Module):
         this layer + cache tag.  Returns 0 if pool unavailable."""
         if self._kv_cache is None:
             return 0
-        plan = self.offload_plan
+        plan = _read_offload_plan(self)
         if attn_type == "csa_kv" and plan is not None:
             return int(plan.storage.resident_planes[0].shape[1])
         spec = self._pool_spec.get(attn_type)
@@ -2315,7 +2322,7 @@ class AttentionFP8(nn.Module):
             compressor_meta=indexer_compressor_meta,
         )
         cmp_local_raw = attn_metadata.topk_buffer_compressed[:bsz]
-        plan = self.offload_plan
+        plan = _read_offload_plan(self)
         if plan is not None:
             # Compressor compute targets private staging. Its runtime.write
             # waits for this fetch before updating Host/resident KV rows.
@@ -2344,6 +2351,16 @@ class AttentionFP8(nn.Module):
         )
         # CSA cmp_local_raw = indexer's raw indices (the +win offset is
         # added later inside the epilogue's translate path).
+        if plan is not None:
+            return self._forward_decode_compressed(
+                qkv.q,
+                cmp_local_raw,
+                bsz,
+                q_len,
+                attn_metadata,
+                cmp_attn_type=CSA_KV,
+                prefetch_started=True,
+            )
         return self._forward_decode_compressed(
             qkv.q,
             cmp_local_raw,
@@ -2351,7 +2368,6 @@ class AttentionFP8(nn.Module):
             q_len,
             attn_metadata,
             cmp_attn_type=CSA_KV,
-            prefetch_started=plan is not None,
         )
 
     def _forward_decode_hca(
@@ -2481,7 +2497,7 @@ class AttentionFP8(nn.Module):
         assert attn_metadata.swa_global_slots is not None
         swa_global = attn_metadata.swa_global_slots[:T]
 
-        plan = self.offload_plan
+        plan = _read_offload_plan(self)
         if cmp_attn_type == "csa_kv" and plan is not None:
             if not prefetch_started:
                 # Mega CSA still produces its selection in the fused tail.
