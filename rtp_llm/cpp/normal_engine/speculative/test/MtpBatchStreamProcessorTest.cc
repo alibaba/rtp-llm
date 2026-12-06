@@ -3817,6 +3817,168 @@ TEST_F(MtpBatchStreamProcessorTest, PublishedDecodeBatchPreservesRowsAndInvalida
     EXPECT_FALSE(processor.publishedDecodeBatch(groups));
 }
 
+TEST_F(MtpBatchStreamProcessorTest, AsyncUpperBoundReservationInvalidatesContinuationBatchAndOverlaysWiderTables) {
+    ModelConfig                model_config;
+    RuntimeConfig              runtime_config;
+    SpeculativeExecutionConfig sp_config;
+    model_config.max_seq_len                           = 2048;
+    model_config.vocab_size                            = 128;
+    model_config.num_layers                            = 1;
+    model_config.attn_config.tokens_per_block          = 4;
+    model_config.mm_model_config.mm_position_ids_style = MROPE;
+    model_config.attn_config.rope_config.index_factor  = 3;
+    sp_config.gen_num_per_cycle                        = 3;
+
+    auto cache_config = test::makeSimpleMhaCacheConfig(
+        /*layer_num=*/1, /*block_num=*/32, /*tokens_per_block=*/4, rtp_llm::DataType::TYPE_INT8);
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.role_type     = RoleType::DECODE;
+
+    auto make_running_decode_stream = [&](int64_t request_id) {
+        auto query                                   = std::make_shared<GenerateInput>();
+        query->request_id                            = request_id;
+        query->input_ids                             = torch::tensor(std::vector<int32_t>{1, 2, 3}, torch::kInt32);
+        query->generate_config                       = std::make_shared<GenerateConfig>();
+        query->generate_config->num_return_sequences = 1;
+        auto stream                                  = std::make_shared<NormalGenerateStream>(
+            query, model_config, runtime_config, resource_context, nullptr);
+        stream->setReserveStep(0);
+        stream->reportEvent(StreamEvents::CanRun);
+        EXPECT_EQ(stream->moveToNext(), StreamState::WAITING);
+        EXPECT_EQ(stream->moveToNext(), StreamState::RUNNING);
+        stream->setIsContextStream(false);
+        return stream;
+    };
+
+    auto first  = make_running_decode_stream(101);
+    auto second = make_running_decode_stream(102);
+    const auto tag = cache_config.groupTags().front();
+    ASSERT_EQ(first->streamCacheResource().kvCache().blocks(0, tag).size(), 1u);
+    ASSERT_EQ(second->streamCacheResource().kvCache().blocks(0, tag).size(), 1u);
+    const int32_t first_block0  = first->streamCacheResource().kvCache().blocks(0, tag)[0];
+    const int32_t second_block0 = second->streamCacheResource().kvCache().blocks(0, tag)[0];
+    ASSERT_NE(first_block0, second_block0);
+
+    const auto i32                 = torch::TensorOptions(torch::kInt32).device(torch::kCUDA);
+    auto       batch               = std::make_shared<MtpDecodeBatchState>();
+    batch->stream_ids              = {first->streamId(), second->streamId()};
+    batch->next_seq_lengths        = torch::tensor({4, 4}, i32);
+    batch->target_tokens           = torch::tensor({17, 29}, i32);
+    auto& input                    = batch->draft_inputs;
+    input.combo_tokens             = torch::tensor({18, 30}, i32);
+    input.input_lengths            = torch::ones({2}, i32);
+    input.sequence_lengths         = batch->next_seq_lengths - 1;
+    input.prefix_lengths           = input.sequence_lengths;
+    input.lm_output_indexes        = torch::arange(2, i32);
+    input.combo_position_ids       = torch::tensor({3, 3, 3, 3, 3, 3}, i32);
+    input.last_hidden_states       = torch::tensor({{1.f, 2.f}, {3.f, 4.f}}).to(torch::kCUDA);
+    input.kv_cache_block_id        = torch::tensor({first_block0, second_block0}, i32).reshape({1, 2, 1});
+    input.kv_cache_kernel_block_id = input.kv_cache_block_id.clone();
+    input.kv_cache_group_tags      = cache_config.groupTags();
+    input.trace_ids                = {"first", "second"};
+
+    auto publish = [&](const GenerateStreamPtr& stream, int64_t row, int upper_bound) {
+        GenerateStream::MtpAsyncDeviceState state;
+        state.batch                             = batch;
+        state.batch_row                         = row;
+        state.allow_async_cache_reservation     = true;
+        state.batch_cache_snapshot_upload       = true;
+        state.max_mtp_advance                   = 2;
+        state.previous_seq_len_upper_bound      = 3;
+        state.next_seq_len_upper_bound          = upper_bound;
+        state.next_seq_len_gpu                  = batch->next_seq_lengths.narrow(0, row, 1);
+        state.propose_tokens_gpu                = batch->draft_inputs.combo_tokens.narrow(0, row, 1).reshape({1, 1});
+        state.next_position_ids_gpu             = batch->draft_inputs.combo_position_ids.reshape({2, 3}).narrow(0, row, 1);
+        state.last_hidden_states_gpu            = batch->draft_inputs.last_hidden_states.narrow(0, row, 1);
+        state.next_kv_cache_block_id_gpu        = batch->draft_inputs.kv_cache_block_id.narrow(1, row, 1);
+        state.next_kv_cache_kernel_block_id_gpu = batch->draft_inputs.kv_cache_kernel_block_id.narrow(1, row, 1);
+        stream->setMtpAsyncDeviceState(std::move(state));
+    };
+    // Row 0 crosses the 4-token page boundary (upper_bound=5 -> needs block 2);
+    // Row 1 stays within its single page (upper_bound=4).
+    publish(first, 0, 5);
+    publish(second, 1, 4);
+
+    MtpBatchStreamProcessor processor(model_config,
+                                      PDSepConfig{},
+                                      ProfilingDebugLoggingConfig{},
+                                      cache_config,
+                                      sp_config,
+                                      false,
+                                      /*capture_metrics_reporter=*/nullptr,
+                                      true);
+    ASSERT_EQ(batch, processor.publishedDecodeBatch(StreamGroups({first, second})));
+
+    first->incPendingAsyncBookkeeping();
+    second->incPendingAsyncBookkeeping();
+    auto pending_guard = std::shared_ptr<void>(nullptr, [first, second](void*) {
+        first->decPendingAsyncBookkeepingAndMaybeRelease();
+        second->decPendingAsyncBookkeepingAndMaybeRelease();
+    });
+
+    // Scheduler advances both pending streams: row 0 reserves a 2nd block via
+    // reserveMtpCacheFromUpperBound + replaceMtpCacheSnapshot(upload_pending=true).
+    ASSERT_TRUE(first->prepareMtpCacheForNextStep());
+    ASSERT_EQ(first->moveToNext(), StreamState::RUNNING);
+    ASSERT_TRUE(second->prepareMtpCacheForNextStep());
+    ASSERT_EQ(second->moveToNext(), StreamState::RUNNING);
+    EXPECT_TRUE(first->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(second->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(first->getMtpAsyncDeviceState().cache_snapshot_upload_pending);
+    EXPECT_EQ(first->getMtpAsyncDeviceState().batch, nullptr);
+    EXPECT_EQ(first->getMtpAsyncDeviceState().batch_row, -1);
+
+    // The frozen continuation batch (width=1) must already be invalidated.
+    StreamGroups groups({first, second});
+    EXPECT_EQ(processor.publishedDecodeBatch(groups), nullptr);
+    EXPECT_EQ(processor.publishedDecodeBatch(groups, /*require_cache_snapshot=*/false), nullptr);
+
+    // Gathering before flushing the queued snapshot upload must fail loudly.
+    TensorHolder holder;
+    EXPECT_ANY_THROW((void)processor.gatherDecodeModelInput(groups, holder));
+
+    // Flushing uploads the wider 2-block GPU snapshot without joining bookkeeping.
+    std::list<std::shared_ptr<GenerateStream>> stream_list{first, second};
+    GenerateStream::flushMtpCacheSnapshotUploads(stream_list);
+    EXPECT_TRUE(first->hasPendingAsyncBookkeeping());
+    EXPECT_FALSE(first->getMtpAsyncDeviceState().cache_snapshot_upload_pending);
+    ASSERT_EQ(first->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.size(2), 2);
+    EXPECT_EQ(processor.publishedDecodeBatch(groups, /*require_cache_snapshot=*/false), nullptr);
+
+    // Gather + draft-prepare must overlay the flushed width-2 tables instead of
+    // returning batch->draft_inputs' frozen width-1 tables.
+    StreamGroups flushed_groups({first, second});
+    auto         gathered = processor.gatherDecodeModelInput(flushed_groups, holder);
+    ASSERT_TRUE(gathered.ok());
+    auto model_input = gathered.value();
+    processor.prepareDecodeDraftModelInput(flushed_groups, model_input, holder);
+
+    const auto& first_host_blocks = first->streamCacheResource().kvCache().blocks(0, tag);
+    ASSERT_EQ(first_host_blocks.size(), 2u);
+    EXPECT_EQ(first_host_blocks[0], first_block0);
+    EXPECT_GT(first_host_blocks[1], 0);
+    EXPECT_NE(first_host_blocks[1], second_block0);
+
+    ASSERT_EQ(model_input.kv_cache_block_id.sizes(), (torch::IntArrayRef{1, 2, 2}));
+    ASSERT_EQ(model_input.kv_cache_kernel_block_id.sizes(), (torch::IntArrayRef{1, 2, 2}));
+    EXPECT_EQ((vector<int>{first_block0, first_host_blocks[1]}),
+              toVec<int>(model_input.kv_cache_block_id.select(0, 0).select(0, 0)));
+    EXPECT_EQ((vector<int>{second_block0, 0}), toVec<int>(model_input.kv_cache_block_id.select(0, 0).select(0, 1)));
+    EXPECT_EQ((vector<int>{first_block0, first_host_blocks[1]}),
+              toVec<int>(model_input.kv_cache_kernel_block_id.select(0, 0).select(0, 0)));
+    EXPECT_EQ((vector<int>{second_block0, 0}),
+              toVec<int>(model_input.kv_cache_kernel_block_id.select(0, 0).select(0, 1)));
+    EXPECT_EQ((vector<int>{18, 30}), toVec<int>(model_input.combo_tokens));
+    EXPECT_EQ((vector<int>{3, 3}), toVec<int>(model_input.sequence_lengths));
+    EXPECT_EQ((vector<int>{3, 3}), toVec<int>(model_input.prefix_lengths));
+    EXPECT_EQ((vector<int>{3, 3, 3, 3, 3, 3}), toVec<int>(model_input.combo_position_ids));
+    EXPECT_TRUE(torch::equal(model_input.last_hidden_states.cpu(), input.last_hidden_states.cpu()));
+}
+
 TEST_F(MtpBatchStreamProcessorTest, testSparseSnapshotOverlayDoesNotResurrectHostHistory) {
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;

@@ -34,6 +34,9 @@ size_t blockTableWidth(const StreamGroups&             stream_groups,
     auto   visit = [&](const GenerateStreamPtr& stream, bool decode) {
         const auto state = stream->getMtpAsyncDeviceState();
         if (!ignore_mtp_cache_snapshot && decode && GenerateStream::hasMtpCacheSnapshot(state)) {
+            RTP_LLM_CHECK_WITH_INFO(!state.cache_snapshot_upload_pending,
+                                    "MTP cache snapshot upload must be flushed before gathering block tables, stream=%ld",
+                                    stream->streamId());
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream");
             const auto& table = kernel ? state.next_kv_cache_kernel_block_id_gpu : state.next_kv_cache_block_id_gpu;
@@ -1074,6 +1077,9 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheBlockId(con
     for (const auto& stream : stream_groups.decodeStreams()) {
         const auto state = stream->getMtpAsyncDeviceState();
         if (GenerateStream::hasMtpCacheSnapshot(state)) {
+            RTP_LLM_CHECK_WITH_INFO(!state.cache_snapshot_upload_pending,
+                                    "MTP cache snapshot upload must be flushed before gathering block tables, stream=%ld",
+                                    stream->streamId());
             const auto& source = kernel ? state.next_kv_cache_kernel_block_id_gpu : state.next_kv_cache_block_id_gpu;
             RTP_LLM_CHECK_WITH_INFO(source.defined() && source.is_cuda() && source.scalar_type() == torch::kInt32
                                         && source.dim() == 3,

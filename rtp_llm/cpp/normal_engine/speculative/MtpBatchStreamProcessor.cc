@@ -1479,6 +1479,9 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
         const auto state        = stream->getMtpAsyncDeviceState();
         const bool use_snapshot = GenerateStream::hasMtpCacheSnapshot(state);
         if (use_snapshot) {
+            RTP_LLM_CHECK_WITH_INFO(!state.cache_snapshot_upload_pending,
+                                    "MTP cache snapshot upload must be flushed before overlaying page tables, stream=%ld",
+                                    stream->streamId());
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream, stream=%ld",
                                     stream->streamId());

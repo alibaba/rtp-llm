@@ -1452,6 +1452,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
     // The rebuilt GPU tables widened in place; drop the published batch so the
     // next round overlays the wider snapshot and broadcasts it to TP peers.
     mtp_async_state_.batch.reset();
+    mtp_async_state_.batch_row = -1;
     return true;
 }
 
@@ -1634,6 +1635,11 @@ bool GenerateStream::replaceMtpCacheSnapshot(uint64_t                   expected
     mtp_async_state_.cache_snapshot_host_buffers       = std::move(host_buffers);
     mtp_async_state_.cache_snapshot_upload_pending     = upload_pending;
     mtp_cache_snapshot_needs_host_regather_            = false;
+    // Replacing or queueing a grown page-table snapshot invalidates the frozen
+    // tables inside any published continuation batch; drop batch ownership so
+    // the next round overlays the updated snapshot (matching prepareMtpCacheForNextStep).
+    mtp_async_state_.batch.reset();
+    mtp_async_state_.batch_row = -1;
     return true;
 }
 

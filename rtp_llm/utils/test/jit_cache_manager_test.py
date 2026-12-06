@@ -146,10 +146,16 @@ class WrapperCacheSetupTest(JitCacheTestBase):
                 with mock.patch.object(
                     wrapper_cache.Path, "home", return_value=home
                 ), mock.patch.object(
-                    wrapper_cache, "get_package_info", return_value=("1.0", source)
+                    wrapper_cache,
+                    "get_package_info",
+                    return_value=("1.0", str(source), None),
                 ):
                     wrapper_cache.setup_jit_cache(argument, packages=["probe"])
-                staged = expected / "probe_python-1.0" / "site-packages"
+                staged = (
+                    expected
+                    / wrapper_cache._cache_key("probe", "1.0", str(source), None)
+                    / "site-packages"
+                )
                 self.assertEqual(os.environ["_JIT_CACHE_PATHS"], str(staged))
                 self.assertEqual(
                     (staged / "probe" / "__init__.py").read_bytes(),

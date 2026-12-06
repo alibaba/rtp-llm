@@ -214,8 +214,11 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundReservationKeepsEpochAndDeviceM
     ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
     stream->setIsContextStream(false);
 
-    const auto                          cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto                          cuda_i32     = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto                                continuation = std::make_shared<MtpDecodeBatchState>();
     GenerateStream::MtpAsyncDeviceState state;
+    state.batch                             = continuation;
+    state.batch_row                         = 0;
     state.allow_async_cache_reservation     = true;
     state.max_mtp_advance                   = 2;
     state.previous_seq_len_upper_bound      = 3;
@@ -235,6 +238,8 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundReservationKeepsEpochAndDeviceM
     EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
     const auto grown = stream->getMtpAsyncDeviceState();
     EXPECT_EQ(grown.epoch, epoch);
+    EXPECT_EQ(grown.batch, nullptr);
+    EXPECT_EQ(grown.batch_row, -1);
     EXPECT_EQ(grown.next_seq_len_upper_bound, 5);
     EXPECT_EQ(grown.next_seq_len_gpu.data_ptr(), state.next_seq_len_gpu.data_ptr());
     EXPECT_EQ(grown.next_position_ids_gpu.data_ptr(), state.next_position_ids_gpu.data_ptr());
@@ -253,13 +258,18 @@ TEST_F(GenerateStreamStateTest, testMtpUpperBoundReservationKeepsEpochAndDeviceM
     EXPECT_TRUE(torch::equal(state.next_kv_cache_block_id_gpu.cpu(), torch::ones({1, 1, 2}, torch::kInt32)));
 
     // A subsequent published acceptance invalidates replacement by a stale
-    // epoch. Its shorter actual prefix must survive the next upper-bound reset.
+    // epoch. Its shorter actual prefix and continuation batch must survive.
+    auto next_continuation                  = std::make_shared<MtpDecodeBatchState>();
     auto next_state                         = grown;
+    next_state.batch                        = next_continuation;
+    next_state.batch_row                    = 0;
     next_state.previous_seq_len_upper_bound = 4;
     next_state.next_seq_len_upper_bound     = 6;
     const auto next_epoch                   = stream->setMtpAsyncDeviceState(next_state);
     EXPECT_FALSE(stream->replaceMtpCacheSnapshot(epoch, {}, {}, {}));
     EXPECT_EQ(stream->getMtpAsyncDeviceState().epoch, next_epoch);
+    EXPECT_EQ(stream->getMtpAsyncDeviceState().batch, next_continuation);
+    EXPECT_EQ(stream->getMtpAsyncDeviceState().batch_row, 0);
     EXPECT_EQ(stream->getMtpAsyncDeviceState().next_seq_len_upper_bound, 6);
     EXPECT_TRUE(stream->hasMtpCacheSnapshot());
 }
@@ -308,7 +318,8 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
         auto config                     = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 1, 128);
         std::list<std::shared_ptr<GenerateStream>> streams;
         std::vector<uint64_t>                      epochs;
-        const auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        const auto options      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        auto       continuation = std::make_shared<MtpDecodeBatchState>();
         for (int row = 0; row < 7; ++row) {
             auto stream = createStream({1, 2, 3}, false, RoleType::PDFUSION, &config);
             stream->setReserveStep(0);
@@ -316,6 +327,8 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
             ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
             stream->setIsContextStream(false);
             GenerateStream::MtpAsyncDeviceState state;
+            state.batch                             = continuation;
+            state.batch_row                         = row;
             state.next_seq_len_upper_bound          = 5 + row * 4;
             state.next_kv_cache_block_id_gpu        = torch::ones({1, 1, 1}, options);
             state.next_kv_cache_kernel_block_id_gpu = torch::ones({1, 1, factor}, options);
@@ -324,6 +337,8 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
             ASSERT_TRUE(stream->reserveMtpCacheFromUpperBound(stream->getMtpAsyncDeviceState()).ok());
             const auto pending = stream->getMtpAsyncDeviceState();
             EXPECT_TRUE(pending.cache_snapshot_upload_pending);
+            EXPECT_EQ(pending.batch, nullptr);
+            EXPECT_EQ(pending.batch_row, -1);
             EXPECT_EQ(pending.next_kv_cache_block_id_gpu.size(2), 1);
             EXPECT_EQ(pending.cache_snapshot_host_buffers[0].size(2), 2 + row);
             streams.push_back(stream);
@@ -335,6 +350,8 @@ TEST_F(GenerateStreamStateTest, testMtpBatchedSnapshotUploadPreservesWidthsAndEp
             const auto state = stream->getMtpAsyncDeviceState();
             EXPECT_EQ(state.epoch, epochs[row]);
             EXPECT_FALSE(state.cache_snapshot_upload_pending);
+            EXPECT_EQ(state.batch, nullptr);
+            EXPECT_EQ(state.batch_row, -1);
             EXPECT_EQ(state.next_kv_cache_block_id_gpu.size(2), 2 + row);
             EXPECT_EQ(state.next_kv_cache_kernel_block_id_gpu.size(2), (2 + row) * factor);
             EXPECT_TRUE(torch::equal(state.next_kv_cache_block_id_gpu.cpu(), state.cache_snapshot_host_buffers[0]));

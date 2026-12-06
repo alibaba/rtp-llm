@@ -973,7 +973,8 @@ public:
     }
     std::shared_ptr<const MtpDecodeBatchState> getMtpContinuationBatch(int64_t row, bool& has_cache_snapshot) const {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        if (!mtp_async_state_.batch || mtp_async_state_.batch_row != row) {
+        if (!mtp_async_state_.batch || mtp_async_state_.batch_row != row
+            || mtp_async_state_.cache_snapshot_upload_pending) {
             return nullptr;
         }
         has_cache_snapshot = hasMtpCacheSnapshot(mtp_async_state_);
