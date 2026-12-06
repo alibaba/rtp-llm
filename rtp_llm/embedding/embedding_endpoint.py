@@ -16,7 +16,10 @@ from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.models.downstream_modules.utils import create_custom_module
 from rtp_llm.ops import RoleType
 from rtp_llm.server.host_service import HostService, HostServiceArgs
-from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
+from rtp_llm.utils.grpc_host_channel_pool import (
+    GrpcHostChannelPool,
+    with_capped_reconnect_backoff,
+)
 from rtp_llm.utils.grpc_util import trans_from_tensor
 
 
@@ -61,11 +64,11 @@ class EmbeddingEndpoint(object):
         # 创建到服务器的连接
         self.address = f"localhost:{server_config.embedding_rpc_server_port}"
         logging.info(f"embedding endpoint connect to rpc addresses: {self.address}")
-        # Frontends probe before the local backend binds during model loading.
-        # Keep pooled channels responsive when that listener finally starts.
-        client_config = dict(grpc_config.get_client_config() or {})
-        client_config.setdefault("grpc.max_reconnect_backoff_ms", 1000)
-        self.options = list(client_config.items())
+        # The backend binds its gRPC port only after the model is loaded. Without
+        # a cap, frontends started earlier stay in gRPC's exponential backoff
+        # (up to 120 s) and keep failing fast for a while after the backend is up.
+        client_config = grpc_config.get_client_config() or {}
+        self.options = with_capped_reconnect_backoff(list(client_config.items()), 1000)
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
         logging.info(f"embedding endpoint grpc options: {self.options}")
@@ -80,8 +83,12 @@ class EmbeddingEndpoint(object):
         try:
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+            # Wait for the channel instead of failing fast: the backend may
+            # already be up while this channel's next connect attempt is pending.
             await stub.health(
-                pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3, wait_for_ready=True
+                pb2.EmbeddingHealthRequestPB(request_id=0),
+                timeout=3,
+                wait_for_ready=True,
             )
             return True
         except Exception as e:
