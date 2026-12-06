@@ -21,6 +21,26 @@ TEST(DSparkCudaGraphBudgetTest, FixedBudgetCapturesOnlyItsOwnGeometry) {
     }
 }
 
+TEST(DSparkCudaGraphBudgetTest, TailExtensionKeepsFixedRowsEvenAtIntegerBudgets) {
+    for (int budget : {0, 3, 5}) {
+        std::vector<int64_t> rows(17);
+        for (int b = 0; b <= 16; ++b) {
+            rows[b] = b * budget;
+        }
+        const auto table = makeDSparkFractionalCapacityTable({1, 16}, rows);
+        for (int width : {7, 8}) {
+            for (int b = 1; b <= 16; ++b) {
+                const auto plan = makeDSparkCapacityPlan(table[b], b, width);
+                ASSERT_TRUE(plan);
+                EXPECT_EQ(plan->draftBudget(), rows[b]);
+                EXPECT_EQ(plan->query_rows, b + rows[b]);
+                const auto ghosts = plan->graph.graph_batch - b;
+                EXPECT_EQ(plan->graph.token_capacity - plan->query_rows, ghosts * (1 + budget));
+            }
+        }
+    }
+}
+
 TEST(DSparkCudaGraphBudgetTest, FractionalBudgetsCaptureExactRowsWithBoundedGhosts) {
     const std::vector<int> buckets{1,   16,  32,  36,  40,  48,  56,  64,  72,  80,  84,  88,  96, 104,
                                    112, 120, 128, 136, 144, 152, 160, 168, 184, 200, 216, 232, 256};

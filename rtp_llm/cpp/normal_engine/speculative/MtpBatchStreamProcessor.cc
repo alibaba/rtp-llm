@@ -329,7 +329,7 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     const size_t position_id_len_factor = model_input_gatherer_config_.position_id_len_factor;
     const size_t batch_size             = model_input.combo_position_ids.numel() / position_id_len_factor;
     auto         target_combo_position_ids =
-        torch::empty({(int64_t)(batch_size * (propose_step_ + 1) * position_id_len_factor)}, torch::kInt32)
+        torch::empty({(int64_t)(batch_size * (verify_width_ + 1) * position_id_len_factor)}, torch::kInt32)
             .pin_memory();
 
     int* dst_position_ids = target_combo_position_ids.data_ptr<int>();
@@ -344,9 +344,9 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     size_t batch_idx = 0;
     // Speculative decoding rejects num_return_sequences > 1 and beam search before this path.
     for (const auto& stream : stream_groups.allStreams()) {
-        int* base_position_ids = dst_position_ids + batch_idx * (propose_step_ + 1) * position_id_len_factor;
+        int* base_position_ids = dst_position_ids + batch_idx * (verify_width_ + 1) * position_id_len_factor;
         stream->generateNextPositionId(base_position_ids);
-        for (int step = 0; step < propose_step_ + 1; ++step) {
+        for (int step = 0; step < verify_width_ + 1; ++step) {
             int* step_position_ids = base_position_ids + step * position_id_len_factor;
             for (size_t dim = 0; dim < position_id_len_factor; ++dim) {
                 step_position_ids[dim] = base_position_ids[dim] + step;
@@ -1478,12 +1478,12 @@ absl::StatusOr<SamplerInputs> MtpBatchStreamProcessor::gatherSpecSamplerInput(co
     for (const auto& stream : all_streams) {
         RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1, "stream tile num must be 1 in ScoreExecutor");
     }
-    const auto gamma            = static_cast<int64_t>(propose_step_);
+    const auto gamma            = static_cast<int64_t>(verify_width_);
     const auto batch_size       = static_cast<int64_t>(stream_groups.size());
     const auto total_batch_size = batch_size * (gamma + 1);
     auto       sampler_inputs =
-        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, propose_step_, false);
-    fillSamplerCommonInputs(sampler_inputs, all_streams, true, propose_step_);
+        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, verify_width_, false);
+    fillSamplerCommonInputs(sampler_inputs, all_streams, true, verify_width_);
 
     RTP_LLM_CHECK_WITH_INFO(model_output.logits.dim() == 2
                                 && model_output.logits.size(1) >= static_cast<int64_t>(vocab_size_),
@@ -1499,7 +1499,7 @@ absl::StatusOr<SamplerInputs> MtpBatchStreamProcessor::gatherSpecSamplerInput(co
             static_cast<int64_t>(stream->seqLength()) + gamma <= static_cast<int64_t>(sampler_inputs.step + 1),
             "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
             static_cast<int64_t>(stream->seqLength()),
-            propose_step_,
+            verify_width_,
             sampler_inputs.step);
     }
     sampler_inputs.vocab_size                = vocab_size_;
@@ -2074,7 +2074,7 @@ void MtpBatchStreamProcessor::expandDSparkTargetVerifyPositionIdsFromProposal(Gp
                             proposal_width,
                             position_factor);
     auto bases = model_input.combo_position_ids.reshape({batch_size, proposal_width, position_factor}).select(1, 0);
-    model_input.combo_position_ids = expandDSparkPositionIds(bases, propose_step_ + 1);
+    model_input.combo_position_ids = expandDSparkPositionIds(bases, verify_width_ + 1);
 }
 
 void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
@@ -2365,7 +2365,7 @@ void MtpBatchStreamProcessor::finalizeDecodeTargetLogprobs(
     auto selection = collectAcceptedMtpLogprobRows(stream_groups,
                                                    spec_decode_output.accept_len_cpu,
                                                    spec_decode_output.accept_tokens_cpu,
-                                                   static_cast<int64_t>(propose_step_ + 1),
+                                                   static_cast<int64_t>(verify_width_ + 1),
                                                    target_logprobs.dense_row_count);
     // Decode cannot know which speculative rows become content until
     // acceptance. Recompute K from only streams that actually contributed a
@@ -2445,7 +2445,8 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
             stream, target_logprobs, target_row_offset, next_batch_size, logprobs_count, content_tokens);
         StreamSpecUpdateInfo spec_update_info{
             accept_tokens_tensor, cur_accept_len, -1, std::move(last_hidden_states), std::move(propose_all_probs)};
-        spec_update_info.speculative_propose_step = propose_step_;
+        spec_update_info.clip_at_first_stop       = verify_width_ > propose_step_;
+        spec_update_info.speculative_propose_step = verify_width_;
         spec_update_info.accepted_draft_tokens    = std::max(0, cur_accept_len - 1);
         spec_update_info.verified_draft_tokens    = verified && batch_idx_out < verified_lengths.numel() ?
                                                         verified[batch_idx_out] :
@@ -2465,7 +2466,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         // Draft hidden layout differs per mode: the device-state path keeps a
         // dense (propose_step_+1) rows/stream layout, while the default sync
         // path compacts draft inputs (and thus hidden rows) to accept_len.
-        token_offset += useMtpDeviceState() ? (propose_step_ + 1) : cur_accept_len;
+        token_offset += useMtpDeviceState() ? (verify_width_ + 1) : cur_accept_len;
         batch_idx_in += cur_batch_size;
         batch_idx_out += next_batch_size;
         if (stream->generateConfig()->return_logprobs) {

@@ -473,6 +473,17 @@ void DecodeRpcServer::prepareGenerateContext(DecodeGenerateContext& decode_conte
     decode_context.request_id  = allocate_request.request_id();
     decode_context.request_key = makeRequestKey(allocate_request.client_id(), allocate_request.request_id());
 
+    const uint32_t local_tail_width = maga_init_params_.sp_config.sp_dspark_ngram_mode == "tail_extend" ?
+                                          static_cast<uint32_t>(maga_init_params_.sp_config.verifyDraftWidth()) :
+                                          0;
+    if (allocate_request.dspark_tail_verify_width() != local_tail_width) {
+        decode_context.error_info   = ErrorInfo(ErrorCode::INVALID_PARAMS,
+                                              "P/D DSpARK tail verification width mismatch: prefill="
+                                                  + std::to_string(allocate_request.dspark_tail_verify_width())
+                                                  + ", decode=" + std::to_string(local_tail_width));
+        decode_context.error_status = serializeErrorMsg(decode_context.request_key, decode_context.error_info);
+        return;
+    }
     for (auto& addr : allocate_request.peer_addrs()) {
         decode_context.peer_addrs.push_back(addr);
     }
@@ -500,6 +511,13 @@ void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
     auto generate_stream        = engine_->makeStream(input);
     decode_context.setRequestTimeoutMs(generate_stream->getTimeoutMs());
     decode_context.setStream(generate_stream);
+    if (generate_stream->hasError()) {
+        decode_context.error_info = generate_stream->statusInfo();
+        decode_context.error_status =
+            serializeErrorMsg(decode_context.request_key, decode_context.request_info, decode_context.error_info);
+        generate_stream->moveToNext();
+        return;
+    }
 
     auto cache_manager = engine_->getCacheManager();
     RTP_LLM_CHECK_WITH_INFO(cache_manager != nullptr, "decode cache manager is null");
@@ -618,8 +636,10 @@ void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
         }
     }
 
+    engine_->stageDSparkNgramPrompt(generate_stream);
     GenerateOutputsPB allocate_response;
     allocate_response.set_supports_prefill_completion(true);
+    allocate_response.set_dspark_tail_verify_width(decode_context.allocate_request.dspark_tail_verify_width());
     GRPC_RET_IF_ERROR(decode_context,
                       decode_context.rpc_context.grpc_stream->Write(allocate_response),
                       grpc::StatusCode::INTERNAL,

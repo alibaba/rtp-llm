@@ -1249,6 +1249,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
+        .def_readwrite("sp_dspark_ngram_mode", &SpeculativeExecutionConfig::sp_dspark_ngram_mode)
+        .def_readwrite("sp_dspark_verify_max_draft_tokens",
+                       &SpeculativeExecutionConfig::sp_dspark_verify_max_draft_tokens)
+        .def("speculative_reserve_step", &SpeculativeExecutionConfig::speculativeReserveStep)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
@@ -1257,27 +1261,32 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (budget.attr("is_integer")().cast<bool>()) {
                     budget = py::int_(budget);
                 }
-                return py::make_tuple(self.model_type,
-                                      SpeculativeExecutionConfig::to_string(self.type),
-                                      self.sp_min_token_match,
-                                      self.sp_max_token_match,
-                                      self.tree_decode_config,
-                                      self.gen_num_per_cycle,
-                                      self.force_stream_sample,
-                                      self.force_score_context_attention,
-                                      self.quantization,
-                                      self.checkpoint_path,
-                                      self.sp_dspark_mask_token_id,
-                                      self.sp_dspark_sample_from_anchor,
-                                      self.sp_dspark_confidence_mode,
-                                      self.sp_dspark_confidence_temperature,
-                                      budget,
-                                      self.sp_dspark_verify_mode,
-                                      self.sp_dspark_verify_budget_mode);
+                auto state = py::make_tuple(self.model_type,
+                                            SpeculativeExecutionConfig::to_string(self.type),
+                                            self.sp_min_token_match,
+                                            self.sp_max_token_match,
+                                            self.tree_decode_config,
+                                            self.gen_num_per_cycle,
+                                            self.force_stream_sample,
+                                            self.force_score_context_attention,
+                                            self.quantization,
+                                            self.checkpoint_path,
+                                            self.sp_dspark_mask_token_id,
+                                            self.sp_dspark_sample_from_anchor,
+                                            self.sp_dspark_confidence_mode,
+                                            self.sp_dspark_confidence_temperature,
+                                            budget,
+                                            self.sp_dspark_verify_mode,
+                                            self.sp_dspark_verify_budget_mode);
+                if (self.sp_dspark_ngram_mode == "off" && self.sp_dspark_verify_max_draft_tokens == 0) {
+                    return state;
+                }
+                return py::tuple(state
+                                 + py::make_tuple(self.sp_dspark_ngram_mode, self.sp_dspark_verify_max_draft_tokens));
             },
             [](py::tuple t) {
                 if (t.size() != 10 && t.size() != 11 && t.size() != 12 && t.size() != 15 && t.size() != 16
-                    && t.size() != 17)
+                    && t.size() != 17 && t.size() != 19)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
@@ -1308,6 +1317,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 17) {
                         c.sp_dspark_verify_budget_mode = t[16].cast<std::string>();
+                    }
+                    if (t.size() == 19) {
+                        c.sp_dspark_ngram_mode              = t[17].cast<std::string>();
+                        c.sp_dspark_verify_max_draft_tokens = t[18].cast<int64_t>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());

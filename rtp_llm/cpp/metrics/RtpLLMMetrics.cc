@@ -579,12 +579,19 @@ bool RtpLLMSpeculativeEngineMetrics::init(kmonitor::MetricsGroupManager* manager
     REGISTER_GAUGE_MUTABLE_METRIC(propose_step_latency_us_metric, "rtp_llm_sp_propose_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(score_step_latency_us_metric, "rtp_llm_sp_score_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(speculative_sampler_latency_us_metric, "rtp_llm_sp_speculative_sampler_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_ready_rows_metric, "rtp_llm_sp_ngram_ready_rows");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_pending_rows_metric, "rtp_llm_sp_ngram_pending_rows");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_max_pending_rounds_metric, "rtp_llm_sp_ngram_max_pending_rounds");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_missing_lease_rows_metric, "rtp_llm_sp_ngram_missing_lease_rows");
     REGISTER_GAUGE_MUTABLE_METRIC(total_propose_token_num_metric, "rtp_llm_sp_total_propose_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_accepted_token_num_metric, "rtp_llm_sp_total_accepted_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_token_num_metric, "rtp_llm_sp_avg_accept_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_rate_metric, "rtp_llm_sp_avg_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric, "rtp_llm_sp_avg_fix_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_estimate_tpot_us_metric, "rtp_llm_sp_estimate_tpot_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_selected_tokens_metric, "rtp_llm_sp_ngram_tail_selected_tokens");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_attempted_tokens_metric, "rtp_llm_sp_ngram_tail_attempted_tokens");
+    REGISTER_GAUGE_MUTABLE_METRIC(ngram_tail_accepted_tokens_metric, "rtp_llm_sp_ngram_tail_accepted_tokens");
     REGISTER_GAUGE_MUTABLE_METRIC(verify_budget_metric, "rtp_llm_sp_verify_budget");
     REGISTER_GAUGE_MUTABLE_METRIC(decided_draft_token_num_metric, "rtp_llm_sp_decided_draft_token_num");
     REGISTER_GAUGE_MUTABLE_METRIC(total_verify_draft_token_num_metric, "rtp_llm_sp_total_verify_draft_token_num");
@@ -603,6 +610,13 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
     RTP_REPORT_MUTABLE_METRIC(score_step_latency_us_metric, collector->score_step_latency_us);
     RTP_REPORT_MUTABLE_METRIC(speculative_sampler_latency_us_metric, collector->speculative_sampler_latency_us);
 
+    if (collector->ngram_ready_rows >= 0) {
+        REPORT_MUTABLE_METRIC(ngram_ready_rows_metric, collector->ngram_ready_rows);
+        REPORT_MUTABLE_METRIC(ngram_pending_rows_metric, collector->ngram_pending_rows);
+        REPORT_MUTABLE_METRIC(ngram_max_pending_rounds_metric, collector->ngram_max_pending_rounds);
+        REPORT_MUTABLE_METRIC(ngram_missing_lease_rows_metric, collector->ngram_missing_lease_rows);
+    }
+
     if (collector->main_thread_wait_bookkeeping_us >= 0) {
         REPORT_MUTABLE_METRIC(main_thread_wait_bookkeeping_us_metric, collector->main_thread_wait_bookkeeping_us);
     }
@@ -620,6 +634,11 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
         REPORT_MUTABLE_METRIC(acceptance_metrics_dropped_metric, collector->acceptance_metrics_dropped);
     }
 
+    if (collector->ngram_tail_tokens) {
+        REPORT_MUTABLE_METRIC(ngram_tail_selected_tokens_metric, collector->ngram_tail_tokens->selected);
+        REPORT_MUTABLE_METRIC(ngram_tail_attempted_tokens_metric, collector->ngram_tail_tokens->attempted);
+        REPORT_MUTABLE_METRIC(ngram_tail_accepted_tokens_metric, collector->ngram_tail_tokens->accepted);
+    }
     double verify_draft_token_num = static_cast<double>(collector->total_verify_draft_token_num);
     if (collector->total_verify_draft_token_num == -1) {
         verify_draft_token_num = static_cast<double>(collector->total_stream_num) * collector->spec_steps;

@@ -184,6 +184,26 @@ def init_speculative_decoding_group_args(parser, sp_config):
     )
 
     speculative_decoding_group.add_argument(
+        "--sp_dspark_ngram_mode",
+        env_name="SP_DSPARK_NGRAM_MODE",
+        bind_to=(sp_config, "sp_dspark_ngram_mode"),
+        choices=["off", "tail_extend"],
+        type=str,
+        default="off",
+        help="Extend five V4.1 neural drafts with request-local GPU ngram matches. "
+        "Requires bounded packed verification and a fixed budget between 0 and 5.",
+    )
+    speculative_decoding_group.add_argument(
+        "--sp_dspark_verify_max_draft_tokens",
+        env_name="SP_DSPARK_VERIFY_MAX_DRAFT_TOKENS",
+        bind_to=(sp_config, "sp_dspark_verify_max_draft_tokens"),
+        type=int,
+        default=0,
+        help="Candidate width including the ngram tail (7 or 8). Zero selects 8 "
+        "with tail_extend and the neural proposal width with ngram off.",
+    )
+
+    speculative_decoding_group.add_argument(
         "--force_score_context_attention",
         env_name="FORCE_SCORE_CONTEXT_ATTENTION",
         bind_to=(sp_config, "force_score_context_attention"),

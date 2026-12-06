@@ -943,20 +943,15 @@ def _new_startup_real_warmup_request_id(index: int) -> int:
 def _get_startup_real_warmup_speculative_reserve_step(
     py_env_configs: PyEnvConfigs,
 ) -> int:
-    sp_config = getattr(py_env_configs, "sp_config", None)
-    if sp_config is None:
+    sp_config = py_env_configs.sp_config
+    if sp_config.type == SpeculativeType.NONE:
         return 0
-    sp_type = getattr(sp_config, "type", SpeculativeType.NONE)
-    if sp_type in (None, "", SpeculativeType.NONE):
-        return 0
-    gamma = int(getattr(sp_config, "gen_num_per_cycle", 0) or 0)
-    if sp_type == SpeculativeType.DSPARK:
-        # Keep startup request sizing identical to NormalEngine's fixed DSpARK
-        # reserve, including async rounds whose host bookkeeping can lag.
-        return 3 * gamma
+    if sp_config.type == SpeculativeType.DSPARK:
+        return sp_config.speculative_reserve_step()
     # Match GenerateStream::useStreamAsyncReserveTokens(): one verify window
     # in synchronous mode, or two in-flight proposal windows when async
     # bookkeeping is on.
+    gamma = sp_config.gen_num_per_cycle
     stream_async = str_to_bool(os.environ.get("RTP_LLM_STREAM_ASYNC", "0") or "0")
     return 2 * gamma + 1 if stream_async else gamma + 1
 
