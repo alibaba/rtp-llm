@@ -85,7 +85,7 @@ Decode Stream 首次进入 RUNNING 时上报 `rtp_llm_p2p_connector_decode_hando
 | `P2P_CANCELLED_KEYS_TTL_MS` | 3600000 ms | 保留已取消请求的记录，用于拒绝迟到的传输 |
 | `CACHE_STORE_TCP_WORKER_QUEUE_SIZE` | 5000 | TCP/RDMA 控制面的 worker 队列容量 |
 | `RDMA_TRANSFER_WORKER_THREAD_COUNT` | 16 | RDMA 传输 worker 线程数 |
-| `RDMA_TRANSFER_WORKER_QUEUE_SIZE` | 100 | RDMA 传输 worker 队列容量 |
+| `RDMA_TRANSFER_WORKER_QUEUE_SIZE` | 4096 | RDMA 传输 worker 队列容量 |
 | `P2P_RDMA_ENABLE_H2D_COPY` | false | 启用 pinned host staging 后再做 H2D copy |
 | `P2P_RDMA_STAGING_TOTAL_BYTES` | 0 | staging 容量，启用 H2D 时须至少容纳一个模型 KV block |
 | `P2P_PREFILL_SENDER_THREAD_COUNT` | 4 | Prefill 异步发送线程数 |
