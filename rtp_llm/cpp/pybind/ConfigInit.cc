@@ -1,4 +1,6 @@
 #define PYBIND11_DETAILED_ERROR_MESSAGES
+#include <cmath>
+#include <limits>
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputClass.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalTokenUtils.h"
 #include "rtp_llm/cpp/pybind/common/blockUtil.h"
@@ -18,8 +20,48 @@
 #include "pybind11/stl.h"
 #include <limits>
 
+#include <algorithm>
+
 namespace py = pybind11;
 using namespace rtp_llm;
+
+// Inspect each already-bound input by reference. Extracting individual configs
+// and tensors in Python creates a new pybind wrapper for every property read.
+static py::object
+getPrecomputedFeatures(const py::list& inputs, int default_timeout_ms, int default_type, int tensor_type) {
+    py::list tensors;
+    int      timeout_ms = 0;
+    bool     has_cuda   = false;
+    for (const auto& item : inputs) {
+        if (!py::isinstance<MultimodalInput>(item)) {
+            return py::none();
+        }
+        const auto& input = item.cast<const MultimodalInput&>();
+        if (!input.url.empty() || (input.mm_type != default_type && input.mm_type != tensor_type)
+            || !input.tensor.defined()) {
+            return py::none();
+        }
+        const int timeout = input.mm_preprocess_config.mm_timeout_ms;
+        timeout_ms        = std::max(timeout_ms, timeout > 0 ? timeout : default_timeout_ms);
+        has_cuda          = has_cuda || input.tensor.is_cuda();
+        tensors.append(input.tensor);
+    }
+    return py::make_tuple(std::move(tensors), timeout_ms, has_cuda);
+}
+
+static py::list getMultimodalLogStrings(const py::list& inputs) {
+    py::list   strings;
+    const auto input_type = py::type::of<MultimodalInput>();
+    for (const auto& item : inputs) {
+        if (py::type::of(item).is(input_type)) {
+            strings.append(item.cast<const MultimodalInput&>().to_string());
+        } else {
+            // Keep ordinary test doubles and subclasses' custom formatting.
+            strings.append(item.attr("to_string")());
+        }
+    }
+    return strings;
+}
 
 void registerMultimodal(py::module& m) {
     m.def("get_multimodal_token_spans",
@@ -33,11 +75,13 @@ void registerMultimodal(py::module& m) {
              py::arg("mm_type"),
              py::arg("tensor"),
              py::arg("mm_preprocess_config"))
+        .def_static("get_precomputed_features", &getPrecomputedFeatures)
         .def_readwrite("url", &MultimodalInput::url)
         .def_readwrite("mm_type", &MultimodalInput::mm_type)
         .def_readwrite("tensor", &MultimodalInput::tensor)
         .def_readwrite("mm_preprocess_config", &MultimodalInput::mm_preprocess_config)
         .def("to_string", &MultimodalInput::to_string)
+        .def_static("get_log_strings", &getMultimodalLogStrings)
         .def("cache_key", &MultimodalInput::cache_key)
         .def(pybind11::pickle(
             [](const MultimodalInput& m) {  // __getstate__
@@ -284,6 +328,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(pybind11::init<const std::string&>(),
              pybind11::arg("json_str"))  // JSON string constructor
         .def_readwrite("max_server_pollers", &GrpcConfig::max_server_pollers)
+        .def_readwrite("grpc_keepalive_time_ms", &GrpcConfig::grpc_keepalive_time_ms)
+        .def_readwrite("grpc_keepalive_timeout_ms", &GrpcConfig::grpc_keepalive_timeout_ms)
         .def("to_string", &GrpcConfig::to_string)
         .def("from_json", &GrpcConfig::from_json, "Initialize from JSON string")
         .def("get_client_config", &GrpcConfig::get_client_config)
@@ -301,16 +347,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 for (const auto& pair : server_config) {
                     server_dict[py::str(pair.first)] = pair.second;
                 }
-                return py::make_tuple(client_dict, server_dict, self.max_server_pollers);
+                return py::make_tuple(client_dict,
+                                      server_dict,
+                                      self.max_server_pollers,
+                                      self.grpc_keepalive_time_ms,
+                                      self.grpc_keepalive_timeout_ms);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 3)
+                if (t.size() != 2 && t.size() != 3 && t.size() != 5)
                     throw std::runtime_error("Invalid state!");
                 GrpcConfig c;
                 try {
                     py::dict client_dict = t[0].cast<py::dict>();
                     py::dict server_dict = t[1].cast<py::dict>();
-                    int      max_pollers = (t.size() == 3) ? t[2].cast<int>() : 0;
+                    int      max_pollers = (t.size() >= 3) ? t[2].cast<int>() : 0;
+                    if (t.size() == 5) {
+                        c.grpc_keepalive_time_ms    = t[3].cast<int>();
+                        c.grpc_keepalive_timeout_ms = t[4].cast<int>();
+                    }
 
                     // Convert Python dicts to JSON string
                     std::ostringstream oss;
@@ -430,6 +484,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_asm_pa", &FMHAConfig::use_asm_pa)
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
+        .def_readwrite("indexer_native_mtp", &FMHAConfig::indexer_native_mtp)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
@@ -445,11 +500,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
-                                      self.deterministic_gemm);
+                                      self.deterministic_gemm,
+                                      self.indexer_native_mtp);
             },
             [](py::tuple t) {
-                if (t.size() != 11 && t.size() != 12)
-                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
+                if (t.size() < 11 || t.size() > 13)
+                    throw std::runtime_error("FMHAConfig: expected 11- to 13-element state, got "
                                              + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
@@ -464,8 +520,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.absorb_opt_len                      = t[8].cast<int64_t>();
                     c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
-                    if (t.size() == 12)
+                    if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
+                    if (t.size() == 13)
+                        c.indexer_native_mtp = t[12].cast<bool>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -1007,7 +1065,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.record_decode_sample_rate);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19)
+                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
 
                 ProfilingDebugLoggingConfig c;
@@ -1081,6 +1140,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disable_dpc_random", &HWKernelConfig::disable_dpc_random)
         .def_readwrite("rocm_disable_custom_ag", &HWKernelConfig::rocm_disable_custom_ag)
         .def_readwrite("enable_fuse_kernels", &HWKernelConfig::enable_fuse_kernels)
+        .def_readwrite("indexer_fused_topk", &HWKernelConfig::indexer_fused_topk)
+        .def_readwrite("glm5_eh_fusion", &HWKernelConfig::glm5_eh_fusion)
+        .def_readwrite("glm5_cmp_moe_dual_stream", &HWKernelConfig::glm5_cmp_moe_dual_stream)
+        .def_readwrite("glm5_cp_defer_padded_scatter", &HWKernelConfig::glm5_cp_defer_padded_scatter)
+        .def_readwrite("fused_router_pad", &HWKernelConfig::fused_router_pad)
         .def_readwrite("glm5_cp_opt", &HWKernelConfig::glm5_cp_opt)
         .def_readwrite("enable_glm5_cmp", &HWKernelConfig::enable_glm5_cmp)
         .def("to_string", &HWKernelConfig::to_string)
@@ -1100,11 +1164,17 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.dyn_decode_gate_thresholds,
                                       self.enable_fuse_kernels,
                                       self.glm5_cp_opt,
-                                      self.enable_glm5_cmp);
+                                      self.enable_glm5_cmp,
+                                      self.indexer_fused_topk,
+                                      self.glm5_eh_fusion,
+                                      self.glm5_cmp_moe_dual_stream,
+                                      self.fused_router_pad,
+                                      self.glm5_cp_defer_padded_scatter);
             },
             [](py::tuple t) {
                 if (t.size() != 5 && t.size() != 7 && t.size() != 8 && t.size() != 9 && t.size() != 10 && t.size() != 11
-                    && t.size() != 12 && t.size() != 13 && t.size() != 15)
+                    && t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
                 HWKernelConfig c;
                 try {
@@ -1134,13 +1204,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                             c.glm5_cp_opt     = t[11].cast<bool>();
                             c.enable_glm5_cmp = t[12].cast<bool>();
                         }
-                    } else if (t.size() == 12 || t.size() == 15) {
+                    } else if (t.size() == 12 || t.size() >= 15) {
                         c.enable_dynamic_decode_backend = t[10].cast<bool>();
                         c.dyn_decode_gate_thresholds    = t[11].cast<std::optional<std::string>>();
-                        if (t.size() == 15) {
+                        if (t.size() >= 15) {
                             c.enable_fuse_kernels = t[12].cast<bool>();
                             c.glm5_cp_opt         = t[13].cast<bool>();
                             c.enable_glm5_cmp     = t[14].cast<bool>();
+                        }
+                        if (t.size() == 20) {
+                            c.glm5_cp_defer_padded_scatter = t[19].cast<bool>();
+                        }
+                        if (t.size() >= 19) {
+                            c.glm5_eh_fusion = t[16].cast<bool>();
+                            c.glm5_cmp_moe_dual_stream = t[17].cast<bool>();
+                            c.fused_router_pad = t[18].cast<bool>();
+                        }
+                        if (t.size() >= 16) {
+                            c.indexer_fused_topk = t[15].cast<bool>();
                         }
                     }
                 } catch (const std::exception& e) {
@@ -1256,6 +1337,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("checkpoint_path", &SpeculativeExecutionConfig::checkpoint_path)
         .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
         .def_readwrite("sp_dspark_sample_from_anchor", &SpeculativeExecutionConfig::sp_dspark_sample_from_anchor)
+        .def_readwrite("sp_dspark_confidence_mode", &SpeculativeExecutionConfig::sp_dspark_confidence_mode)
+        .def_readwrite("sp_dspark_confidence_temperature", &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
+        .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
+        .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
+        .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
@@ -1266,10 +1352,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.quantization,
                                       self.checkpoint_path,
                                       self.sp_dspark_mask_token_id,
-                                      self.sp_dspark_sample_from_anchor);
+                                      self.sp_dspark_sample_from_anchor,
+                                      self.sp_dspark_confidence_mode,
+                                      self.sp_dspark_confidence_temperature,
+                                      self.sp_dspark_verify_budget,
+                                      self.sp_dspark_verify_mode,
+                                      self.sp_dspark_verify_budget_mode);
             },
             [](py::tuple t) {
-                if (t.size() != 6 && t.size() != 7 && t.size() != 8)
+                if (t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 13)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
@@ -1282,9 +1373,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() == 7) {
                         c.sp_dspark_mask_token_id = t[6].cast<int64_t>();
                     }
-                    if (t.size() == 8) {
+                    if (t.size() >= 8) {
                         c.sp_dspark_mask_token_id      = t[6].cast<int64_t>();
                         c.sp_dspark_sample_from_anchor = t[7].cast<bool>();
+                    }
+                    if (t.size() == 13) {
+                        c.sp_dspark_confidence_mode = t[8].cast<std::string>();
+                        c.sp_dspark_confidence_temperature = t[9].cast<double>();
+                        c.sp_dspark_verify_budget = t[10].cast<int64_t>();
+                        c.sp_dspark_verify_mode = t[11].cast<std::string>();
+                        c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());
@@ -1702,6 +1800,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("compile_queue_size", &GrammarConfig::compile_queue_size)
         .def_readwrite("tokenizer_info_json", &GrammarConfig::tokenizer_info_json)
         .def_readwrite("compiler_cache_bytes", &GrammarConfig::compiler_cache_bytes)
+        .def_readwrite("update_timeout_ms", &GrammarConfig::update_timeout_ms)
         .def("to_string", &GrammarConfig::to_string)
         .def("__repr__",
              [](const GrammarConfig& c) {
@@ -1712,7 +1811,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                      << ", num_workers=" << c.num_workers << ", compile_timeout_ms=" << c.compile_timeout_ms
                      << ", compile_concurrency=" << c.compile_concurrency
                      << ", compile_queue_size=" << c.compile_queue_size
-                     << ", compiler_cache_bytes=" << c.compiler_cache_bytes << ")";
+                     << ", compiler_cache_bytes=" << c.compiler_cache_bytes
+                     << ", update_timeout_ms=" << c.update_timeout_ms << ")";
                  return oss.str();
              })
         .def(py::pickle(
@@ -1724,10 +1824,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.terminate_without_stop_token,
                                       self.compile_timeout_ms,
                                       self.compile_concurrency,
-                                      self.compile_queue_size);
+                                      self.compile_queue_size,
+                                      self.update_timeout_ms);
             },
             [](py::tuple t) {
-                if (t.size() != 5 && t.size() != 6 && t.size() != 8)
+                if (t.size() != 5 && t.size() != 6 && t.size() != 8 && t.size() != 9)
                     throw std::runtime_error("Invalid state!");
                 GrammarConfig c;
                 try {
@@ -1745,13 +1846,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         c.constrained_json_disable_any_whitespace = t[0].cast<bool>();
                         c.num_workers                             = t[1].cast<int>();
                         c.tokenizer_info_json                     = t[2].cast<std::string>();
-                        if (t.size() == 8) {
-                            // Current layout appends compile controls after the prior five-field state.
+                        if (t.size() == 8 || t.size() == 9) {
+                            // Compile controls follow the prior five-field state; update timeout was added last.
                             c.compiler_cache_bytes         = t[3].cast<int64_t>();
                             c.terminate_without_stop_token = t[4].cast<bool>();
                             c.compile_timeout_ms           = t[5].cast<int>();
                             c.compile_concurrency          = t[6].cast<int>();
                             c.compile_queue_size           = t[7].cast<int>();
+                            if (t.size() == 9) {
+                                c.update_timeout_ms = t[8].cast<int>();
+                            }
                         } else if (t.size() == 6) {
                             // Previous layout:
                             // (disable_any_whitespace, num_workers, tokenizer_info_json, override_stop_tokens,
@@ -1782,8 +1886,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register RuntimeConfig - only expose its own members, not sub-config members
     py::class_<RuntimeConfig> runtime_config(m, "RuntimeConfig");
     runtime_config.def(py::init<>())
+        .def_readwrite("prefill_progress_slot", &RuntimeConfig::prefill_progress_slot)
+        .def_readwrite("torch_cuda_pool_prealloc_mb", &RuntimeConfig::torch_cuda_pool_prealloc_mb)
+        .def_readwrite("torch_cuda_pool_prealloc_safety_mb", &RuntimeConfig::torch_cuda_pool_prealloc_safety_mb)
         .def_readwrite("max_generate_batch_size", &RuntimeConfig::max_generate_batch_size)
-        .def_readwrite("max_block_size_per_item", &RuntimeConfig::max_block_size_per_item)
         .def_readwrite("reserve_runtime_mem_mb", &RuntimeConfig::reserve_runtime_mem_mb)
         .def_readwrite("warm_up", &RuntimeConfig::warm_up)
         .def_readwrite("warm_up_with_loss", &RuntimeConfig::warm_up_with_loss)
@@ -1793,6 +1899,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_batch_decode_scheduler", &RuntimeConfig::use_batch_decode_scheduler)
         .def_readwrite("model_name", &RuntimeConfig::model_name)
         .def_readwrite("worker_grpc_addrs", &RuntimeConfig::worker_grpc_addrs)
+        .def_readwrite("shutdown_worker_grpc_addrs", &RuntimeConfig::shutdown_worker_grpc_addrs)
         .def_readwrite("worker_addrs", &RuntimeConfig::worker_addrs)
         .def_readwrite("specify_gpu_arch", &RuntimeConfig::specify_gpu_arch)
         // Add sub-configs as properties that return references
@@ -1808,7 +1915,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const RuntimeConfig& self) {
                 return py::make_tuple(self.max_generate_batch_size,
-                                      self.max_block_size_per_item,
+                                      16,  // Retired field: preserve the historical RuntimeConfig pickle slot.
                                       self.reserve_runtime_mem_mb,
                                       self.warm_up,
                                       self.warm_up_with_loss,
@@ -1821,15 +1928,17 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.specify_gpu_arch,
                                       self.model_warm_up,
                                       self.output_dispatcher_worker_count,
-                                      self.enable_linear_replay);
+                                      self.enable_linear_replay,
+                                      self.shutdown_worker_grpc_addrs,
+                                      self.torch_cuda_pool_prealloc_mb,
+                                      self.torch_cuda_pool_prealloc_safety_mb);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14 && t.size() != 15)
+                if (t.size() < 12 || t.size() > 18)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
                     c.max_generate_batch_size       = t[0].cast<int64_t>();
-                    c.max_block_size_per_item       = t[1].cast<int64_t>();
                     c.reserve_runtime_mem_mb        = t[2].cast<int64_t>();
                     c.warm_up                       = t[3].cast<bool>();
                     c.warm_up_with_loss             = t[4].cast<bool>();
@@ -1846,8 +1955,30 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
                     }
-                    if (t.size() >= 15) {
-                        c.enable_linear_replay = t[14].cast<bool>();
+                    // The GLM5 branch stored pool sizes at slots 14/15 before they
+                    // were appended to main's replay and shutdown-peer fields.
+                    if ((t.size() == 16 || t.size() == 17) && py::isinstance<py::int_>(t[14])
+                        && !py::isinstance<py::bool_>(t[14])) {
+                        c.torch_cuda_pool_prealloc_mb        = t[14].cast<int64_t>();
+                        c.torch_cuda_pool_prealloc_safety_mb = t[15].cast<int64_t>();
+                        if (t.size() == 17) {
+                            c.enable_linear_replay = t[16].cast<bool>();
+                        }
+                    } else if (t.size() >= 15) {
+                        if (py::isinstance<py::bool_>(t[14])) {
+                            c.enable_linear_replay = t[14].cast<bool>();
+                        } else {
+                            c.shutdown_worker_grpc_addrs = t[14].cast<std::vector<std::string>>();
+                        }
+                        if (t.size() >= 16) {
+                            c.shutdown_worker_grpc_addrs = t[15].cast<std::vector<std::string>>();
+                        }
+                        if (t.size() >= 17) {
+                            c.torch_cuda_pool_prealloc_mb = t[16].cast<int64_t>();
+                        }
+                        if (t.size() == 18) {
+                            c.torch_cuda_pool_prealloc_safety_mb = t[17].cast<int64_t>();
+                        }
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());
@@ -2046,44 +2177,62 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 }
             })
         .def_readwrite("redundant_expert", &EPLBConfig::redundant_expert)
-        .def_readwrite("balance_method", &EPLBConfig::balance_method)
-        .def_readwrite("eplb_force_repack", &EPLBConfig::eplb_force_repack)
         .def_readwrite("eplb_stats_window_size", &EPLBConfig::eplb_stats_window_size)
-        .def_readwrite("eplb_control_step", &EPLBConfig::eplb_control_step)
-        .def_readwrite("eplb_test_mode", &EPLBConfig::eplb_test_mode)
-        .def_readwrite("eplb_balance_layer_per_step", &EPLBConfig::eplb_balance_layer_per_step)
+        .def_readwrite("eplb_rearrange_after_prefill", &EPLBConfig::eplb_rearrange_after_prefill)
+        .def_readwrite("eplb_rearrange_p2p_groups", &EPLBConfig::eplb_rearrange_p2p_groups)
+        .def_readwrite("eplb_metrics_report_interval", &EPLBConfig::eplb_metrics_report_interval)
+        .def_readwrite("eplb_metrics_snapshot_max_files", &EPLBConfig::eplb_metrics_snapshot_max_files)
         .def("enable_eplb", &EPLBConfig::enable_eplb, "Get enable_eplb status")
         .def("phy_exp_num", &EPLBConfig::phy_exp_num, py::arg("expert_num"), "Get physical expert number")
         .def(py::pickle(
             [](const EPLBConfig& self) {
-                return py::make_tuple(self.eplb_update_time,
-                                      EPLBConfig::to_string(self.eplb_mode),
-                                      self.redundant_expert,
-                                      self.balance_method,
-                                      self.eplb_force_repack,
-                                      self.eplb_stats_window_size,
-                                      self.eplb_control_step,
-                                      self.eplb_test_mode,
-                                      self.eplb_balance_layer_per_step);
+                return py::make_tuple(2,
+                                      py::make_tuple(self.eplb_update_time,
+                                                     EPLBConfig::to_string(self.eplb_mode),
+                                                     self.redundant_expert,
+                                                     self.eplb_stats_window_size,
+                                                     self.eplb_rearrange_after_prefill,
+                                                     self.eplb_rearrange_p2p_groups,
+                                                     self.eplb_metrics_report_interval,
+                                                     self.eplb_metrics_snapshot_max_files));
             },
             [](py::tuple t) {
-                if (t.size() != 9)
-                    throw std::runtime_error("Invalid state!");
                 EPLBConfig c;
                 try {
-                    c.eplb_update_time = t[0].cast<int64_t>();
-                    if (py::isinstance<py::str>(t[1])) {
-                        c.eplb_mode = EPLBConfig::from_string(t[1].cast<std::string>());
+                    py::tuple fields;
+                    if (t.size() == 9 || t.size() == 11) {
+                        // Legacy unversioned state: ignore retired layer-selection and control settings.
+                        fields = py::make_tuple(t[0],
+                                                t[1],
+                                                t[2],
+                                                t[5],
+                                                false,
+                                                1,
+                                                t.size() == 11 ? t[9].cast<int>() : 0,
+                                                t.size() == 11 ? t[10].cast<int>() : 0);
+                    } else if (t.size() == 10 && t[0].cast<int>() == 1) {
+                        // Version 1 retained the control interval at index 5.
+                        fields = py::make_tuple(t[1], t[2], t[3], t[4], t[6], t[7], t[8], t[9]);
+                    } else if (t.size() == 2 && t[0].cast<int>() == 2) {
+                        fields = t[1].cast<py::tuple>();
                     } else {
-                        c.eplb_mode = t[1].cast<EplbMode>();
+                        throw std::runtime_error("Invalid EPLBConfig pickle state");
                     }
-                    c.redundant_expert            = t[2].cast<int64_t>();
-                    c.balance_method              = t[3].cast<std::string>();
-                    c.eplb_force_repack           = t[4].cast<int64_t>();
-                    c.eplb_stats_window_size      = t[5].cast<int64_t>();
-                    c.eplb_control_step           = t[6].cast<int>();
-                    c.eplb_test_mode              = t[7].cast<bool>();
-                    c.eplb_balance_layer_per_step = t[8].cast<int>();
+                    if (fields.size() != 8) {
+                        throw std::runtime_error("Invalid EPLBConfig pickle state");
+                    }
+                    c.eplb_update_time = fields[0].cast<int64_t>();
+                    if (py::isinstance<py::str>(fields[1])) {
+                        c.eplb_mode = EPLBConfig::from_string(fields[1].cast<std::string>());
+                    } else {
+                        c.eplb_mode = fields[1].cast<EplbMode>();
+                    }
+                    c.redundant_expert                = fields[2].cast<int64_t>();
+                    c.eplb_stats_window_size          = fields[3].cast<int64_t>();
+                    c.eplb_rearrange_after_prefill    = fields[4].cast<bool>();
+                    c.eplb_rearrange_p2p_groups       = fields[5].cast<int>();
+                    c.eplb_metrics_report_interval    = fields[6].cast<int>();
+                    c.eplb_metrics_snapshot_max_files = fields[7].cast<int>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("EPLBConfig unpickle error: ") + e.what());
                 }
@@ -2097,7 +2246,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("is_multimodal", &MMModelConfig::is_multimodal)
         .def_readwrite("mm_sep_tokens", &MMModelConfig::mm_sep_tokens)
         .def_readwrite("include_sep_tokens", &MMModelConfig::include_sep_tokens)
-        .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style);
+        .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style)
+        .def_readwrite("hash_embedding_features", &MMModelConfig::hash_embedding_features);
 
     py::class_<CacheReusePolicyDesc>(m, "CacheReusePolicyDesc")
         .def(py::init<>())
@@ -2272,6 +2422,14 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("hidden_size", &ModelConfig::hidden_size)
         .def_readwrite("hidden_state_capture_layer_ids", &ModelConfig::hidden_state_capture_layer_ids)
         .def_readwrite("hidden_state_capture_dtype", &ModelConfig::hidden_state_capture_dtype)
+        .def_readwrite("hidden_state_capture_max_inflight_samples",
+                       &ModelConfig::hidden_state_capture_max_inflight_samples)
+        .def_readwrite("hidden_state_capture_max_inflight_bytes", &ModelConfig::hidden_state_capture_max_inflight_bytes)
+        .def_readwrite("hidden_state_capture_max_inflight_tokens",
+                       &ModelConfig::hidden_state_capture_max_inflight_tokens)
+        .def_readwrite("hidden_state_capture_max_pending_batches",
+                       &ModelConfig::hidden_state_capture_max_pending_batches)
+        .def_readwrite("hidden_state_capture_poll_interval_ms", &ModelConfig::hidden_state_capture_poll_interval_ms)
         .def_readwrite("attn_config", &ModelConfig::attn_config)
         .def_readwrite("linear_attention_config", &ModelConfig::linear_attention_config)
         .def_readwrite("hybrid_attention_config", &ModelConfig::hybrid_attention_config)

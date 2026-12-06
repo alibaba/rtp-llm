@@ -63,12 +63,18 @@ for _fp8_name in (
 
 
 _OPT_ENABLED = False
+_DEFER_PADDED_SCATTER = False
 
 
-def configure(enabled: bool) -> None:
+def configure(enabled: bool, *, defer_padded_scatter: bool = False) -> None:
     """Publish the parsed model hardware configuration before collectives run."""
-    global _OPT_ENABLED
+    global _OPT_ENABLED, _DEFER_PADDED_SCATTER
     _OPT_ENABLED = bool(enabled)
+    _DEFER_PADDED_SCATTER = enabled and defer_padded_scatter
+
+
+def defer_padded_scatter_enabled() -> bool:
+    return _DEFER_PADDED_SCATTER
 
 
 class _NCCLLib:

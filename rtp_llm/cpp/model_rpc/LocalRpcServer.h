@@ -52,6 +52,8 @@ public:
     grpc::Status
     GetCacheStatus(grpc::ServerContext* context, const ::CacheVersionPB* request, ::CacheStatusPB* response);
 
+    grpc::Status runStartupPrefillWarmup(grpc::ServerContext* context, const StartupPrefillWarmupRequestPB& request);
+
     virtual grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                             const GenerateInputPB*                 request,
                                             grpc::ServerWriter<GenerateOutputsPB>* writer);
@@ -64,15 +66,14 @@ public:
 
     grpc::Status UpdateWeights(grpc::ServerContext* context, const UpdateWeightsRequestPB* request, EmptyPB* response);
 
-    grpc::Status
-    UpdateEplbConfig(grpc::ServerContext* context, const UpdateEplbConfigRequestPB* request, EmptyPB* response);
-
     grpc::Status SetPause(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
     grpc::Status SetRestart(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
     grpc::Status SetLogLevel(grpc::ServerContext* context, const SetLogLevelRequestPB* request, EmptyPB* response);
 
+    // enable_all_rank fans out from any TP leader to every worker in the world.
+    // Workers count steps locally; RPC completion is not a step barrier.
     grpc::Status StartProfile(grpc::ServerContext* context, const StartProfileRequestPB* request, EmptyPB* response);
 
     grpc::Status
@@ -167,7 +168,7 @@ protected:
     grpc::Status authorizeTorchAllocatorDump(const TorchAllocatorDumpRequestPB& request) const;
     grpc::Status authorizeTorchAllocatorDumpInternal(grpc::ServerContext*               context,
                                                      const TorchAllocatorDumpRequestPB& request) const;
-    virtual bool isTorchAllocatorDumpInternalPeer(grpc::ServerContext* context) const;
+    virtual bool isConfiguredWorkerPeer(grpc::ServerContext* context) const;
     grpc::Status
     beginTorchAllocatorDump(const std::string& dump_id, bool internal_fanout = false, bool* owns_admission = nullptr);
     void                               finishTorchAllocatorDump();
@@ -189,6 +190,8 @@ protected:
     std::shared_ptr<RpcServerRuntimeMeta> meta_;
     py::object                            weight_manager_;
     std::shared_ptr<BroadcastManager>     tp_broadcaster_;
+    std::once_flag                        world_broadcaster_init_;
+    std::unique_ptr<BroadcastManager>     world_broadcaster_;
     bool                                  torch_allocator_dump_enabled_{false};
     std::string                           torch_allocator_dump_auth_token_;
     double                                torch_allocator_dump_cooldown_seconds_{60.0};

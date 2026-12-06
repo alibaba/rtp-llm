@@ -1,6 +1,7 @@
 workspace(name = "rtp_llm")
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+load("@bazel_tools//tools/build_defs/repo:git.bzl", "new_git_repository")
 
 http_archive(
     name = "io_opentelemetry_cpp",
@@ -49,6 +50,13 @@ local_repository(
     path = "arch_config",
 )
 
+# Share CUDA 13 pip locks and wheel requirements by default. A build profile
+# can override this repository to select a matching pair for each architecture.
+local_repository(
+    name = "rtp_cuda13_profile",
+    path = "arch_config",
+)
+
 # Closed-impl seam: the public default is the internal_impls/ stub; the closed
 # checkout overrides the repository with internal_source/impls.bzl.
 local_repository(
@@ -67,6 +75,7 @@ http_deps()
 load("@rtp_deps//:git.bzl", "git_deps")
 
 git_deps()
+
 
 load("//3rdparty/xgrammar:repositories.bzl", "xgrammar_deps")
 

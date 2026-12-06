@@ -23,10 +23,18 @@ from rtp_llm.multimodal.multimodal_util import (
 
 
 class _FakeResponse:
-    def __init__(self, *, status_code=200, headers=None, content=b"payload"):
+    def __init__(
+        self,
+        *,
+        status_code=200,
+        headers=None,
+        content=b"payload",
+        url=None,
+    ):
         self.status_code = status_code
         self.headers = headers or {}
         self._content = content
+        self.url = url
         self.content_accessed = False
         self.closed = False
 
@@ -191,8 +199,12 @@ class TestMultiModalUtil(unittest.TestCase):
         response = _FakeResponse(content=b"payload")
         url = "https://example.com/cache-isolation"
         with patch(
-            "rtp_llm.multimodal.multimodal_util.request_get", return_value=response
-        ):
+            "rtp_llm.multimodal.multimodal_util.REQUEST_GET", return_value=response
+        ), patch(
+            "rtp_llm.multimodal.multimodal_util.record_http_response"
+        ) as record_response, patch(
+            "rtp_llm.multimodal.multimodal_util.record_http_payload"
+        ) as record_payload:
             first = get_bytes_io_from_url(url, max_file_size_kb=1)
         first.read(1)
         second = get_bytes_io_from_url(url, max_file_size_kb=1)
@@ -201,6 +213,62 @@ class TestMultiModalUtil(unittest.TestCase):
         self.assertEqual(second.read(), b"payload")
         self.assertEqual(first.tell(), 1)
         self.assertTrue(response.closed)
+        record_response.assert_called_once_with(response)
+        record_payload.assert_called_once_with(len(b"payload"), response)
+
+    def test_http_records_failed_response_without_payload(self):
+        response = _FakeResponse(status_code=503)
+        with patch(
+            "rtp_llm.multimodal.multimodal_util.REQUEST_GET", return_value=response
+        ), patch(
+            "rtp_llm.multimodal.multimodal_util.record_http_response"
+        ) as record_response, patch(
+            "rtp_llm.multimodal.multimodal_util.record_http_payload"
+        ) as record_payload:
+            self.assert_mm_error(
+                ExceptionType.MM_DOWNLOAD_FAILED,
+                MMErr.DL_FAILED,
+                lambda: get_bytes_io_from_url("https://example.com/unavailable"),
+            )
+        record_response.assert_called_once_with(response)
+        record_payload.assert_not_called()
+        self.assertFalse(response.content_accessed)
+        self.assertTrue(response.closed)
+
+    def test_media_download_metrics_buckets_response_fields(self):
+        from rtp_llm.utils import media_download_metrics as metrics
+
+        response_metric = Mock()
+        payload_metric = Mock()
+        fake_metrics = {
+            metrics._HTTP_RESPONSES: response_metric,
+            metrics._PAYLOAD_BYTES: payload_metric,
+        }
+        with patch.object(
+            metrics, "_KNOWN_HOSTS", frozenset({"img.alicdn.com"})
+        ), patch.object(metrics, "_get_metrics", return_value=fake_metrics):
+            metrics.record_http_response(
+                _FakeResponse(status_code=503, url="https://img.alicdn.com/item.jpg")
+            )
+            metrics.record_http_response(requests.Response())
+            metrics.record_http_payload(
+                64, _FakeResponse(url="https://example.com/item.jpg")
+            )
+
+        self.assertEqual(
+            response_metric.report.call_args_list,
+            [
+                unittest.mock.call(
+                    1, {"storage_domain": "img.alicdn.com", "status": "503"}
+                ),
+                unittest.mock.call(
+                    1, {"storage_domain": "unknown", "status": "unknown"}
+                ),
+            ],
+        )
+        payload_metric.report.assert_called_once_with(
+            64, {"storage_domain": "other", "transport": "http"}
+        )
 
     def test_request_get_retries_connect_timeout_twice(self):
         response = _FakeResponse()

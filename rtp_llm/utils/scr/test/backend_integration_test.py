@@ -5,6 +5,7 @@ initiated by the external control plane; a backend rank only registers state
 and announces its Epsilon barrier arrival.
 """
 
+import inspect
 import os
 import sys
 import unittest
@@ -39,6 +40,40 @@ class BackendScrIntegrationTest(unittest.TestCase):
             backend.multi_rank_start(None, config, scr_manifest=manifest)
         self.assertEqual([call[0] for call in order.mock_calls[:4]], ["spawn", "arrive", "wait", "status"])
         order.arrive.assert_called_once_with(manifest)
+
+    def test_rank_spawn_preserves_scr_manifest_and_prefill_progress_slot(self):
+        config = self._config()
+        config.parallelism_config.local_world_size = 1
+        manifest = self._manifest()
+        watchdog = mock.Mock()
+        watchdog.create_slot.return_value = "/tmp/prefill-rank5.slot"
+        context = mock.Mock()
+        reader, writer = mock.Mock(), mock.Mock()
+        context.Pipe.return_value = (reader, writer)
+        process = context.Process.return_value
+        process.pid = 12345
+        processes, readers = [], []
+        draining = object()
+        with mock.patch.object(backend, "_get_cuda_device_list", return_value=["0"]), mock.patch.object(
+            backend, "_validate_dp_configuration"
+        ), mock.patch.dict(os.environ, {}, clear=True):
+            backend._create_rank_processes(
+                None, config, context, processes, readers,
+                service_draining=draining,
+                scr_manifest=manifest,
+                prefill_watchdog=watchdog,
+            )
+        invocation = context.Process.call_args.kwargs
+        bound = inspect.signature(invocation["target"]).bind(*invocation["args"])
+        self.assertIs(bound.arguments["scr_manifest"], manifest)
+        self.assertIs(bound.arguments["service_draining"], draining)
+        self.assertEqual(bound.arguments["prefill_progress_slot"], "/tmp/prefill-rank5.slot")
+        self.assertEqual(bound.arguments["world_rank"], 5)
+        self.assertEqual(processes, [process])
+        self.assertEqual(readers, [reader])
+        process.start.assert_called_once_with()
+        writer.close.assert_called_once_with()
+        watchdog.register_process.assert_called_once_with(5, 12345)
 
     def test_rank_starts_services_only_after_template_release(self):
         from rtp_llm.utils.scr import template_utils as scr
@@ -249,6 +284,7 @@ class BackendScrIntegrationTest(unittest.TestCase):
 
     def _config(self, local_rank=1, world_rank=5):
         return SimpleNamespace(
+            runtime_config=SimpleNamespace(prefill_progress_slot=""),
             parallelism_config=SimpleNamespace(
                 local_rank=local_rank,
                 world_rank=world_rank,
@@ -271,6 +307,7 @@ class BackendScrIntegrationTest(unittest.TestCase):
         frontend_server_count=1,
     ):
         return SimpleNamespace(
+            model_args=SimpleNamespace(model_type="deepseek_v4"),
             role_config=SimpleNamespace(role_type=role_type),
             vit_config=SimpleNamespace(vit_separation=vit_separation),
             parallelism_config=SimpleNamespace(
@@ -564,7 +601,7 @@ class BackendScrIntegrationTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, scr_env, clear=True), mock.patch.object(
             launcher, "_spawn_backend_process", side_effect=spawn_backend
-        ), mock.patch.object(launcher, "_maybe_run_startup_real_warmup"):
+        ):
             restarter = launcher._create_backend_restarter(
                 None, config, mock.Mock(shutdown_requested=False), None, DrainFlag()
             )

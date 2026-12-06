@@ -24,6 +24,7 @@ from rtp_llm.resident_weights.weights import (
     resident_weights_of,
     retain_host_file,
     should_consume_loaded,
+    uses_resident_weights,
     writable_view,
 )
 
@@ -39,5 +40,6 @@ __all__ = [
     "resident_weights_of",
     "retain_host_file",
     "should_consume_loaded",
+    "uses_resident_weights",
     "writable_view",
 ]

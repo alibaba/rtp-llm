@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_py_test", "dsv4_sm100_py_test")
+load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -69,6 +69,23 @@ _CONTRACT_TESTS = [
     "test_compressor_cp_merged_gather",
 ]
 
+_INDIVIDUAL_TESTS = [
+    "test_dsv4_persistent_topk",
+    "test_flash_mla_decode_kernel_layout",
+    "test_fused_compressor_meta_triton",
+    "test_fused_decode_meta_comprehensive",
+    "test_indexer_cp_padded_gather_triton",
+    "test_indexer_fp8_score",
+    "test_no_recompile",
+    "test_prefill_common_metadata_cuda",
+    "test_swa_cp_packed_gather_triton",
+    "test_swa_dequant_large_stride",
+    "test_swa_fp8_kv_roundtrip",
+    "test_topk_v3",
+]
+_GROUP_TESTS = [name for name in _GPU_TESTS + _CONTRACT_TESTS if name not in _INDIVIDUAL_TESTS]
+_GROUP_NAMES = ["dsv4_fp8_group_" + str(index) for index in range((len(_GROUP_TESTS) + 6) // 7)]
+
 [
     dsv4_py_test(
         name = name,
@@ -82,7 +99,16 @@ _CONTRACT_TESTS = [
         tags = ["multi_device"] if name == "test_topk_v3" else [],
         deps = _DSV4_FP8_TEST_DEPS,
     )
-    for name in _GPU_TESTS + _CONTRACT_TESTS
+    for name in _INDIVIDUAL_TESTS
+]
+
+[
+    dsv4_py_test_group(
+        name = group_name,
+        sources = _GROUP_TESTS[index * 7:(index + 1) * 7],
+        deps = _DSV4_FP8_TEST_DEPS,
+    )
+    for index, group_name in enumerate(_GROUP_NAMES)
 ]
 
 dsv4_py_test(
@@ -155,26 +181,30 @@ cuda13_sm100_py_test(
 
 test_suite(
     name = "dsv4_fp8_cuda13_unit",
-    tests = [":" + name for name in _GPU_TESTS + _CONTRACT_TESTS] + [
+    tests = [":" + name for name in _INDIVIDUAL_TESTS + _GROUP_NAMES] + [
         ":test_indexer_cp_padded_gather_distributed",
+        ":test_mega_csa_rtp_eager",
+        ":test_mega_hca_rtp_eager",
+        ":test_mega_csa_adapter",
+        ":test_mega_hca_adapter",
     ],
 )
 
-# x86 repeats layout/capture/compiler boundaries and a real two-rank NCCL
-# transfer. Host mathematics and orchestration are covered by the ARM lane.
+# Keep the historical focused selection for callers that request it explicitly;
+# dsv4_fp8_cuda13_unit now covers the complete x86 CUDA13 suite.
 test_suite(
     name = "dsv4_fp8_cuda13_cross_arch",
     tests = [
-        ":test_flash_mla_decode_kernel_layout_x86",
-        ":test_fused_compressor_meta_triton_x86",
-        ":test_fused_decode_meta_comprehensive_x86",
-        ":test_indexer_cp_padded_gather_distributed_x86",
-        ":test_indexer_cp_padded_gather_triton_x86",
-        ":test_indexer_fp8_score_x86",
-        ":test_no_recompile_x86",
-        ":test_prefill_common_metadata_cuda_x86",
-        ":test_swa_cp_packed_gather_triton_x86",
-        ":test_swa_fp8_kv_roundtrip_x86",
+        ":test_flash_mla_decode_kernel_layout",
+        ":test_fused_compressor_meta_triton",
+        ":test_fused_decode_meta_comprehensive",
+        ":test_indexer_cp_padded_gather_distributed",
+        ":test_indexer_cp_padded_gather_triton",
+        ":test_indexer_fp8_score",
+        ":test_no_recompile",
+        ":test_prefill_common_metadata_cuda",
+        ":test_swa_cp_packed_gather_triton",
+        ":test_swa_fp8_kv_roundtrip",
     ],
 )
 
@@ -185,6 +215,7 @@ dsv4_sm100_py_test(
         "//rtp_llm:deep_gemm",
     ],
     timeout = "long",
+    only_x86 = True,
 )
 
 dsv4_sm100_py_test(
@@ -194,12 +225,14 @@ dsv4_sm100_py_test(
         "//rtp_llm:deep_gemm",
     ],
     timeout = "long",
+    only_x86 = True,
 )
 
 [
     dsv4_sm100_py_test(
         name = name,
         deps = _DSV4_FP8_TEST_DEPS,
+        only_x86 = True,
     )
     for name in ["test_mega_csa_adapter", "test_mega_hca_adapter"]
 ]

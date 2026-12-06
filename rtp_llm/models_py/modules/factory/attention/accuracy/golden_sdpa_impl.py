@@ -6,16 +6,9 @@ import torch.nn.functional as F
 from rtp_llm.models_py.modules.factory.attention.accuracy.golden_kv_history import (
     GoldenKVHistoryView,
 )
-from rtp_llm.models_py.modules.factory.attention.cuda_impl.kv_cache_write_op import (
-    KVCacheWriteOp,
-)
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.ops import AttentionConfigs, KvCacheDataType
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
-from rtp_llm.ops.fused_rope_kvcache_op import (
-    FusedRopeKVCacheDecodeOp,
-    FusedRopeKVCachePrefillOpQOut,
-)
 
 
 class GoldenSDPAImpl(FMHAImplBase):
@@ -195,6 +188,10 @@ class GoldenCacheWriter:
     ) -> None:
         self.kv_dtype = attn_configs.kv_cache_dtype
         if self.kv_dtype == KvCacheDataType.BASE:
+            from rtp_llm.models_py.modules.factory.attention.cuda_impl.kv_cache_write_op import (
+                KVCacheWriteOp,
+            )
+
             self.op = KVCacheWriteOp(
                 attn_configs.kv_head_num,
                 attn_configs.size_per_head,
@@ -203,6 +200,11 @@ class GoldenCacheWriter:
             self.op.set_params(fmha_params)
             self.mode = "base"
         elif self.kv_dtype == KvCacheDataType.FP8:
+            from rtp_llm.ops.fused_rope_kvcache_op import (
+                FusedRopeKVCacheDecodeOp,
+                FusedRopeKVCachePrefillOpQOut,
+            )
+
             self.op = (
                 FusedRopeKVCachePrefillOpQOut(attn_configs)
                 if attn_inputs.is_prefill

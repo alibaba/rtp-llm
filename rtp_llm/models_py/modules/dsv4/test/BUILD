@@ -1,4 +1,4 @@
-load(":defs.bzl", "dsv4_py_test", "dsv4_sm100_py_test")
+load(":defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -13,7 +13,7 @@ _MODEL_TEST_DEPS = [
 ]
 
 # CPU math and mocked transport tests still need the CUDA13 Python import
-# closure. Run them alongside GPU tests, with one isolated process per file.
+# closure. Group related files to share Python startup and JIT cache setup.
 _CP_HELPER_TESTS = [
     "test_cp_context_build",
     "test_cp_topk_idxs_align",
@@ -61,10 +61,32 @@ _GPU_TESTS = [
     "test_rope_only",
 ]
 
+# test_cp_async mocks the imported CP module and must run in its own process,
+# separate from standalone tests that replace the package in sys.modules.
+_CP_INDIVIDUAL_TESTS = ["test_prefill_workspace", "test_indexer_cp_assembler", "test_cp_async"]
+_CP_GROUP_TESTS = [name for name in _CP_HELPER_TESTS if name not in _CP_INDIVIDUAL_TESTS]
+_CP_GROUP_NAMES = ["dsv4_cp_group_0", "dsv4_cp_group_1"]
+_MODEL_INDIVIDUAL_TESTS = [
+    "test_mtp_hidden_buffer",
+    "test_hc_impl",
+    "test_dsv4_kernel_jit_warmup",
+    "test_layer_profiler_ranges",
+]
+_MODEL_GROUP_TESTS = [name for name in _MODEL_CONTRACT_TESTS if name not in _MODEL_INDIVIDUAL_TESTS]
+
 [
     dsv4_py_test(name = name, deps = _DSV4_TEST_DEPS)
-    for name in _CP_HELPER_TESTS
-    if name not in _KNOWN_HANG_TESTS
+    for name in _CP_INDIVIDUAL_TESTS
+    if name != "test_prefill_workspace"
+]
+
+[
+    dsv4_py_test_group(
+        name = group_name,
+        sources = _CP_GROUP_TESTS[index * 5:(index + 1) * 5],
+        deps = _DSV4_TEST_DEPS,
+    )
+    for index, group_name in enumerate(_CP_GROUP_NAMES)
 ]
 
 dsv4_py_test(
@@ -93,13 +115,18 @@ dsv4_py_test(
         name = name,
         deps = _MODEL_TEST_DEPS + ([
             "//rtp_llm/models_py:tile_kernels_mhc",
-        ] if name == "test_hc_impl" else []) + ([
-            "//rtp_llm/models_py:models",
-        ] if name == "test_prefill_fast_path" else []),
+        ] if name == "test_hc_impl" else []),
     )
-    for name in _MODEL_CONTRACT_TESTS + _GPU_TESTS
+    for name in _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS
     if name not in _KNOWN_HANG_TESTS
 ]
+
+dsv4_py_test_group(
+    name = "dsv4_model_contract_group",
+    sources = _MODEL_GROUP_TESTS,
+    data = ["//rtp_llm/models_py:ppu_sources"],
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
+)
 
 dsv4_py_test(
     name = "test_mtp_hidden_buffer",
@@ -111,6 +138,13 @@ dsv4_py_test(
 dsv4_sm100_py_test(
     name = "test_prefill_fast_path_cuda",
     extra_srcs = ["test_prefill_fast_path.py"],
+    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
+    only_x86 = True,
+)
+
+dsv4_py_test(
+    name = "test_moe_warmup",
+    gpu_count = 0,
     deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
 )
 
@@ -179,21 +213,23 @@ _PAIRED_GPU_TESTS = [
 
 test_suite(
     name = "dsv4_cuda13_unit",
-    tests = [":" + name for name in _CP_HELPER_TESTS + _MODEL_CONTRACT_TESTS + _GPU_TESTS] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
+    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
 )
 
-# The ARM lane covers every runnable ordinary target. x86 additionally checks
-# kernels, capture, profiling, and JIT specialization on its CUDA13 runtime.
+# Keep the smaller historical selection for callers that request it explicitly;
+# dsv4_cuda13_unit now covers the complete x86 CUDA13 suite.
 test_suite(
     name = "dsv4_cuda13_cross_arch",
-    tests = [":" + name + "_x86" for name in _GPU_TESTS] + [
-        ":test_dsv4_kernel_jit_warmup_x86",
-        ":test_hc_impl_x86",
-        ":test_layer_profiler_ranges_x86",
-    ] + [name + "_x86" for name in _PAIRED_GPU_TESTS],
+    tests = [":" + name for name in _GPU_TESTS] + [
+        ":test_dsv4_kernel_jit_warmup",
+        ":test_hc_impl",
+        ":test_moe_warmup",
+        ":test_layer_profiler_ranges",
+    ] + _PAIRED_GPU_TESTS,
 )
 
 dsv4_sm100_py_test(
     name = "test_mega_inv_rope_fp8_quant",
     deps = _DSV4_TEST_DEPS,
+    only_x86 = True,
 )

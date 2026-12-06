@@ -74,7 +74,7 @@ TEST_F(RpcStartupTest, PropagatesStartupFailure) {
     }
 }
 
-TEST_F(RpcStartupTest, StopBeforeListenerPublicationJoinsTheStartupThread) {
+TEST_F(RpcStartupTest, StopDuringStartupAbortsListenerPublication) {
     op_->init_params_->server_config.attr("rpc_server_port") = 0;
     std::promise<void> entered;
     auto starting = entered.get_future();
@@ -101,10 +101,11 @@ TEST_F(RpcStartupTest, StopBeforeListenerPublicationJoinsTheStartupThread) {
         py::gil_scoped_release release;
         stopper.join();
     }
-    EXPECT_FALSE(op_->grpc_server_thread_.joinable());
     EXPECT_EQ(op_->grpc_server_, nullptr);
-    EXPECT_TRUE(op_->is_server_ready_.load());
-    EXPECT_TRUE(op_->server_start_error_.empty());
+    EXPECT_FALSE(op_->services_started_);
+    EXPECT_TRUE(op_->is_server_shutdown_.load());
+    EXPECT_EQ(op_->model_rpc_service_, nullptr);
+    EXPECT_ANY_THROW(op_->startRPCServer());
 }
 }  // namespace
 }  // namespace rtp_llm

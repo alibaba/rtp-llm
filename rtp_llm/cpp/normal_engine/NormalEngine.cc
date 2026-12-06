@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPTransport.h"
@@ -20,6 +21,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
+#include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -29,6 +31,7 @@
 #include "autil/TimeUtility.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include <c10/core/InferenceMode.h>
+#include <c10/util/ScopeExit.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -38,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <random>
@@ -171,6 +175,59 @@ private:
     int64_t                      baseline_reserved_   = 0;
 };
 #endif
+#if USING_CUDA
+constexpr size_t kMiB = 1024 * 1024;
+
+void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const RuntimeConfig& config) {
+    if (role_type != RoleType::PREFILL) {
+        return;
+    }
+
+    const int64_t max_mb    = config.torch_cuda_pool_prealloc_mb;
+    const int64_t safety_mb = config.torch_cuda_pool_prealloc_safety_mb;
+    RTP_LLM_CHECK_WITH_INFO(max_mb >= -1 && safety_mb >= 0, "invalid Torch CUDA pool preallocation config");
+    if (max_mb == 0) {
+        return;
+    }
+
+    c10::cuda::CUDAGuard device_guard(device_id);
+    const size_t cuda_free = getGpuExecStatus().device_memory_status.free_bytes;
+
+    // Match large_segment_size_mb=1024: never let allocator rounding consume the safety margin.
+    constexpr int64_t allocation_granularity_mb = 1024;
+    int64_t target_mb = std::max<int64_t>(0, static_cast<int64_t>(cuda_free / kMiB) - safety_mb);
+    if (max_mb > 0) {
+        target_mb = std::min(target_mb, max_mb);
+    }
+    target_mb = target_mb / allocation_granularity_mb * allocation_granularity_mb;
+    if (target_mb == 0) {
+        RTP_LLM_LOG_WARNING("skip Torch CUDA pool preallocation: free=%zu MiB safety=%ld MiB",
+                            cuda_free / kMiB,
+                            safety_mb);
+        return;
+    }
+
+    const int64_t target_bytes = target_mb * static_cast<int64_t>(kMiB);
+    {
+        auto buffer = torch::empty(
+            {target_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id));
+    }
+
+    const auto stats        = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id);
+    const auto cached_bytes = stats.reserved_bytes[0].current - stats.allocated_bytes[0].current;
+    RTP_LLM_CHECK_WITH_INFO(cached_bytes >= target_bytes,
+                            "Torch CUDA pool preallocation failed: target=%ld MiB cached=%ld MiB",
+                            target_mb,
+                            cached_bytes / static_cast<int64_t>(kMiB));
+    RTP_LLM_LOG_INFO("Torch CUDA pool ready: device=%d target=%ld MiB cached=%ld MiB free_before=%zu MiB "
+                     "safety=%ld MiB",
+                     device_id,
+                     target_mb,
+                     cached_bytes / static_cast<int64_t>(kMiB),
+                     cuda_free / kMiB,
+                     safety_mb);
+}
+#endif
 }  // anonymous namespace
 
 int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
@@ -206,6 +263,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
+    PrefillProgressScope::initialize(runtime_config.prefill_progress_slot.c_str());
     // As in PyWrappedModel, failed construction must release Python references under the GIL.
     auto cleanup_on_failure = [](NormalEngine* engine) noexcept {
         if (engine->custom_output_selector_) {
@@ -355,6 +413,7 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             false,
             dynamic_decode_gate_enabled_));
     }
+    serving_device_health_ = executor_->servingDeviceHealth();
 }
 
 void NormalEngine::initScheduler() {
@@ -519,11 +578,10 @@ NormalEngine::runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& genera
     }
 
     stream->setReuseLength(reuse_length);
-    // The temporary manager owns valid physical block 0. Alias the logical prompt table to that
-    // block so the warmup shapes exercise the production paged-attention path without reserving
-    // a production-sized KV cache before capacity is sampled.
-    stream->fakeInitKVBlock((static_cast<size_t>(stream->seqLength()) + static_cast<size_t>(block_size) - 1)
-                            / block_size);
+    // Each temporary pool has two physical blocks. Alias the logical prompt table to
+    // block 1 so readers such as QSA can exercise paged attention with a valid block ID.
+    const size_t reserved_blocks = (static_cast<size_t>(stream->seqLength()) + block_size - 1) / block_size;
+    stream->fakeInitKVBlock(reserved_blocks, 1);
 
     std::list<GenerateStreamPtr> streams{stream};
     if (token_budget <= 0) {
@@ -642,7 +700,11 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                                                    /*primary_graph_is_prefill=*/false,
                                                    params.parallelism_config.role_type,
                                                    params.sp_config.type);
-        if (!generation_prefill_cuda_graph_requested) {
+        // Sparse MLA CP eager warmup also plans and gathers paged KV.
+        const bool cp_sparse_warmup = params.parallelism_config.prefill_cp_config.is_enabled()
+                                      && params.model_config_.attn_config.is_sparse
+                                      && params.model_config_.attn_config.use_mla;
+        if (!generation_prefill_cuda_graph_requested && !cp_sparse_warmup) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
@@ -1114,6 +1176,11 @@ absl::Status NormalEngine::startLoop() {
     if (loop_thread_) {
         return absl::OkStatus();
     }
+#if !USING_CUDA
+    // Deferred RPC startup runs outside the constructor's device guard.
+    c10::DeviceGuard startup_device_guard(
+        c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(parallelism_config.local_rank)));
+#endif
     if (!resource_context_.cache_manager->startServices()) {
         return absl::InternalError("failed to start KV cache services");
     }
@@ -1122,6 +1189,12 @@ absl::Status NormalEngine::startLoop() {
     }
     // System prompts run on the constructor thread; keep Kineto on the engine loop.
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
+#if USING_CUDA
+    // Run after KV cache, executor, scheduler and system-prompt initialization,
+    // but before the engine loop can accept work. The temporary torch::Tensor is
+    // released into the same CUDACachingAllocator used by Prefill model forwards.
+    preallocateTorchCudaPoolForPrefill(pd_sep_config.role_type, getDeviceId(), runtime_config);
+#endif
     RTP_LLM_LOG_INFO("start normal engine loop");
     running_     = true;
     loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
@@ -1150,7 +1223,14 @@ absl::Status NormalEngine::stop() {
     // An aborted template has never scheduled a step or admitted an async
     // output. PP finish would enter collectives that require serving peers.
     // On startup failure the launcher tears down the rank processes together.
-    executor_.reset();
+    std::unique_ptr<Executor> executor;
+    {
+        std::lock_guard<std::mutex> lock(capture_admission_mutex_);
+        executor = std::move(executor_);
+    }
+    // Destruction joins async workers and may acquire the GIL. Keep it on the
+    // stop thread, outside the admission lock, with subsequent admissions disabled.
+    executor.reset();
     const auto finalize_status = scheduler_->finalizeStop();
     if (!finalize_status.ok()) {
         RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
@@ -1164,6 +1244,7 @@ absl::Status NormalEngine::stop() {
 }
 
 void NormalEngine::loop() try {
+    auto stop_profiler = c10::make_scope_exit([this] { step_profiler_.stop(); });
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
     c10::InferenceMode inference_guard(true);
@@ -1198,8 +1279,20 @@ absl::Status NormalEngine::trySaveStepError() const {
     return absl::UnimplementedError("can not save yet!");
 }
 
+ErrorInfo NormalEngine::checkHealth() const {
+    if (serving_device_health_ && !serving_device_health_->healthy()) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "local serving device context is unavailable"};
+    }
+    return ErrorInfo::OkStatus();
+}
+
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    const auto health = checkHealth();
+    if (!health.ok()) {
+        stream->reportError(health.code(), health.ToString());
         return false;
     }
     if (parallelism_config.pp_size > 1 && stream->generateConfig()->return_logprobs) {
@@ -1220,6 +1313,19 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr<GenerateInput>& input) {
+    const auto health = checkHealth();
+    if (!health.ok()) {
+        // Build an error-only response without invoking custom output, capture
+        // admission, grammar setup or a request-seeded CUDA generator.
+        auto safe_input             = std::make_shared<GenerateInput>(*input);
+        safe_input->generate_config = std::make_shared<GenerateConfig>();
+        safe_input->generate_config->max_new_tokens = 1;
+        auto stream = std::make_shared<NormalGenerateStream>(
+            safe_input, model_config_, runtime_config, resource_context_, metrics_reporter_);
+        stream->reportError(health.code(), health.ToString());
+        return stream;
+    }
+
     try {
         input->generate_config->validatePrefillOnly();
     } catch (const std::invalid_argument& error) {
@@ -1262,25 +1368,109 @@ std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr
     if (selection_error.hasError()) {
         stream->reportError(selection_error.code(), selection_error.ToString());
     }
+
+    // Only zero-token explicit opt-in requires admission. Ordinary generation
+    // and legacy bare-zero prefill keep their best-effort serving contract.
+    const auto& config = *stream->generateConfig();
+    const auto  reject_required = [&](ErrorCode code, const std::string& message) {
+        if (config.requiresHiddenStateCaptureAdmission()) {
+            stream->reportError(code, message);
+        }
+    };
+    if (stream->hasError() || (!config.capture_hidden_states && !config.isPrefillOnly())) {
+        return stream;
+    }
+    if (pd_sep_config.role_type != RoleType::PREFILL && pd_sep_config.role_type != RoleType::PDFUSION) {
+        reject_required(ErrorCode::INVALID_PARAMS, "required hidden-state capture needs a target prefill role");
+        return stream;
+    }
+    if (model_config_.hidden_state_capture_layer_ids.empty()) {
+        reject_required(ErrorCode::EXECUTION_EXCEPTION, "required hidden-state capture is not configured");
+        return stream;
+    }
+    // Warmup constructs streams directly in preRun, not here. Exclude fake traffic
+    // too; runtime_config.warm_up is a startup option, not a per-request flag.
+    // Publisher rejections are counted there, never again by this caller.
+    const auto record_eligibility_skip = [&](RtpLLMHiddenStateCaptureMetricsCollector::SkipReason reason) {
+        if (parallelism_config.tp_rank == 0 && !input->fake_query && !stream->isFakeStream() && metrics_reporter_) {
+            RtpLLMHiddenStateCaptureMetricsCollector collector;
+            collector.eligibility_skip_qps = true;
+            collector.skip_reason          = reason;
+            metrics_reporter_->report<RtpLLMHiddenStateCaptureMetrics, RtpLLMHiddenStateCaptureMetricsCollector>(
+                nullptr, &collector);
+        }
+    };
+    if (config.capture_hidden_states && config.reuse_cache) {
+        record_eligibility_skip(RtpLLMHiddenStateCaptureMetricsCollector::SkipReason::CONFIG);
+        reject_required(ErrorCode::INVALID_PARAMS, "required hidden-state capture conflicts with reuse_cache");
+        return stream;
+    }
+    if (!stream->isHiddenStateCaptureCandidate()) {
+        record_eligibility_skip(RtpLLMHiddenStateCaptureMetricsCollector::SkipReason::CONFIG);
+        reject_required(ErrorCode::INVALID_PARAMS,
+                        stream->chunkedPrefillEnabled() ? "required hidden-state capture needs PREFILL_CHUNK_SIZE=0" :
+                                                          "request is ineligible for required full-context hidden-state capture");
+        return stream;
+    }
+    const int64_t request_id = stream->streamId();
+    // Only the scheduling rank owns quota and allocates P-side KV. TP peers
+    // use a gather marker and receive the owner's capture bit and block table via TP sync.
+    const bool owns_admission = parallelism_config.tp_rank == 0 && parallelism_config.pp_rank == 0;
+    HiddenStateCaptureReservationPtr reservation;
+    try {
+        if (!owns_admission) {
+            reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+        } else {
+            std::lock_guard<std::mutex> lock(capture_admission_mutex_);
+            if (executor_) {
+                auto admission = executor_->tryReserveHiddenStateCapture(request_id, stream->inputLength());
+                if (!admission.ok()) {
+                    reject_required(admission.status().code(), admission.status().ToString());
+                } else {
+                    reservation = std::move(admission.value());
+                    if (!reservation || !reservation->active()) {
+                        reject_required(ErrorCode::EXECUTION_EXCEPTION,
+                                        "hidden-state capture admission returned no active reservation");
+                    }
+                }
+            } else {
+                record_eligibility_skip(RtpLLMHiddenStateCaptureMetricsCollector::SkipReason::UNAVAILABLE);
+                reject_required(ErrorCode::CANCELLED, "hidden-state capture executor has stopped");
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (isTorchCudaOom(error)) {
+            throw;
+        }
+        RTP_LLM_LOG_WARNING("skip hidden-state capture admission for request %ld: %s", request_id, error.what());
+        reject_required(ErrorCode::EXECUTION_EXCEPTION, error.what());
+    }
+    stream->setHiddenStateCaptureReservation(std::move(reservation), owns_admission);
     return stream;
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<GenerateInput>& input) {
     auto stream = createStream(input);
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-    (void)validateStreamForScheduling(stream);
+    if (!validateStreamForScheduling(stream)) {
+        stream->cancelHiddenStateCapture();
+    }
     return stream;
 }
 
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
     if (!validateStreamForScheduling(stream)) {
+        stream->cancelHiddenStateCapture();
         stream->finishWithoutGenerate();
         return;
     }
     const auto status = scheduler_->enqueue(stream);
     if (!status.ok()) {
         stream->reportError(ErrorCode::EXECUTION_EXCEPTION, status.ToString());
+        stream->cancelHiddenStateCapture();
         stream->finishWithoutGenerate();
     }
 }
@@ -1294,17 +1484,21 @@ std::shared_ptr<GenerateStream> NormalEngine::enqueue(const std::shared_ptr<Gene
 std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
 NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) {
     std::vector<GenerateStreamPtr> streams;
-    std::vector<GenerateStreamPtr> schedulable_streams;
-    std::vector<size_t>            schedulable_indexes;
     streams.reserve(inputs.size());
-    schedulable_streams.reserve(inputs.size());
-    schedulable_indexes.reserve(inputs.size());
     for (auto& inp : inputs) {
         auto stream = createStream(inp);
         stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
         streams.push_back(stream);
     }
+    return enqueuePreparedGroup(std::move(streams));
+}
 
+std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+NormalEngine::enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams) {
+    std::vector<GenerateStreamPtr> schedulable_streams;
+    std::vector<size_t>            schedulable_indexes;
+    schedulable_streams.reserve(streams.size());
+    schedulable_indexes.reserve(streams.size());
     std::vector<GenerateStreamPtr> streams_for_mode_check;
     streams_for_mode_check.reserve(streams.size());
     for (const auto& stream : streams) {
@@ -1318,6 +1512,8 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
             if (!stream->hasError()) {
                 stream->reportError(ErrorCode::INVALID_PARAMS, kMixedForceBatchGroupError);
             }
+            stream->cancelHiddenStateCapture();
+            stream->finishWithoutGenerate();
         }
         return {std::vector<bool>(streams.size(), false), std::move(streams)};
     }
@@ -1326,6 +1522,9 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
         if (validateStreamForScheduling(streams[i])) {
             schedulable_indexes.push_back(i);
             schedulable_streams.push_back(streams[i]);
+        } else {
+            streams[i]->cancelHiddenStateCapture();
+            streams[i]->finishWithoutGenerate();
         }
     }
 
@@ -1333,15 +1532,22 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
     std::vector<bool> enqueue_successes(streams.size(), false);
     for (size_t i = 0; i < schedulable_indexes.size(); ++i) {
         enqueue_successes[schedulable_indexes[i]] = schedulable_result.first[i];
+        if (!schedulable_result.first[i]) {
+            schedulable_streams[i]->cancelHiddenStateCapture();
+            schedulable_streams[i]->finishWithoutGenerate();
+        }
     }
     return {std::move(enqueue_successes), std::move(streams)};
 }
 
 std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<GenerateStreamPtr>& streams) {
     for (const auto& stream : streams) {
-        stream->setReserveStep(reserve_step_);
+        // Strict target-only prefill needs no decode slots except for PP/DP draft alignment.
+        // Other prepared streams retain the batch API's configured reserve.
+        stream->setReserveStep(stream->generateConfig()->requiresHiddenStateCaptureAdmission() ?
+                                   reserveStepForStream(true) : reserve_step_);
     }
-    return scheduler_->enqueueGroup(streams).second;
+    return enqueuePreparedGroup(streams).second;
 }
 
 absl::Status NormalEngine::step() try {
@@ -1391,7 +1597,7 @@ absl::Status NormalEngine::step() try {
         for (const auto& stream : streams) {
             if (stream && stream->genTimeline()) {
                 const auto& cfg = stream->generateConfig();
-                step_profiler_.configure(true, cfg->profile_trace_name, 0, cfg->profile_step);
+                step_profiler_.configure(true, cfg->profile_trace_name, 0, cfg->profile_step, cfg->profile_light);
                 break;
             }
         }
@@ -1458,7 +1664,7 @@ absl::Status NormalEngine::pp_step() {
         for (const auto& stream : streams) {
             if (stream && stream->genTimeline()) {
                 const auto& cfg = stream->generateConfig();
-                step_profiler_.configure(true, cfg->profile_trace_name, 0, cfg->profile_step);
+                step_profiler_.configure(true, cfg->profile_trace_name, 0, cfg->profile_step, cfg->profile_light);
                 break;
             }
         }
@@ -1483,15 +1689,10 @@ absl::Status NormalEngine::pp_step() {
     return status;
 }
 
-bool NormalEngine::updateEplbConfig(const EPLBConfig& config) {
-    if (executor_) {
-        return executor_->updateEplbConfig(config);
-    }
-    return true;
-}
 
-void NormalEngine::startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) {
-    step_profiler_.configure(true, trace_name, start_step, num_steps);
+
+void NormalEngine::startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps, bool profile_light) {
+    step_profiler_.configure(true, trace_name, start_step, num_steps, profile_light);
 }
 
 bool NormalEngine::isMTPEagle() {
