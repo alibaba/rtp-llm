@@ -169,6 +169,51 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
+size_t BlockTreeCache::previewMatchedBlocks(const CacheKeysType&               cache_keys,
+                                            const std::function<bool(size_t)>& valid_prefix) const {
+    if (cache_keys.empty() || !config_.enable_device_cache) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (commit_fenced_ || !tree_) {
+        return 0;
+    }
+    std::vector<TreeNode*> path = tree_->findNode(cache_keys);
+    if (config_.require_routed_experts) {
+        const auto gap = std::find_if(path.begin(), path.end(), [](TreeNode* node) { return !node->routed_experts; });
+        path.erase(gap, path.end());
+    }
+    if (path.empty()) {
+        return 0;
+    }
+    const auto& sets = tree_->groupSets();
+    std::vector<std::vector<size_t>> last_unavailable;
+    last_unavailable.reserve(sets.size());
+    for (const auto& set : sets) {
+        auto& missing = last_unavailable.emplace_back(path.size() + 1, 0);
+        for (size_t i = 0; i < path.size(); ++i) {
+            const auto& resource = path[i]->group_set_resources[set->groupSetId()];
+            const bool  ready =
+                resource.isValidSteadyState() && !resource.transfer_detached && resource.hasCompleteDeviceValue();
+            missing[i + 1] = ready ? missing[i] : i + 1;
+        }
+    }
+    for (size_t end = path.size(); end > 0; --end) {
+        if (valid_prefix && !valid_prefix(end)) {
+            continue;
+        }
+        bool ready = true;
+        for (size_t id = 0; id < sets.size(); ++id) {
+            const size_t count = std::min(sets[id]->computeReuseBlockCount(end), end);
+            ready &= last_unavailable[id][end] <= end - count;
+        }
+        if (ready) {
+            return end;
+        }
+    }
+    return 0;
+}
+
 std::shared_ptr<const ServingPrefix> BlockTreeCache::matchServingPrefix(
     const CacheKeysType& cache_keys, const std::function<bool(size_t)>& valid_prefix) {
     std::shared_ptr<const ServingPrefix> result;

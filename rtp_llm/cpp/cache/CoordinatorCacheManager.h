@@ -111,6 +111,8 @@ public:
     std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
+    // Read-only prefix-cache hit length preview for scheduler token-budget admission (zero mutation).
+    int          estimateReuseLength(const CompleteTokenIdsPtr& complete_token_ids) const;
     virtual void blockCopy(int src_block_index, int dest_block_index);
     virtual void blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping);
     virtual void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);

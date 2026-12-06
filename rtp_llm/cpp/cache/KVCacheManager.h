@@ -69,6 +69,7 @@ public:
     std::shared_ptr<void> retainForwardDevicePage(std::string_view tag, BlockIdxType block) const;
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
+    int          estimateReuseLength(const CompleteTokenIdsPtr& complete_token_ids) const;
     // Outputs the resident key-prefix count; ordinary inserts report zero.
     void insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
 

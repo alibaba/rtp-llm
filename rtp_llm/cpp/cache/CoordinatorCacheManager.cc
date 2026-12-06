@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include <unordered_map>
 #include "rtp_llm/cpp/utils/TimeUtil.h"
+#include "rtp_llm/cpp/utils/HashUtil.h"
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -654,6 +655,49 @@ std::shared_ptr<void> CoordinatorCacheManager::retainForwardDevicePage(std::stri
 
 bool CoordinatorCacheManager::abortPendingLoad(const std::shared_ptr<AsyncContext>& context) {
     return block_tree_cache_ != nullptr && block_tree_cache_->abortPendingLoad(context);
+}
+
+int CoordinatorCacheManager::estimateReuseLength(const CompleteTokenIdsPtr& complete_token_ids) const {
+    if (!block_tree_cache_ || !complete_token_ids || !block_tree_cache_->isDeviceCacheEnabled() || cp_slot_mapper_) {
+        return 0;
+    }
+    const int seq_len = complete_token_ids->seqLength();
+    const int block_tokens = seqSizePerBlock();
+    if (seq_len <= 0 || block_tokens <= 0) {
+        return 0;
+    }
+    const int max_reuse_tokens = config_.maxPrefixReuseTokens(seq_len);
+    const int desired_blocks = std::min((seq_len + block_tokens - 1) / block_tokens, max_reuse_tokens / block_tokens);
+    if (desired_blocks <= 0) {
+        return 0;
+    }
+    CacheKeysType match_keys;
+    match_keys.reserve(static_cast<size_t>(desired_blocks));
+    int64_t rolling_hash = 0;
+    auto*   token_ids    = complete_token_ids->data(0);
+    for (int index = 0; index < desired_blocks; ++index) {
+        const int pos       = index * block_tokens;
+        const int block_len = std::min(block_tokens, seq_len - pos);
+        rolling_hash        = rtp_llm::hashInt64Array(rolling_hash, token_ids + pos, token_ids + pos + block_len);
+        const auto identity = complete_token_ids->imageCacheIdentity(pos, block_len);
+        if (!identity.empty()) {
+            rolling_hash = rtp_llm::hashInt64Array(rolling_hash, identity.data(), identity.data() + identity.size());
+        }
+        match_keys.push_back(rolling_hash);
+    }
+    while (!match_keys.empty()
+           && !complete_token_ids->isValidReuseLength(
+               static_cast<int>(match_keys.size()) * block_tokens, config_.cache_min_replay_tokens)) {
+        match_keys.pop_back();
+    }
+    if (match_keys.empty()) {
+        return 0;
+    }
+    const size_t matched = block_tree_cache_->previewMatchedBlocks(
+        match_keys, [tokens = complete_token_ids, block_tokens](size_t count) {
+            return tokens->isValidReuseLength(static_cast<int>(count) * block_tokens);
+        });
+    return static_cast<int>(matched) * block_tokens;
 }
 
 bool CoordinatorCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource,

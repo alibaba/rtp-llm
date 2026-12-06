@@ -210,7 +210,19 @@ bool PDFusionRatioScheduler::evaluatePrefillMemory(const list<GenerateStreamPtr>
         return false;
     }
 
-    size_t max_token_size = static_cast<size_t>(new_stream->contextLength());
+    auto estimated_context_tokens = [&](const GenerateStreamPtr& stream) -> size_t {
+        int ctx = std::max(stream->contextLength(), 0);
+        if (ctx > 1 && cache_manager_ && stream->reuseLength() == 0 && stream->curBlocksNum() == 0
+            && stream->reuseCache()) {
+            const int est_reuse = cache_manager_->estimateReuseLength(stream->completeTokenIdsPtr());
+            if (est_reuse > 0) {
+                ctx = std::max(1, ctx - est_reuse);
+            }
+        }
+        return static_cast<size_t>(ctx);
+    };
+
+    size_t max_token_size = estimated_context_tokens(new_stream);
     if (streams.empty() && max_token_size < max_seq_len_) {
         return already_in_peak || tryAdmitKVForPrefill(new_stream);
     }
@@ -220,8 +232,8 @@ bool PDFusionRatioScheduler::evaluatePrefillMemory(const list<GenerateStreamPtr>
         // Preserve the legacy exclusive boundary and standalone-request exception.
         size_t used = 0;
         auto   fits = [&](const GenerateStreamPtr& stream) {
-            const auto tokens = static_cast<size_t>(std::max(stream->contextLength(), 0))
-                                * static_cast<size_t>(std::max(stream->currentBatchSize(), 1));
+            const auto tokens =
+                estimated_context_tokens(stream) * static_cast<size_t>(std::max(stream->currentBatchSize(), 1));
             if (used >= max_batch_tokens_size_ || tokens >= max_batch_tokens_size_ - used) {
                 return false;
             }
@@ -244,7 +256,7 @@ bool PDFusionRatioScheduler::evaluatePrefillMemory(const list<GenerateStreamPtr>
         return already_in_peak || tryAdmitKVForPrefill(new_stream);
     }
     for (auto& stream : streams) {
-        max_token_size = std::max(max_token_size, static_cast<size_t>(stream->contextLength()));
+        max_token_size = std::max(max_token_size, estimated_context_tokens(stream));
     }
     if (max_token_size * (streams.size() + 1) >= max_batch_tokens_size_) {
         if (trace_enabled_) {

@@ -83,6 +83,8 @@ private:
     int64_t                                      final_real_count_ = 0, ready_mask_ = 0, commit_mask_ = 0;
     int64_t                                      prepare_us_ = 0, control_us_ = 0, commit_us_ = 0;
     int64_t                                      last_model_us_ = 0, model_started_us_ = 0;
+    int64_t                                      last_decode_complete_us_ = 0;
+    bool                                         allow_async_             = false;
     bool                                         prefill_admit_allowed_ = true;
     std::string                                  drain_file_;
     bool                                         draining_ = false;

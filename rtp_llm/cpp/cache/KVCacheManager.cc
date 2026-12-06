@@ -492,6 +492,10 @@ bool KVCacheManager::detachSharedBlocksForRecompute(const BatchKVCacheResourcePt
     return coordinator_manager_->detachSharedBlocksForRecompute(resource, device_ready_reuse_length);
 }
 
+int KVCacheManager::estimateReuseLength(const CompleteTokenIdsPtr& complete_token_ids) const {
+    return coordinator_manager_ != nullptr ? coordinator_manager_->estimateReuseLength(complete_token_ids) : 0;
+}
+
 uint64_t KVCacheManager::allocationGeneration() const {
     return allocation_wait_state_->generation.load(std::memory_order_acquire);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -58,7 +59,11 @@ public:
     }
 
     bool supportsCoordinatedSchedule() const {
-        return !useStreamAsync() && !useDropBroadSync() && !useDeviceInput();
+        if (!useStreamAsync() && !useDropBroadSync() && !useDeviceInput()) {
+            return true;
+        }
+        const char* allow_async = std::getenv("PDFUSION_COORD_ALLOW_ASYNC");
+        return allow_async && allow_async[0] == '1' && qwen4_decode_lookahead_;
     }
 
 protected:

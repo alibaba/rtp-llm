@@ -401,6 +401,8 @@ void NormalEngine::initScheduler() {
     const auto& fifo           = runtime_config.fifo_scheduler_config;
     const auto  cadence_config = PDFusionCadenceConfig::fromEnv();
     if (cadence_config.usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode)) {
+        const char* allow_coord_async_env = std::getenv("PDFUSION_COORD_ALLOW_ASYNC");
+        const bool  allow_coord_async     = allow_coord_async_env && allow_coord_async_env[0] == '1';
         RTP_LLM_CHECK_WITH_INFO(
             pd_sep_config.role_type == RoleType::PDFUSION && parallelism_config.tp_size == 1
                 && isPDFusionCadenceRankCount(parallelism_config.dp_size)
@@ -409,7 +411,7 @@ void NormalEngine::initScheduler() {
                 && !parallelism_config.prefill_cp_config.is_enabled()
                 && (!propose_params_ || (isMTPEagle() && !isDSpark()))
                 && !runtime_config.use_batch_decode_scheduler && fifo.prefill_chunk_size == 0
-                && !deviceInputEnabled(),
+                && (!deviceInputEnabled() || allow_coord_async),
             "global cadence requires synchronous TP1/PP1 PDFUSION with DP=EP in {2,4,8,16,32} and no chunked prefill");
         auto* normal = dynamic_cast<NormalExecutor*>(executor_.get());
         auto* mtp    = dynamic_cast<MtpExecutor*>(executor_.get());

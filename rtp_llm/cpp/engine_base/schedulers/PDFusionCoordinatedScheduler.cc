@@ -196,14 +196,17 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
             }
         }
     }
+    const char* allow_async_env = std::getenv("PDFUSION_COORD_ALLOW_ASYNC");
+    allow_async_                = allow_async_env && allow_async_env[0] == '1';
     RTP_LLM_LOG_INFO("PDFUSION_CADENCE adaptive=%ld decode_window=%ld low_water_pct=%ld prefill_max_wait_ms=%ld "
-                     "min_decode_share_pct=%ld max_context_batch_size=%ld",
+                     "min_decode_share_pct=%ld max_context_batch_size=%ld allow_async=%d",
                      cadence_config_.adaptive,
                      cadence_config_.decode_window,
                      cadence_config_.low_water_pct,
                      cadence_config_.prefill_max_wait_ms,
                      cadence_config_.min_decode_share_pct,
-                     max_context_batch_size_);
+                     max_context_batch_size_,
+                     static_cast<int>(allow_async_));
 }
 bool PDFusionCoordinatedScheduler::observeDrainMarker() {
     if (draining_ || drain_file_.empty()) {
@@ -345,12 +348,18 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
             ++it;
         }
     }
-    prepared_decode_ = running_streams_;
+    prepared_decode_.clear();
     std::unordered_set<int64_t> active;
-    for (const auto& stream : prepared_decode_) {
+    for (const auto& stream : running_streams_) {
+        if (allow_async_
+            && (stream->hasError() || stream->hasEvent(StreamEvents::GenerateDone)
+                || stream->getStatus() != StreamState::RUNNING)) {
+            continue;
+        }
         if (stream->isContextStream() || stream->getStatus() != StreamState::RUNNING) {
             throw std::logic_error("decode reservation is not executable");
         }
+        prepared_decode_.push_back(stream);
         active.insert(stream->streamId());
         const auto entry         = decode_last_served_us_.emplace(stream->streamId(), now).first;
         state.decode_unserved_us = std::max(state.decode_unserved_us, now - entry->second);
@@ -438,7 +447,20 @@ void PDFusionCoordinatedScheduler::completeModelStep(int64_t model_elapsed_us) {
         decode_last_served_us_[stream->streamId()] = now;
     }
     committed_.clear();
-    last_model_us_    = model_elapsed_us >= 0 ? model_elapsed_us : (model_started_us_ ? now - model_started_us_ : 0);
+    int64_t measured_us =
+        model_elapsed_us >= 0 ? model_elapsed_us : (model_started_us_ ? now - model_started_us_ : 0);
+    if (allow_async_ && model_elapsed_us < 0 && plan_ == PDFusionPlan::DECODE) {
+        if (last_decode_complete_us_ > 0) {
+            const int64_t cadence_us = now - last_decode_complete_us_;
+            if (cadence_us > measured_us && cadence_us <= 600000000) {
+                measured_us = cadence_us;
+            }
+        }
+        last_decode_complete_us_ = now;
+    } else {
+        last_decode_complete_us_ = 0;
+    }
+    last_model_us_    = measured_us;
     model_started_us_ = 0;
     cadence_.finish(plan_, final_commits_);
     model_completed_ = true;

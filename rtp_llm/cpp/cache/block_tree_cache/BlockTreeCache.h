@@ -125,6 +125,9 @@ public:
 
     BlockTreeMatchResult match(const CacheKeysType&               cache_keys,
                                const std::function<bool(size_t)>& valid_prefix = {});
+    // Read-only, zero-mutation prefix depth preview for scheduler admission accounting.
+    size_t               previewMatchedBlocks(const CacheKeysType&               cache_keys,
+                                              const std::function<bool(size_t)>& valid_prefix = {}) const;
     void                 insert(const CacheKeysType&                              cache_keys,
                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                 Tier                                              target_tier);
