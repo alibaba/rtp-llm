@@ -808,10 +808,11 @@ def ple_page_snapshots(layer, hidden, embeddings, page_size, initial, add_residu
     if initial is None:
         initial = normed.new_zeros((batch, state_len, width))
     history = torch.cat((initial, normed), dim=1)
-    ends = range(page_size, length, page_size)
-    return output, [history[:, end : end + state_len] for end in ends] + [
-        history[:, length : length + state_len]
-    ]
+    starts = list(range(page_size, length, page_size)) + [length]
+    if len(starts) == 1:
+        return output, [history[:, starts[0] : starts[0] + state_len].clone()]
+    packed = torch.stack([history[:, s : s + state_len] for s in starts], dim=0)
+    return output, list(packed.unbind(0))
 
 
 class Qwen4QSAIndexerMixin:

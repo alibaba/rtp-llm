@@ -379,11 +379,15 @@ class PLEExecution:
                 # later request can reuse a prefix that ends at any page boundary,
                 # exactly like the GDN state snapshots written by
                 # store_ssm_state_to_block_map.
-                outputs = []
+                packed_output = (
+                    torch.empty_like(hyper_states) if len(lengths) > 1 else None
+                )
+                single_output = None
                 write_rows = []
                 write_pages = []
                 write_states = []
                 write_contexts = []
+                terminal_indices = []
                 offset = 0
                 full_m11_prefill = (
                     not getattr(ple, "batch_invariant", False)
@@ -394,40 +398,71 @@ class PLEExecution:
                     and torch.cuda.get_device_capability(hyper_states.device)
                     in ((10, 0), (10, 3))
                 )
-                cache_commit = None
+                cache_commits = None
                 if (
                     full_m11_prefill
                     and trusted_host_tables
-                    and len(lengths) == 1
-                    and lengths[0] > page_size
-                    and all(table.shape[0] > 0 for table in host_block_tables)
+                    and all(length > page_size for length in lengths)
+                    and all(
+                        table.shape[0] >= len(lengths) for table in host_block_tables
+                    )
                 ):
-                    first = prefixes[0] // page_size
-                    end = first + (lengths[0] + page_size - 1) // page_size
                     state_host, ctx_host = host_block_tables
-                    if end <= min(state_host.shape[1], ctx_host.shape[1]):
-                        state_ids = state_host[0, first:end].tolist()
-                        ctx_ids = ctx_host[0, first:end].tolist()
+                    max_cols = min(state_host.shape[1], ctx_host.shape[1])
+                    candidate_commits = []
+                    seen_state_blocks = set()
+                    seen_ctx_blocks = set()
+                    all_valid = True
+                    for idx, (prefix, length) in enumerate(zip(prefixes, lengths)):
+                        first = prefix // page_size
+                        end = first + (length + page_size - 1) // page_size
+                        if end > max_cols:
+                            all_valid = False
+                            break
+                        state_ids = state_host[idx, first:end].tolist()
+                        ctx_ids = ctx_host[idx, first:end].tolist()
+                        if (
+                            state_ids[-1] <= 0
+                            or ctx_ids[-1] <= 0
+                            or min(state_ids) < 0
+                            or min(ctx_ids) < 0
+                            or max(state_ids) >= state_pool.shape[0]
+                            or max(ctx_ids) >= ctx_pool.shape[0]
+                        ):
+                            all_valid = False
+                            break
                         live = [
                             (s, c)
                             for s, c in zip(state_ids, ctx_ids)
                             if s > 0 and c > 0
                         ]
+                        req_state_blocks = {s for s, _ in live}
+                        req_ctx_blocks = {c for _, c in live}
                         if (
-                            state_ids[-1] > 0
-                            and ctx_ids[-1] > 0
-                            and max(state_ids) < state_pool.shape[0]
-                            and max(ctx_ids) < ctx_pool.shape[0]
-                            and len({s for s, _ in live}) == len(live)
-                            and len({c for _, c in live}) == len(live)
+                            len(req_state_blocks) != len(live)
+                            or len(req_ctx_blocks) != len(live)
+                            or not seen_state_blocks.isdisjoint(req_state_blocks)
+                            or not seen_ctx_blocks.isdisjoint(req_ctx_blocks)
                         ):
-                            cache_commit = (
+                            all_valid = False
+                            break
+                        seen_state_blocks.update(req_state_blocks)
+                        seen_ctx_blocks.update(req_ctx_blocks)
+                        candidate_commits.append(
+                            (
                                 state_pool,
                                 ctx_pool,
-                                device_block_tables[0][0, first:end],
-                                device_block_tables[1][0, first:end],
+                                device_block_tables[0][idx, first:end],
+                                device_block_tables[1][idx, first:end],
                             )
+                        )
+                    if all_valid:
+                        cache_commits = candidate_commits
                 for idx, (prefix, length) in enumerate(zip(prefixes, lengths)):
+                    req_local_rows = None
+                    if local_rows is not None:
+                        req_local_rows = local_rows[idx]
+                        local_rows[idx] = None
                     if prefix > 0:
                         state = read_buffers[idx : idx + 1]
                         context = read_contexts[idx : idx + 1]
@@ -439,34 +474,60 @@ class PLEExecution:
                     ):
                         request_ids = ids[offset : offset + length].view(1, length)
                         history = torch.cat((context, request_ids), dim=1)
+                        req_embeddings = (
+                            ple.ple_embedding._reduce_rows(req_local_rows)
+                            if req_local_rows is not None
+                            else None
+                        )
+                        del req_local_rows
+                        dst = (
+                            packed_output[offset : offset + length]
+                            if packed_output is not None
+                            else None
+                        )
+                        out_arg = (
+                            dst.view(1, length, -1)
+                            if dst is not None and not dst.requires_grad
+                            else None
+                        )
                         output, snapshots = ple.prefill_page_snapshots(
                             hyper_states[offset : offset + length].view(1, length, -1),
                             history,
                             page_size,
                             state,
                             add_residual=True,
-                            cache_commit=cache_commit,
-                            embeddings=(
-                                ple.ple_embedding._reduce_rows(local_rows[idx])
-                                if local_rows is not None
-                                and local_rows[idx] is not None
+                            cache_commit=(
+                                cache_commits[idx]
+                                if cache_commits is not None
                                 else None
                             ),
+                            embeddings=req_embeddings,
+                            out=out_arg,
                         )
-                        if snapshots is None:
-                            return output.squeeze(0)
-                        for end, snapshot in zip(
-                            range(page_size, length + page_size, page_size), snapshots
-                        ):
-                            end = min(end, length)
-                            write_rows.append(idx)
-                            write_pages.append((prefix + end - 1) // page_size)
-                            write_states.append(snapshot.squeeze(0))
-                            write_contexts.append(history[0, end : end + context_len])
-                        outputs.append(output.squeeze(0))
+                        del req_embeddings
+                        if dst is not None:
+                            squeezed = output.squeeze(0)
+                            if squeezed.data_ptr() != dst.data_ptr():
+                                dst.copy_(squeezed)
+                            del squeezed, output
+                        else:
+                            single_output = output.squeeze(0)
+                        if snapshots is not None:
+                            for end, snapshot in zip(
+                                range(page_size, length + page_size, page_size),
+                                snapshots,
+                            ):
+                                end = min(end, length)
+                                write_rows.append(idx)
+                                write_pages.append((prefix + end - 1) // page_size)
+                                write_states.append(snapshot.squeeze(0))
+                                write_contexts.append(
+                                    history[0, end : end + context_len]
+                                )
+                            terminal_indices.append(len(write_rows) - 1)
                         offset += length
                         continue
-                    chunk_outputs = []
+                    chunk_outputs = [] if packed_output is None else None
                     start = 0
                     while start < length:
                         end = min(start + page_size, length)
@@ -477,42 +538,51 @@ class PLEExecution:
                         chunk_hyper = hyper_states[offset + start : offset + end].view(
                             1, end - start, -1
                         )
+                        chunk_embeddings = (
+                            ple.ple_embedding._reduce_rows(
+                                req_local_rows[:, start:end].contiguous()
+                            )
+                            if req_local_rows is not None
+                            else None
+                        )
                         if state is None:
                             output, state = ple.prefill(
                                 chunk_hyper,
                                 history,
-                                embeddings=(
-                                    ple.ple_embedding._reduce_rows(
-                                        local_rows[idx][:, start:end].contiguous()
-                                    )
-                                    if local_rows is not None
-                                    and local_rows[idx] is not None
-                                    else None
-                                ),
+                                embeddings=chunk_embeddings,
                             )
                         else:
                             output, state = ple.prefill_with_state(
                                 chunk_hyper,
                                 history,
                                 state,
-                                embeddings=(
-                                    ple.ple_embedding._reduce_rows(
-                                        local_rows[idx][:, start:end].contiguous()
-                                    )
-                                    if local_rows is not None
-                                    and local_rows[idx] is not None
-                                    else None
-                                ),
+                                embeddings=chunk_embeddings,
                             )
-                        chunk_outputs.append((chunk_hyper + output).squeeze(0))
+                        del chunk_embeddings
+                        if packed_output is not None:
+                            packed_output[offset + start : offset + end].copy_(
+                                (chunk_hyper + output).squeeze(0)
+                            )
+                        else:
+                            chunk_outputs.append((chunk_hyper + output).squeeze(0))
+                        del output
                         write_rows.append(idx)
                         write_pages.append((prefix + end - 1) // page_size)
                         write_states.append(state.squeeze(0))
                         write_contexts.append(history[0, -context_len:])
                         context = history[:, -context_len:]
                         start = end
-                    outputs.append(torch.cat(chunk_outputs, dim=0))
+                    del req_local_rows
+                    if chunk_outputs is not None:
+                        single_output = (
+                            chunk_outputs[0]
+                            if len(chunk_outputs) == 1
+                            else torch.cat(chunk_outputs, dim=0)
+                        )
+                    terminal_indices.append(len(write_rows) - 1)
                     offset += length
+                if not write_rows:
+                    return packed_output if packed_output is not None else single_output
                 write_rows_t = torch.tensor(write_rows, dtype=torch.long, device="cpu")
                 write_pages_t = torch.tensor(
                     write_pages, dtype=torch.long, device="cpu"
@@ -538,11 +608,6 @@ class PLEExecution:
                 # Decode resumes from the page holding each request's last token, so
                 # that page must exist even when the allocator dropped the rest of
                 # the checkpoint chain.
-                terminal_indices = []
-                placed = 0
-                for length in lengths:
-                    placed += (length + page_size - 1) // page_size
-                    terminal_indices.append(placed - 1)
                 if trusted_host_tables:
                     terminal_t = torch.tensor(
                         terminal_indices, dtype=torch.long, device="cpu"
@@ -576,7 +641,10 @@ class PLEExecution:
                         if trusted_host_tables
                         else device_block_tables
                     )
-                    inactive = tables[0].eq(0).all(dim=1) & tables[1].eq(0).all(dim=1)
+                    inactive_rows = write_rows_t[terminal_t].to(tables[0].device)
+                    inactive = tables[0].index_select(0, inactive_rows).eq(0).all(
+                        dim=1
+                    ) & tables[1].index_select(0, inactive_rows).eq(0).all(dim=1)
                     valid = state_writable[terminal_t] & ctx_writable[terminal_t]
                     terminal_writable = bool(
                         (valid | inactive.to(valid.device)).all().item()
@@ -640,7 +708,7 @@ class PLEExecution:
                     ctx_blocks_to_write,
                     contexts_to_write.to(ctx_pool.dtype),
                 )
-                return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+                return packed_output if packed_output is not None else single_output
 
             lengths = state_inputs.input_lengths
             sequence_lengths = state_inputs.sequence_lengths

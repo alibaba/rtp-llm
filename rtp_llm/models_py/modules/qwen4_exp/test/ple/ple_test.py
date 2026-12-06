@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from rtp_llm.models_py.modules.qwen4_exp.ple.ple import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
+    _detach_page_snapshots,
 )
 from rtp_llm.models_py.modules.qwen4_exp.test.reference.ple import (
     _REAL_MULTIPLIERS,
@@ -399,6 +400,52 @@ class Qwen4ExpPLELayerTest(unittest.TestCase):
                 hidden_size=_HIDDEN,
                 conv_kernel_size=_KERNEL,
                 norm_eps=_EPS,
+            )
+
+    def test_prefill_snapshots_and_states_do_not_pin_full_sequence_storage(self):
+        layer = self._build()
+        seq_len = 64
+        page_size = 16
+        hyper_states = torch.randn(1, seq_len, self.hc_hidden)
+        history = torch.randint(0, 50, (1, seq_len + _NGRAM_SIZE - 1))
+
+        _, state = layer.prefill(hyper_states, history)
+        self.assertEqual(
+            state.untyped_storage().nbytes(), state.numel() * state.element_size()
+        )
+
+        _, next_state = layer.prefill_with_state(hyper_states, history, state)
+        self.assertEqual(
+            next_state.untyped_storage().nbytes(),
+            next_state.numel() * next_state.element_size(),
+        )
+
+        _, snapshots = layer.prefill_page_snapshots(
+            hyper_states, history, page_size=page_size, add_residual=True
+        )
+        self.assertIsNotNone(snapshots)
+        self.assertEqual(len(snapshots), seq_len // page_size)
+        full_normed_bytes = seq_len * self.hc_hidden * hyper_states.element_size()
+        for snap in snapshots:
+            self.assertLess(snap.untyped_storage().nbytes(), full_normed_bytes)
+            self.assertLessEqual(
+                snap.untyped_storage().nbytes(),
+                len(snapshots) * snap.numel() * snap.element_size(),
+            )
+
+        big_normed = torch.randn(1, 512, self.hc_hidden)
+        starts = [128 - 9, 256 - 9, 384 - 9, 512 - 9]
+        detached = _detach_page_snapshots(big_normed, starts, 9)
+        self.assertEqual(len(detached), len(starts))
+        for start, snap in zip(starts, detached):
+            torch.testing.assert_close(snap, big_normed[:, start : start + 9])
+            self.assertEqual(
+                snap.untyped_storage().nbytes(),
+                len(starts) * snap.numel() * snap.element_size(),
+            )
+            self.assertNotEqual(
+                snap.untyped_storage().data_ptr(),
+                big_normed.untyped_storage().data_ptr(),
             )
 
     def test_rejects_mismatched_conv_kernel(self):

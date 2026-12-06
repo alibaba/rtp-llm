@@ -414,6 +414,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 _NGRAM_FORWARD = Qwen4ExpNGramEmbedding.forward
 
 
+def _detach_page_snapshots(
+    source: torch.Tensor, starts: list[int], state_len: int
+) -> list[torch.Tensor]:
+    """Copy page-tail windows in one batched op so ``source`` can be freed."""
+    if not starts:
+        return []
+    if len(starts) == 1:
+        start = starts[0]
+        return [source[:, start : start + state_len].clone()]
+    packed = torch.stack(
+        [source[:, start : start + state_len] for start in starts], dim=0
+    )
+    return list(packed.unbind(0))
+
+
 class Qwen4ExpPLELayer(nn.Module):
     """Injects hashed n-gram features into every branch of the residual stream.
 
@@ -642,7 +657,7 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         state = torch.cat([conv_buffer, candidate_inputs], dim=1)[
             :, -self.short_conv_state_len :
-        ]
+        ].clone()
         return output, state
 
     def _try_bf16_prefill_page_snapshots(
@@ -731,11 +746,12 @@ class Qwen4ExpPLELayer(nn.Module):
         if output is None:
             return None
         del gated
-        # Each view keeps normed alive until the existing runtime commits all pages.
-        snapshots = [
-            normed[:, end - self.short_conv_state_len : end]
+        # Gather all small page-tail slices in one batched op so normed can be freed.
+        starts = [
+            end - self.short_conv_state_len
             for end in range(page_size, hyper_states.shape[1] + 1, page_size)
         ]
+        snapshots = _detach_page_snapshots(normed, starts, self.short_conv_state_len)
         return output, snapshots
 
     def _try_sm10x_prefill_page_snapshots(
@@ -747,6 +763,7 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_buffer,
         add_residual,
         cache_commit,
+        out=None,
     ):
         if not (
             hyper_states.is_cuda
@@ -770,11 +787,12 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         conv_args = (gated, normed, conv_buffer, self.conv_weight, self.conv_dilation)
         residual = hyper_states if add_residual else None
+        conv_out = gated if out is None else out
         if cache_commit is not None:
             output = try_ple_conv(
                 *conv_args,
                 residual=residual,
-                out=gated,
+                out=conv_out,
                 cache_commit=cache_commit,
                 history=token_history,
                 page_size=page_size,
@@ -784,7 +802,7 @@ class Qwen4ExpPLELayer(nn.Module):
         output = try_ple_conv(
             *conv_args,
             residual=residual,
-            out=gated,
+            out=conv_out,
         )
         if output is None:
             return None
@@ -804,12 +822,13 @@ class Qwen4ExpPLELayer(nn.Module):
                 page_size,
             ):
                 return output, None
-        snapshots = [
-            normed[:, end - self.short_conv_state_len : end]
+        starts = [
+            end - self.short_conv_state_len
             for end in range(page_size, length + 1, page_size)
         ]
         if length % page_size:
-            snapshots.append(normed[:, -self.short_conv_state_len :])
+            starts.append(length - self.short_conv_state_len)
+        snapshots = _detach_page_snapshots(normed, starts, self.short_conv_state_len)
         return output, snapshots
 
     def prefill_page_snapshots(
@@ -824,6 +843,7 @@ class Qwen4ExpPLELayer(nn.Module):
         cache_commit: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
         """Gather once while retaining every page's resumable prefill state.
 
@@ -863,6 +883,7 @@ class Qwen4ExpPLELayer(nn.Module):
             conv_buffer,
             add_residual,
             cache_commit,
+            out=out,
         )
         if sm10x is not None:
             return sm10x
@@ -940,11 +961,11 @@ class Qwen4ExpPLELayer(nn.Module):
                         residual=hyper_states if add_residual else None,
                     )
                     if output is not None:
-                        snapshots = []
+                        views = []
                         for start in range(0, length, page_size):
                             end = min(start + page_size, length)
                             if end >= self.short_conv_state_len:
-                                snapshots.append(
+                                views.append(
                                     normed[:, end - self.short_conv_state_len : end]
                                 )
                             else:
@@ -955,11 +976,16 @@ class Qwen4ExpPLELayer(nn.Module):
                                     if conv_buffer is None
                                     else conv_buffer
                                 )
-                                snapshots.append(
+                                views.append(
                                     torch.cat((initial, normed[:, :end]), 1)[
                                         :, -self.short_conv_state_len :
                                     ]
                                 )
+                        snapshots = (
+                            [views[0].clone()]
+                            if len(views) == 1
+                            else list(torch.stack(views, dim=0).unbind(0))
+                        )
                         return output, snapshots
                     if conv_buffer is None:
                         initial = normed.new_zeros(
@@ -976,14 +1002,12 @@ class Qwen4ExpPLELayer(nn.Module):
                             dilation=self.conv_dilation,
                         )
                     ).transpose(1, 2)
-                    snapshots = [
-                        history[:, end : end + self.short_conv_state_len]
-                        for end in range(page_size, length + 1, page_size)
-                    ]
+                    starts = list(range(page_size, length + 1, page_size))
                     if length % page_size:
-                        snapshots.append(
-                            history[:, length : length + self.short_conv_state_len]
-                        )
+                        starts.append(length)
+                    snapshots = _detach_page_snapshots(
+                        history, starts, self.short_conv_state_len
+                    )
                     output = gated + convolved
                     return (
                         hyper_states + output if add_residual else output
@@ -1010,7 +1034,7 @@ class Qwen4ExpPLELayer(nn.Module):
                     )
                 ).transpose(1, 2)
                 outputs.append(gated + convolved)
-                conv_buffer = history[:, -self.short_conv_state_len :]
+                conv_buffer = history[:, -self.short_conv_state_len :].clone()
             snapshots.append(conv_buffer)
         output = torch.cat(outputs, dim=1)
         return (hyper_states + output if add_residual else output), snapshots
@@ -1024,7 +1048,7 @@ class Qwen4ExpPLELayer(nn.Module):
         seq_len = gated_value_normed.shape[1]
         state_len = self.short_conv_state_len
         if seq_len >= state_len:
-            return gated_value_normed[:, seq_len - state_len :]
+            return gated_value_normed[:, seq_len - state_len :].clone()
         pad = gated_value_normed.new_zeros(
             gated_value_normed.shape[0], state_len - seq_len, self.hc_hidden_size
         )

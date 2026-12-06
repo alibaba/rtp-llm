@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest import TestCase, main
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -1041,6 +1042,53 @@ class Qwen4ExpPLECacheTest(PLERuntimeFixture, TestCase):
                 torch.ones(self._PAGE + 2, dtype=torch.long),
                 inputs,
             )
+
+    def test_multi_request_prefill_writes_into_preallocated_output_and_keeps_input_intact(
+        self,
+    ):
+        self.state_base.normal_()
+        self.ctx_base.random_(1, 7)
+        state_before = self.state_base.clone()
+        context_before = self.ctx_base.clone()
+        lengths = (17, 16)
+        prefixes = (0, 8)
+        hyper = torch.randn(sum(lengths), _HC * _HIDDEN, dtype=torch.bfloat16)
+        hyper_before = hyper.clone()
+        ids = torch.randint(0, 10, (sum(lengths),), dtype=torch.long)
+        inputs = self._inputs_by_tag(
+            is_prefill=True,
+            input_lengths=torch.tensor(lengths, dtype=torch.int32),
+            prefix_lengths=torch.tensor(prefixes, dtype=torch.int32),
+            sequence_lengths=torch.empty(0, dtype=torch.int32),
+        )
+        expected = reference_apply_ple(
+            self.model._ple_execution(), 1, hyper, ids, inputs
+        )
+        expected_state = self.state_base.clone()
+        expected_context = self.ctx_base.clone()
+        self.state_base.copy_(state_before)
+        self.ctx_base.copy_(context_before)
+
+        # Ensure packed multi-request prefill never concatenates full-sequence outputs.
+        orig_cat = torch.cat
+
+        def guard_cat(tensors, dim=0, *args, **kwargs):
+            if (
+                dim == 0
+                and len(tensors) == len(lengths)
+                and all(t.ndim == 2 and t.shape[1] == _HC * _HIDDEN for t in tensors)
+            ):
+                raise AssertionError(
+                    "multi-request PLE prefill should not concatenate per-request outputs"
+                )
+            return orig_cat(tensors, dim=dim, *args, **kwargs)
+
+        with patch.object(torch, "cat", side_effect=guard_cat):
+            actual = self.model._apply_ple(1, hyper, ids, inputs)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(hyper, hyper_before, atol=0, rtol=0)
+        torch.testing.assert_close(self.state_base, expected_state)
+        torch.testing.assert_close(self.ctx_base, expected_context, atol=0, rtol=0)
 
     def test_prefill_rejects_state_context_metadata_mismatch(self):
         inputs = self._inputs_by_tag(
