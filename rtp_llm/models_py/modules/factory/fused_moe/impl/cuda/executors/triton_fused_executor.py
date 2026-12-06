@@ -26,10 +26,16 @@ from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
 )
 from rtp_llm.utils.model_weight import W
 
-from .decode_capabilities import decode_capabilities
+from .decode_capabilities import (
+    DecodeCapabilities,
+    decode_capabilities,
+    masked_histogram_available,
+)
 
 
 class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
+    _batch_invariant = False
+
     @classmethod
     def executor_type(cls):
         return ExecutorType.FUSED_MOE
@@ -59,16 +65,34 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         # w1: [E, 2*inter_size, hidden_size], w2: [E, hidden_size, inter_size]
         self.w1 = weights[W.moe_w1]
         self.w2 = weights[W.moe_w2]
-        self.E = self.w1.size(0)
-        self.N = self.w1.size(1)  # 2 * inter_size
-        self.K = self.w1.size(2)  # hidden_size
+        self.E, self.N, self.K = self.w1.shape
         self.inter_size = self.N // 2
-        capabilities = decode_capabilities(
-            self.w1,
-            self.top_k,
-            self.ep_size,
-            getattr(getattr(config, "model_config", None), "model_type", ""),
-        )
+        self._batch_invariant = getattr(config, "batch_invariant", False) is True
+        if self._batch_invariant:
+            if not MoeConfigResolver.is_pure_tp_mode(config):
+                raise ValueError("batch-invariant experts require pure TP")
+            # Route packing only permutes integer indices. Both projections keep
+            # the BI GEMM tiles and reduce their outputs in the original slot order.
+            capabilities = DecodeCapabilities(
+                alignment=(
+                    self.w1.is_cuda
+                    and torch.version.hip is None
+                    and self.w1.dtype == torch.bfloat16
+                    and 0 < self.E <= 512
+                    and self.E & (self.E - 1) == 0
+                    and 0 < self.top_k <= 10
+                    and masked_histogram_available()
+                ),
+                tuned_tiles=False,
+                small_gemv=False,
+            )
+        else:
+            capabilities = decode_capabilities(
+                self.w1,
+                self.top_k,
+                self.ep_size,
+                getattr(getattr(config, "model_config", None), "model_type", ""),
+            )
         self._decode_alignment = capabilities.alignment
         self._decode_tiles = capabilities.tuned_tiles
         self._small_moe_gemv = capabilities.small_gemv
@@ -95,6 +119,29 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
         assert topk_ids is not None
         assert topk_weights is not None
+
+        if self._batch_invariant:
+            if activation not in ("silu", "SiGLU") or apply_router_weight_on_input:
+                raise ValueError(
+                    "batch-invariant experts require SwiGLU and output weighting"
+                )
+            if expert_map is not None or a2_scale is not None or extra_expert_args:
+                raise ValueError(
+                    "batch-invariant experts require unquantized pure-TP inputs"
+                )
+            from rtp_llm.models_py.determinism.batch_invariant import (
+                batch_invariant_experts,
+            )
+
+            output = batch_invariant_experts(
+                hidden_states,
+                self.w1,
+                self.w2,
+                topk_ids,
+                topk_weights,
+                self._project_experts,
+            )
+            return CombineForwardPayload(fused_expert_output=output)
 
         if (
             self._small_moe_gemv
@@ -123,10 +170,6 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
         M, K = hidden_states.shape
         top_k = topk_ids.size(1)
-        device = hidden_states.device
-        dtype = hidden_states.dtype
-        compute_type = tl.bfloat16 if dtype == torch.bfloat16 else tl.float16
-
         # Config selection for both GEMMs
         config1 = get_default_config(M, self.E, self.N, K, top_k)
         config2 = get_default_config(M, self.E, K, self.inter_size, top_k)
@@ -136,6 +179,42 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             )
 
             config1, config2 = sm120_decode_gemm_configs(M, config1, config2)
+
+        expert_load = payload.expert_load
+        output = self._project_experts(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            config1,
+            config2,
+            expert_token_counts=(
+                expert_load.expert_token_counts if expert_load is not None else None
+            ),
+            load_topk_ids=load_topk_ids,
+            load_expert_offset=(
+                0 if payload.expert_ids_are_local else self.start_expert_id
+            ),
+        )
+        return CombineForwardPayload(fused_expert_output=output)
+
+    def _project_experts(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        config1,
+        config2,
+        *,
+        expert_token_counts=None,
+        load_topk_ids=None,
+        load_expert_offset=0,
+    ) -> torch.Tensor:
+        """Project the experts. The invariant caller reduces routing slots in fixed order."""
+        M, K = hidden_states.shape
+        top_k = topk_ids.size(1)
+        device = hidden_states.device
+        dtype = hidden_states.dtype
+        compute_type = tl.bfloat16 if dtype == torch.bfloat16 else tl.float16
 
         # Flat routing tensors for the kernel
         flat_topk_weights = topk_weights.view(-1)  # [M * top_k]
@@ -172,8 +251,6 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
         # GEMM1: hidden_states @ w1.T → intermediate1 [M*top_k, 2*inter]
         intermediate1 = torch.empty(M * top_k, self.N, device=device, dtype=dtype)
-        expert_load = payload.expert_load
-        counts = expert_load.expert_token_counts if expert_load is not None else None
         invoke_fused_moe_kernel(
             hidden_states,
             self.w1,
@@ -187,11 +264,9 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             top_k=top_k,
             config=config1,
             compute_type=compute_type,
-            expert_token_counts=counts,
+            expert_token_counts=expert_token_counts,
             load_topk_ids=load_topk_ids,
-            load_expert_offset=(
-                0 if payload.expert_ids_are_local else self.start_expert_id
-            ),
+            load_expert_offset=load_expert_offset,
         )
 
         # Activation: silu_and_mul(intermediate1) → intermediate2 [M*top_k, inter]
@@ -199,6 +274,8 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             M * top_k, self.inter_size, device=device, dtype=dtype
         )
         silu_and_mul(intermediate2, intermediate1)
+        if self._batch_invariant:
+            del intermediate1  # Keep invariant chunks within their workspace budget.
 
         # GEMM2: intermediate2 @ w2.T → out [M*top_k, K]
         out = torch.empty(M * top_k, K, device=device, dtype=dtype)
@@ -220,7 +297,6 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
             load_expert_offset=0,
         )
 
-        # Sum reduce over top_k: out is [M*top_k, K], reshape and sum
-        output = out.view(M, top_k, K).sum(dim=1)
-
-        return CombineForwardPayload(fused_expert_output=output)
+        if self._batch_invariant:
+            return out
+        return out.view(M, top_k, K).sum(dim=1)

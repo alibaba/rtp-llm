@@ -222,6 +222,7 @@ private:
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
     py::object                 py_model_;
     py::object                 py_forward_method_;
+    py::object                 batch_invariant_lm_head_;
     bool                       pooled_host_attention_lengths_ = false;
     bool                       prepare_attention_in_forward_  = false;
     bool                       use_host_multimodal_locs_      = false;
@@ -424,6 +425,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
+    if (params.hw_kernel_config.batch_invariant) {
+        batch_invariant_lm_head_ =
+            py::module_::import("rtp_llm.models_py.determinism.batch_invariant").attr("batch_invariant_linear");
+    }
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
