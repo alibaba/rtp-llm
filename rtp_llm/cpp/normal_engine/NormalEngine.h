@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include "absl/status/status.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
@@ -19,6 +20,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerBase.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPrompt.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/normal_engine/AgreedDpDecodeCoordinator.h"
 
 namespace rtp_llm {
 
@@ -68,6 +70,7 @@ private:
 
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
+    bool                            validateDecodeEnqueue(const GenerateStreamPtr& stream) const;
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams);
@@ -83,10 +86,14 @@ private:
                                                             int64_t                token_budget);
     std::shared_ptr<KVCacheManager> createWarmupCacheManager();
     void                            initLoadBalance();
-    absl::Status                    trySaveStepError() const;
-    void                            loop();
-    void                            normalizeSystemPromptCacheConfig();
-    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
+    absl::Status                      trySaveStepError() const;
+    absl::Status                      step(bool& replica_stopped);
+    void                              closeDecodeAdmission(const absl::Status& failure = absl::OkStatus());
+    ErrorInfo                         decodeAdmissionClosedErrorLocked() const;
+    bool                              acquireDecodeAdmissionLock(std::unique_lock<std::mutex>& lock);
+    void                              loop();
+    void                              normalizeSystemPromptCacheConfig();
+    void initCacheManager(const EngineInitParams& params, std::optional<WarmUpResult> warm_up_result);
     static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
                                                                      int&                                        kv_cache_group_num,
                                                                      RoleType                                    role_type,
@@ -100,6 +107,7 @@ private:
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
+    void          filterMtpStreamsIfNeeded(std::list<GenerateStreamPtr>& streams);
 
     void initExecutor(const EngineInitParams& params);
 
@@ -108,15 +116,24 @@ private:
     bool isDSpark() override;
 
 private:
+    ErrorInfo                                     checkInternalHealth(bool allow_closed_decode_admission) const;
     int64_t                                       previous_execution_release_us_ = 0;
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
-    bool                                          dynamic_decode_gate_enabled_ = false;
+    std::atomic<bool>                             decode_admission_closed_{false};
+    // Serializes agreed-decode enqueue with admission closure on any rank.
+    mutable std::mutex                        decode_admission_mutex_;
+    ErrorInfo                                 decode_stop_error_;
+    absl::Status                              decode_scheduler_stop_status_;
+    bool                                      decode_scheduler_stopped_    = false;
+    bool                                      dynamic_decode_gate_enabled_ = false;
+    bool                                      pp_prefill_cp_               = false;
+    std::unique_ptr<DecodeReplicaCoordinator> decode_replica_coordinator_;
     // Serializes request-thread capture admission with stop's executor detachment.
-    std::mutex                                   capture_admission_mutex_;
-    std::unique_ptr<Executor>                     executor_;
+    std::mutex                                capture_admission_mutex_;
+    std::unique_ptr<Executor>                 executor_;
     // Published once before serving; stays valid after executor detachment.
-    ServingDeviceHealthPtr                        serving_device_health_;
+    ServingDeviceHealthPtr                    serving_device_health_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;
     ParallelismConfig                             parallelism_config;
@@ -133,5 +150,8 @@ private:
     StepWindowProfiler                            step_profiler_;
     int                                           reserve_step_ = 0;
 };
+
+std::unique_ptr<DecodeReplicaCoordinator> createAgreedDpDecodeCoordinator(const EngineInitParams& params,
+                                                                          bool                    has_draft);
 
 }  // namespace rtp_llm

@@ -3,6 +3,7 @@
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace rtp_llm {
@@ -82,9 +83,10 @@ struct GraphParams {
     // setting them after capture leaves the graph bound to undefined tensors.
     torch::Tensor position_encoding;
     torch::Tensor token_type_embedding;
-
     // Shared by eager forwards and every graph bucket; owned by the monitor.
     torch::Tensor expert_token_counts;
+    // Optional phase identity for runtimes that execute under a rank-agreed decode plan.
+    std::optional<DecodeExecutionPhase> agreed_decode_phase;
 };
 
 class GraphBase {
@@ -115,6 +117,8 @@ public:
     virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
     }
+
+    virtual uint64_t agreedCaptureCatalogDigest() const = 0;
 
     py::object py_instance_;
 };

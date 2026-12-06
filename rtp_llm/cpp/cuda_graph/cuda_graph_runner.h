@@ -66,6 +66,7 @@ public:
         dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
         uses_glm5_buckets_(graph_params.uses_glm5_buckets),
         role_(graph_params.role),
+        agreed_decode_phase_(graph_params.agreed_decode_phase),
         capture_stream_(cuda_graph::graphGetStreamFromPool(true)),
         enable_cuda_graph_debug_mode_(graph_params.enable_cuda_graph_debug_mode),
         num_tokens_per_bs_(graph_params.num_tokens_per_bs),
@@ -109,9 +110,15 @@ public:
                                       || role_ == CudaGraphRole::MTP_DRAFT_PREFILL
                                       || role_ == CudaGraphRole::GENERATION_PREFILL;
         is_target_verify_ = role_ == CudaGraphRole::TARGET_VERIFY;
-        draft_prefill_uses_request_lanes_ =
-            isMtpDraftPrefillCudaGraph() && py::hasattr(py_instance_, "cuda_graph_draft_prefill_uses_request_lanes")
-            && py_instance_.attr("cuda_graph_draft_prefill_uses_request_lanes")().cast<bool>();
+        draft_prefill_uses_request_lanes_ = false;
+        if (isMtpDraftPrefillCudaGraph() && py::hasattr(py_instance_, "cuda_graph_draft_prefill_uses_request_lanes")) {
+            py::object attr = py_instance_.attr("cuda_graph_draft_prefill_uses_request_lanes");
+            draft_prefill_uses_request_lanes_ =
+                static_cast<bool>(py::bool_(PyCallable_Check(attr.ptr()) ? attr() : attr));
+        }
+        RTP_LLM_CHECK_WITH_INFO(!agreed_decode_phase_ || !is_prefill_cuda_graph_mode_
+                                    || usesFixedCapacityMtpDraftPrefillCudaGraph(),
+                                "Agreed decode graph requires decode or fixed request-lane geometry");
         if (role_ == CudaGraphRole::GENERATION_PREFILL) {
             RTP_LLM_CHECK_WITH_INFO(
                 request_max_seq_len_ > 0 && request_max_seq_len_ <= max_seq_len_,
@@ -131,6 +138,14 @@ public:
         }
         for (auto& counter : generation_prefill_cuda_graph_fallback_log_counts_) {
             counter.store(0, std::memory_order_relaxed);
+        }
+        if (agreed_decode_phase_ && enable_cuda_graph_) {
+            RTP_LLM_CHECK_WITH_INFO(!decode_capture_batch_sizes_.empty(),
+                                    "Agreed decode graph requires explicit non-empty decode_capture_batch_sizes");
+            RTP_LLM_CHECK_WITH_INFO(num_tokens_per_bs_ <= max_seq_len_,
+                                    "Agreed decode graph token width exceeds its sequence capacity");
+            agreed_decode_buckets_ = getDecodeBatchSizesToCapture();
+            max_bs_                = agreed_decode_buckets_.back();
         }
         const auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
         RTP_LLM_CHECK_WITH_INFO(max_bs_ > 0 && max_bs_ <= max_index && num_tokens_per_bs_ > 0
@@ -169,7 +184,7 @@ public:
         if (capture_session_may_be_dirty_.load(std::memory_order_acquire)) {
             RTP_LLM_LOG_ERROR("Skip CUDA graph runner drain because capture/session cleanup did not complete; "
                               "the caller must fail model initialization instead of continuing eager execution");
-        } else if (isGenerationPrefillCudaGraph()) {
+        } else if (isGenerationPrefillCudaGraph() || agreed_decode_phase_) {
             try {
                 cuda_graph::GraphStreamGuard stream_guard(capture_stream_);
                 cuda_graph::graphDeviceSynchronize();
@@ -212,6 +227,8 @@ public:
     PyModelOutputs
          forward(const PyModelInputs& inputs, CudaGraphState& state, const AttentionInputMetadataParams* metadata);
     void initCapture() override;
+
+    uint64_t agreedCaptureCatalogDigest() const override;
 
     bool captureSessionMayBeDirty() const override {
         return capture_session_may_be_dirty_.load(std::memory_order_acquire);
@@ -259,6 +276,7 @@ private:
     std::vector<int> getPrefillSequenceLengthsToCapture();
     /// Select graph key for decode; false if no captured graph can serve current_batch_size (e.g. lower_bound hit end).
     bool tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs, CudaGraphState& state, bool observe_fallback);
+    bool tryGetAgreedDecodeGraph(const PyModelInputs& inputs, CudaGraphState& state, CudaGraphCheckMode mode) const;
     /// Select graph key for prefill; false if capture_range_ empty or seq_len above max captured (lower_bound hit end).
     bool tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs, CudaGraphState& state, bool observe_fallback);
     bool validateComboPositionIds(const PyModelInputs&  inputs,
@@ -278,12 +296,13 @@ private:
     bool                    enable_cuda_graph_{false};
     bool                    is_prefill_cuda_graph_mode_{false};
     bool                    is_target_verify_{false};
-    bool                    draft_prefill_uses_request_lanes_{false};
-    bool                    is_packed_target_verify_{false};
-    int                     dspark_capacity_query_width_{0};
-    bool                    uses_glm5_buckets_{false};
-    CudaGraphRole           role_{CudaGraphRole::AUTO};
-    cuda_graph::GraphStream capture_stream_;
+    bool                                draft_prefill_uses_request_lanes_{false};
+    bool                                is_packed_target_verify_{false};
+    int                                 dspark_capacity_query_width_{0};
+    bool                                uses_glm5_buckets_{false};
+    CudaGraphRole                       role_{CudaGraphRole::AUTO};
+    std::optional<DecodeExecutionPhase> agreed_decode_phase_;
+    cuda_graph::GraphStream             capture_stream_;
     bool                    enable_cuda_graph_debug_mode_{false};
     size_t                  max_bs_{1};
     int                     num_tokens_per_bs_{1};
@@ -297,6 +316,7 @@ private:
     std::vector<int>        capture_range_;
     std::vector<int>        prefill_capture_seq_lens_;    // Pre-configured sequence lengths from Python
     std::vector<int>        decode_capture_batch_sizes_;  // Pre-configured batch sizes from Python
+    std::vector<int>        agreed_decode_buckets_;       // Request capacity, including for request-lane graphs
     // capture seqLen -> GraphInstance (prefill)
     // batch_size -> GraphInstance (decode)
     std::unordered_map<int, GraphInstance> graph_instances_;

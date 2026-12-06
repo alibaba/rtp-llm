@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -124,6 +125,105 @@ class FlashinferCacheTest(unittest.TestCase):
             )
             paths.append(cached_site)
         self.assertNotEqual(*paths)
+
+    def test_interrupted_libs_copy_is_redone(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        runfiles = self.root / "runfiles"
+        site = runfiles / "pip_gpu_cuda13_torch_flashinfer_python" / "site-packages"
+        package = site / "flashinfer"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("package")
+        libs = site / "flashinfer.libs"
+        libs.mkdir()
+        (libs / "libdep.so").write_text("lib")
+        metadata = site / "flashinfer_python-0.7.5.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text("Name: flashinfer-python\nVersion: 0.7.5\n")
+        (metadata / "RECORD").write_text("flashinfer/__init__.py,package\n")
+        real_copy = setup._copy_companion_tree
+
+        def interrupted(source, target):
+            if Path(source).name == "flashinfer.libs":
+                Path(target).mkdir(parents=True)
+                raise OSError("interrupted")
+            return real_copy(source, target)
+
+        with patch.dict(os.environ, {"RUNFILES_DIR": str(runfiles)}):
+            with patch.object(setup, "_copy_companion_tree", side_effect=interrupted):
+                self.assertIsNone(setup.copy_package_with_lock("flashinfer", cache))
+            cached_site = Path(setup.copy_package_with_lock("flashinfer", cache))
+        self.assertEqual(
+            (cached_site / "flashinfer.libs" / "libdep.so").read_text(), "lib"
+        )
+
+    def _make_mock_deep_gemm_runfiles(self) -> Path:
+        runfiles = self.root / "deep_gemm_runfiles"
+        site = runfiles / "pip_gpu_cuda13_torch_deep_gemm" / "site-packages"
+        package = site / "deep_gemm"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("__version__ = '2.8.2'\n")
+        sm120_header = site / "deep_gemm_sm120" / "shim" / "include" / "header.cuh"
+        sm120_header.parent.mkdir(parents=True)
+        sm120_header.write_text("#pragma once\n")
+        sm120_helper = site / "deep_gemm_sm120" / "shim" / "include" / "helper.cuh"
+        sm120_helper.write_text("#define HELPER 1\n")
+        metadata = site / "deep_gemm-2.8.2.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text("Name: deep-gemm\nVersion: 2.8.2\n")
+        (metadata / "RECORD").write_text(
+            "deep_gemm/__init__.py,abc\n"
+            "deep_gemm_sm120/shim/include/header.cuh,def\n"
+            "deep_gemm_sm120/shim/include/helper.cuh,ghi\n"
+        )
+        return runfiles
+
+    def test_deep_gemm_copies_sm120_companion_dir(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        runfiles = self._make_mock_deep_gemm_runfiles()
+        with patch.dict(os.environ, {"RUNFILES_DIR": str(runfiles)}):
+            cached_site = Path(setup.copy_package_with_lock("deep_gemm", cache))
+        self.assertTrue((cached_site / "deep_gemm" / "__init__.py").is_file())
+        self.assertEqual(
+            (
+                cached_site / "deep_gemm_sm120" / "shim" / "include" / "header.cuh"
+            ).read_text(),
+            "#pragma once\n",
+        )
+
+    def test_deep_gemm_materializes_external_and_preserves_internal_symlinks(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        external_dir = self.root / "external_runfiles_src"
+        external_dir.mkdir()
+        ext_header = external_dir / "external.cuh"
+        ext_header.write_text("#define EXT_HEADER 42\n")
+
+        runfiles = self._make_mock_deep_gemm_runfiles()
+        src_companion = (
+            runfiles
+            / "pip_gpu_cuda13_torch_deep_gemm"
+            / "site-packages"
+            / "deep_gemm_sm120"
+        )
+        os.symlink(ext_header, src_companion / "shim" / "include" / "external.cuh")
+        os.symlink("shim/include/helper.cuh", src_companion / "alias.cuh")
+
+        with patch.dict(os.environ, {"RUNFILES_DIR": str(runfiles)}):
+            first_site = Path(setup.copy_package_with_lock("deep_gemm", cache))
+            shutil.rmtree(external_dir)
+
+        staged_ext = (
+            first_site / "deep_gemm_sm120" / "shim" / "include" / "external.cuh"
+        )
+        self.assertFalse(staged_ext.is_symlink())
+        self.assertEqual(staged_ext.read_text(), "#define EXT_HEADER 42\n")
+        self.assertTrue((first_site / "deep_gemm_sm120" / "alias.cuh").is_symlink())
+        self.assertEqual(
+            (first_site / "deep_gemm_sm120" / "alias.cuh").read_text(),
+            "#define HELPER 1\n",
+        )
 
 
 if __name__ == "__main__":

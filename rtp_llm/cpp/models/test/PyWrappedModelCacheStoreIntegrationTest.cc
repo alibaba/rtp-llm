@@ -32,6 +32,7 @@
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
+#include "rtp_llm/cpp/models/AgreedDecodeExecution.h"
 #include "rtp_llm/cpp/models/HiddenStateCapturePublisher.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
@@ -2129,6 +2130,99 @@ py::object makeNativeLmHead(py::object                   py_model,
         py::arg("need_all_logits") = false);
 }
 
+void runAgreedDecodeWarmupScenario(py::object py_model, int sp_type, int gen_num_per_cycle, bool is_target_verify) {
+    ensureRuntimeInitialized();
+
+    class RejectCoordinatorCalls final: public AgreedDecodeExecution {
+    public:
+        DecodeExecution resolveExecution(DecodeExecutionPhase, int, int64_t) override {
+            throw std::runtime_error("warmup must not invoke agreed decode coordinator");
+        }
+        bool agreeSpeculativeStatus(bool) override {
+            throw std::runtime_error("warmup must not exchange speculative status");
+        }
+    };
+
+    auto config  = makeCacheConfig({{"full", 4, 64}});
+    auto layout  = makeLayout(config);
+    auto manager = std::make_shared<KVCacheManager>(config,
+                                                    /*warmup=*/true,
+                                                    /*metrics_reporter=*/nullptr,
+                                                    KVCacheConfig{},
+                                                    ParallelismConfig{});
+    RTP_LLM_CHECK_WITH_INFO(manager->init(), "agreed decode warmup test cache manager init failed");
+
+    Weights weights;
+    weights.layers.resize(1);
+    GptModelDescription description;
+    description.data_type                    = DataType::TYPE_FP16;
+    description.norm_type                    = NormType::rmsnorm;
+    description.attention_conf.head_num      = 1;
+    description.attention_conf.kv_head_num   = 1;
+    description.attention_conf.size_per_head = 1;
+
+    ParallelismConfig parallelism;
+    parallelism.role_type  = RoleType::DECODE;
+    parallelism.dp_size    = 4;
+    parallelism.ep_size    = 4;
+    parallelism.world_size = 4;
+
+    HWKernelConfig hw_kernel_config;
+    hw_kernel_config.enable_cuda_graph          = true;
+    hw_kernel_config.decode_capture_batch_sizes = {1};
+
+    SpeculativeExecutionConfig sp_config;
+    sp_config.type              = static_cast<SpeculativeType>(sp_type);
+    sp_config.gen_num_per_cycle = gen_num_per_cycle;
+
+    RejectCoordinatorCalls coordinator;
+    GptModelInitParams     params{weights,
+                              description,
+                              layout.layout,
+                              /*model_id=*/0,
+                              parallelism,
+                              hw_kernel_config,
+                              ProfilingDebugLoggingConfig{},
+                              RuntimeConfig{/*max_generate_batch_size=*/32},
+                              ConcurrencyConfig{},
+                              sp_config,
+                              /*max_seq_len=*/64,
+                              /*hidden_size=*/1,
+                              manager,
+                              /*mtp_cache_config_index=*/std::nullopt};
+    params.owns_py_model           = false;
+    params.agreed_decode_execution = &coordinator;
+
+    PyWrappedModel model(params,
+                         std::move(py_model),
+                         /*is_prefill_cuda_graph_mode=*/false,
+                         /*use_spec_decoding=*/false,
+                         DSparkModelRole::NONE,
+                         /*allow_cuda_graph=*/true,
+                         /*track_cache_store_completion=*/false,
+                         /*enable_cache_store=*/false);
+
+    const int32_t        width = is_target_verify ? (gen_num_per_cycle + 1) : 1;
+    std::vector<int32_t> tokens(static_cast<size_t>(2 * width), 1);
+    GptModelInputs       inputs;
+    inputs.kv_cache_group_tags = {"full"};
+    inputs.combo_tokens        = pinnedTensor(tokens, {static_cast<int64_t>(tokens.size())});
+    inputs.input_lengths       = pinnedTensor(is_target_verify ? std::vector<int32_t>{width, width} : std::vector<int32_t>{4, 4}, {2});
+    inputs.sequence_lengths    = is_target_verify ? pinnedTensor({}, {0}) : pinnedTensor({4, 4}, {2});
+    inputs.prefix_lengths      = is_target_verify ? pinnedTensor({4, 4}, {2}) : pinnedTensor({}, {0});
+    inputs.lm_output_lengths   = pinnedTensor({1, 1}, {2});
+    inputs.lm_output_indexes =
+        pinnedTensor(is_target_verify ? std::vector<int32_t>{width - 1, 2 * width - 1} : std::vector<int32_t>{0, 1}, {2});
+    inputs.kv_cache_block_id        = pinnedTensor({1, 2, 3, 4}, {1, 2, 2});
+    inputs.kv_cache_kernel_block_id = inputs.kv_cache_block_id.clone().pin_memory();
+    inputs.seq_size_per_block        = 4;
+    inputs.kernel_seq_size_per_block = 4;
+    inputs.warmup                    = true;
+    inputs.is_target_verify          = is_target_verify;
+
+    (void)model.forward(inputs);
+}
+
 }  // namespace
 }  // namespace rtp_llm::test
 
@@ -2284,4 +2378,10 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("forward_flags")                   = std::vector<std::pair<bool, bool>>{},
           py::arg("release_gil_during_construction") = false,
           py::arg("enable_eplb")                     = false);
+    m.def("run_agreed_decode_warmup_scenario",
+          &rtp_llm::test::runAgreedDecodeWarmupScenario,
+          py::arg("py_model"),
+          py::arg("sp_type"),
+          py::arg("gen_num_per_cycle"),
+          py::arg("is_target_verify"));
 }

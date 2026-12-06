@@ -1043,7 +1043,7 @@ bool KVCacheManager::hasP2PConnector() const {
 void KVCacheManager::publishPrefillPayload(const std::string&                    unique_key,
                                            int64_t                               deadline_ms,
                                            PrefillResultStore::SideChannelData&& data) {
-    if (p2p_connector_ && pd_sep_config_.role_type == RoleType::PREFILL && parallelism_config_.tp_rank == 0) {
+    if (p2p_connector_ && pd_sep_config_.role_type == RoleType::PREFILL && isAllocatorOwner()) {
         auto stream_store = p2p_connector_->streamStore();
         if (stream_store) {
             stream_store->publishPrefillPayload(unique_key, deadline_ms, std::move(data));
@@ -1192,7 +1192,7 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncLoadCache(const KVCacheResour
         return nullptr;
     }
 
-    if (pd_sep_config_.role_type == RoleType::PREFILL && parallelism_config_.tp_rank != 0) {
+    if (pd_sep_config_.role_type == RoleType::PREFILL && !isAllocatorOwner()) {
         return nullptr;
     }
 

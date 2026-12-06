@@ -1,5 +1,8 @@
 import asyncio
 import multiprocessing
+import os
+import subprocess
+import sys
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -11,6 +14,37 @@ from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.backend_restart import RestartOutcome
 from rtp_llm.utils.drain_flag import DrainFlag
+
+_ENTRY_MODULES = (
+    "rtp_llm.start_server",
+    "rtp_llm.start_backend_server",
+    "rtp_llm.start_frontend_server",
+)
+
+_CUTLASS_PATH_PROBE = """
+import importlib
+import os
+import sys
+
+needles = (
+    os.path.join("nvidia_cutlass_dsl", "python_packages"),
+    os.path.join("nvidia_cutlass_dsl", "dsl_packages"),
+    "rtp-cutlass-dsl-",
+)
+
+
+def cutlass_entries():
+    return {entry for entry in sys.path if any(n in entry for n in needles)}
+
+
+before = cutlass_entries()
+for module_name in sys.argv[1:]:
+    importlib.import_module(module_name)
+added = sorted(cutlass_entries() - before)
+loaded_cutlass = "rtp_llm.models_py.utils.cutlass" in sys.modules
+print(repr({"added": added, "loaded_cutlass": loaded_cutlass}))
+raise SystemExit(1 if (added or loaded_cutlass) else 0)
+"""
 
 
 class ServiceDrainingPropagationTest(unittest.TestCase):
@@ -270,6 +304,23 @@ class StartupBackendReadinessTest(unittest.TestCase):
                         asyncio.run(run)
                     self.assertEqual(raised.exception.exception_type, expected_error)
                 worker.close.assert_awaited_once()
+
+
+class StartServerImportTest(unittest.TestCase):
+    def test_entry_imports_do_not_setup_cutlass_import_path(self):
+        result = subprocess.run(
+            [sys.executable, "-c", _CUTLASS_PATH_PROBE, *_ENTRY_MODULES],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"importing {_ENTRY_MODULES} changed the CUTLASS sys.path "
+            f"delta to {result.stdout.strip()}:\n{result.stderr}",
+        )
 
 
 if __name__ == "__main__":

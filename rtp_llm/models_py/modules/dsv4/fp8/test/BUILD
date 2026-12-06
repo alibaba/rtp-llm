@@ -1,7 +1,13 @@
-load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
+load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test", "dsv4_sm120_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
 package(default_visibility = ["//visibility:public"])
+
+_CUDA13_ONLY = select({
+    "@//:using_cuda13_x86": [],
+    "@//:using_cuda13_arm": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
 
 _DSV4_FP8_TEST_DEPS = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
@@ -50,6 +56,7 @@ _GPU_TESTS = [
     "test_pool_slot_mapping_split",
     "test_indexer_cp_padded_gather_triton",
     "test_prefill_common_metadata_cuda",
+    "test_pack_slots_to_paged",
 ]
 
 # Mock only non-target transport/kernel boundaries; these verify scheduling,
@@ -66,6 +73,7 @@ _CONTRACT_TESTS = [
     "test_mega_support",
     "test_prefill_mixed_layer_cache_store",
     "test_fp8_sparse_attn_decode_op",
+    "test_sparse_decode_backend",
     "test_compressor_cp_merged_gather",
 ]
 
@@ -94,7 +102,11 @@ _GROUP_NAMES = ["dsv4_fp8_group_" + str(index) for index in range((len(_GROUP_TE
         args = [
             "-k",
             "SwaDequantLargeStrideTest",
-        ] if name == "test_swa_dequant_large_stride" else [],
+        ] if name == "test_swa_dequant_large_stride" else (
+            ["-k", "not(test_workspace_cross_device_rejected)"]
+            if name == "test_dsv4_persistent_topk"
+            else []
+        ),
         gpu_count = 2 if name == "test_topk_v3" else 1,
         tags = ["multi_device"] if name == "test_topk_v3" else [],
         deps = _DSV4_FP8_TEST_DEPS,
@@ -187,6 +199,7 @@ test_suite(
         ":test_mega_hca_rtp_eager",
         ":test_mega_csa_adapter",
         ":test_mega_hca_adapter",
+        ":test_grouped_output_weights",
     ],
 )
 
@@ -235,4 +248,127 @@ dsv4_sm100_py_test(
         only_x86 = True,
     )
     for name in ["test_mega_csa_adapter", "test_mega_hca_adapter"]
+]
+
+# CPU-contract tests that import libcuda.so.1 via rtp_llm.ops.compute_ops:
+# pin to a GPU worker pool now that unpinned cuda13 actions land on CPU
+# workers, and set GPU_COUNT=0 so gpu_lock hides devices without locking a GPU.
+_CUDA13_LIBCUDA_EXEC_PROPERTIES = select({
+    "@//:using_cuda13_x86": {"gpu": "L20_CU13", "gpu_count": "1"},
+    "@//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    "//conditions:default": {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+})
+
+[
+    py_test(
+        name = name,
+        srcs = [name + ".py"],
+        deps = _DSV4_FP8_TEST_DEPS,
+        env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+        exec_properties = _CUDA13_LIBCUDA_EXEC_PROPERTIES,
+        target_compatible_with = _CUDA13_ONLY,
+    )
+    for name in [
+        "test_sm120_sparse_mla",
+    ]
+]
+
+[
+    py_test(
+        name = name,
+        srcs = [name + ".py"],
+        deps = _DSV4_FP8_TEST_DEPS,
+        env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+        exec_properties = _CUDA13_LIBCUDA_EXEC_PROPERTIES,
+        target_compatible_with = _CUDA13_ONLY,
+    )
+    for name in [
+        "test_backend_contracts",
+        "test_grouped_output_weights",
+    ]
+]
+
+dsv4_sm120_py_test(
+    name = "test_indexer_fp8_score_sm120",
+    src = "test_indexer_fp8_score.py",
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_fp8_paged_indexer_score_sm120",
+    src = "test_fp8_paged_indexer_score.py",
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_fp8_mqa_prefill_indexer_score_sm120",
+    src = "test_fp8_mqa_prefill_indexer_score.py",
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_indexer_fp8_prefill_chain_sm120",
+    src = "test_indexer_fp8_prefill_chain.py",
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_swa_fp8_kv_roundtrip_sm120",
+    src = "test_swa_fp8_kv_roundtrip.py",
+    args = [
+        "-k",
+        "Sm120",
+    ],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_pack_slots_to_paged_sm120",
+    src = "test_pack_slots_to_paged.py",
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_dsv4_persistent_topk_sm120",
+    src = "test_dsv4_persistent_topk.py",
+    args = [
+        "-k",
+        "not(test_workspace_cross_device_rejected)",
+    ],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_dsv4_persistent_topk_multi_gpu",
+    src = "test_dsv4_persistent_topk.py",
+    gpu_count = 2,
+    args = [
+        "-k",
+        "test_workspace_cross_device_rejected",
+    ],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_sm120_py_test(
+    name = "test_sm120_indexer_multidevice",
+    src = "test_sm120_indexer_hardware.py",
+    gpu_count = 2,
+    args = [
+        "-k",
+        "test_sm120_native_mqa_nondefault_device",
+    ],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+[
+    dsv4_sm120_py_test(
+        name = name,
+        deps = _DSV4_FP8_TEST_DEPS,
+    )
+    for name in [
+        "test_sm120_cp_compressor_projection",
+        "test_sm120_sparse_mla_hardware",
+        "test_sm120_indexer_hardware",
+        "test_sm120_prefill_indices_producer_matrix",
+    ]
 ]

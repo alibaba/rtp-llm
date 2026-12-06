@@ -298,11 +298,20 @@ py_library(
 )
 
 py_library(
+    name = "device_type",
+    srcs = ["device/device_type.py"],
+    visibility = ["//visibility:public"],
+    deps = [":torch"],
+)
+
+py_library(
     name = "device",
-    srcs = glob([
-        "device/**/*.py",
-    ]),
+    srcs = glob(
+        ["device/**/*.py"],
+        exclude = ["device/device_type.py"],
+    ),
     deps = [
+        ":device_type",
         ":torch",
         ":psutil",
         ":utils",
@@ -439,12 +448,30 @@ py_library(
 )
 
 py_library(
+    name = "moe_strategy_constants",
+    srcs = ["config/moe_strategy_constants.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "mega_moe",
+    srcs = ["config/mega_moe.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "config",
     srcs = glob([
         "config/*.py",
         "config/**/*.py",
+    ], exclude = [
+        "config/mega_moe.py",
+        "config/moe_strategy_constants.py",
     ]),
     deps = [
+        ":device_type",
+        ":mega_moe",
+        ":moe_strategy_constants",
         "//rtp_llm/distribute:distribute",
         "//rtp_llm/models_py/distributed:rank_layout",
         ":multimodal"

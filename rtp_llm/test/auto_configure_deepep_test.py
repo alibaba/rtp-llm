@@ -1,3 +1,5 @@
+import os
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
@@ -8,6 +10,10 @@ from rtp_llm.config.server_config_setup import (
     auto_configure_deepep,
     finalize_rank_local_deepep_internode,
 )
+from rtp_llm.config.moe_worker_profile import (
+    SM120_CAPABILITY,
+    participating_sm120_state,
+)
 from rtp_llm.ops import (
     CPRotateMethod,
     MoeConfig,
@@ -16,12 +22,21 @@ from rtp_llm.ops import (
     RuntimeConfig,
 )
 
+_TORCH_CUDA = "rtp_llm.config.moe_worker_profile.torch.cuda"
+
 
 class AutoConfigureDeepepTest(TestCase):
     """Test cases for auto_configure_deepep function"""
 
     def setUp(self):
         """Set up test environment before each test"""
+        # Isolate legacy topology tests from host SM120 GPUs.
+        capability_patch = patch(
+            "rtp_llm.config.server_config_setup.participating_sm120_state",
+            return_value="none",
+        )
+        capability_patch.start()
+        self.addCleanup(capability_patch.stop)
         # Create fresh config objects for each test
         self.moe_config = MoeConfig()
         self.deep_ep_config = DeepEPConfig()
@@ -910,6 +925,15 @@ class AutoConfigureDeepepTest(TestCase):
 
 
 class AutoConfigurePPDeepepTest(TestCase):
+    def setUp(self):
+        # Isolate legacy PP topology tests from host SM120 GPUs.
+        capability_patch = patch(
+            "rtp_llm.config.server_config_setup.participating_sm120_state",
+            return_value="none",
+        )
+        capability_patch.start()
+        self.addCleanup(capability_patch.stop)
+
     def _configs(self, pp_size, dp_size, tp_size, local_world_size, world_rank=0):
         parallel = ParallelismConfig()
         parallel.pp_size = pp_size
@@ -1029,6 +1053,202 @@ class AutoConfigurePPDeepepTest(TestCase):
         self.assertFalse(moe.use_deepep_low_latency)
         self.assertFalse(moe.use_deepep_internode)
         self.assertEqual(moe.ll_num_max_token, 321)
+
+
+def _cuda_env(
+    test_case,
+    capabilities,
+    available=True,
+    *,
+    hip_version=None,
+    ppu_home="",
+    torch_version="2.11.0+cu130",
+    current_device=0,
+):
+    stack = ExitStack()
+    test_case.addCleanup(stack.close)
+    env_updates = {}
+    if ppu_home:
+        env_updates["PPU_HOME"] = ppu_home
+    stack.enter_context(patch.dict(os.environ, env_updates, clear=False))
+    if not ppu_home and "PPU_HOME" in os.environ:
+        stack.enter_context(patch.dict(os.environ, {"PPU_HOME": ""}, clear=False))
+    stack.enter_context(
+        patch(
+            "rtp_llm.device.device_type.torch.cuda.is_available", return_value=available
+        )
+    )
+    stack.enter_context(
+        patch("rtp_llm.device.device_type.torch.__version__", torch_version)
+    )
+    stack.enter_context(
+        patch("rtp_llm.device.device_type.torch.version.hip", hip_version)
+    )
+    stack.enter_context(patch(f"{_TORCH_CUDA}.is_available", return_value=available))
+    stack.enter_context(
+        patch(f"{_TORCH_CUDA}.device_count", return_value=len(capabilities))
+    )
+    stack.enter_context(
+        patch(f"{_TORCH_CUDA}.current_device", return_value=current_device)
+    )
+    capability = stack.enter_context(
+        patch(
+            f"{_TORCH_CUDA}.get_device_capability",
+            side_effect=capabilities.__getitem__,
+        )
+    )
+    return stack, capability
+
+
+class Sm120ParticipatingDeviceTest(TestCase):
+    def test_participating_sm120_state_and_vendor_guards(self):
+        for capabilities, local_world_size, extra, expected in (
+            ([(9, 0), (9, 0)], 2, {}, "none"),
+            ([(12, 1)], 1, {}, "none"),
+            ([(12, 0), (12, 0)], 2, {}, "all"),
+            ([(10, 0), (12, 0), (10, 0), (12, 0)], 4, {}, "mixed"),
+            ([(9, 0), (12, 0)], 1, {"current_device": 0}, "none"),
+            ([(9, 0), (12, 0)], 1, {"current_device": 1}, "all"),
+            ([(12, 0)] * 4, 4, {"hip_version": "6.3.0"}, "none"),
+            ([(12, 0)] * 4, 4, {"ppu_home": "/opt/ppu"}, "none"),
+        ):
+            with self.subTest(
+                capabilities=capabilities, local_world_size=local_world_size, extra=extra
+            ):
+                stack, capability = _cuda_env(self, capabilities, **extra)
+                with stack:
+                    self.assertEqual(
+                        participating_sm120_state(local_world_size),
+                        expected,
+                    )
+                    if ("hip_version" in extra and extra["hip_version"]) or (
+                        "ppu_home" in extra and extra["ppu_home"]
+                    ):
+                        capability.assert_not_called()
+
+
+class Sm120AutoConfigureGateTest(TestCase):
+    @staticmethod
+    def _parallel(world_size, tp_size, ep_size, local_world_size, dp_size=1, pp_size=1):
+        config = ParallelismConfig()
+        config.pp_size = pp_size
+        config.world_size = world_size
+        config.tp_size = tp_size
+        config.ep_size = ep_size
+        config.dp_size = dp_size
+        config.local_world_size = local_world_size
+        return config
+
+    def _configure(
+        self,
+        capabilities,
+        parallel,
+        role_type,
+        deep_ep_config=None,
+    ):
+        moe_config = MoeConfig()
+        moe_config.use_all_gather = False
+        stack, capability = _cuda_env(self, capabilities)
+        with stack:
+            auto_configure_deepep(
+                moe_config,
+                deep_ep_config or DeepEPConfig(),
+                parallel,
+                role_type,
+            )
+        return moe_config, capability
+
+    def test_sm120_and_mixed_disable_automatic_deepep_across_roles_and_pp(self):
+        p8 = self._parallel(
+            world_size=8, tp_size=2, ep_size=4, local_world_size=8, dp_size=4
+        )
+        for role in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION):
+            with self.subTest(case="sm120_roles", role=role):
+                moe, _ = self._configure([(12, 0)] * 8, p8, role)
+                self.assertFalse(
+                    moe.use_deepep_moe
+                    or moe.use_deepep_low_latency
+                    or moe.use_deepep_internode
+                )
+
+        for caps, tp, expect_enabled, exp_calls in (
+            ([(9, 0)] * 8, 2, True, 8),
+            ([(10, 0)] * 8, 2, True, 8),
+            ([(12, 1)] * 8, 2, True, 8),
+            ([(12, 0)] * 2, 2, False, 2),
+            ([(10, 0), (12, 0), (10, 0), (12, 0)], 1, False, 4),
+        ):
+            n = len(caps)
+            p = self._parallel(
+                world_size=n, tp_size=tp, ep_size=min(n, 4), local_world_size=n, dp_size=min(n, 4)
+            )
+            with self.subTest(caps=caps):
+                moe, cap_probe = self._configure(caps, p, RoleType.DECODE)
+                self.assertIs(moe.use_deepep_moe, expect_enabled)
+                self.assertIs(moe.use_deepep_low_latency, expect_enabled)
+                self.assertFalse(moe.use_deepep_internode)
+                self.assertEqual(cap_probe.call_count, exp_calls)
+
+        pp2 = self._parallel(
+            world_size=8, tp_size=2, ep_size=2, local_world_size=8, dp_size=2, pp_size=2
+        )
+        for cap_arch, expect_enabled in (((12, 0), False), ((9, 0), True)):
+            with self.subTest(pp2_cap=cap_arch):
+                moe, cap_probe = self._configure([cap_arch] * 8, pp2, RoleType.DECODE)
+                self.assertIs(moe.use_deepep_moe, expect_enabled)
+                self.assertIs(moe.use_deepep_low_latency, expect_enabled)
+                self.assertEqual(cap_probe.call_count, 8)
+
+    def test_gate_bypass_cases_preserve_defaults_without_probing(self):
+        explicit_cfg = DeepEPConfig()
+        explicit_cfg.use_deepep_moe = True
+        cases = (
+            (
+                "dense_ep1",
+                self._parallel(world_size=8, tp_size=2, ep_size=1, local_world_size=8, dp_size=8),
+                [(12, 0)] * 8,
+                RoleType.DECODE,
+                None,
+                True,
+            ),
+            (
+                "unnormalized_ep0_sm90",
+                self._parallel(world_size=2, tp_size=2, ep_size=0, local_world_size=2),
+                [(9, 0)],
+                RoleType.DECODE,
+                None,
+                True,
+            ),
+            (
+                "unnormalized_ep0_sm120",
+                self._parallel(world_size=2, tp_size=2, ep_size=0, local_world_size=2),
+                [(12, 0)],
+                RoleType.DECODE,
+                None,
+                True,
+            ),
+            (
+                "control_role",
+                self._parallel(world_size=2, tp_size=1, ep_size=2, local_world_size=2, dp_size=2),
+                [(12, 0)] * 2,
+                RoleType.FRONTEND,
+                None,
+                False,
+            ),
+            (
+                "explicit_user_flag",
+                self._parallel(world_size=8, tp_size=2, ep_size=4, local_world_size=8, dp_size=4),
+                [(12, 0)] * 8,
+                RoleType.DECODE,
+                explicit_cfg,
+                True,
+            ),
+        )
+        for name, parallel, caps, role, deep_ep_cfg, expect_moe in cases:
+            with self.subTest(case=name):
+                moe, probe = self._configure(caps, parallel, role, deep_ep_cfg)
+                self.assertIs(moe.use_deepep_moe, expect_moe)
+                probe.assert_not_called()
 
 
 if __name__ == "__main__":

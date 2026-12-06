@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/models/HiddenStateCapturePublisher.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
+#include "rtp_llm/cpp/models/AgreedDecodeExecution.h"
 #include "rtp_llm/cpp/models/eplb/ExpertBalancer.h"
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -264,6 +265,9 @@ private:
 #endif
     torch_ext::PyAttentionInputs    attention_inputs_;
     torch_ext::AttentionInputsByTag attention_inputs_by_tag_;
+    AgreedDecodeExecution*          agreed_decode_execution_   = nullptr;
+    DecodeExecutionPhase            agreed_decode_phase_       = DecodeExecutionPhase::TARGET;
+    int                             agreed_decode_token_width_ = 1;
     CudaGraphState                  graph_state_;
     CudaGraphState                  generation_prefill_cuda_graph_state_;
 };
@@ -302,13 +306,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                                                                is_prefill_cuda_graph_mode,
                                                                                params.parallelism_config.role_type,
                                                                                params.sp_config.type)),
-    enable_cuda_graph_(params.hw_kernel_config.enable_cuda_graph && allow_cuda_graph && pp_size_ == 1),
+    enable_cuda_graph_(params.hw_kernel_config.enable_cuda_graph && allow_cuda_graph && pp_size_ == 1
+                       && (!params.agreed_decode_execution || params.owns_py_model)),
     is_prefill_cuda_graph_mode_(is_prefill_cuda_graph_mode),
     generation_prefill_cuda_graph_init_status_(owns_generation_prefill_cuda_graph_ ?
                                                    GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE :
                                                    GenerationPrefillCudaGraphStatus::NOT_REQUESTED),
     use_spec_decoding_(use_spec_decoding),
-    check_nan_(params.profile_debug_logging_config.check_nan) {
+    check_nan_(params.profile_debug_logging_config.check_nan),
+    agreed_decode_execution_(params.agreed_decode_execution) {
 
     c10::InferenceMode inference_guard(true);
 
@@ -437,6 +443,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     auto py_initialize_method = py_model_.attr("initialize");
     try {
         py_init_result = py_initialize_method(init_resources);
+        if (agreed_decode_execution_) {
+            RTP_LLM_CHECK_WITH_INFO(
+                py_init_result.cast<bool>()
+                    && (!owns_py_model_ || (enable_cuda_graph_ && params.kv_cache_layer_layout.has_value())),
+                "Agreed decode model initialization failed");
+        }
     } catch (const py::error_already_set& e) {
         RTP_LLM_LOG_ERROR("Python model initialize failed:\n%s", e.what());
         throw;
@@ -480,6 +492,50 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE;
         }
     }
+    // clang-format off
+    // Decision table for num_tokens_per_bs:
+    // +---------------------------+--------------------------+----------------+----------+-------------------------+
+    // | Model Type                | is_prefill_cuda_graph    | sp_config.type | model_id | num_tokens_per_bs       |
+    // +---------------------------+--------------------------+----------------+----------+-------------------------+
+    // | Embedding Model (prefill) | true                     | SP_TYPE_NONE   | -        | max_seq_len             |
+    // | DSpARK proposal (decode)  | false                    | DSpARK         | 1        | gen_num_per_cycle + optional anchor |
+    // | DSpARK commit (decode)    | false                    | DSpARK         | 1        | gen_num_per_cycle + 1   |
+    // | Draft commit (prefill)    | true                     | != SP_TYPE_NONE| 1        | gen_num_per_cycle + 1   |
+    // | Normal Model (decode)     | false                    | SP_TYPE_NONE   | -        | 1 (default)             |
+    // | Target Model (verify)     | false                    | != SP_TYPE_NONE| 0        | gen_num_per_cycle + 1   |
+    // | Draft Model (decode)      | false                    | != SP_TYPE_NONE| 1        | 1 (default)             |
+    // +---------------------------+--------------------------+----------------+----------+-------------------------+
+    // clang-format on
+    int computed_num_tokens_per_bs = 1;
+    if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
+        computed_num_tokens_per_bs = params.sp_config.dsparkProposalTokenWidth();
+    } else if (dspark_model_role_ == DSparkModelRole::COMMIT) {
+        computed_num_tokens_per_bs = params.sp_config.targetDecodeTokenWidth();
+    } else if (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE) {
+        // for embedding model
+        computed_num_tokens_per_bs = params.max_seq_len;
+    } else if (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
+               && (!params.model_id || is_prefill_cuda_graph_mode)) {
+        // for target model verify and draft model prefill
+        computed_num_tokens_per_bs = params.sp_config.targetDecodeTokenWidth();
+    }
+    const bool is_target_verify =
+        dspark_model_role_ != DSparkModelRole::NONE || use_spec_decoding || is_target_verify_decode;
+    if (agreed_decode_execution_) {
+        if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
+            agreed_decode_phase_ = DecodeExecutionPhase::DSPARK_PROPOSAL;
+        } else if (dspark_model_role_ == DSparkModelRole::COMMIT) {
+            agreed_decode_phase_ = DecodeExecutionPhase::DSPARK_COMMIT;
+        } else if (params.model_id && is_prefill_cuda_graph_mode) {
+            agreed_decode_phase_ = DecodeExecutionPhase::MTP_COMMIT;
+        } else if (params.model_id) {
+            agreed_decode_phase_ = DecodeExecutionPhase::MTP_DRAFT;
+        } else if (is_target_verify) {
+            agreed_decode_phase_ = DecodeExecutionPhase::TARGET_VERIFY;
+        }
+        agreed_decode_token_width_ = computed_num_tokens_per_bs;
+    }
+
     if (enable_cuda_graph_) {
 #if USING_CUDA || USING_ROCM
         c10::ScalarType dtype = dataTypeToTorchType(description_.data_type);
@@ -546,38 +602,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             graph_params.position_id_len_factor = factor;
         }
 
-        // clang-format off
-        // Decision table for num_tokens_per_bs:
-        // +---------------------------+--------------------------+----------------+----------+-------------------------+
-        // | Model Type                | is_prefill_cuda_graph    | sp_config.type | model_id | num_tokens_per_bs       |
-        // +---------------------------+--------------------------+----------------+----------+-------------------------+
-        // | Embedding Model (prefill) | true                     | SP_TYPE_NONE   | -        | max_seq_len             |
-        // | DSpARK proposal (decode)  | false                    | DSpARK         | 1        | gen_num_per_cycle + optional anchor |
-        // | DSpARK commit (decode)    | false                    | DSpARK         | 1        | gen_num_per_cycle + 1   |
-        // | Draft commit (prefill)    | true                     | != SP_TYPE_NONE| 1        | gen_num_per_cycle + 1   |
-        // | Normal Model (decode)     | false                    | SP_TYPE_NONE   | -        | 1 (default)             |
-        // | Target Model (verify)     | false                    | != SP_TYPE_NONE| 0        | gen_num_per_cycle + 1   |
-        // | Draft Model (decode)      | false                    | != SP_TYPE_NONE| 1        | 1 (default)             |
-        // +---------------------------+--------------------------+----------------+----------+-------------------------+
-        // clang-format on
-
-        if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
-            graph_params.num_tokens_per_bs =
-                params.sp_config.gen_num_per_cycle + static_cast<int>(!params.sp_config.sp_dspark_sample_from_anchor);
-        } else if (dspark_model_role_ == DSparkModelRole::COMMIT) {
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
-        } else if (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE) {
-            // for embedding model
-            graph_params.num_tokens_per_bs = params.max_seq_len;
-        } else if (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
-                   && (!params.model_id || is_prefill_cuda_graph_mode)) {
-            // for target model verify and draft model prefill
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
-        } else {
-            graph_params.num_tokens_per_bs = 1;
-        }
-        graph_params.is_target_verify =
-            dspark_model_role_ != DSparkModelRole::NONE || use_spec_decoding || is_target_verify_decode;
+        graph_params.num_tokens_per_bs       = computed_num_tokens_per_bs;
+        graph_params.is_target_verify        = is_target_verify;
         graph_params.is_packed_target_verify =
             params.parallelism_config.role_type == RoleType::DECODE
             && params.sp_config.sp_dspark_verify_mode == "packed"
@@ -594,6 +620,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             is_prefill_cuda_graph_mode    ? (params.sp_config.type == SP_TYPE_NONE ? CudaGraphRole::EMBEDDING_PREFILL :
                                                                                      CudaGraphRole::MTP_DRAFT_PREFILL) :
                                             CudaGraphRole::DECODE;
+        if (agreed_decode_execution_) {
+            graph_params.agreed_decode_phase = agreed_decode_phase_;
+        }
         graph_params.kernel_block_table_width = params.kernel_block_table_width;
         RTP_LLM_CHECK_WITH_INFO(graph_params.kernel_block_table_width > 0,
                                 "CUDA graph requires Executor to provide a positive kernel block table width");
@@ -641,7 +670,47 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         }
         auto py_initialize_method = py_instance.attr("initialize");
         try {
-            py_init_result = py_initialize_method(init_resources);
+            // py_instance aliases py_model_ (already initialized above); agreed decode
+            // skips redundant re-initialization.
+            if (!agreed_decode_execution_) {
+                py_init_result = py_initialize_method(init_resources);
+            } else {
+                // Verify planned capture catalogs agree across ranks BEFORE entering
+                // any device collective during warmup/capture initialization.
+                uint64_t planned_digest = kAgreedDecodeDigestBasis;
+                auto     fold_planned   = [&planned_digest](uint64_t field) {
+                    planned_digest = foldAgreedDecodeDigest(planned_digest, field);
+                };
+                auto fold_plan_params = [&fold_planned](const GraphParams& p) {
+                    fold_planned(p.agreed_decode_phase ? static_cast<uint64_t>(*p.agreed_decode_phase) : UINT64_MAX);
+                    fold_planned(static_cast<uint64_t>(static_cast<uint32_t>(p.num_tokens_per_bs)));
+                    fold_planned(static_cast<uint64_t>(p.is_prefill_cuda_graph_mode));
+                    fold_planned(static_cast<uint64_t>(p.is_target_verify));
+                    fold_planned(static_cast<uint64_t>(p.is_packed_target_verify));
+                    fold_planned(static_cast<uint64_t>(static_cast<uint32_t>(p.dspark_capacity_query_width)));
+                    auto sorted_buckets = p.decode_capture_batch_sizes;
+                    std::sort(sorted_buckets.begin(), sorted_buckets.end());
+                    fold_planned(static_cast<uint64_t>(sorted_buckets.size()));
+                    for (const int bucket : sorted_buckets) {
+                        fold_planned(static_cast<uint64_t>(static_cast<uint32_t>(bucket)));
+                    }
+                };
+                fold_planned(static_cast<uint64_t>(use_dspark_budget_graphs));
+                if (use_dspark_budget_graphs) {
+                    fold_planned(static_cast<uint64_t>(dspark_graph_budgets_.size()));
+                    for (const auto& budget : dspark_graph_budgets_) {
+                        auto budget_params                        = graph_params;
+                        budget_params.num_tokens_per_bs           = budget.tokensPerBatch();
+                        budget_params.dspark_capacity_query_width = dspark_capacity_query_width_;
+                        budget_params.is_packed_target_verify     = budget.packed;
+                        fold_plan_params(budget_params);
+                    }
+                } else {
+                    fold_planned(1ULL);
+                    fold_plan_params(graph_params);
+                }
+                agreed_decode_execution_->verifyCapturedCatalog(planned_digest);
+            }
             // Python initialization/JIT can take a different amount of time on
             // each EP/TP rank. Synchronize immediately before capture so every
             // rank enters graph-held collectives in the same order.
@@ -688,6 +757,31 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         } catch (const py::error_already_set& e) {
             RTP_LLM_LOG_ERROR("Python model initialize failed (cuda_graph branch):\n%s", e.what());
             throw;
+        }
+
+        if (agreed_decode_execution_) {
+            try {
+                uint64_t catalog_digest = kAgreedDecodeDigestBasis;
+                auto     fold           = [&catalog_digest](uint64_t field) {
+                    catalog_digest = foldAgreedDecodeDigest(catalog_digest, field);
+                };
+                fold(static_cast<uint64_t>(use_dspark_budget_graphs));
+                fold(use_dspark_budget_graphs ? static_cast<uint64_t>(dspark_budget_graphs_.size()) :
+                                                (graph_runner_ ? 1ULL : 0ULL));
+                if (use_dspark_budget_graphs) {
+                    for (const auto& budget_graph : dspark_budget_graphs_) {
+                        if (budget_graph.runner) {
+                            fold(budget_graph.runner->agreedCaptureCatalogDigest());
+                        }
+                    }
+                } else if (graph_runner_) {
+                    fold(graph_runner_->agreedCaptureCatalogDigest());
+                }
+                agreed_decode_execution_->verifyCapturedCatalog(catalog_digest);
+            } catch (const py::error_already_set& e) {
+                RTP_LLM_LOG_ERROR("Agreed decode CUDA graph catalog verification failed:\n%s", e.what());
+                throw;
+            }
         }
 
         if (owns_generation_prefill_cuda_graph_) {

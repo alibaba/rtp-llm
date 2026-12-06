@@ -185,6 +185,10 @@ void copyKvCacheBlocksToModelInput(GptModelInputs&             model_input,
                             "kernel block table group or batch exceeds destination");
     int32_t* kernel_dst_base = model_input.kv_cache_kernel_block_id.data_ptr<int32_t>();
     int32_t* store_dst_base  = model_input.kv_cache_block_id.data_ptr<int32_t>();
+    const bool  is_middle_chunk = stream->isMiddleChunk();
+    const auto& cache_manager   = stream->streamCacheResource().resourceContext().cache_manager;
+    const bool  cp_sharded      = is_middle_chunk && cache_manager && cache_manager->cpSlotMapper()
+                                  && cache_manager->cpSlotMapper()->isSharded();
 
     for (size_t row = 0; row < model_input.kv_cache_group_tags.size(); ++row) {
         const auto& tag       = model_input.kv_cache_group_tags[row];
@@ -209,8 +213,16 @@ void copyKvCacheBlocksToModelInput(GptModelInputs&             model_input,
         int32_t* store_dst =
             store_dst_base
             + (row * batch + static_cast<size_t>(model_batch_idx)) * model_input.kv_cache_block_id.size(2);
-        if (borrowed && stream->isMiddleChunk()) {
-            // Cyclic banks will be overwritten; publish them only after the final chunk.
+        const bool defer_publication =
+            is_middle_chunk
+            && (cache_manager ? deferCacheStorePublicationForChunk(
+                                    cache_manager->cacheConfig().topology().group(tag).policy,
+                                    true,
+                                    borrowed,
+                                    cp_sharded) :
+                                borrowed);
+        if (defer_publication) {
+            // Cyclic banks and packed SWA rows will be overwritten; publish them only after the final chunk.
             // Mask padding too: the publisher tests the entire batch-width row.
             std::fill_n(store_dst, model_input.kv_cache_block_id.size(2), NULL_BLOCK_IDX);
         } else {

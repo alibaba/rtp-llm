@@ -43,6 +43,7 @@ extern char** environ;
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "alog/Configurator.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
+#include "rtp_llm/cpp/models/AgreedDecodeExecution.h"
 #include "rtp_llm/cpp/models/logits_processor/BaseLogitsProcessor.h"
 #include "rtp_llm/cpp/models/context_parallel/ZigzagProcessor.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
@@ -899,6 +900,8 @@ public:
 class TestableMtpExecutor: public MtpExecutor {
 public:
     using MtpExecutor::MtpExecutor;
+    using MtpExecutor::decodeStep;
+    using MtpExecutor::prepareStreams;
     using MtpExecutor::runTargetVerifyForward;
 };
 
@@ -1013,7 +1016,8 @@ public:
     }
 
     MtpExecutorComponents createMtpExecutorComponents(const MtpExecutorTestConfig& test_config,
-                                                      const CacheConfig*           cache_config_override = nullptr) {
+                                                      const CacheConfig*           cache_config_override   = nullptr,
+                                                      AgreedDecodeExecution*       agreed_decode_execution = nullptr) {
         CustomConfig               config;
         ModelConfig                model_config;
         RuntimeConfig              runtime_config;
@@ -1125,7 +1129,12 @@ public:
         cache_manager->init();
 
         // Create MtpExecutor
-        auto executor = std::make_unique<TestableMtpExecutor>(params, propose_params, cache_manager);
+        auto executor = std::make_unique<TestableMtpExecutor>(params,
+                                                              propose_params,
+                                                              cache_manager,
+                                                              /*kv_cache_group_num=*/1,
+                                                              /*warm_up=*/false,
+                                                              agreed_decode_execution);
 
         // Create fake models
         GptModelInitParams target_model_params(
@@ -6081,6 +6090,192 @@ TEST_F(MtpExecutorTest, testDSparkExactJointSmallTopKUsesFullVocabularyTopPAndRe
         for (int i = 3; i < vocab; ++i)
             EXPECT_EQ(d[i], 0.0f);
     }
+}
+
+TEST_F(MtpExecutorTest, testIsPrefillPhaseStreamMatchesPrepareStreamsRouting) {
+    MtpExecutorTestConfig test_config;
+    test_config.role_type = RoleType::PDFUSION;
+    auto components       = createMtpExecutorComponents(test_config);
+
+    auto ctx_stream =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1}, 1);
+    EXPECT_TRUE(MtpExecutor::isPrefillPhaseStream(ctx_stream));
+
+    auto prefill_only =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1}, 0);
+    prefill_only->setIsContextStream(false);
+    EXPECT_TRUE(MtpExecutor::isPrefillPhaseStream(prefill_only));
+
+    StreamSpecUpdateInfo initial{torch::tensor({{1}}, torch::kInt32),
+                                 1,
+                                 torch::tensor({2}, torch::kInt32),
+                                 torch::ones({1, 2}),
+                                 torch::ones({1, 4})};
+    auto                 decode_stream = createDecodeStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2}, initial);
+    EXPECT_FALSE(MtpExecutor::isPrefillPhaseStream(decode_stream));
+
+    auto snapshot_with_context_flag = createDecodeStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2}, initial);
+    snapshot_with_context_flag->setIsContextStream(true);
+    const auto&                         cache = components.executor->cache_manager_->cacheConfig();
+    GenerateStream::MtpAsyncDeviceState state;
+    state.next_kv_cache_block_id_gpu =
+        torch::ones({cache.groupNums(), 1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    state.next_kv_cache_kernel_block_id_gpu = state.next_kv_cache_block_id_gpu.clone();
+    state.accept_tokens_gpu                 = torch::tensor({{1}}, torch::kInt32).cuda();
+    state.accept_len_gpu                    = torch::tensor({1}, torch::kInt32).cuda();
+    state.next_seq_len_gpu                  = torch::tensor({4}, torch::kInt32).cuda();
+    state.propose_tokens_gpu                = torch::tensor({{1}}, torch::kInt32).cuda();
+    state.last_hidden_states_gpu            = torch::ones({1, 2}).cuda();
+    snapshot_with_context_flag->setMtpAsyncDeviceState(std::move(state));
+    ASSERT_TRUE(snapshot_with_context_flag->hasMtpCacheSnapshot());
+    EXPECT_FALSE(MtpExecutor::isPrefillPhaseStream(snapshot_with_context_flag));
+}
+
+namespace {
+
+class RecordingAgreedDecodeExecution final: public AgreedDecodeExecution {
+public:
+    explicit RecordingAgreedDecodeExecution(bool peer_ok = true): peer_status_ok(peer_ok) {}
+
+    DecodeExecution resolveExecution(DecodeExecutionPhase phase, int token_width, int64_t) override {
+        return {DecodeExecutionMode::EAGER, phase, 0, token_width};
+    }
+    bool agreeSpeculativeStatus(bool local_ok) override {
+        speculative_status_votes.push_back(local_ok);
+        return peer_status_ok && local_ok;
+    }
+
+    bool              peer_status_ok;
+    std::vector<bool> speculative_status_votes;
+};
+
+struct AgreedDecodeStatusCase {
+    GenerateStreamPtr     stream;
+    FakeModel*            target_model        = nullptr;
+    FakeModel*            draft_model         = nullptr;
+    FakeModel*            draft_prefill_model = nullptr;
+    MtpExecutorComponents components;
+};
+
+AgreedDecodeStatusCase setupAgreedDecodeStatusCase(MtpExecutorTest&                fixture,
+                                                   RecordingAgreedDecodeExecution& agreement,
+                                                   bool                            return_logprobs,
+                                                   const GptModelOutputs&          target_output) {
+    MtpExecutorTestConfig test_config;
+    test_config.role_type           = RoleType::DECODE;
+    test_config.gen_num_per_cycle   = 1;
+    test_config.vocab_size_override = 4;
+    auto components = fixture.createMtpExecutorComponents(test_config, /*cache_config_override=*/nullptr, &agreement);
+
+    auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
+    auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
+    auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
+    StreamSpecUpdateInfo spec_update_info{
+        stream_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
+    GenerateStreamPtr stream = fixture.createDecodeStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
+    if (return_logprobs) {
+        stream->generateConfig()->return_logprobs = true;
+        stream->generateConfig()->top_logprobs    = 2;
+    }
+
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_target_model->setOutputs({target_output});
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_draft_prefill_model->setSkipInputCheck(true);
+
+    AgreedDecodeStatusCase state;
+    state.stream              = std::move(stream);
+    state.target_model        = components.fake_target_model.get();
+    state.draft_model         = components.fake_draft_model.get();
+    state.draft_prefill_model = components.fake_draft_prefill_model.get();
+    state.components          = std::move(components);
+    return state;
+}
+
+}  // namespace
+
+TEST_F(MtpExecutorTest, AgreedDecodeFailsLocallyOnLogprobCaptureErrorWithoutEnteringCommit) {
+    RecordingAgreedDecodeExecution agreement(/*peer_ok=*/true);
+    GptModelOutputs                target_output;
+    // 1D logits fail captureMtpDecodeTargetLogprobs validation so the local step fails before draft/commit.
+    target_output.logits = torch::tensor({0.1f, 0.2f, 0.3f, 0.4f}).to(torch::kCUDA);
+
+    auto state = setupAgreedDecodeStatusCase(*this, agreement, /*return_logprobs=*/true, target_output);
+    setupFakeModels(state.components.executor.get(),
+                    std::move(state.components.fake_target_model),
+                    std::move(state.components.fake_draft_model),
+                    std::move(state.components.fake_fast_topk_sampler),
+                    std::move(state.components.fake_speculative_sampler),
+                    std::move(state.components.fake_sampler),
+                    std::move(state.components.fake_draft_prefill_model));
+
+    std::list<GenerateStreamPtr> prefill_streams;
+    std::list<GenerateStreamPtr> decode_streams;
+    state.components.executor->prepareStreams({state.stream}, prefill_streams, decode_streams);
+    ASSERT_TRUE(prefill_streams.empty());
+    ASSERT_EQ(decode_streams.size(), 1u);
+
+    MtpMetricsCollector metrics;
+    const auto          status = state.components.executor->decodeStep(decode_streams, metrics);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("Agreed decode speculative sampling failed on this EP rank"), std::string::npos)
+        << status.ToString();
+    EXPECT_NE(status.ToString().find("sampling/cap threw"), std::string::npos) << status.ToString();
+    EXPECT_EQ(state.target_model->forwardCount(), 1u);
+    EXPECT_EQ(agreement.speculative_status_votes, std::vector<bool>{false});
+    EXPECT_EQ(state.draft_model->forwardCount(), 0u);
+    EXPECT_EQ(state.draft_prefill_model->forwardCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, AgreedDecodeAbortsBeforeCommitWhenPeerFailsSampling) {
+    RecordingAgreedDecodeExecution agreement(/*peer_ok=*/false);
+    GptModelOutputs                target_output;
+    target_output.logits =
+        torch::tensor({0.1f, 0.9f, 0.2f, 0.3f, 0.7f, 0.2f, 0.1f, 0.0f}).reshape({2, 4}).to(torch::kCUDA);
+    target_output.all_hidden_states = torch::tensor({0.01f, 0.02f, 0.03f, 0.04f}).reshape({2, 2});
+
+    auto state = setupAgreedDecodeStatusCase(*this, agreement, /*return_logprobs=*/false, target_output);
+
+    auto target_sampler_output      = SamplerOutput{torch::tensor({1, 2}, torch::kInt32).reshape({2, 1})};
+    target_sampler_output.all_probs = torch::tensor({0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f}).reshape({2, 4});
+    state.components.fake_sampler->setInputs({SamplerInputs{target_output.logits.clone()}});
+    state.components.fake_sampler->setOutputs({target_sampler_output});
+
+    auto forced_accept_tokens                    = torch::tensor({{3, 2}}, torch::kInt32);
+    auto speculative_sampler_output              = spec::SpeculativeSamplerOutput();
+    speculative_sampler_output.accept_tokens_cpu = forced_accept_tokens;
+    speculative_sampler_output.accept_tokens     = forced_accept_tokens.to(torch::kCUDA);
+    speculative_sampler_output.accept_len_cpu    = torch::tensor({2}, torch::kInt32);
+    speculative_sampler_output.accept_len        = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
+    state.components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
+
+    setupFakeModels(state.components.executor.get(),
+                    std::move(state.components.fake_target_model),
+                    std::move(state.components.fake_draft_model),
+                    std::move(state.components.fake_fast_topk_sampler),
+                    std::move(state.components.fake_speculative_sampler),
+                    std::move(state.components.fake_sampler),
+                    std::move(state.components.fake_draft_prefill_model));
+
+    std::list<GenerateStreamPtr> prefill_streams;
+    std::list<GenerateStreamPtr> decode_streams;
+    state.components.executor->prepareStreams({state.stream}, prefill_streams, decode_streams);
+    ASSERT_TRUE(prefill_streams.empty());
+    ASSERT_EQ(decode_streams.size(), 1u);
+
+    MtpMetricsCollector metrics;
+    const auto          status = state.components.executor->decodeStep(decode_streams, metrics);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("Agreed decode speculative sampling failed on at least one EP rank"),
+              std::string::npos)
+        << status.ToString();
+    EXPECT_EQ(state.target_model->forwardCount(), 1u);
+    EXPECT_EQ(agreement.speculative_status_votes, std::vector<bool>{true});
+    EXPECT_EQ(state.draft_model->forwardCount(), 0u);
+    EXPECT_EQ(state.draft_prefill_model->forwardCount(), 0u);
 }
 
 }  // namespace rtp_llm

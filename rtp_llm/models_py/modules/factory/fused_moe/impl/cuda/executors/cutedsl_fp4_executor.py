@@ -7,6 +7,7 @@ logger = logging.getLogger(__name__)
 
 from rtp_llm.models_py.kernels.cuda.fp4_kernel import (
     flashinfer_cutedsl_moe_masked,
+    is_flashinfer_cutedsl_fp4_available,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import MoEConfigAdapter
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
@@ -19,9 +20,6 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.type import ExecutorType
 from rtp_llm.utils.model_weight import W
-
-from flashinfer import scaled_fp4_grouped_quantize
-from rtp_llm.device.device_impl import CudaImpl
 
 
 class CutedslFp4Executor(FusedMoeExpertExecutor):
@@ -39,10 +37,11 @@ class CutedslFp4Executor(FusedMoeExpertExecutor):
         )
 
         resolver = MoeConfigResolver()
+        checker.check(is_flashinfer_cutedsl_fp4_available())
         checker.check(resolver.is_bf16(config))
         # Check if quantization is enabled and uses FP4 (uint8 dtype)
         # FP4 weights are packed as uint8, so we check for quant_config with uint8 dtype
-        checker.check(resolver.has_quantization(config) and resolver.get_quant_method(config) == "modelopt_fp4")        
+        checker.check(resolver.has_quantization(config) and resolver.get_quant_method(config) == "modelopt_fp4")
 
     def __init__(
         self,
@@ -80,7 +79,7 @@ class CutedslFp4Executor(FusedMoeExpertExecutor):
         assert self._w1_blockscale is not None and self._w2_blockscale is not None, "FP4 MoE blockscale weights must be provided"
         assert _w1_alpha is not None and _w2_alpha is not None, "FP4 MoE alpha weights must be provided"
         assert input_global_scale is not None and a2_global_scale is not None, "FP4 MoE input scale must be provided"
-        
+
         self._w1_alpha = input_global_scale * _w1_alpha
         self._w2_alpha = a2_global_scale * _w2_alpha
         self.input_global_scale = 1 / input_global_scale
@@ -199,6 +198,8 @@ class CutedslFp4Executor(FusedMoeExpertExecutor):
         assert self._w2.size(2) == N // 2, f"w2 last dim should be N//2={N//2}, got {self._w2.size(2)}"
 
         if payload.expert_x.dtype is torch.bfloat16:
+            from flashinfer import scaled_fp4_grouped_quantize
+
             hidden_states, hidden_states_scale = scaled_fp4_grouped_quantize(
                 payload.expert_x,
                 expert_num_tokens,
@@ -209,7 +210,7 @@ class CutedslFp4Executor(FusedMoeExpertExecutor):
             assert payload.expert_x.dtype is torch.uint8
             assert payload.expert_x_scale is not None
             hidden_states = (payload.expert_x, payload.expert_x_scale)
-        
+
         # Call the CuteDSL FP4 MoE kernel
         output = flashinfer_cutedsl_moe_masked(
             hidden_states=hidden_states,

@@ -584,6 +584,17 @@ TEST_F(MtpComputeTest, PrefillDropsFeaturesRemovedAtRequestStart) {
     }
 }
 
+TEST(MtpDecodeValidityTest, DenseCommitMaskFollowsEachAcceptedPrefix) {
+    const auto accept   = torch::tensor({1, 4, 2, 0}, torch::kInt32);
+    const auto mask     = mtp::acceptedDecodeLanes(accept, 4, 4);
+    const auto expected = torch::tensor(
+        {true, false, false, false, true, true, true, true, true, true, false, false, false, false, false, false},
+        torch::kBool);
+    EXPECT_TRUE(torch::equal(mask, expected));
+    EXPECT_TRUE(mask.is_contiguous());
+    EXPECT_THROW(mtp::acceptedDecodeLanes(accept, 3, 4), std::exception);
+}
+
 TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
     for (bool device_input : {false, true}) {
         const auto     device = device_input ? torch::kCUDA : torch::kCPU;
@@ -591,25 +602,21 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
         verify_input.is_target_verify    = true;
         verify_input.combo_position_ids  = torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt32).to(device);
         verify_input.prefix_lengths      = torch::tensor({10, 20}, torch::kInt32).to(device);
-        auto          hidden_states      = torch::arange(12, torch::kFloat32).reshape({6, 2}).cuda();
-        auto          accepted_lengths   = torch::tensor({1, 3}, torch::kInt32).to(device);
-        auto          accepted_token_ids = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).to(device);
-        auto          draft_input        = verify_input;
+        auto hidden_states                 = torch::arange(12, torch::kFloat32).reshape({6, 2}).cuda();
+        auto accepted_lengths              = torch::tensor({1, 3}, torch::kInt32).to(device);
+        auto accepted_token_ids            = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).to(device);
+        auto draft_input                   = verify_input;
+        draft_input.uniform_verify_lengths = true;
         speculative::SpeculativeSamplerOutput output;
         output.accept_tokens = accepted_token_ids;
         output.accept_len    = accepted_lengths;
         torch::Tensor hidden_states_d_t;
         TensorHolder  holder;
 
-        mtp::prepareDraftPrefillAfterVerify(draft_input,
-                                            hidden_states,
-                                            output,
-                                            2,
-                                            2,
-                                            mtp::DraftInputLayout::COMPACT,
-                                            1,
-                                            hidden_states_d_t,
-                                            holder);
+        mtp::prepareDraftPrefillAfterVerify(
+            draft_input, hidden_states, output, 2, 2, mtp::DraftInputLayout::COMPACT, 1, hidden_states_d_t, holder);
+
+        EXPECT_FALSE(draft_input.uniform_verify_lengths);
 
         EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{4, 5, 6, 7}));
         EXPECT_EQ(toVec<int32_t>(draft_input.input_lengths), (std::vector<int32_t>{1, 3}));
@@ -820,6 +827,7 @@ TEST_F(MtpComputeTest, SharedDraftInputWaitsForHostTransferOnlyInCompactLayout) 
         EXPECT_FALSE(gate.timedOut());
         EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{10, 11, 12}));
         EXPECT_EQ(toVec<int32_t>(draft_input.lm_output_indexes), (std::vector<int32_t>{2}));
+        EXPECT_EQ(draft_input.uniform_verify_lengths, fixed_width);
         if (fixed_width) {
             EXPECT_TRUE(draft_input.combo_tokens.is_cuda());
             EXPECT_TRUE(draft_input.lm_output_indexes.is_cuda());

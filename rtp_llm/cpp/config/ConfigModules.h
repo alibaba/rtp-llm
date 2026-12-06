@@ -347,6 +347,7 @@ struct HWKernelConfig {
 
     bool                       use_swizzleA                  = false;
     bool                       enable_cuda_graph             = false;
+    bool                       enable_agreed_dp_decode       = false;
     bool                       enable_dynamic_decode_backend = false;
     std::optional<std::string> dyn_decode_gate_thresholds;
     bool                       enable_cuda_graph_debug_mode = false;
@@ -432,6 +433,12 @@ struct SpeculativeExecutionConfig {
     // fixed uses the configured budget; adaptive chooses it from historical
     // confidence and measured GPU round times before sampling the next round.
     std::string sp_dspark_verify_budget_mode = "fixed";
+    int64_t     targetDecodeTokenWidth() const {
+        return type != SP_TYPE_NONE && gen_num_per_cycle > 0 ? gen_num_per_cycle + 1 : 1;
+    }
+    int64_t dsparkProposalTokenWidth() const {
+        return gen_num_per_cycle + static_cast<int64_t>(!sp_dspark_sample_from_anchor);
+    }
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
 

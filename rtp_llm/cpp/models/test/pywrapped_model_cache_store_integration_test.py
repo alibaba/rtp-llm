@@ -76,6 +76,9 @@ run_dirty_generation_prefill_capture_scenario = (
     _extension.run_dirty_generation_prefill_capture_scenario
 )
 run_scenario = _extension.run_scenario
+run_agreed_decode_warmup_scenario = _extension.run_agreed_decode_warmup_scenario
+DecodeExecutionMode = _extension.DecodeExecutionMode
+DecodeExecutionPhase = _extension.DecodeExecutionPhase
 clear_comm_ops = _extension.clear_comm_ops
 close_capture_publisher_without_gil = _extension.close_capture_publisher_without_gil
 destroy_cpu_tp_broadcaster = _extension.destroy_cpu_tp_broadcaster
@@ -1960,6 +1963,48 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
 
         self.assertEqual(model.forward_calls, 1)
         self.assertEqual(result["records"], [])
+
+    def test_agreed_decode_warmup_accepts_mtp_and_dspark_without_coordinator_call(self):
+        class AgreedDecodeWarmupModel(CacheStoreForwardModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_executions = []
+                self.seen_validity_shapes = []
+
+            def _forward_one(self, inputs):
+                self.seen_executions.append(inputs.decode_execution)
+                self.seen_validity_shapes.append(tuple(inputs.decode_row_validity.shape))
+                return PyModelOutputs(
+                    torch.zeros(
+                        (inputs.input_ids.numel(), 1),
+                        dtype=torch.float16,
+                        device=inputs.input_ids.device,
+                    )
+                )
+
+        gen_num_per_cycle = 3
+        # SpeculativeType enums: SP_TYPE_MTP = 2, SP_TYPE_DSPARK = 6.
+        for sp_type in (2, 6):
+            for is_target_verify, expected_phase, expected_width in (
+                (False, DecodeExecutionPhase.TARGET, 1),
+                (True, DecodeExecutionPhase.TARGET_VERIFY, gen_num_per_cycle + 1),
+            ):
+                with self.subTest(sp_type=sp_type, is_target_verify=is_target_verify):
+                    model = AgreedDecodeWarmupModel()
+                    run_agreed_decode_warmup_scenario(
+                        model, sp_type, gen_num_per_cycle, is_target_verify
+                    )
+                    self.assertEqual(model.forward_calls, 1)
+                    self.assertEqual(len(model.seen_executions), 1)
+                    execution = model.seen_executions[0]
+                    self.assertIsNotNone(execution)
+                    self.assertEqual(execution.mode, DecodeExecutionMode.EAGER)
+                    self.assertEqual(execution.phase, expected_phase)
+                    self.assertEqual(execution.bucket, 0)
+                    self.assertEqual(execution.token_width, expected_width)
+                    self.assertEqual(
+                        model.seen_validity_shapes, [(2 * expected_width,)]
+                    )
 
     def setUp(self) -> None:
         _register_identity_allreduce()

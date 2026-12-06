@@ -58,10 +58,14 @@ def _registry():
 
 class Fp8Fp4StrategySelectionTest(unittest.TestCase):
     @patch(
+        "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.grouped_fp4.is_sm120",
+        return_value=False,
+    )
+    @patch(
         "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.grouped_fp4._has_fp8_fp4_grouped_kernel",
         return_value=True,
     )
-    def test_auto_prefers_grouped_on_single_rank(self, _):
+    def test_auto_prefers_grouped_on_single_rank(self, _, __):
         self.assertIsInstance(
             _registry().get_strategy(_config()), CudaGroupedFp4Strategy
         )
@@ -139,6 +143,8 @@ class Fp8Fp4StrategySelectionTest(unittest.TestCase):
         available = SimpleNamespace(
             m_grouped_fp8_fp4_gemm_nt_contiguous=object(),
             get_mk_alignment_for_contiguous_layout=object(),
+            fp8_fp4_gemm_nt=object(),
+            transform_sf_into_required_layout=object(),
         )
         with mock.patch.dict(sys.modules, {"deep_gemm": available}), mock.patch.object(
             torch.cuda, "is_available", return_value=True
@@ -148,6 +154,8 @@ class Fp8Fp4StrategySelectionTest(unittest.TestCase):
         for missing in (
             "m_grouped_fp8_fp4_gemm_nt_contiguous",
             "get_mk_alignment_for_contiguous_layout",
+            "fp8_fp4_gemm_nt",
+            "transform_sf_into_required_layout",
         ):
             with self.subTest(missing=missing):
                 unsupported = SimpleNamespace(
@@ -170,15 +178,28 @@ class Fp8Fp4StrategySelectionTest(unittest.TestCase):
         available = SimpleNamespace(
             m_grouped_fp8_fp4_gemm_nt_contiguous=object(),
             get_mk_alignment_for_contiguous_layout=object(),
+            fp8_fp4_gemm_nt=object(),
+            transform_sf_into_required_layout=object(),
         )
         with mock.patch.dict(sys.modules, {"deep_gemm": available}), mock.patch.object(
             torch.cuda, "is_available", return_value=False
         ):
             self.assertFalse(_has_fp8_fp4_grouped_kernel())
-        with mock.patch.dict(sys.modules, {"deep_gemm": available}), mock.patch.object(
-            torch.cuda, "is_available", return_value=True
-        ), mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
-            self.assertFalse(_has_fp8_fp4_grouped_kernel())
+        for capability, expected in (
+            ((9, 0), False),
+            ((10, 0), True),
+            ((10, 3), True),
+            ((12, 0), True),
+            ((12, 1), False),
+        ):
+            with self.subTest(capability=capability), mock.patch.dict(
+                sys.modules, {"deep_gemm": available}
+            ), mock.patch.object(
+                torch.cuda, "is_available", return_value=True
+            ), mock.patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ):
+                self.assertEqual(_has_fp8_fp4_grouped_kernel(), expected)
 
     @patch(
         "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe._mega_moe_available",

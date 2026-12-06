@@ -38,10 +38,13 @@ the slot indices we produce here are ``r * stride + offset_in_request``.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+
+from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
 
 
 @dataclass
@@ -240,6 +243,21 @@ class DSv4DecodeAttnMetadataFP8:
     )  # ratio -> [B] int32
 
 
+def _resolve_sched_meta_device(
+    device: Optional[torch.device], metadata: "DSv4DecodeAttnMetadataFP8"
+) -> Optional[torch.device]:
+    if device is not None:
+        return device
+    try:
+        pool_block_tables = metadata.pool_block_tables
+    except AttributeError:
+        return None
+    for pool in pool_block_tables.values():
+        if torch.is_tensor(pool) and pool.is_cuda:
+            return pool.device
+    return None
+
+
 def get_or_build_sched_meta(
     metadata: "DSv4DecodeAttnMetadataFP8",
     *,
@@ -248,6 +266,7 @@ def get_or_build_sched_meta(
     num_heads: int,
     topk: int,
     extra_attn_type: Optional[str] = None,
+    device: Optional[torch.device] = None,
 ) -> Any:
     """Lazy-build + cache FlashMLA ``sched_meta`` on the metadata object.
 
@@ -289,13 +308,13 @@ def get_or_build_sched_meta(
         get_mla_metadata,  # type: ignore[import-not-found]
     )
 
-    capturing = False
-    try:
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
-    except Exception:
-        capturing = False
+    target_device = _resolve_sched_meta_device(device, metadata)
+    dev_ctx = (
+        torch.cuda.device(target_device)
+        if type(target_device) is torch.device and target_device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    capturing = stream_is_capturing(target_device)
     # On the non-capturing -> capturing transition (entry into the captured
     # forward, after the warmup forwards), discard every warmup-built sched_meta
     # so the schedule build is (re)captured inside the graph.
@@ -307,14 +326,15 @@ def get_or_build_sched_meta(
     key = (batch_size, extra_attn_type)
     sched_meta = metadata.sched_meta_cache.get(key)
     if sched_meta is None:
-        sched_meta, _ = get_mla_metadata(
-            cache_seqlens=None,
-            num_q_tokens_per_head_k=batch_size * q_len * num_heads,
-            topk=topk,
-            num_heads_q=num_heads,
-            num_heads_k=1,
-            is_fp8_kvcache=True,
-        )
+        with dev_ctx:
+            sched_meta, _ = get_mla_metadata(
+                cache_seqlens=None,
+                num_q_tokens_per_head_k=batch_size * q_len * num_heads,
+                topk=topk,
+                num_heads_q=num_heads,
+                num_heads_k=1,
+                is_fp8_kvcache=True,
+            )
         metadata.sched_meta_cache[key] = sched_meta
     return sched_meta
 

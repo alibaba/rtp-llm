@@ -11,6 +11,9 @@ __all__: list[str] = [
     "BertEmbeddingInputs",
     "CacheGroupType",
     "CacheStoreWriter",
+    "DecodeExecution",
+    "DecodeExecutionMode",
+    "DecodeExecutionPhase",
     "LayerKVCache",
     "LinearReplayInputs",
     "LinearReplayLayerCache",
@@ -336,6 +339,35 @@ class PyModelInitResources:
     @property
     def max_context_batch_size(self) -> int: ...
 
+class DecodeExecutionMode:
+    EAGER: typing.ClassVar[DecodeExecutionMode]
+    GRAPH: typing.ClassVar[DecodeExecutionMode]
+
+class DecodeExecutionPhase:
+    TARGET: typing.ClassVar[DecodeExecutionPhase]
+    TARGET_VERIFY: typing.ClassVar[DecodeExecutionPhase]
+    MTP_DRAFT: typing.ClassVar[DecodeExecutionPhase]
+    MTP_COMMIT: typing.ClassVar[DecodeExecutionPhase]
+    DSPARK_PROPOSAL: typing.ClassVar[DecodeExecutionPhase]
+    DSPARK_COMMIT: typing.ClassVar[DecodeExecutionPhase]
+
+class DecodeExecution:
+    def __init__(
+        self,
+        mode: DecodeExecutionMode,
+        phase: DecodeExecutionPhase,
+        bucket: int,
+        token_width: int,
+    ) -> None: ...
+    @property
+    def mode(self) -> DecodeExecutionMode: ...
+    @property
+    def phase(self) -> DecodeExecutionPhase: ...
+    @property
+    def bucket(self) -> int: ...
+    @property
+    def token_width(self) -> int: ...
+
 class PyModelInputs:
     @property
     def prefill_layer_progress(self) -> typing.Callable[[int], None] | None: ...
@@ -345,6 +377,8 @@ class PyModelInputs:
     expert_token_counts: torch.Tensor | None
     input_ids_host: torch.Tensor | None
     text_tokens_mask_host: torch.Tensor | None
+    decode_execution: DecodeExecution | None
+    decode_row_validity: torch.Tensor | None
     @typing.overload
     def __init__(self) -> None: ...
     @typing.overload

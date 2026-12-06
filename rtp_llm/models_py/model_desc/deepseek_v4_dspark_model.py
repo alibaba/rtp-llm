@@ -28,13 +28,16 @@ prefill/CP path and does not match its target-verify graph contract.
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any, Optional, Tuple
 
 import torch
 
-from rtp_llm.config.cuda_graph import CudaGraphSelectionMode, GenerationPrefillCudaGraphUnsupportedBackend
+from rtp_llm.config.cuda_graph import (
+    CudaGraphSelectionMode,
+    GenerationPrefillCudaGraphUnsupportedBackend,
+)
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v4_model import DeepSeekV4Model
@@ -50,9 +53,6 @@ from rtp_llm.models_py.modules.dsv4.fp8._swa_ops_triton import (
 )
 from rtp_llm.models_py.modules.dsv4.fp8.attention import BIND_KEEP, bind_attn_cache
 from rtp_llm.models_py.modules.dsv4.fp8.decode.compute_qkv import decode_compute_qkv
-from rtp_llm.models_py.modules.dsv4.fp8.decode.decode_attn_metadata import (
-    get_or_build_sched_meta,
-)
 from rtp_llm.models_py.modules.dsv4.fp8.decode.output_proj import decode_output_proj
 from rtp_llm.models_py.modules.dsv4.fp8.decode.write_swa import decode_write_swa_fp8
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import (
@@ -65,14 +65,38 @@ from rtp_llm.models_py.modules.dsv4.utils import _v4_fp8_linear
 from rtp_llm.models_py.modules.factory.attention.common import (
     create_write_cache_store_impl,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.defs.decode_plan import (
+    DecodeMoePlan,
+    cache_eager_a2a_recv_counts,
+)
 from rtp_llm.models_py.speculative.dspark_proposer_mixin import (
     DSparkProposerMixin,
+    device_metadata_tensor,
     optional_tensor,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 from rtp_llm.ops import RoleType
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+
+
+def mask_dspark_commit(
+    request_ids: torch.Tensor,
+    positions: torch.Tensor,
+    prefix: torch.Tensor,
+    valid_rows: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Mask unaccepted or padded commit rows and shrink committed ends."""
+    valid = valid_rows & (request_ids >= 0) & (positions >= 0)
+    accepted = torch.zeros_like(prefix, dtype=torch.int32)
+    accepted.scatter_add_(0, request_ids.clamp_min(0).long(), valid.to(torch.int32))
+    # Use the per-request accepted token count so SWA history eviction never
+    # outpaces committed tokens when acceptance shrinks across replays.
+    return (
+        torch.where(valid, request_ids, -1),
+        torch.where(valid, positions, -1),
+        prefix.to(torch.int32) + accepted,
+    )
 
 
 class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
@@ -181,6 +205,23 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             aux_feature_dim=len(self._dspark_target_layer_ids) * int(self._v4_args.dim),
             hidden_dim=int(self._v4_args.dim),
         )
+        try:
+            fp8_kv_cache = bool(self._v4_args.fp8_kv_cache)
+        except AttributeError:
+            fp8_kv_cache = False
+        if torch.cuda.is_available() and fp8_kv_cache:
+            from rtp_llm.models_py.modules.dsv4.fp8.attention_backend import (
+                get_sparse_attention_backend,
+            )
+
+            device = torch.device("cuda", torch.cuda.current_device())
+            get_sparse_attention_backend(device).validate_sparse_envelope(
+                window_size=self._v4_args.window_size,
+                max_seq_len=self._v4_args.max_seq_len,
+                compress_ratios=self._v4_args.compress_ratios,
+                index_topk=self._v4_args.index_topk,
+                dspark_gamma=int(self._gen_num_per_cycle),
+            )
         # Model-level weights are attached by ``_load_extra_weights`` after
         # the inherited V4Transformer has consumed the per-layer dictionaries.
         self.main_norm: Optional[RMSNorm] = None
@@ -390,6 +431,19 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             torch.zeros_like(committed, dtype=torch.int32),
         )
         return global_slots.to(torch.int32), topk_length
+
+    def _reserve_swa_width_request(self) -> int:
+        try:
+            window = int(self._v4_args.window_size or 0)
+        except AttributeError:
+            window = 0
+        if window <= 0:
+            return 0
+        try:
+            gamma = int(self._gen_num_per_cycle or 0)
+        except AttributeError:
+            gamma = 0
+        return ((window + gamma + 127) // 128) * 128
 
     # ------------------------------------------------------------------
     # DSpark attention / block forward
@@ -609,6 +663,16 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         if batch_size == 0 or int(main_x.shape[0]) == 0:
             return
         attention_inputs = inputs.attention_inputs
+        plan = DecodeMoePlan.from_inputs(inputs)
+        if plan is not None:
+            plan.validate_rows(main_x)
+            attn = primary_attention_inputs(attention_inputs, self.kv_cache)
+            prefix = device_metadata_tensor(attn, "prefix_lengths")
+            if prefix is None or prefix.numel() < batch_size:
+                raise RuntimeError("DSpARK decode commit requires a prefix per request")
+            context_req_ids, context_positions, committed_ends = mask_dspark_commit(
+                context_req_ids, context_positions, prefix[:batch_size], plan.valid_rows
+            )
         block_table = self._swa_block_table(attention_inputs, batch_size)
         tokens_per_block = int(require_pool_tokens_per_block(self.kv_cache, tag=SWA_KV))
         swa_attention_inputs = as_attention_inputs_by_tag(
@@ -707,15 +771,16 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             topk = int(global_indices.shape[-1])
             global_indices = global_indices.view(batch_size, gamma, topk).contiguous()
 
-            sched_meta = get_or_build_sched_meta(
+            fp8_op = attn._get_fp8_decode_op()
+            sched_meta = fp8_op.get_sched_meta(
+                qkv.q.device,
                 graph_metadata,
                 batch_size=batch_size,
                 q_len=gamma,
-                num_heads=int(attn.n_heads),
                 topk=topk,
                 extra_attn_type=None,
             )
-            output = attn._get_fp8_decode_op().forward(
+            output = fp8_op.forward(
                 q=qkv.q,
                 kv_cache=pool,
                 attn_sink=attn.attn_sink,
@@ -734,7 +799,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         block_table: Optional[torch.Tensor],
         tokens_per_block: int,
         graph_metadata: Any,
-        expert_token_counts: Optional[torch.Tensor],
+        expert_token_counts: Optional[torch.Tensor] = None,
+        decode_plan: Optional[DecodeMoePlan] = None,
     ) -> torch.Tensor:
         hidden = self.v4.embed(query_ids)
         hidden = hidden.unsqueeze(2).repeat(1, 1, self.v4.hc_mult, 1)
@@ -743,25 +809,33 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         # only the attention call is substituted with the non-causal
         # fixed-block variant.
         layer_forward_range = _profiler.make_layer_forward_range()
-        for layer_idx, layer in enumerate(self.v4.layers):
-            with layer_forward_range(layer_idx):
-                expert_load = expert_load_for_layer(expert_token_counts, layer_idx)
-                hidden = layer.forward_decode(
-                    hidden,
-                    attn_metadata=None,
-                    input_ids=query_ids,
-                    attn_fn=lambda x_pre, layer_idx=layer_idx: self._forward_dspark_attention(
-                        layer_idx,
-                        x_pre,
-                        query_positions,
-                        prefix_lengths,
-                        active_requests,
-                        block_table,
-                        tokens_per_block,
-                        graph_metadata,
-                    ),
-                    expert_load=expert_load,
-                )
+        moe_kwargs = {"decode_plan": decode_plan} if decode_plan is not None else {}
+        eager_a2a_counts_scope = (
+            nullcontext()
+            if decode_plan is not None and decode_plan.fixed
+            else cache_eager_a2a_recv_counts()
+        )
+        with eager_a2a_counts_scope:
+            for layer_idx, layer in enumerate(self.v4.layers):
+                with layer_forward_range(layer_idx):
+                    expert_load = expert_load_for_layer(expert_token_counts, layer_idx)
+                    hidden = layer.forward_decode(
+                        hidden,
+                        attn_metadata=None,
+                        input_ids=query_ids,
+                        attn_fn=lambda x_pre, layer_idx=layer_idx: self._forward_dspark_attention(
+                            layer_idx,
+                            x_pre,
+                            query_positions,
+                            prefix_lengths,
+                            active_requests,
+                            block_table,
+                            tokens_per_block,
+                            graph_metadata,
+                        ),
+                        expert_load=expert_load,
+                        **moe_kwargs,
+                    )
 
         return hidden
 
@@ -803,6 +877,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             tokens_per_block,
             graph_metadata,
             expert_token_counts=inputs.expert_token_counts,
+            decode_plan=DecodeMoePlan.from_inputs(inputs),
         )
 
     def compute_draft_hidden_states(self, hidden: torch.Tensor) -> torch.Tensor:

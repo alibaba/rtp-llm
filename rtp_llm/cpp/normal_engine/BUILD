@@ -29,12 +29,26 @@ cc_library(
 )
 
 cc_library(
+    name = "agreed_dp_decode_coordinator",
+    srcs = ["AgreedDpDecodeCoordinator.cc"],
+    hdrs = ["AgreedDpDecodeCoordinator.h"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/config:role_types",
+        "//rtp_llm/cpp/models:agreed_decode_execution",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:profiling_scope",
+    ] + torch_deps(),
+    visibility = ["//rtp_llm/cpp/normal_engine/test:__pkg__"],
+)
+
+cc_library(
     name = "normal_engine",
     hdrs = glob([
         "*.h",
         "speculative/*.h",
         "accuracy/*.h",
-    ]) + [
+    ], exclude = ["AgreedDpDecodeCoordinator.h"]) + [
         "pipeline/PPBatchStreamProcessor.h",
         "pipeline/PPExecutor.h",
         "pipeline/PPSerialization.h",
@@ -43,7 +57,7 @@ cc_library(
     srcs = glob([
         "*.cc",
         "speculative/*.cc",
-    ]) + [
+    ], exclude = ["AgreedDpDecodeCoordinator.cc"]) + [
         "pipeline/PPBatchStreamProcessor.cc",
         "pipeline/PPExecutor.cc",
         "pipeline/PPSerialization.cc",
@@ -53,6 +67,7 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
+        ":agreed_dp_decode_coordinator",
         "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
         ":pipeline_types",
         "//rtp_llm/cpp/cache:cache",
@@ -102,6 +117,7 @@ cc_library(
     ] + select({
         "//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",
+            "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
             "//rtp_llm/models_py/bindings/cuda/ops:standalone_ops",
             "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
             "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_fp32",

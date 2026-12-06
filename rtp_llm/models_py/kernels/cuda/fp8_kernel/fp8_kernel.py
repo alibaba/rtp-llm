@@ -57,6 +57,9 @@ def ceil_to_ue8m0(x: torch.Tensor):
     return torch.pow(2.0, torch.ceil(torch.log2(x.abs())))
 
 
+_FP8_QUANT_V2_MIN_ELEMENTS = 4 * 1024 * 1024
+
+
 # NOTE copy and modified from DeepGEMM
 def _transform_scale_ue8m0(sf, mn):
     import deep_gemm.utils.layout
@@ -66,14 +69,35 @@ def _transform_scale_ue8m0(sf, mn):
         raise ValueError(
             f"expected 128-row block scales with {expected_rows} rows, got {tuple(sf.shape)}"
         )
-    if not sf.is_cuda:
-        sf = sf.cuda()
+    orig_device = sf.device
+    if orig_device.type == "cuda":
+        target_device = orig_device
+    else:
+        target_device = torch.device("cuda", torch.cuda.current_device())
     # Exponent-only UE8M0 values are exactly representable in float32.
     # DeepGEMM's layout conversion accepts float scales before packing.
-    if sf.dtype == getattr(torch, "float8_e8m0fnu", None):
-        sf = sf.float()
-    sf = sf.index_select(-2, torch.arange(mn, device=sf.device) // 128)
-    sf = deep_gemm.utils.layout.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf)
+    with torch.cuda.device(target_device):
+        if sf.device != target_device:
+            sf = sf.to(target_device)
+        try:
+            e8m0_dtype = torch.float8_e8m0fnu
+        except AttributeError:
+            e8m0_dtype = None
+        if e8m0_dtype is not None and sf.dtype == e8m0_dtype:
+            sf = sf.float()
+        sf = sf.index_select(-2, torch.arange(mn, device=target_device) // 128)
+        sf = deep_gemm.utils.layout.get_mn_major_tma_aligned_packed_ue8m0_tensor(sf)
+    if sf.device != orig_device:
+        # Preserve DeepGEMM's TMA-aligned backing storage and zero padding rows
+        # when returning to orig_device.
+        aligned_mn = ceil_align(mn, 4)
+        dst = torch.zeros(
+            (*sf.shape[:-2], sf.shape[-1], aligned_mn),
+            dtype=sf.dtype,
+            device=orig_device,
+        ).transpose(-1, -2)[..., :mn, :]
+        dst.copy_(sf)
+        sf = dst
     return sf
 
 
@@ -198,6 +222,14 @@ def sgl_per_token_group_quant_fp8(
                 "unmasked input, and TMA-aligned column-major UE8M0 scales"
             )
 
+    if (fuse_silu_and_mul or masked_m is not None) and not (
+        fuse_silu_and_mul and column_major_scales and scale_tma_aligned and scale_ue8m0
+    ):
+        raise ValueError(
+            "fuse_silu_and_mul and masked_m require fuse_silu_and_mul=True, "
+            "column_major_scales=True, scale_tma_aligned=True, and scale_ue8m0=True"
+        )
+
     quant_kernel = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
     if quant_kernel not in ("auto", "legacy", "v2"):
         raise ValueError(f"Unknown DSV4_FP8_QUANT_KERNEL: {quant_kernel!r}")
@@ -227,23 +259,16 @@ def sgl_per_token_group_quant_fp8(
         scale_tma_aligned=scale_tma_aligned,
         scale_ue8m0=scale_ue8m0,
     )
-    if x.shape[0] > 0:
-
-        def can_use_v2() -> bool:
-            if group_size not in (16, 32, 64, 128):
-                return False
-            if masked_m is not None and not fuse_silu_and_mul:
-                return False
-            return True
+    if x.numel() > 0:
 
         def should_auto_use_v2() -> bool:
-            if not can_use_v2():
+            if group_size not in (16, 32, 64, 128):
                 return False
-            if masked_m is not None or fuse_silu_and_mul:
-                return True
+            if x.dtype not in (torch.float16, torch.bfloat16):
+                return False
             # Microbench on the target 16..64K token sweep shows v2 wins
             # consistently once the quantized matrix has at least ~4M elements.
-            return x.numel() >= 4 * 1024 * 1024
+            return x.numel() >= _FP8_QUANT_V2_MIN_ELEMENTS
 
         # The legacy kernel cannot consume fused or masked output geometry.
         # A caller's rounding contract takes precedence over the kernel override.
@@ -292,22 +317,37 @@ def sgl_per_token_group_quant_fp8(
                 fuse_silu_and_mul,
                 masked_m,
             )
-        elif masked_m is not None:
-            per_token_group_quant_fp8_v2(
-                x,
-                x_q,
-                x_s,
-                group_size,
-                eps,
-                fp8_min,
-                fp8_max,
-                scale_ue8m0,
-                fuse_silu_and_mul,
-                masked_m,
-            )
         else:
             per_token_group_quant_fp8(
                 x, x_q, x_s, group_size, eps, fp8_min, fp8_max, scale_ue8m0
+            )
+    elif fuse_silu_and_mul or masked_m is not None:
+        if x.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"fuse_silu_and_mul requires float16 or bfloat16 input, got {x.dtype}"
+            )
+        if group_size not in (16, 32, 64, 128):
+            raise ValueError(
+                "fuse_silu_and_mul requires group_size in (16, 32, 64, 128), "
+                f"got {group_size}"
+            )
+        if x.shape[-1] % (2 * group_size) != 0:
+            raise ValueError(
+                "fuse_silu_and_mul requires half hidden dim divisible by group_size"
+            )
+        if masked_m is not None and (
+            x.dim() != 3
+            or ((x.shape[-1] // 2) // group_size) % 16 != 0
+            or masked_m.dim() != 1
+            or masked_m.shape[0] != x.shape[0]
+            or masked_m.dtype != torch.int32
+            or not masked_m.is_contiguous()
+            or (x.is_cuda and masked_m.device != x.device)
+        ):
+            raise ValueError(
+                "masked_m requires 3D input, 1D contiguous int32 per-expert masked_m "
+                "on the input device, fuse_silu_and_mul=True, TMA-aligned "
+                "column-major UE8M0 scales, and post-fusion group count divisible by 16"
             )
 
     return x_q, x_s

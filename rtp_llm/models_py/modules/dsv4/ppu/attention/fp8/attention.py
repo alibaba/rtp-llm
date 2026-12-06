@@ -88,7 +88,8 @@ from rtp_llm.models_py.modules.dsv4.fp8._kv_cache_utils import (
     require_pool_tokens_per_block as _dsv4_pool_tokens_per_block,
 )
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import kv_tag_for_compress_ratio
-from rtp_llm.models_py.modules.dsv4.fp8.attention import PrefillMeta, _prepare_wo_a_stacked
+from rtp_llm.models_py.modules.dsv4.fp8.attention import PrefillMeta
+from rtp_llm.models_py.modules.dsv4.fp8.attention_backend import _prepare_wo_a_stacked
 from rtp_llm.models_py.modules.dsv4.fp8.attention import AttentionFP8 as _BaseAttentionFP8
 from rtp_llm.models_py.modules.dsv4.fp8.attention import CommitOnlyAttentionFP8 as _BaseCommitOnlyAttentionFP8
 
@@ -149,6 +150,7 @@ class AttentionFP8(_BaseAttentionFP8):
         tp_rank: int = 0,
         platform_provider=None,
         indexer_factory=None,
+        cache_layer_id: Optional[int] = None,
     ):
         """``layer_weights`` is the framework's per-layer dict
         (``ModelWeights.weights[layer_id]``) keyed by ``W.v4_*`` enum.
@@ -158,6 +160,9 @@ class AttentionFP8(_BaseAttentionFP8):
         super(_BaseAttentionFP8, self).__init__()
         self._platform_provider = platform_provider
         self.layer_id = layer_id
+        self.cache_layer_id = (
+            self.layer_id if cache_layer_id is None else cache_layer_id
+        )
         self.dim = dim
         self.q_lora_rank = q_lora_rank
         self.o_lora_rank = o_lora_rank
@@ -1756,6 +1761,8 @@ class AttentionFP8(_BaseAttentionFP8):
         prefill_workspace: Optional[PrefillWorkspace],
         profile_name: str,
         out: Optional[torch.Tensor] = None,
+        # Passed by inherited ``_attn_fp8_swa_via_concat``; unused on PPU.
+        backend_inputs=None,
     ) -> torch.Tensor:
         """Run sparse prefill attention in Q chunks and project immediately.
 
@@ -1908,6 +1915,7 @@ class CommitOnlyAttentionFP8(_BaseCommitOnlyAttentionFP8):
         tp_rank: int = 0,
         platform_provider=None,
         indexer_factory=None,
+        cache_layer_id: Optional[int] = None,
     ):
         del compress_rope_theta, original_seq_len, max_batch_size, index_topk
         if layer_weights is None:
@@ -1922,6 +1930,9 @@ class CommitOnlyAttentionFP8(_BaseCommitOnlyAttentionFP8):
         # indexer, and their caches are unreachable from forward_commit.
         nn.Module.__init__(self)
         self.layer_id = int(layer_id)
+        self.cache_layer_id = (
+            self.layer_id if cache_layer_id is None else int(cache_layer_id)
+        )
         self.dim = int(dim)
         self.q_lora_rank = int(q_lora_rank)
         self.o_lora_rank = int(o_lora_rank)
