@@ -14,8 +14,10 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 from rtp_llm.test.utils.port_util import PortManager
 from rtp_llm.utils.backend_restart import (
@@ -30,6 +32,14 @@ from rtp_llm.utils.process_manager import ProcessManager
 CTX = multiprocessing.get_context("spawn")
 
 
+def _publish_backend_state(path, state):
+    # Readers glob *.json concurrently; publish only after the file is complete.
+    temporary_path = f"{path}.tmp"
+    with open(temporary_path, "w") as f:
+        json.dump(state, f)
+    os.replace(temporary_path, path)
+
+
 def _fake_backend(workdir, node, parent_pid, pipe_writer):
     arm_parent_death_sigkill(parent_pid)
     os.setpgid(0, 0)
@@ -37,8 +47,10 @@ def _fake_backend(workdir, node, parent_pid, pipe_writer):
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
         for _ in range(2)
     ]
-    with open(os.path.join(workdir, f"backend_{node}_{os.getpid()}.json"), "w") as f:
-        json.dump({"pgid": os.getpgrp(), "ranks": [r.pid for r in ranks]}, f)
+    _publish_backend_state(
+        os.path.join(workdir, f"backend_{node}_{os.getpid()}.json"),
+        {"pgid": os.getpgrp(), "ranks": [r.pid for r in ranks]},
+    )
     stop = []
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # like the real backend's deferral
@@ -150,10 +162,29 @@ def _alive(pid):
         return False
 
 
+class BackendStatePublicationTest(unittest.TestCase):
+    def test_readers_only_see_complete_backend_state(self):
+        state = {"pgid": 123, "ranks": [124, 125]}
+        with tempfile.TemporaryDirectory() as workdir:
+            path = os.path.join(workdir, "backend_0_123.json")
+
+            def dump_in_parts(value, output):
+                self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [])
+                encoded = json.dumps(value)
+                output.write(encoded[:1])
+                output.flush()
+                self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [])
+                output.write(encoded[1:])
+
+            with mock.patch.object(json, "dump", side_effect=dump_in_parts):
+                _publish_backend_state(path, state)
+            self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [path])
+            with open(path) as published:
+                self.assertEqual(json.load(published), state)
+
+
 class BackendRestartProcessTest(unittest.TestCase):
     def setUp(self):
-        import tempfile
-
         self.workdir = tempfile.mkdtemp()
         self.supervisors = []
 

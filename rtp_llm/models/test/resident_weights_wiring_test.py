@@ -808,6 +808,24 @@ class ResidentWeightsRegressionTest(unittest.TestCase):
                 os.environ["TEST_WEIGHT_LAYOUT"] = "b"
                 self.assertNotEqual(before, model._resident_fingerprint())
 
+    def test_v41_fingerprint_tracks_shared_expert_layout(self):
+        from rtp_llm.models.deepseek_v41 import (
+            DeepSeekV41DSparkWeight,
+            DeepSeekV41Weight,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = self._fingerprint_model(directory)
+            for weights in (DeepSeekV41Weight, DeepSeekV41DSparkWeight):
+                model.model_weights_loader.weights_info = weights
+                for switch in ("DSV41_MEGA_SHARED_EXPERT", "DSV4_USE_MEGA_MOE_SE"):
+                    with self.subTest(weights=weights, switch=switch), patch.dict(
+                        os.environ, {switch: "1"}
+                    ):
+                        fused = model._resident_fingerprint()
+                        os.environ[switch] = "0"
+                        self.assertNotEqual(fused, model._resident_fingerprint())
+
     def test_default_fingerprint_tracks_fp4_gemm_backend(self):
         from rtp_llm.model_loader.model_weight_info import ModelDeployWeightInfo
 

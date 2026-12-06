@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+from functools import partial
 
 DEFAULT_GRPC_MAX_SERVER_POLLERS = 4
 DEFAULT_DASH_SC_GRPC_MAX_MESSAGE_BYTES = 1024 * 1024 * 1024
@@ -49,6 +50,21 @@ def _grpc_config_from_json(grpc_config):
     return converter
 
 
+def _keepalive_ms(value, *, default):
+    try:
+        milliseconds = int(value)
+        if 0 < milliseconds <= 2**31 - 1:
+            return milliseconds
+    except (ValueError, TypeError):
+        pass
+    logging.warning("Invalid gRPC keepalive value %r, using %d ms", value, default)
+    return default
+
+
+_keepalive_interval = partial(_keepalive_ms, default=10000)
+_keepalive_timeout = partial(_keepalive_ms, default=5000)
+
+
 def init_model_grpc_group_args(parser, grpc_config):
     ##############################################################################################################
     # gRPC Configuration
@@ -57,6 +73,22 @@ def init_model_grpc_group_args(parser, grpc_config):
 
     default_json = default_model_grpc_config_json()
 
+    grpc_group.add_argument(
+        "--grpc_keepalive_time_ms",
+        env_name="RTP_LLM_GRPC_KEEPALIVE_TIME_MS",
+        bind_to=(grpc_config, "grpc_keepalive_time_ms"),
+        type=_keepalive_interval,
+        default=10000,
+        help="RPC client keepalive interval in milliseconds.",
+    )
+    grpc_group.add_argument(
+        "--grpc_keepalive_timeout_ms",
+        env_name="RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS",
+        bind_to=(grpc_config, "grpc_keepalive_timeout_ms"),
+        type=_keepalive_timeout,
+        default=5000,
+        help="RPC client keepalive timeout in milliseconds.",
+    )
     # 初始化默认值
     grpc_config.from_json(default_json)
 

@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from functools import singledispatch
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -8,7 +9,25 @@ from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfi
 from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
 
 
-class MlaImplBase(object):
+class MtpAttentionCapabilities:
+    """Optional per-row MTP positions and target-verify graph constraints."""
+
+    mtp_positions: Optional[torch.Tensor] = None
+    requires_uniform_verify_lengths: bool = False
+
+
+@singledispatch
+def get_mtp_attention_capabilities(impl: object) -> Optional[MtpAttentionCapabilities]:
+    """An attention backend may opt in or delegate to its wrapped backend."""
+    return None
+
+
+@get_mtp_attention_capabilities.register
+def _(impl: MtpAttentionCapabilities) -> MtpAttentionCapabilities:
+    return impl
+
+
+class MlaImplBase(MtpAttentionCapabilities):
     """Base class for MLA attention implementations."""
 
     def __init__(

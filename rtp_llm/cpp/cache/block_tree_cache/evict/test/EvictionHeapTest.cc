@@ -8,10 +8,13 @@
 #include <unordered_set>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionHeap.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionCandidates.h"
 
 namespace rtp_llm {
 namespace {
+
+using EvictionHeap        = EvictionCandidates::Heap;
+using RejectedPrefixScope = EvictionCandidates::RejectedPrefixScope;
 
 // Helper: create a TreeNode on the heap (caller owns memory).
 TreeNode* makeNode(CacheKeyType key) {
@@ -421,7 +424,7 @@ TEST(EvictionHeapTest, OrderedTraversalErasesRejectedCurrentEntries) {
     }
     const auto&                  ordered  = heap;
     auto                         position = ordered.begin();
-    std::optional<EvictionEntry> selected;
+    std::optional<EvictionCandidates::Entry> selected;
     while (position != ordered.end()) {
         const auto entry = *position++;
         if (entry.node->cache_key < 3) {
@@ -450,9 +453,13 @@ TEST(EvictionHeapTest, EmptyOrderedTraversalVisitsNoEntries) {
     EXPECT_EQ(visits, 0u);
 }
 
-static_assert(!std::is_copy_constructible_v<EvictionHeap::RejectedPrefixScope>);
-static_assert(!std::is_move_constructible_v<EvictionHeap::RejectedPrefixScope>);
-static_assert(std::is_nothrow_destructible_v<EvictionHeap::RejectedPrefixScope>);
+static_assert(!std::is_constructible_v<RejectedPrefixScope,
+                                       std::optional<EvictionCandidates::RejectedPrefix>&,
+                                       const std::unordered_set<TreeNode*>&,
+                                       EvictionCandidates::Entry>);
+static_assert(!std::is_copy_constructible_v<RejectedPrefixScope>);
+static_assert(!std::is_move_constructible_v<RejectedPrefixScope>);
+static_assert(std::is_nothrow_destructible_v<RejectedPrefixScope>);
 
 TEST(EvictionHeapTest, RejectedPrefixVisitsMixedRejectionsOnceIncludingTerminalLookup) {
     EvictionHeap                           heap(EvictionPolicy::LRU);
@@ -462,37 +469,38 @@ TEST(EvictionHeapTest, RejectedPrefixVisitsMixedRejectionsOnceIncludingTerminalL
         heap.upsert(nodes.back().get(), makeMeta(rank, rank, rank));
     }
     const std::unordered_set<TreeNode*> held{nodes[0].get(), nodes[2].get(), nodes[4].get()};
-    std::unordered_set<TreeNode*>       rejected;
+    std::unordered_set<TreeNode*>       rejected_candidates;
     size_t                              visits = 0;
     {
-        std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+        RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
         const auto                                       qualify = [&](TreeNode* node) {
             ++visits;
             if (held.count(node) != 0) {
-                rejected.insert(node);
+                rejected_candidates.insert(node);
                 return false;
             }
             return true;
         };
-        auto selected = heap.bestForDrop(qualify, rejected, prefix);
+        auto selected = heap.bestForDrop(qualify, rejected_candidates);
         ASSERT_TRUE(selected.has_value());
         EXPECT_EQ(selected->node, nodes[1].get());
         heap.erase(selected->node);
-        selected = heap.bestForDrop(qualify, rejected, prefix);
+        selected = heap.bestForDrop(qualify, rejected_candidates);
         ASSERT_TRUE(selected.has_value());
         EXPECT_EQ(selected->node, nodes[3].get());
         heap.erase(selected->node);
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected, prefix).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
         EXPECT_EQ(visits, 5u);
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected, prefix).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
         EXPECT_EQ(visits, 5u);
         EXPECT_EQ(heap.size(), 3u);
         EXPECT_EQ(heap.best([](TreeNode*) { return true; })->node, nodes[0].get());
     }
     EXPECT_FALSE(heap.isSkippingRejectedPrefix());
-    rejected.clear();
-    std::optional<EvictionHeap::RejectedPrefixScope> next(std::in_place, heap, rejected);
-    EXPECT_EQ(heap.bestForDrop([](TreeNode*) { return true; }, rejected, next)->node, nodes[0].get());
+    rejected_candidates.clear();
+    EXPECT_EQ(heap.bestForDrop([](TreeNode*) { return true; }, rejected_candidates)->node, nodes[0].get());
+    RejectedPrefixScope next_scope(heap.rejected_prefix_, rejected_candidates);
+    EXPECT_EQ(heap.bestForDrop([](TreeNode*) { return true; }, rejected_candidates)->node, nodes[0].get());
 }
 
 TEST(EvictionHeapTest, RejectedPrefixShrinksForPromotedAndReorderedCandidates) {
@@ -510,22 +518,22 @@ TEST(EvictionHeapTest, RejectedPrefixShrinksForPromotedAndReorderedCandidates) {
                 const auto rank = static_cast<uint64_t>(node->cache_key);
                 heap.upsert(node, makeMeta(rank, rank, rank));
             }
-            std::unordered_set<TreeNode*>                    rejected{first.get(), boundary.get()};
-            std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+            std::unordered_set<TreeNode*> rejected_candidates{first.get(), boundary.get()};
+            RejectedPrefixScope           rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
             size_t                                           visits  = 0;
             const auto                                       qualify = [&](TreeNode* node) {
                 ++visits;
-                return rejected.count(node) == 0;
+                return rejected_candidates.count(node) == 0;
             };
-            EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, selected.get());
+            EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, selected.get());
             heap.erase(selected.get());
             heap.upsert(promoted.get(), makeMeta(5, 5, 5));
             visits = 0;
-            EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, promoted.get());
+            EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, promoted.get());
             EXPECT_EQ(visits, 1u);
             heap.erase(promoted.get());
-            EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, later.get());
-            // The previous lookup rebuilt a fence at rank 20. A live candidate
+            EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, later.get());
+            // The previous lookup rebuilt a boundary at rank 20. A live candidate
             // entering that prefix must outrank the remaining rank-40 suffix.
             if (update_only) {
                 EXPECT_TRUE(heap.updateIfPresent(later.get(), makeMeta(15, 15, 15)));
@@ -533,7 +541,7 @@ TEST(EvictionHeapTest, RejectedPrefixShrinksForPromotedAndReorderedCandidates) {
                 heap.upsert(later.get(), makeMeta(15, 15, 15));
             }
             visits = 0;
-            EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, later.get());
+            EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, later.get());
             // Rank 10 remains proved rejected; resume at the newly ranked node.
             EXPECT_EQ(visits, 1u);
         }
@@ -553,14 +561,14 @@ TEST(EvictionHeapTest, RejectedPrefixKeepsEarliestOfSequentialUpdates) {
                     nodes.emplace_back(makeNode(rank));
                     heap.upsert(nodes.back().get(), makeMeta(rank, rank, rank));
                 }
-                std::unordered_set<TreeNode*> rejected{nodes[0].get(), nodes[1].get(), nodes[2].get()};
-                std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+                std::unordered_set<TreeNode*> rejected_candidates{nodes[0].get(), nodes[1].get(), nodes[2].get()};
+                RejectedPrefixScope           rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
                 size_t                                           visits  = 0;
                 const auto                                       qualify = [&](TreeNode* node) {
                     ++visits;
-                    return rejected.count(node) == 0;
+                    return rejected_candidates.count(node) == 0;
                 };
-                EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[3].get());
+                EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[3].get());
                 const auto change_rank = [&](size_t index, uint64_t rank) {
                     if (update_only) {
                         EXPECT_TRUE(heap.updateIfPresent(nodes[index].get(), makeMeta(rank, rank, rank)));
@@ -577,19 +585,19 @@ TEST(EvictionHeapTest, RejectedPrefixKeepsEarliestOfSequentialUpdates) {
                 }
                 change_rank(5, 27);
                 visits = 0;
-                EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[4].get());
+                EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[4].get());
                 EXPECT_EQ(visits, 1u);
                 heap.erase(nodes[4].get());
                 visits = 0;
-                EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[3].get());
+                EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[3].get());
                 EXPECT_EQ(visits, 2u);  // rank 20, then the rank-25 candidate.
                 heap.erase(nodes[3].get());
                 visits = 0;
-                EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[5].get());
+                EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[5].get());
                 EXPECT_EQ(visits, 1u);
                 heap.erase(nodes[5].get());
                 visits = 0;
-                EXPECT_FALSE(heap.bestForDrop(qualify, rejected, prefix).has_value());
+                EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
                 EXPECT_EQ(visits, 1u);  // Only rank 30 remains beyond the proof.
             }
         }
@@ -605,72 +613,72 @@ TEST(EvictionHeapTest, RejectedPrefixRechecksHeldAdmissionsAndBoundaryChanges) {
     auto         later          = std::unique_ptr<TreeNode>(makeNode(60));
     auto         held_admission = std::unique_ptr<TreeNode>(makeNode(25));
     auto         earlier        = std::unique_ptr<TreeNode>(makeNode(15));
-    auto         next           = std::unique_ptr<TreeNode>(makeNode(7));
+    auto         next_node      = std::unique_ptr<TreeNode>(makeNode(7));
     auto         head           = std::unique_ptr<TreeNode>(makeNode(4));
     for (auto* node : {first.get(), middle.get(), boundary.get(), selected.get(), later.get()}) {
         const auto rank = static_cast<uint64_t>(node->cache_key);
         heap.upsert(node, makeMeta(rank, rank, rank));
     }
     std::unordered_set<TreeNode*> held{first.get(), middle.get(), boundary.get(), held_admission.get()};
-    std::unordered_set<TreeNode*> rejected;
+    std::unordered_set<TreeNode*> rejected_candidates;
     size_t                        visits = 0;
     {
-        std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+        RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
         const auto                                       qualify = [&](TreeNode* node) {
             ++visits;
-            if (rejected.count(node) != 0) {
+            if (rejected_candidates.count(node) != 0) {
                 return false;
             }
             if (held.count(node) != 0) {
-                rejected.insert(node);
+                rejected_candidates.insert(node);
                 return false;
             }
             return true;
         };
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, selected.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, selected.get());
         heap.erase(selected.get());
         heap.upsert(held_admission.get(), makeMeta(25, 25, 25));
         heap.upsert(earlier.get(), makeMeta(15, 15, 15));
         visits = 0;
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, earlier.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, earlier.get());
         EXPECT_EQ(visits, 1u);
         heap.erase(earlier.get());
         visits = 0;
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, later.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, later.get());
         EXPECT_EQ(visits, 4u);  // rank 20, newly held 25, rank 30, and rank 60.
-        EXPECT_EQ(rejected.count(held_admission.get()), 1u);
+        EXPECT_EQ(rejected_candidates.count(held_admission.get()), 1u);
         heap.erase(boundary.get());
         held.erase(boundary.get());
         boundary.reset();
         heap.erase(later.get());
         EXPECT_TRUE(heap.updateIfPresent(held_admission.get(), makeMeta(5, 5, 5)));
-        heap.upsert(next.get(), makeMeta(7, 7, 7));
+        heap.upsert(next_node.get(), makeMeta(7, 7, 7));
         visits = 0;
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, next.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, next_node.get());
         EXPECT_EQ(visits, 2u);  // The deleted boundary requires rebuilding once.
-        heap.erase(next.get());
+        heap.erase(next_node.get());
         // A request release does not revoke this batch's rejection identity.
         held.erase(held_admission.get());
         EXPECT_TRUE(heap.updateIfPresent(held_admission.get(), makeMeta(15, 15, 15)));
         heap.upsert(head.get(), makeMeta(4, 4, 4));
         visits = 0;
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, head.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, head.get());
         EXPECT_EQ(visits, 1u);
         heap.erase(head.get());
         visits = 0;
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected, prefix).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
         EXPECT_EQ(visits, 3u);
     }
-    rejected.clear();
-    std::optional<EvictionHeap::RejectedPrefixScope> next_batch(std::in_place, heap, rejected);
+    rejected_candidates.clear();
+    RejectedPrefixScope                              next_scope(heap.rejected_prefix_, rejected_candidates);
     const auto                                       retry = [&](TreeNode* node) {
         if (held.count(node) != 0) {
-            rejected.insert(node);
+            rejected_candidates.insert(node);
             return false;
         }
         return true;
     };
-    EXPECT_EQ(heap.bestForDrop(retry, rejected, next_batch)->node, held_admission.get());
+    EXPECT_EQ(heap.bestForDrop(retry, rejected_candidates)->node, held_admission.get());
 }
 
 TEST(EvictionHeapTest, RejectedPrefixShrinksUsingCacheKeyWithinPolicyTies) {
@@ -682,18 +690,18 @@ TEST(EvictionHeapTest, RejectedPrefixShrinksUsingCacheKeyWithinPolicyTies) {
             nodes.emplace_back(makeNode(key));
             heap.upsert(nodes.back().get(), makeMeta(7, 7, 7));
         }
-        std::unordered_set<TreeNode*>                    rejected{nodes[0].get(), nodes[1].get(), nodes[2].get()};
-        std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+        std::unordered_set<TreeNode*> rejected_candidates{nodes[0].get(), nodes[1].get(), nodes[2].get()};
+        RejectedPrefixScope           rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
         size_t                                           visits  = 0;
         const auto                                       qualify = [&](TreeNode* node) {
             ++visits;
-            return rejected.count(node) == 0;
+            return rejected_candidates.count(node) == 0;
         };
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[3].get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[3].get());
         nodes[3]->cache_key = 25;
         EXPECT_TRUE(heap.updateIfPresent(nodes[3].get(), makeMeta(7, 7, 7)));
         visits = 0;
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, nodes[3].get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, nodes[3].get());
         EXPECT_EQ(visits, 1u);
     }
 }
@@ -708,14 +716,14 @@ TEST(EvictionHeapTest, RejectedPrefixRebuildsAfterRemovedBoundaryAndRejectedReor
         const auto rank = static_cast<uint64_t>(node->cache_key);
         heap.upsert(node, makeMeta(rank, rank, rank));
     }
-    std::unordered_set<TreeNode*>                    rejected{first.get(), boundary.get()};
-    std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+    std::unordered_set<TreeNode*>                    rejected_candidates{first.get(), boundary.get()};
+    RejectedPrefixScope                              rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
     size_t                                           visits  = 0;
     const auto                                       qualify = [&](TreeNode* node) {
         ++visits;
-        return rejected.count(node) == 0;
+        return rejected_candidates.count(node) == 0;
     };
-    EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, selected.get());
+    EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, selected.get());
     heap.erase(boundary.get());
     boundary.reset();
     heap.erase(selected.get());
@@ -724,7 +732,7 @@ TEST(EvictionHeapTest, RejectedPrefixRebuildsAfterRemovedBoundaryAndRejectedReor
     // The surviving rejected node is rechecked while rebuilding the certificate.
     EXPECT_TRUE(heap.updateIfPresent(first.get(), makeMeta(0, 0, 0)));
     visits = 0;
-    EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, later.get());
+    EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, later.get());
     EXPECT_EQ(visits, 2u);
 }
 
@@ -739,16 +747,16 @@ TEST(EvictionHeapTest, RejectedPrefixUsesFullComparatorForPointerTies) {
     for (const auto& entry : heap) {
         order.push_back(entry.node);
     }
-    std::unordered_set<TreeNode*>                    rejected{order[0], order[1]};
-    std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
+    std::unordered_set<TreeNode*>                    rejected_candidates{order[0], order[1]};
+    RejectedPrefixScope                              rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
     size_t                                           visits  = 0;
     const auto                                       qualify = [&](TreeNode* node) {
         ++visits;
-        return rejected.count(node) == 0;
+        return rejected_candidates.count(node) == 0;
     };
-    EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, order[2]);
+    EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, order[2]);
     heap.erase(order[2]);
-    EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, order[3]);
+    EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, order[3]);
     EXPECT_EQ(visits, 4u);
 }
 
@@ -761,11 +769,11 @@ TEST(EvictionHeapTest, RejectedPrefixKeepsBatchPointerIdentityOnAddressReuse) {
     auto other          = std::unique_ptr<TreeNode>(makeNode(2));
     heap.upsert(original, makeMeta(1, 1, 1));
     heap.upsert(other.get(), makeMeta(2, 2, 2));
-    std::unordered_set<TreeNode*> rejected{original};
+    std::unordered_set<TreeNode*> rejected_candidates{original};
     {
-        std::optional<EvictionHeap::RejectedPrefixScope> prefix(std::in_place, heap, rejected);
-        const auto qualify = [&](TreeNode* node) { return rejected.count(node) == 0; };
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, other.get());
+        RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
+        const auto          qualify = [&](TreeNode* node) { return rejected_candidates.count(node) == 0; };
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, other.get());
         heap.erase(original);
         storage.reset();
         storage.emplace();
@@ -775,7 +783,7 @@ TEST(EvictionHeapTest, RejectedPrefixKeepsBatchPointerIdentityOnAddressReuse) {
         heap.upsert(replacement, makeMeta(0, 0, 0));
         // Ordinary cached selection would reject the same reused address too.
         EXPECT_EQ(heap.best(qualify)->node, other.get());
-        EXPECT_EQ(heap.bestForDrop(qualify, rejected, prefix)->node, other.get());
+        EXPECT_EQ(heap.bestForDrop(qualify, rejected_candidates)->node, other.get());
         heap.erase(replacement);
     }
     EXPECT_FALSE(heap.isSkippingRejectedPrefix());
@@ -787,20 +795,19 @@ TEST(EvictionHeapTest, RejectedPrefixRejectsOverlapButAllowsIndependentHeaps) {
     auto         node = std::unique_ptr<TreeNode>(makeNode(1));
     first.upsert(node.get(), makeMeta(1, 1, 1));
     second.upsert(node.get(), makeMeta(1, 1, 1));
-    std::unordered_set<TreeNode*> rejected{node.get()};
-    const auto                    independent_rejections = rejected;
+    std::unordered_set<TreeNode*> rejected_candidates{node.get()};
+    auto                          independent_rejected_candidates = rejected_candidates;
     {
-        std::optional<EvictionHeap::RejectedPrefixScope> outer(std::in_place, first, rejected);
-        EXPECT_ANY_THROW({ EvictionHeap::RejectedPrefixScope nested(first, rejected); });
-        std::optional<EvictionHeap::RejectedPrefixScope> independent(std::in_place, second, independent_rejections);
+        RejectedPrefixScope outer(first.rejected_prefix_, rejected_candidates);
+        EXPECT_ANY_THROW({ RejectedPrefixScope nested(first.rejected_prefix_, rejected_candidates); });
+        RejectedPrefixScope independent(second.rejected_prefix_, independent_rejected_candidates);
 
-        const auto qualify               = [&](TreeNode* candidate) { return rejected.count(candidate) == 0; };
+        const auto qualify = [&](TreeNode* candidate) { return rejected_candidates.count(candidate) == 0; };
         const auto qualify_independently = [&](TreeNode* candidate) {
-            return independent_rejections.count(candidate) == 0;
+            return independent_rejected_candidates.count(candidate) == 0;
         };
-        EXPECT_FALSE(first.bestForDrop(qualify, rejected, outer).has_value());
-        EXPECT_FALSE(second.bestForDrop(qualify_independently, independent_rejections, independent).has_value());
-        EXPECT_ANY_THROW(second.bestForDrop(qualify_independently, independent_rejections, outer));
+        EXPECT_FALSE(first.bestForDrop(qualify, rejected_candidates).has_value());
+        EXPECT_FALSE(second.bestForDrop(qualify_independently, independent_rejected_candidates).has_value());
         EXPECT_EQ(first.best([](TreeNode*) { return true; })->node, node.get());
         EXPECT_EQ(second.best([](TreeNode*) { return true; })->node, node.get());
     }
@@ -808,27 +815,60 @@ TEST(EvictionHeapTest, RejectedPrefixRejectsOverlapButAllowsIndependentHeaps) {
     EXPECT_FALSE(second.isSkippingRejectedPrefix());
 }
 
-TEST(EvictionHeapTest, RejectedPrefixRejectsDifferentBatchWithIdenticalRejections) {
+TEST(EvictionHeapTest, RegistersBatchPrefixOnlyAfterScanningARejection) {
     EvictionHeap heap(EvictionPolicy::LRU);
-    EvictionHeap other_heap(EvictionPolicy::LRU);
+    auto         first = std::unique_ptr<TreeNode>(makeNode(1));
+    auto         next_node = std::unique_ptr<TreeNode>(makeNode(2));
+    heap.upsert(first.get(), makeMeta(1, 1, 1));
+    heap.upsert(next_node.get(), makeMeta(2, 2, 2));
+    std::unordered_set<TreeNode*>                    rejected_candidates;
+    std::optional<RejectedPrefixScope>               rejected_prefix_scope;
+    size_t                                           scanned      = 0;
+    const auto                                       qualify      = [&](TreeNode* node) {
+        ++scanned;
+        return rejected_candidates.count(node) == 0;
+    };
+
+    for (size_t i = 0; i < 2; ++i) {
+        const auto victim = heap.bestForDrop(qualify, rejected_candidates, &rejected_prefix_scope);
+        ASSERT_TRUE(victim);
+        EXPECT_EQ(victim->node, first.get());
+        EXPECT_FALSE(rejected_prefix_scope.has_value());
+    }
+    rejected_candidates.insert(first.get());
+    for (size_t i = 0; i < 2; ++i) {
+        const auto victim = heap.bestForDrop(qualify, rejected_candidates, &rejected_prefix_scope);
+        ASSERT_TRUE(victim);
+        EXPECT_EQ(victim->node, next_node.get());
+        EXPECT_TRUE(rejected_prefix_scope.has_value());
+    }
+    EXPECT_EQ(scanned, 5u);
+}
+
+TEST(EvictionHeapTest, UnscopedLookupStillStartsAtHeapHead) {
+    EvictionHeap heap(EvictionPolicy::LRU);
     auto         oldest = std::unique_ptr<TreeNode>(makeNode(1));
-    auto         next   = std::unique_ptr<TreeNode>(makeNode(2));
+    auto         next_node = std::unique_ptr<TreeNode>(makeNode(2));
     heap.upsert(oldest.get(), makeMeta(1, 1, 1));
-    heap.upsert(next.get(), makeMeta(2, 2, 2));
-    std::unordered_set<TreeNode*> rejected{oldest.get()};
-    const auto                    other_batch = rejected;
+    heap.upsert(next_node.get(), makeMeta(2, 2, 2));
+    std::unordered_set<TreeNode*> rejected_candidates;
 
     {
-        std::optional<EvictionHeap::RejectedPrefixScope> scope(std::in_place, heap, rejected);
+        RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
 
-        const auto qualify = [&](TreeNode* candidate) { return rejected.count(candidate) == 0; };
-        const auto first   = heap.bestForDrop(qualify, rejected, scope);
+        const auto qualify = [&](TreeNode* candidate) {
+            if (candidate == oldest.get()) {
+                rejected_candidates.insert(candidate);
+                return false;
+            }
+            return true;
+        };
+        const auto first = heap.bestForDrop(qualify, rejected_candidates);
+        EXPECT_EQ(rejected_candidates.count(oldest.get()), 1u);
         ASSERT_TRUE(first.has_value());
-        EXPECT_EQ(first->node, next.get());
+        EXPECT_EQ(first->node, next_node.get());
 
-        EXPECT_ANY_THROW(heap.bestForDrop(qualify, other_batch, scope));
-        EXPECT_ANY_THROW(heap.bestForDrop(qualify, other_batch, std::nullopt));
-        EXPECT_ANY_THROW(other_heap.bestForDrop(qualify, rejected, scope));
+        EXPECT_EQ(heap.best([](TreeNode*) { return true; })->node, oldest.get());
 
         std::vector<TreeNode*> visited;
         const auto             resumed = heap.bestForDrop(
@@ -836,13 +876,12 @@ TEST(EvictionHeapTest, RejectedPrefixRejectsDifferentBatchWithIdenticalRejection
                 visited.push_back(candidate);
                 return qualify(candidate);
             },
-            rejected,
-            scope);
+            rejected_candidates);
         ASSERT_TRUE(resumed.has_value());
-        EXPECT_EQ(resumed->node, next.get());
-        EXPECT_EQ(visited, std::vector<TreeNode*>{next.get()});
+        EXPECT_EQ(resumed->node, next_node.get());
+        EXPECT_EQ(visited, std::vector<TreeNode*>{next_node.get()});
     }
-    const auto fresh = heap.bestForDrop([](TreeNode*) { return true; }, other_batch, std::nullopt);
+    const auto fresh = heap.best([](TreeNode*) { return true; });
     ASSERT_TRUE(fresh.has_value());
     EXPECT_EQ(fresh->node, oldest.get());
 }

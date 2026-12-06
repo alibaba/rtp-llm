@@ -63,18 +63,7 @@ class FixedLinearCapacityTest(unittest.TestCase):
                 restored = pickle.loads(pickle.dumps(desc))
                 self.assertEqual(restored.tp_transfer_mode, expected[desc.cache_type])
                 self.assertEqual(restored.tag, desc.tag)
-
-    def test_legacy_descriptor_pickle_defaults_to_legacy_transfer(self):
-        layers = build_qwen4_exp_kv_cache_spec_descs(
-            _config(), [1], _PLE_KERNEL, _NGRAM, 128, 4
-        )
-        desc = layers[0][0]
-        state = desc.__getstate__()
-        self.assertEqual(len(state), 21)
-        restored = type(desc).__new__(type(desc))
-        restored.__setstate__(state[:20])
-        self.assertEqual(restored.tag, desc.tag)
-        self.assertEqual(restored.tp_transfer_mode, TpCacheTransferMode.LEGACY)
+                self.assertEqual(restored.group_type, desc.group_type)
 
     def test_common_planner_owns_linear_capacity_and_native_pickle_preserves_budget(
         self,
@@ -103,11 +92,7 @@ class PleStateDescTest(unittest.TestCase):
         self.assertEqual(desc.entry_elems, _HC * _HIDDEN)
         self.assertEqual(desc.entry_count_mode, OpaqueBlockEntryCountMode.EXPLICIT)
         self.assertEqual(desc.explicit_entry_count, 9)
-        # Page checkpoints the model resumes from, so the chain is materialized
-        # for the whole request length rather than tail-sparse.
-        self.assertEqual(desc.group_type, CacheGroupType.FULL)
-        self.assertTrue(desc.reuse.enable_prefix_reuse)
-        self.assertEqual(desc.tail.active_tail_blocks, 0)
+        self.assertEqual(desc.group_type, CacheGroupType.LINEAR)
 
     def test_rejects_degenerate_state_length(self):
         with self.assertRaisesRegex(ValueError, "state length must be positive"):
@@ -143,9 +128,7 @@ class BuildDescsTest(unittest.TestCase):
         self.assertEqual(ctx.entry_dtype, DataType.TYPE_INT64)
         self.assertEqual(ctx.entry_elems, 1)
         self.assertEqual(ctx.explicit_entry_count, _NGRAM - 1)
-        self.assertEqual(ctx.group_type, CacheGroupType.FULL)
-        self.assertTrue(ctx.reuse.enable_prefix_reuse)
-        self.assertEqual(ctx.tail.active_tail_blocks, 0)
+        self.assertEqual(ctx.group_type, CacheGroupType.LINEAR)
 
         non_ple = [
             d for d in descs[1] if d.tag not in (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG)

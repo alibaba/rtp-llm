@@ -109,7 +109,14 @@ RdmaKVCacheSender::RdmaKVCacheSender(const std::shared_ptr<IRdmaMemoryManager>& 
                                      const kmonitor::MetricsReporterPtr&        metrics_reporter):
     rdma_memory_manager_(rdma_memory_manager), metrics_reporter_(metrics_reporter) {}
 
-bool RdmaKVCacheSender::init(int tcp_io_thread_count, int rdma_io_thread_count, int rdma_worker_thread_count) {
+bool RdmaKVCacheSender::init(int64_t rdma_listen_port,
+                             int tcp_io_thread_count,
+                             int rdma_io_thread_count,
+                             int rdma_worker_thread_count) {
+    if (rdma_listen_port <= 0 || rdma_listen_port > UINT16_MAX) {
+        RTP_LLM_LOG_ERROR("invalid RDMA listen port: %ld", rdma_listen_port);
+        return false;
+    }
     if (!rdma_memory_manager_) {
         RTP_LLM_LOG_WARNING("rdma memory manager is null");
         return false;
@@ -121,10 +128,8 @@ bool RdmaKVCacheSender::init(int tcp_io_thread_count, int rdma_io_thread_count, 
         return false;
     }
 
-    // Barex XServerTransport keeps requested port in RdmaServer::listen_port_; port 0 stays 0 after bind
-    // (kernel picks ephemeral port but we never read it back). Use an explicit free port like TCP tests.
-    const uint32_t rdma_listen_port = static_cast<uint32_t>(autil::NetUtil::randomPort());
-    rdma_server_ = createRdmaServer(rdma_memory_manager_, rdma_listen_port, rdma_io_thread_count, rdma_worker_thread_count);
+    rdma_server_ = createRdmaServer(
+        rdma_memory_manager_, static_cast<uint32_t>(rdma_listen_port), rdma_io_thread_count, rdma_worker_thread_count);
     if (!rdma_server_) {
         RTP_LLM_LOG_WARNING("create rdma server failed");
         return false;

@@ -83,6 +83,7 @@ dsv4_sm100_py_test(
         "//rtp_llm:testlib",
     ],
     visibility = ["//visibility:public"],
+    only_x86 = True,
 )
 
 dsv4_sm100_py_test(
@@ -92,4 +93,5 @@ dsv4_sm100_py_test(
         "//rtp_llm:testlib",
     ],
     visibility = ["//visibility:public"],
+    only_x86 = True,
 )

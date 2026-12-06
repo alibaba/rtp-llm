@@ -5,7 +5,11 @@ import torch
 from rtp_llm.models_py.modules.factory.attention.accuracy.attention_record import (
     AttentionLayerRecord,
 )
-from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
+from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
+    FMHAImplBase,
+    MtpAttentionCapabilities,
+    get_mtp_attention_capabilities,
+)
 from rtp_llm.ops import AttentionConfigs
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 
@@ -85,3 +89,8 @@ class RecordingWrapper(FMHAImplBase):
     @property
     def fmha_params(self) -> Any:
         return self.inner.fmha_params
+
+
+@get_mtp_attention_capabilities.register
+def _(wrapper: RecordingWrapper) -> Optional[MtpAttentionCapabilities]:
+    return get_mtp_attention_capabilities(wrapper.inner)

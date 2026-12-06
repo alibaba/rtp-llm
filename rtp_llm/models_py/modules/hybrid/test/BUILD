@@ -7,6 +7,7 @@ cuda13_sm100_py_test(
     name = "stable_topk_test",
     srcs = ["stable_topk_test.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    only_x86 = True,
 )
 
 py_test(
