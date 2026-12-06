@@ -71,7 +71,9 @@ class ColBertEmbeddingHandler(CustomHandler):
         self.dtype_ = to_torch_dtype(self.config_.data_type)
 
     def init(self, tensor_map: Dict[str, torch.Tensor]) -> None:
-        sparse_linear_dict = torch.load(self.colbert_linear_path_, map_location="cpu")
+        sparse_linear_dict = torch.load(
+            self.colbert_linear_path_, map_location="cpu", weights_only=True
+        )
         self.colbert_linear = torch.nn.Linear(
             in_features=self.config_.hidden_size, out_features=self.config_.hidden_size
         )

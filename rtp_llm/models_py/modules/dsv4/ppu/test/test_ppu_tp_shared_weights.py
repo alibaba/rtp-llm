@@ -174,50 +174,17 @@ class SharedWeightPartitionTest(unittest.TestCase):
         )
 
     def test_module_uses_owner_buffers_and_loader_updates_reach_gemm(self):
-        from rtp_llm.model_loader.model_weight_info import ModelWeights
-        from rtp_llm.model_loader.per_block_fp8_quant_weight import W8A8Fp8PerBlockAtomicWeight
-        from rtp_llm.models_py.modules.dsv4.ppu.resources import configure_weight_splits
+        from rtp_llm.models_py.model_weights import ModelWeights
         from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_shared_expert import (
             PpuTPSharedExpert,
         )
         from rtp_llm.models_py.modules.factory.linear.ppu_impl import fp8_linear
-        from rtp_llm.utils.model_weight import identity
 
-        rewritten_names = []
-
-        def rewrite_weight(name, tensor, *, use_swizzle_a):
-            self.assertFalse(use_swizzle_a)
-            rewritten_names.append(name)
-            return tensor
-
-        config = SimpleNamespace(
-            tp_size=4,
-            tp_rank=2,
-            ep_size=1,
-            ep_rank=0,
-            dp_size=1,
-            dp_rank=0,
-            ffn_tp_rank=2,
-            ffn_tp_size=4,
-            hidden_size=self.dim,
-            head_num=4,
-            head_num_kv=4,
-            size_per_head=128,
-            moe_pure_tp_mode=True,
-            bit=8,
-            use_swizzleA=False,
-            exported_device=SimpleNamespace(maybe_rewrite_weight_by_key=rewrite_weight),
-        )
         owner = ModelWeights(1, "cpu", torch.bfloat16)
-        descriptors = {
-            key: W8A8Fp8PerBlockAtomicWeight(name, [], identity) for key, name in self.names.items()
-        }
-        original_strategy = dict(W8A8Fp8PerBlockAtomicWeight.gpt_style_tp_strategy)
-        configure_weight_splits(SimpleNamespace(layer_weights=[list(descriptors.values())], weights=[]))
-        self.assertEqual(W8A8Fp8PerBlockAtomicWeight.gpt_style_tp_strategy, original_strategy)
-        for key, desc in descriptors.items():
-            for name, tensor in desc.update(self.weights[key], "cpu", config).items():
-                owner.set_layer_weight(0, name, tensor)
+        for key, name in self.names.items():
+            owner.set_layer_weight(
+                0, name, self.strategies[name](self.weights[key], 4, 2)
+            )
         expert_weights = {
             key: owner.weights[0][name] for key, name in self.names.items()
         }
@@ -238,8 +205,7 @@ class SharedWeightPartitionTest(unittest.TestCase):
                 tp_rank=2,
                 platform_provider=SimpleNamespace(_bool=lambda _, default: default),
             )
-            for key, desc in descriptors.items():
-                name = self.names[key]
+            for key, name in self.names.items():
                 linear = getattr(expert, key.split("_")[0])
                 buffer = linear.weight_scale if key.endswith("_s") else linear.weight
                 self.assertIs(buffer, owner.weights[0][name])
@@ -248,7 +214,7 @@ class SharedWeightPartitionTest(unittest.TestCase):
                     self.weights[key].view(torch.uint8),
                     130 if key.endswith("_s") else 32,
                 ).view(self.weights[key].dtype)
-                updated = desc.update(new_raw, "cpu", config)[name]
+                updated = self.strategies[name](new_raw, 4, 2)
                 owner.update_layer_weight(0, name, updated)
                 torch.testing.assert_close(
                     buffer.view(torch.uint8), updated.view(torch.uint8)
@@ -266,7 +232,6 @@ class SharedWeightPartitionTest(unittest.TestCase):
                 self.assertIs(seen[-1][0], owner.weights[0][self.names[name + "_w"]])
                 self.assertIs(seen[-1][1], owner.weights[0][self.names[name + "_s"]])
                 self.assertTrue(torch.all(seen[-1][1] == 8))
-        self.assertCountEqual(rewritten_names, list(self.names.values()) * 2)
 
     def test_prepared_scale_rejects_invalid_dtype_shape_and_contiguity(self):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl import fp8_linear
@@ -287,56 +252,6 @@ class SharedWeightPartitionTest(unittest.TestCase):
             ):
                 with self.assertRaises(error):
                     fp8_linear.PpuFp8Linear(weight, scale, scale_is_prepared=True)
-
-
-@unittest.skipIf(torch is None, "requires Torch for tensor partition checks")
-class RoutedWeightPartitionTest(unittest.TestCase):
-    def test_real_moe_descriptors_load_and_update_tp4_without_global_changes(self):
-        from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig, PreShardedTensor
-        from rtp_llm.models_py.modules.dsv4.ppu.resources import configure_weight_splits
-        from rtp_llm.models_py.modules.dsv4.ppu.moe.routed_weight import PpuRoutedWeight
-        from rtp_llm.utils.model_weight import W, CkptWeightInfo, identity, stack_
-
-        global_table = dict(W.gpt_style_tp_strategy)
-        config = SimpleNamespace(
-            tp_size=4, tp_rank=0, ep_size=1, ep_rank=0, dp_size=1, dp_rank=0,
-            ffn_tp_size=4, ffn_tp_rank=0, hidden_size=64, head_num=4,
-            head_num_kv=4, size_per_head=16, bit=4, moe_pure_tp_mode=True,
-            merge_lora=False, compute_dtype=torch.bfloat16, use_swizzleA=False,
-            get_selected_experts=lambda layer, count: range(count),
-            exported_device=SimpleNamespace(maybe_rewrite_weight_by_key=lambda name, t, **kw: t),
-        )
-        for projection in (1, 2, 3):
-            for suffix, dtype in (("w", torch.int8), ("s", torch.float8_e8m0fnu)):
-                name = getattr(W, f"v4_routed_w{projection}_{suffix}")
-                original = MoeAtomicWeight(
-                    name, [CkptWeightInfo("expert.{expert_id}", identity)], stack_,
-                    data_type=dtype, config=MoeConfig(expert_num=3),
-                )
-                info = SimpleNamespace(layer_weights=[[original]], weights=[])
-                configure_weight_splits(info)
-                descriptor = info.layer_weights[0][0]
-                self.assertIsInstance(descriptor, PpuRoutedWeight)
-                self.assertIs(type(original), MoeAtomicWeight)
-                self.assertFalse(descriptor.support(object(), original))
-                full = (torch.arange(3 * 16 * 32).reshape(3, 16, 32) % 255).to(torch.uint8).view(dtype)
-                source = SimpleNamespace(load_tensor=lambda key, dt: [full[int(key.split(".")[-1])]])
-                dim = 2 if projection == 2 else 1
-                for rank in range(4):
-                    config.tp_rank = config.ffn_tp_rank = rank
-                    expected = full.view(torch.uint8).chunk(4, dim)[rank].contiguous()
-                    raw = descriptor._load_raw_tensor(source, 0, "cpu", config)[name]
-                    self.assertIsInstance(raw, PreShardedTensor)
-                    self.assertEqual(raw.tensor.numel() * 4, full.numel())
-                    self.assertEqual(raw.tensor.untyped_storage().nbytes(), expected.numel())
-                    self.assertIs(descriptor._split({name: raw}, config)[name], raw.tensor)
-                    for result in (raw.tensor, descriptor.load(source, 0, "cpu", config)[name],
-                                   descriptor.update(full, "cpu", config)[name]):
-                        self.assertEqual(result.dtype, dtype)
-                        torch.testing.assert_close(result.view(torch.uint8), expected)
-                    # A second model's ordinary descriptors retain their global identity split.
-                    self.assertIs(original._get_split_func(), global_table[name])
-        self.assertEqual(W.gpt_style_tp_strategy, global_table)
 
 
 if __name__ == "__main__":

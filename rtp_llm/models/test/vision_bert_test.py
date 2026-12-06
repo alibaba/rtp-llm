@@ -16,8 +16,7 @@ from safetensors.torch import save_file
 
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.model_factory import ModelFactory
-from rtp_llm.model_loader.load_config import LoadMethod
-from rtp_llm.model_loader.multimodal_mixin_loader import MultimodalMixinLoader
+from rtp_llm.models_py.model_loader import NewLoaderLoadMethod as LoadMethod
 from rtp_llm.multimodal.multimodal_mixin_factory import MultimodalMixinFactory
 
 
@@ -104,10 +103,11 @@ class VisionBertTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_factory_preserves_checkpoint_and_multimodal_config(self):
-        from rtp_llm.models.bert_weight import BertWeightInfo
+        from rtp_llm.models_py.new_models.bert.language import BertEncoderOwner
+        from rtp_llm.models_py.registry import get_model_class, is_model_registered
 
-        model_cls = ModelFactory.get_model_cls("vision_bert")
-        self.assertIs(model_cls.get_weight_cls(), BertWeightInfo)
+        self.assertTrue(is_model_registered("vision_bert"))
+        self.assertIs(get_model_class("vision_bert"), BertEncoderOwner)
         config = self.config()
         self.assertEqual(config.hidden_size, 6)
         self.assertEqual(config.max_seq_len, 17)
@@ -190,12 +190,10 @@ class VisionBertTest(unittest.TestCase):
         engine_config = SimpleNamespace(
             load_config=SimpleNamespace(load_method=LoadMethod.AUTO)
         )
-        # The checkpoint path stays real; CPU loading does not need CUDA
-        # allocator cleanup even when the test runner has a visible GPU.
-        with mock.patch.object(MultimodalMixinLoader, "force_clean_cuda_memory"):
-            mixin = MultimodalMixinFactory._create_multimodal_mixin(
-                config, engine_config, VitConfig(), device="cpu"
-            )
+        # The checkpoint path stays real; NewLoader loads directly on CPU.
+        mixin = MultimodalMixinFactory._create_multimodal_mixin(
+            config, engine_config, VitConfig(), device="cpu"
+        )
         part = mixin.mm_part
         dtype = config.compute_dtype
         self.assertEqual(part.vision_embedding.weight.dtype, dtype)

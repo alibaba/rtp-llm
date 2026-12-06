@@ -19,9 +19,5 @@ class CudaFp8DeepGEMMLinearSM100Test(
         self.assertTrue("aarch64" in platform.machine())
 
 
-class OnlineLinearAttentionTPTest(online_tests.OnlineLinearAttentionTPTest):
-    pass
-
-
 if __name__ == "__main__":
     unittest.main()

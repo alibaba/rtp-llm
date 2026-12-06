@@ -2,18 +2,13 @@ import gc
 import os
 import re
 from abc import ABC
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 
 from rtp_llm.config.py_config_modules import VitConfig
-from rtp_llm.model_loader.load_config import LoadMethod
-from rtp_llm.model_loader.model_weight_info import (
-    ModelDeployWeightInfo,
-    ModelWeightInfo,
-)
-from rtp_llm.model_loader.multimodal_mixin_loader import MultimodalMixinLoader
-from rtp_llm.model_loader.weight_module import CustomAtomicWeight
+from rtp_llm.models.downstream_modules.custom_module import CustomAtomicWeight
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MultiModalEmbeddingInterface,
 )
@@ -60,7 +55,7 @@ class BaseVitWeights:
                 raise Exception("Unknown vit part type")
 
 
-class BaseMultiModalDeployWeightInfo(ModelDeployWeightInfo):
+class BaseMultiModalDeployWeightInfo:
     def __init__(self, vit_config: VitConfig, vit_weights: BaseVitWeights):
         self.vit_config = vit_config
         self.vit_weights = vit_weights
@@ -75,7 +70,7 @@ class BaseMultiModalDeployWeightInfo(ModelDeployWeightInfo):
                     w, [CkptWeightInfo(ckpt_prefix + w, identity)], identity
                 )
             )
-        return ModelWeightInfo(layer_weights=[], weights=weights)
+        return SimpleNamespace(layer_weights=[], weights=weights)
 
 
 class BaseMultiModalMixin:
@@ -86,7 +81,7 @@ class BaseMultiModalMixin:
         compute_dtype: torch.dtype,
         device: str,
         mm_related_params: VitParameters,
-        load_method: LoadMethod,
+        load_method: Any,
         vit_config: VitConfig,
         ckpt_path: str,
     ) -> None:
@@ -109,39 +104,20 @@ class BaseMultiModalMixin:
         if self.mm_related_params.vit_weights is None:
             return
 
-        self.mm_mixin_loader = self.create_mm_mixin_loader()
-        self.weights = self._read_mm_weights(device)
-
-        self.load_mm_weight(
-            ctype=compute_dtype,
-            device=device,
+        raise NotImplementedError(
+            "Legacy MultimodalMixinLoader has been removed; use from_new_loader()"
         )
 
-        self.mm_mixin_loader.force_clean_cuda_memory()
-
-    def _read_mm_weights(self, device: str):
-        return self.mm_mixin_loader.load_weights(device=device)
-
-    def create_mm_mixin_loader(self) -> MultimodalMixinLoader:
-        database = CkptDatabase(self.ckpt_path)
-        self._prepare_vit_weights(database)
-
-        weights_info: ModelDeployWeightInfo = self.get_multimodal_mixin_weight_info()(
-            vit_weights=self.mm_related_params.vit_weights,
-            vit_config=self.vit_config,
-        )
-
-        return MultimodalMixinLoader(
-            weights_info,
-            database,
-            load_method=self.load_method,
+    def create_mm_mixin_loader(self) -> Any:
+        raise NotImplementedError(
+            "Legacy MultimodalMixinLoader has been removed; use from_new_loader()"
         )
 
     def _prepare_vit_weights(self, database: CkptDatabase) -> None:
         pass
 
     @classmethod
-    def get_multimodal_mixin_weight_info(cls) -> ModelDeployWeightInfo:
+    def get_multimodal_mixin_weight_info(cls) -> Any:
         return BaseMultiModalDeployWeightInfo
 
     def _init_multimodal(self) -> None:

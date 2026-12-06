@@ -4486,10 +4486,23 @@ class AttentionFP8(nn.Module):
         except AttributeError:
             qr_q = None
         with record_function_range("dsv4.fp8.attn.qkv.q_lora_b_rope"):
-            if qr_q is not None and isinstance(self.wq_b, V41MXFP8Linear):
+            # Self-contained: unit tests exec isolated methods with dsv41.__path__ = [].
+            wq_b = self.wq_b
+            cls = type(wq_b)
+            try:
+                inst_dict = vars(wq_b)
+            except TypeError:
+                inst_dict = None
+            if (inst_dict is not None and "v41_runtime_linear" in inst_dict) or any(
+                "v41_runtime_linear" in base.__dict__ for base in cls.__mro__
+            ):
+                inner = wq_b.v41_runtime_linear
+                if issubclass(type(inner), V41MXFP8Linear):
+                    wq_b = inner
+            if qr_q is not None and issubclass(type(wq_b), V41MXFP8Linear):
                 seqlen = int(qr_q[0].shape[0])
                 q_out = common.workspace.prefill_q(seqlen)
-                q_local_flat = self.wq_b.forward_quantized(
+                q_local_flat = wq_b.forward_quantized(
                     *qr_q, out=q_out.view(seqlen, self.n_heads * self.head_dim)
                 )
             else:

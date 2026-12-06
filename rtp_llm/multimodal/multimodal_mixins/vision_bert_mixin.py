@@ -1,3 +1,4 @@
+from enum import Enum
 from typing import List
 
 import torch
@@ -7,7 +8,6 @@ from rtp_llm.models.vision_bert.configuration_mbert import MBertRelConfig
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
 from rtp_llm.multimodal.multimodal_mixins.base_multimodal_mixin import (
     BaseMultiModalMixin,
-    BaseVitWeights,
 )
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     ImageEmbeddingInterface,
@@ -99,24 +99,107 @@ class VisionBertEmbedding(ImageEmbeddingInterface):
         return list(vision_embedding.split(lengths)), None
 
 
-class VisionBertMixin(BaseMultiModalMixin):
-    def _read_mm_weights(self, device: str):
-        return self.mm_mixin_loader.load_weights(
-            device=device, data_type=self.compute_dtype
-        )
+def _load_vision_bert_projector(
+    embed: VisionBertEmbedding,
+    ckpt_path: str,
+    compute_dtype: torch.dtype,
+    device: str,
+    load_method,
+):
+    from rtp_llm.models_py.model_loader import NewLoaderConfig, NewModelLoader
+    from rtp_llm.models_py.module_base import RtpModelMixin, RtpModule
+    from rtp_llm.models_py.read_spec import unwrap_checkpoint_tensor
+    from rtp_llm.models_py.registry import is_model_registered, register_model
 
-    def _init_multimodal(
-        self,
-    ) -> None:
-        self.mm_part = VisionBertEmbedding(self.mm_related_params)
-        self.mm_related_params.vit_weights = BaseVitWeights(
-            {
-                "vision_embedding": self.mm_part.vision_embedding,
-                "LayerNorm": self.mm_part.LayerNorm,
-            },
-            with_prefix=True,
+    if not is_model_registered("vision_bert_vision"):
+
+        class _VisionBertProjectorOwner(RtpModelMixin, RtpModule):
+            fastsafetensors_load_isolated = True
+
+            def __init__(self, model_config, load_config):
+                super().__init__()
+                self.vision_embedding = model_config["vision_embedding"]
+                self.LayerNorm = model_config["layer_norm"]
+                with torch.no_grad():
+                    for module in (self.vision_embedding, self.LayerNorm):
+                        for param in module.parameters(recurse=False):
+                            if (
+                                param.is_floating_point()
+                                and param.dtype != load_config.compute_dtype
+                            ):
+                                param.data = param.data.to(load_config.compute_dtype)
+
+            def checkpoint_weight_name_filter(self):
+                return lambda name: name.startswith("vision_embedding.")
+
+            def load_weights(self, weights):
+                stream = weights.items() if issubclass(type(weights), dict) else weights
+
+                def mapped():
+                    for key, value in stream:
+                        name = key.removeprefix("vision_embedding.")
+                        if name == "LayerNorm.gamma":
+                            name = "LayerNorm.weight"
+                        elif name == "LayerNorm.beta":
+                            name = "LayerNorm.bias"
+                        tensor, _ = unwrap_checkpoint_tensor(value)
+                        yield name, tensor
+
+                return super().load_weights(mapped())
+
+        register_model("vision_bert_vision")(_VisionBertProjectorOwner)
+
+    loader = NewModelLoader(
+        model_config={
+            "model_type": "vision_bert_vision",
+            "vision_embedding": embed.vision_embedding,
+            "layer_norm": embed.LayerNorm,
+        },
+        load_config=NewLoaderConfig(
+            compute_dtype=compute_dtype,
+            device=device,
+            load_method=(
+                load_method.value
+                if issubclass(type(load_method), Enum)
+                else load_method
+            ),
+        ),
+        model_path=ckpt_path,
+    )
+    loader.load()
+    return loader
+
+
+class VisionBertMixin(BaseMultiModalMixin):
+    @classmethod
+    def from_new_loader(
+        cls,
+        compute_dtype,
+        device,
+        mm_related_params,
+        load_method,
+        vit_config,
+        ckpt_path,
+    ):
+        result = cls.__new__(cls)
+        result.compute_dtype = compute_dtype
+        result.mm_related_params = mm_related_params
+        result.load_method = load_method
+        result.vit_config = vit_config
+        result.ckpt_path = ckpt_path
+        previous = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(compute_dtype)
+            with torch.device("cpu"):
+                embed = VisionBertEmbedding(mm_related_params)
+        finally:
+            torch.set_default_dtype(previous)
+        result.model_weights_loader = _load_vision_bert_projector(
+            embed, ckpt_path, compute_dtype, device, load_method
         )
-        self.mm_related_params.vit_weights._ckpt_prefix = "vision_embedding."
+        result.mm_part = embed
+        result.mm_related_params.vit_weights = None
+        return result
 
     @classmethod
     def _get_mm_module(cls, mm_related_params: VitParameters, vit_config: VitConfig):

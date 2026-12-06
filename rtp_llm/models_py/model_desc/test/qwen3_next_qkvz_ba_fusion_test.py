@@ -24,37 +24,6 @@ class TestQwen3NextQkvzBaFusion(unittest.TestCase):
         torch.manual_seed(0)
         torch.cuda.manual_seed(0)
 
-    def test_rocm_ba_loader_rewrite_follows_local_shape(self) -> None:
-        from rtp_llm.device.device_impl import RocmImpl
-        from rtp_llm.utils.model_weight import W
-        from rtp_llm.utils.swizzle_utils import swizzle_tensor
-
-        fake_impl = SimpleNamespace(
-            _is_gfx950=lambda: False,
-            py_env_configs=SimpleNamespace(
-                py_hw_kernel_config=SimpleNamespace(use_swizzleA=True)
-            ),
-        )
-        aligned_ba = torch.randn(2048, 16, dtype=torch.bfloat16, device=self.device)
-        expected_aligned = swizzle_tensor(aligned_ba.t(), False).t()
-
-        rewritten_aligned = RocmImpl.maybe_rewrite_weight_by_key(
-            fake_impl,
-            W.linear_attn_ba_w,
-            aligned_ba,
-        )
-        self.assertTrue(torch.equal(rewritten_aligned, expected_aligned))
-
-        unaligned_ba = torch.randn(5120, 24, dtype=torch.bfloat16, device=self.device)
-        unaligned_before = unaligned_ba.clone()
-        rewritten_unaligned = RocmImpl.maybe_rewrite_weight_by_key(
-            fake_impl,
-            W.linear_attn_ba_w,
-            unaligned_ba,
-        )
-        self.assertIs(rewritten_unaligned, unaligned_ba)
-        self.assertTrue(torch.equal(rewritten_unaligned, unaligned_before))
-
     # ---- (1) low-level math equivalence ----
 
     def test_fused_slice_equals_separate_gemms(self) -> None:

@@ -2,7 +2,7 @@ load("@arch_config//:arch_select.bzl", "triton_deps")
 
 _PPU_CONTRACT_TESTS = [
     "attention_gemm_config",
-    "mtp_weights", "mtp_hidden", "compressor_norm_dispatch", "mtp_swa_ring_page",
+    "mtp_hidden", "compressor_norm_dispatch", "mtp_swa_ring_page",
     "chunked_moe", "deepep_graph_dispatch", "ppu_deep_gemm_layout_compat",
     "strategy_select", "tp_norm", "v4_router_contract", "v4_tp_reduce_contract",
 ]
@@ -24,6 +24,23 @@ _PPU_CONTRACT_TESTS = [
     }),
     timeout = "moderate",
 ) for name in _PPU_CONTRACT_TESTS]
+
+# This regression launches SDK FP8 GEMMs, unlike the ZW810E contracts above.
+py_test(
+    name = "mtp_owned_fusion",
+    srcs = ["test_mtp_owned_fusion.py", "ppu_test_main.py"],
+    main = "ppu_test_main.py",
+    args = ["--devices", "1", "$(location test_mtp_owned_fusion.py)"],
+    env = {"GPU_COUNT": "1"},
+    data = ["//rtp_llm/models_py:ppu_sources"],
+    deps = [":ppu_test_runtime", "//rtp_llm:device", "//rtp_llm/models_py:new_weight_loader"],
+    tags = ["manual", "local", "gpu", "M890P"],
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    timeout = "moderate",
+)
 
 # PPU operators and JIT sources are packaged only for the PPU build.
 [py_test(
@@ -83,7 +100,11 @@ py_test(
     name = "platform_boundary_test",
     srcs = ["test_platform_boundary.py"],
     main = "test_platform_boundary.py",
-    data = ["//rtp_llm:models/deepseek_v4.py", "//rtp_llm/models_py:modules/dsv4/ppu/resources.py"],
+    data = [
+        "//rtp_llm:models/deepseek_v4.py",
+        "//rtp_llm/models_py:modules/dsv4/ppu/resources.py",
+        "//rtp_llm/models_py:new_models/deepseek_v4/ppu_platform.py",
+    ],
 )
 
 py_test(
@@ -466,6 +487,7 @@ py_test(
     name = "prefill_defaults_test",
     srcs = ["test_prefill_defaults.py"],
     main = "test_prefill_defaults.py",
+    env = {"GPU_COUNT": "0"},
     data = ["//rtp_llm/models_py:ppu_sources"],
     deps = ["//rtp_llm:torch"],
 )

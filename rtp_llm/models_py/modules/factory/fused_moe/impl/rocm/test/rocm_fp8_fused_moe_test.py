@@ -23,9 +23,9 @@ try:
     from aiter.ops.shuffle import shuffle_weight  # noqa: F401
 
     from rtp_llm.config.model_config import ModelConfig
-    from rtp_llm.device.device_impl import RocmImpl
     from rtp_llm.models_py.kernel_tuning import registry
     from rtp_llm.models_py.kernel_tuning.aiter import is_affected_aiter_fmoe_signature
+    from rtp_llm.models_py.quant_methods.moe_layout import prepare_moe_weight_layout
     from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
         MoEConfigAdapter,
     )
@@ -249,11 +249,9 @@ def _per_channel_quant_fp8(w: torch.Tensor, fp8_dtype: torch.dtype):
 
 
 def _online_loader_quant_fp8(w: torch.Tensor):
-    from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-        per_channel_cast_to_fp8,
-    )
-
-    wq, scale = per_channel_cast_to_fp8(w)
+    channel_max = w.abs().amax(dim=-1, keepdim=True).clamp(1e-4)
+    scale = (channel_max / 448.0).to(torch.float32).contiguous()
+    wq = (w / scale).to(torch.float8_e4m3fn).contiguous()
     bits = wq.view(torch.int8)
     bits[bits == -128] = 0
     return bits.view(torch.float8_e4m3fnuz), scale * 2.0
@@ -496,10 +494,9 @@ class RocmExpertsFp8PerChannelTest(_Fp8MoeBaseTest):
         self.addCleanup(_reset_kernel_tuning_config)
         self.assertTrue(_AITER_TUNING_STATUS.applied, _AITER_TUNING_STATUS)
         hidden, local_inter, experts, top_k = 2048, 128, 256, 8
-        runtime_device = RocmImpl.__new__(RocmImpl)
 
-        # Reproduce the FP8 loader conversion, [gate, up] reorder, and the
-        # physical ROCm weight shuffle used by a real checkpoint load.
+        # Reproduce the FP8 loader conversion and the physical ROCm weight
+        # shuffle used by a real checkpoint load.
         w1_checkpoint = (
             torch.randn(
                 experts,
@@ -522,27 +519,15 @@ class RocmExpertsFp8PerChannelTest(_Fp8MoeBaseTest):
         )
         w1q_checkpoint, s1_checkpoint = _online_loader_quant_fp8(w1_checkpoint)
         w2q, s2 = _online_loader_quant_fp8(w2_checkpoint)
-        w1q_loader = runtime_device.cat_0(
-            [
-                w1q_checkpoint[:, local_inter:, :],
-                w1q_checkpoint[:, :local_inter, :],
-            ],
-            dim=1,
-        )
-        s1_loader = torch.cat(
-            [
-                s1_checkpoint[:, local_inter:, :],
-                s1_checkpoint[:, :local_inter, :],
-            ],
-            dim=1,
-        )
         weights = {
-            W.moe_w1: runtime_device.shuffle_moe_weight(
-                w1q_loader, w1q_loader.dtype, W.moe_w1
+            W.moe_w1: prepare_moe_weight_layout(
+                w1q_checkpoint, projection="gate_up", is_scale=False, gate_first=True
             ),
-            W.moe_w2: runtime_device.shuffle_moe_weight(w2q, w2q.dtype, W.moe_w2),
-            W.moe_s1: runtime_device.shuffle_moe_weight(
-                s1_loader, s1_loader.dtype, W.moe_s1
+            W.moe_w2: prepare_moe_weight_layout(
+                w2q, projection="down", is_scale=False
+            ),
+            W.moe_s1: prepare_moe_weight_layout(
+                s1_checkpoint, projection="gate_up", is_scale=True, gate_first=True
             ),
             W.moe_s2: s2,
         }
@@ -622,11 +607,9 @@ class RocmExpertsFp8PerChannelTest(_Fp8MoeBaseTest):
                 "deterministic FP8 MoE runtime unsupported on this device"
             )
         hidden, local_inter, experts, top_k = 2048, 256, 256, 8
-        runtime_device = RocmImpl.__new__(RocmImpl)
 
-        # Reproduce the real loader pipeline: online FP8 quantization, the
-        # [gate, up] reorder, and the physical ROCm weight shuffle whose
-        # output aiter marks with is_shuffled.
+        # Reproduce the real loader pipeline: online FP8 quantization and the
+        # physical ROCm weight shuffle whose output aiter marks with is_shuffled.
         w1_checkpoint = (
             torch.randn(
                 experts, 2 * local_inter, hidden, dtype=torch.bfloat16, device=self.device
@@ -641,27 +624,15 @@ class RocmExpertsFp8PerChannelTest(_Fp8MoeBaseTest):
         )
         w1q_checkpoint, s1_checkpoint = _online_loader_quant_fp8(w1_checkpoint)
         w2q, s2 = _online_loader_quant_fp8(w2_checkpoint)
-        w1q_loader = runtime_device.cat_0(
-            [
-                w1q_checkpoint[:, local_inter:, :],
-                w1q_checkpoint[:, :local_inter, :],
-            ],
-            dim=1,
-        )
-        s1_loader = torch.cat(
-            [
-                s1_checkpoint[:, local_inter:, :],
-                s1_checkpoint[:, :local_inter, :],
-            ],
-            dim=1,
-        )
         weights = {
-            W.moe_w1: runtime_device.shuffle_moe_weight(
-                w1q_loader, w1q_loader.dtype, W.moe_w1
+            W.moe_w1: prepare_moe_weight_layout(
+                w1q_checkpoint, projection="gate_up", is_scale=False, gate_first=True
             ),
-            W.moe_w2: runtime_device.shuffle_moe_weight(w2q, w2q.dtype, W.moe_w2),
-            W.moe_s1: runtime_device.shuffle_moe_weight(
-                s1_loader, s1_loader.dtype, W.moe_s1
+            W.moe_w2: prepare_moe_weight_layout(
+                w2q, projection="down", is_scale=False
+            ),
+            W.moe_s1: prepare_moe_weight_layout(
+                s1_checkpoint, projection="gate_up", is_scale=True, gate_first=True
             ),
             W.moe_s2: s2,
         }

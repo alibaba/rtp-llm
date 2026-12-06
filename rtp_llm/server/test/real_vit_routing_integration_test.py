@@ -22,7 +22,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
     MultimodalRpcServiceStub,
     add_MultimodalRpcServiceServicer_to_server,
 )
-from rtp_llm.model_loader.load_config import LoadMethod
+from rtp_llm.models_py.model_loader import NewLoaderLoadMethod
 from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
 from rtp_llm.multimodal.multimodal_mixins.qwen3_vl_mixin import Qwen3_VLMixin
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput, PDSepConfig, VitSeparation
@@ -57,8 +57,13 @@ class RealVitRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         params = VitParameters()
         params.config["ckpt_path"] = checkpoint
-        mixin = Qwen3_VLMixin(
-            torch.float32, "cpu", params, LoadMethod.AUTO, VitConfig(), checkpoint
+        mixin = Qwen3_VLMixin.from_new_loader(
+            torch.float32,
+            "cpu",
+            params,
+            NewLoaderLoadMethod.AUTO,
+            VitConfig(),
+            checkpoint,
         )
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True

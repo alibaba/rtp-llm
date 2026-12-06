@@ -176,7 +176,10 @@ _SM100_TESTS = [
             "//rtp_llm/models_py:tile_kernels_mhc",
             "//rtp_llm:jit_cache_env",
             test_requirement("pytest"),
-        ],
+        ] + ([
+            "//rtp_llm/models_py:new_weight_loader",
+            "//rtp_llm:safetensors",
+        ] if name == "test_v41_wo_a_quant" else []),
         data = [
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3.cu",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3.cuh",

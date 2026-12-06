@@ -30,12 +30,12 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v41_base_model import DeepSeekV4Model
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv41 import _profiler
@@ -75,17 +75,16 @@ from rtp_llm.models_py.modules.dsv41.kv_cache_utils import (
     host_block_table_for_tag,
 )
 from rtp_llm.models_py.modules.dsv41.utils import _v4_fp8_linear
-from rtp_llm.models_py.modules.factory.attention.common import (
-    create_write_cache_store_impl,
-)
 from rtp_llm.models_py.speculative.dspark_proposer_mixin import (
     DSparkProposerMixin,
     optional_tensor,
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 from rtp_llm.ops import RoleType
-from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 
 
 def _gather_commit_shards(shard: torch.Tensor, *, retain: bool = False) -> torch.Tensor:
@@ -1081,6 +1080,10 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             if fmha_impl is not None and hasattr(fmha_impl, "sched_meta_cache")
             else SimpleNamespace(sched_meta_cache={})
         )
+        try:
+            expert_token_counts = inputs.expert_token_counts
+        except AttributeError:
+            expert_token_counts = None
         return self._forward_layers(
             query_ids,
             query_positions,
@@ -1089,7 +1092,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             block_table,
             tokens_per_block,
             graph_metadata,
-            expert_token_counts=inputs.expert_token_counts,
+            expert_token_counts=expert_token_counts,
         )
 
     def compute_draft_hidden_states(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1113,6 +1116,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         hidden_logits = torch.mm(
             head_hidden.float(), self._dspark_confidence_hidden_weight.t()
         )
+        from rtp_llm.ops.compute_ops import PyModelOutputs
+
         outputs = PyModelOutputs(self.v4.norm(head_hidden))
         outputs.dspark_confidence_hidden_logits = hidden_logits
         return outputs
@@ -1164,6 +1169,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
     ) -> PyModelOutputs:
         device = self._forward_device()
         if getattr(self, "kv_cache", None) is None:
+            from rtp_llm.ops.compute_ops import PyModelOutputs
+
             return PyModelOutputs(
                 torch.zeros(
                     (0, int(self._v4_args.dim)),

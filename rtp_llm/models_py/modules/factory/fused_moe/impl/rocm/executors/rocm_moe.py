@@ -284,21 +284,18 @@ class RocmExpertsFp8PerChannel(FusedMoeExpertExecutor):
             # AITER's shuffle_weight marks its output tensors with
             # is_shuffled=True, and aiter's own fused_moe dispatch reads that
             # marker.  Verify instead of stamping: a missing marker means the
-            # weights either never went through shuffle_moe_weight or lost the
-            # attribute during registration, and running the deterministic
-            # route-local stage2 on a wrong-layout tensor would compute
-            # silently wrong values.
+            # weights either never went through prepare_moe_weight_layout or
+            # lost the attribute during registration, and running the
+            # deterministic route-local stage2 on a wrong-layout tensor would
+            # compute silently wrong values.
             if not (
                 getattr(self.w1, "is_shuffled", False)
                 and getattr(self.w2, "is_shuffled", False)
             ):
                 raise RuntimeError(
                     "RTP_LLM_ROCM_FP8_MOE_DETERMINISTIC_REDUCE=1 requires MoE "
-                    "weights processed by shuffle_moe_weight (AITER preshuffle "
-                    "layout), but w1/w2 lack the is_shuffled marker. Re-dump "
-                    "ft-style weights with the current weights_convert so the "
-                    "index carries moe_weights_preshuffled; the replay path "
-                    "restores the marker from it"
+                    "weights processed by prepare_moe_weight_layout (AITER "
+                    "preshuffle layout), but w1/w2 lack the is_shuffled marker"
                 )
 
             # Fail closed at construction time when the loaded workload matches

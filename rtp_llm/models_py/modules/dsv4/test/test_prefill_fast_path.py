@@ -448,8 +448,10 @@ class PrefillFastPathTest(_PrefillForwardTestBase):
                     expert_token_counts=None,
                 )
 
+                original_forward_prefill = prefill_forward.forward_prefill
+
                 def forward_prefill(v4, kv_cache, parallelism, inputs, **kwargs):
-                    return prefill_forward.forward_prefill(
+                    return original_forward_prefill(
                         v4, None, parallelism, inputs, **kwargs
                     )
 
@@ -468,7 +470,7 @@ class PrefillFastPathTest(_PrefillForwardTestBase):
                     "primary_attention_inputs",
                     return_value=inputs.attention_inputs,
                 ), patch.object(
-                    model_module, "forward_prefill", side_effect=forward_prefill
+                    prefill_forward, "forward_prefill", side_effect=forward_prefill
                 ), torch.profiler.profile(
                     activities=[torch.profiler.ProfilerActivity.CPU]
                 ) as prof:

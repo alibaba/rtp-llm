@@ -10,7 +10,7 @@ mock per-layer KV cache before wiring into RTP-LLM's GptModelBase.
 import copy
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -109,6 +109,8 @@ class V4Args:
     fp8_kv_cache: bool = True
     # V4.1 uses delayed mHC readout and a distinct compressed attention layout.
     v41_config: Optional[Dict] = None
+    checkpoint_layer_prefix: str = "layers"
+    vision_router_bias_layers: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     # Routed storage and dispatch capacity; gate scores retain the logical count.
     n_physical_experts: Optional[int] = None
 

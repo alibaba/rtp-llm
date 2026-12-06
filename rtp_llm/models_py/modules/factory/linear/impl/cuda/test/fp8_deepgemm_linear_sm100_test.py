@@ -17,9 +17,5 @@ class CudaFp8DeepGEMMLinearSM100Test(
         self.assertTrue(is_deep_gemm_e8m0_used())
 
 
-class OnlineLinearAttentionTPTest(online_tests.OnlineLinearAttentionTPTest):
-    pass
-
-
 if __name__ == "__main__":
     unittest.main()

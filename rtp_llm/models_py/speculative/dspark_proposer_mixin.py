@@ -36,12 +36,14 @@ sampler using each request's real sampling parameters.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import primary_attention_inputs
-from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 
 
 def optional_tensor(value: Any) -> Optional[torch.Tensor]:
@@ -238,6 +240,8 @@ class DSparkProposerMixin:
 
     def compute_draft_outputs(self, hidden: torch.Tensor) -> PyModelOutputs:
         """Build proposal outputs, with optional model-specific side outputs."""
+        from rtp_llm.ops.compute_ops import PyModelOutputs
+
         return PyModelOutputs(self.compute_draft_hidden_states(hidden))
 
     # ------------------------------------------------------------------
@@ -249,6 +253,8 @@ class DSparkProposerMixin:
     ) -> PyModelOutputs:
         """Zero-filled normalized hidden states with serving geometry."""
         width = self._dspark_query_width
+        from rtp_llm.ops.compute_ops import PyModelOutputs
+
         return PyModelOutputs(
             torch.zeros(
                 (batch_size * width, self._dspark_hidden_dim),
@@ -289,6 +295,8 @@ class DSparkProposerMixin:
         hidden = optional_tensor(getattr(inputs, "input_hiddens", None))
 
         def _empty_outputs() -> PyModelOutputs:
+            from rtp_llm.ops.compute_ops import PyModelOutputs
+
             return PyModelOutputs(
                 torch.zeros(
                     (0, self._dspark_hidden_dim),
@@ -362,6 +370,8 @@ class DSparkProposerMixin:
         )
         # The fixed-width commit CUDA graph owns a row-aligned output buffer even
         # though the executor only needs this call's KV-cache side effect.
+        from rtp_llm.ops.compute_ops import PyModelOutputs
+
         return PyModelOutputs(main_x)
 
     def run_propose_step(

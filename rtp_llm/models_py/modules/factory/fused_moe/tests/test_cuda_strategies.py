@@ -1,18 +1,23 @@
 """CUDA strategy tests"""
 
 import unittest
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
+
+import torch
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
     CompressedW8A8Int8PerChannelQuantConfig,
     Fp8BlockWiseQuantConfig,
     Fp8DynamicPerTensorQuantConfig,
+    Int8PerTensorQuantConfig,
     MXFp4QuarkQuantConfig,
     W4a8Int4PerChannelQuantConfig,
 )
 from rtp_llm.device.device_type import DeviceType
+from rtp_llm.models_py.layers.moe_experts import BaseMoEExperts
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
@@ -40,6 +45,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.rocm.strategy.ep import (
 from rtp_llm.models_py.modules.factory.fused_moe.utils.condition_checker import (
     ConditionChecker,
 )
+from rtp_llm.models_py.quant_methods.base import QuantizationConfig
 from rtp_llm.ops import CPRotateMethod, MoeConfig, ParallelismConfig
 
 
@@ -154,6 +160,129 @@ def create_moe_config_adapter(
         moe_config=moe_config,
         enable_cuda_graph=enable_cuda_graph,
     )
+
+
+class TestExcludedExpertExecution(unittest.TestCase):
+    def test_low_latency_layers_share_engine_capacity_not_layer_quantizer(self):
+        from rtp_llm.models_py.distributed.deepep_wrapper import (
+            DeepEPMode,
+            DeepEPWrapper,
+            init_deepep_wrapper,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
+            FusedMoEQuantConfig,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.deepep_low_latency_router import (
+            DeepEpLowLatencyRouter,
+        )
+        from rtp_llm.ops import SpeculativeType
+
+        model = create_model_config_without_quant()
+        model.hidden_size, model.expert_num, model.moe_k = 2048, 8, 2
+        pc = create_parallelism_config(ep_size=8, dp_size=8)
+        pc.world_size = 8
+        moe = create_moe_config(use_deepep_low_latency=True)
+        moe.ll_num_max_token = 32
+        engine = SimpleNamespace(
+            hw_kernel_config=None,
+            parallelism_config=pc,
+            moe_config=moe,
+            runtime_config=SimpleNamespace(max_generate_batch_size=32),
+            sp_config=SimpleNamespace(type=SpeculativeType.NONE),
+        )
+        for patterns, expected in (([], 32), (["experts"], 64)):
+            with self.subTest(patterns=patterns):
+                source = CompressedW8A8Int8PerChannelQuantConfig(
+                    ignore_patterns=patterns
+                )
+                model.quant_config = source
+                with patch.object(
+                    DeepEPWrapper, "supported", return_value=True
+                ), patch.object(DeepEPWrapper, "create") as create:
+                    init_deepep_wrapper(engine, model)
+                allocation = create.call_args.args[0]
+                self.assertEqual(allocation.ll_num_max_token_per_rank, expected)
+                with patch.object(
+                    DeepEPWrapper,
+                    "_init_deepep_buffer",
+                    return_value=(DeepEPMode.LOW_LATENCY, object()),
+                ):
+                    wrapper = DeepEPWrapper(None, allocation)
+                with patch.object(DeepEPWrapper, "_initialized", True), patch.object(
+                    DeepEPWrapper, "_instance", wrapper
+                ):
+                    for layer_quant in ((source, None) if patterns else (source,)):
+                        model.quant_config = layer_quant
+                        adapter = MoEConfigAdapter(model, pc, moe, layer_quant)
+                        router = DeepEpLowLatencyRouter(adapter, FusedMoEQuantConfig())
+                        self.assertEqual(
+                            router._num_max_dispatch_tokens_per_rank, expected
+                        )
+                        self.assertIs(adapter.quant_config, layer_quant)
+                    moe.ll_num_max_token = 31
+                    with self.assertRaisesRegex(RuntimeError, "different config"):
+                        DeepEPWrapper.get_instance(MoEConfigAdapter(model, pc, moe))
+                    moe.ll_num_max_token = 32
+
+    def test_floating_experts_in_quantized_models_match_unquantized_forward(self):
+        model = create_model_config_without_quant()
+        model.num_layers = 1
+        model.hidden_size = model.moe_inter_size = 128
+        model.expert_num, model.moe_k = 2, 1
+        model.data_type, model.activation_type = "bf16", "SiGLU"
+        x = torch.ones(2, 128, dtype=torch.bfloat16, device="cuda")
+        weights = {
+            f"{i}.{projection}.weight": (i + 1) * torch.eye(128, dtype=x.dtype)
+            for i in range(2)
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
+        reference = None
+        for source, ignored in (
+            (None, []),
+            (Int8PerTensorQuantConfig(), []),
+            (Fp8BlockWiseQuantConfig(), ["experts"]),
+            (CompressedW8A8Int8PerChannelQuantConfig(), ["experts"]),
+        ):
+            with self.subTest(source=type(source).__name__):
+                model.quant_config = source
+                quant = (
+                    QuantizationConfig(
+                        source.get_method(), source, ignored_layers=ignored
+                    )
+                    if source is not None
+                    else None
+                )
+                experts = BaseMoEExperts(
+                    num_experts=2,
+                    top_k=1,
+                    hidden_size=128,
+                    moe_intermediate_size=128,
+                    tp_size=1,
+                    tp_rank=0,
+                    ep_size=1,
+                    ep_rank=0,
+                    params_dtype=x.dtype,
+                    model_config=model,
+                    parallelism_config=create_parallelism_config(),
+                    moe_config=create_moe_config(),
+                    quant_config=quant,
+                    layer_idx=0,
+                )
+                experts.load_weights(weights)
+                experts.cuda().process_weights_after_loading()
+                result = experts(
+                    x,
+                    torch.ones(2, 1, device=x.device),
+                    torch.arange(2, dtype=experts.topk_ids_dtype, device=x.device)
+                    .unsqueeze(1),
+                )
+                self.assertIs(model.quant_config, source)
+                if source is None:
+                    self.assertTrue(torch.isfinite(result).all())
+                    self.assertTrue((result[1] > result[0]).all())
+                    reference = result
+                else:
+                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 class TestCudaNoQuantFallbackStrategies(unittest.TestCase):

@@ -655,10 +655,9 @@ WarmUpResult NormalEngine::warmUp(const EngineInitParams& params) {
 std::shared_ptr<GenerateInput> NormalEngine::makeFakeInput(size_t seq_len) {
     std::shared_ptr<GenerateInput> fake_input = make_shared<GenerateInput>();
     fake_input->generate_config               = make_shared<GenerateConfig>();
-    size_t token_size                         = model_config_.embedding_size ?
-                                                    std::min(model_config_.embedding_size, model_config_.vocab_size) :
-                                                    model_config_.vocab_size;
-    fake_input->input_ids              = torch::randint(0, (int64_t)token_size, {(int64_t)seq_len}, torch::kInt32);
+    const auto token_size = model_config_.syntheticPromptVocabSize();
+    RTP_LLM_CHECK_WITH_INFO(token_size > 0, "warmup prompt token range must be positive");
+    fake_input->input_ids              = torch::randint(0, token_size, {(int64_t)seq_len}, torch::kInt32);
     fake_input->begin_time_us          = autil::TimeUtility::currentTimeInMicroSeconds();
     fake_input->generate_config->top_k = 1;
 
@@ -1700,11 +1699,11 @@ bool NormalEngine::isMTPEagle() {
     // draft ownership (EngineBase contract): a PP decode instance admits
     // requests on its first stage, where no local draft model exists, so they
     // must read the global sp_config instead of propose_params_.
-    return sp_config.type == SP_TYPE_MTP || sp_config.type == SP_TYPE_EAGLE || isBlockDraftType(sp_config.type);
+    return sp_config.type == SP_TYPE_MTP || isEagle() || isBlockDraftType(sp_config.type);
 }
 
 bool NormalEngine::isEagle() {
-    return sp_config.type == SP_TYPE_EAGLE;
+    return sp_config.type == SP_TYPE_EAGLE || sp_config.type == SP_TYPE_EAGLE3;
 }
 
 bool NormalEngine::isDSpark() {

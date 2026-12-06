@@ -42,9 +42,17 @@ import torch.nn as nn
 
 from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
 from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
-from rtp_llm.ops.compute_ops import rtp_llm_ops
+from rtp_llm.models_py.modules.dsv4 import native_ops as rtp_llm_ops
 
-_CUBLAS_GEMM_BF16_BF16_FP32 = getattr(rtp_llm_ops, "cublas_gemm_bf16_bf16_fp32", None)
+
+def _cublas_gemm_bf16_bf16_fp32(x, weight):
+    try:
+        op = rtp_llm_ops.cublas_gemm_bf16_bf16_fp32
+    except AttributeError:
+        op = None
+    if op is None:
+        raise RuntimeError("cublas_gemm_bf16_bf16_fp32 op is not built")
+    return op(x, weight)
 
 
 def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -53,12 +61,9 @@ def _linear_bf16_bf16_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     assert weight.dtype == torch.bfloat16, f"expected BF16 weight, got {weight.dtype}"
     assert x.is_contiguous(), "expected contiguous input"
     assert weight.is_contiguous(), "expected contiguous weight"
-    assert (
-        _CUBLAS_GEMM_BF16_BF16_FP32 is not None
-    ), "cublas_gemm_bf16_bf16_fp32 op is not built"
     leading_shape = x.shape[:-1]
     x_2d = x.reshape(-1, x.shape[-1])
-    out_2d = _CUBLAS_GEMM_BF16_BF16_FP32(x_2d, weight)
+    out_2d = _cublas_gemm_bf16_bf16_fp32(x_2d, weight)
     return out_2d.reshape(*leading_shape, weight.shape[0])
 
 
@@ -500,8 +505,8 @@ class CompressorFP8(PoolBackedModule):
         self.ape = nn.Parameter(
             compressor_weights["ape"].float().contiguous(), requires_grad=False
         )
-        self.wkv = nn.Linear(dim, coff * head_dim, bias=False)
-        self.wgate = nn.Linear(dim, coff * head_dim, bias=False)
+        self.wkv = nn.Linear(dim, coff * head_dim, bias=False, device="meta")
+        self.wgate = nn.Linear(dim, coff * head_dim, bias=False, device="meta")
         with torch.no_grad():
             self.wkv.weight = nn.Parameter(
                 compressor_weights["wkv"].to(torch.bfloat16), requires_grad=False
@@ -511,8 +516,7 @@ class CompressorFP8(PoolBackedModule):
             )
         self.norm = _CompressorNorm(head_dim)
         self.norm.weight = nn.Parameter(
-            compressor_weights["norm"].to(torch.bfloat16),
-            requires_grad=False,
+            compressor_weights["norm"].to(torch.bfloat16), requires_grad=False
         )
 
         # Fuse wkv + wgate into one bf16 weight matrix; saves one
@@ -549,8 +553,10 @@ class CompressorFP8(PoolBackedModule):
             ).contiguous()
             self._wkv_wgate_fused = fused
             out_dim = coff * self.head_dim
-            self.wkv.weight = nn.Parameter(fused[:out_dim], requires_grad=False)
-            self.wgate.weight = nn.Parameter(fused[out_dim:], requires_grad=False)
+            # Keep the Parameter identities tracked by NewLoader completeness
+            # and online update consumers; the kernel sees the same storage.
+            self.wkv.weight.data = fused[:out_dim]
+            self.wgate.weight.data = fused[out_dim:]
 
     # ----------------------------------------------------------------------
     # Compatibility shims (kept to match the BF16 ``Compressor`` API surface

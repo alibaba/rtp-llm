@@ -14,9 +14,9 @@ ExpertBalancer::ExpertBalancer(const std::optional<MoeConfigs>& moe, const GptMo
     is_normal_engine_(params.parallelism_config.role_type == RoleType::PDFUSION),
     sync_prompt_phase_(is_normal_engine_ && params.parallelism_config.dp_size > 1
                        && params.sp_config.type != SP_TYPE_MTP && params.sp_config.type != SP_TYPE_EAGLE
-                       && params.sp_config.type != SP_TYPE_DSPARK),
+                       && params.sp_config.type != SP_TYPE_EAGLE3 && !isBlockDraftType(params.sp_config.type)),
     metrics_reporter_(params.metrics_reporter) {
-    // NormalEngine::isMTPEagle uses the same three types: its fake streams and
+    // NormalEngine::isMTPEagle uses the same types: its fake streams and
     // MtpExecutor's fixed prefill/decode sequence already align their DP phases.
     c10::InferenceMode guard(true);
     const auto         layers   = params.weights.layers.size();

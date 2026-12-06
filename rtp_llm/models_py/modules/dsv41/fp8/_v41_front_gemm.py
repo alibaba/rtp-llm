@@ -51,7 +51,9 @@ class FrontWeights:
             for old, new in zip(self.tensors, incoming):
                 if old.data_ptr() != new.data_ptr():
                     old.copy_(new)
-        attn.wq_a_wkv.weight, attn.wq_a_wkv.weight_scales, attn.index_weights = self.tensors
+        attn.wq_a_wkv.weight, attn.wq_a_wkv.weight_scales = self.tensors[:2]
+        if attn.index_weights.data_ptr() != self.tensors[2].data_ptr():
+            attn.index_weights = self.tensors[2]
 
 
 def prepare(attn):
@@ -104,9 +106,14 @@ def project(attn, x, *, quantized_input=None, pdl=False):
         return None
     linear = attn.wq_a_wkv
     rows = x.numel() // x.shape[-1]
+    wq_b_owner = attn.wq_b
+    try:
+        wq_b = wq_b_owner.v41_runtime_linear
+    except AttributeError:
+        wq_b = wq_b_owner
     if (rows not in (128, 256, 384, 512) or not x.is_contiguous()
         or not is_supported(linear, x, attn.q_norm, attn.q_lora_rank)
-        or not isinstance(attn.wq_b, V41MXFP8Linear) or attn.q_lora_rank != 1280
+        or not issubclass(type(wq_b), V41MXFP8Linear) or attn.q_lora_rank != 1280
         or os.environ.get("DSV41_FUSED_QUERY_QUANT", "1") != "1"
         or os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower() not in ("auto", "legacy")):
         return None

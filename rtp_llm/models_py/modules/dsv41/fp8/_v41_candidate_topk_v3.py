@@ -9,13 +9,25 @@ import os
 
 import torch
 
-from rtp_llm.models_py.modules.dsv41.fp8.indexer import _TOPK_V3_OK, _get_topk_workspace
-from rtp_llm.ops.compute_ops import rtp_llm_ops
+from rtp_llm.models_py.modules.dsv4 import native_ops as rtp_llm_ops
+from rtp_llm.models_py.modules.dsv41.fp8.indexer import (
+    _TOPK_V3_OK,
+    _get_topk_workspace,
+    _has_topk_v3,
+)
+
+_INITIAL_TOPK_V3_OK = _TOPK_V3_OK
+
+
+def _topk_v3_available() -> bool:
+    if _TOPK_V3_OK != _INITIAL_TOPK_V3_OK:
+        return bool(_TOPK_V3_OK)
+    return bool(_has_topk_v3())
 
 
 def is_available(phase: str, device: torch.device) -> bool:
     return (
-        _TOPK_V3_OK
+        _topk_v3_available()
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
         and torch.version.hip is None

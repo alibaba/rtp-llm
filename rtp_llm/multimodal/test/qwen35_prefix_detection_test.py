@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import torch
 
 from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Moe
-from rtp_llm.models.qwen3_next.qwen3_next_weight import Qwen35MoeWeight
 from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_mixin import (
     Qwen3_5MoeImageEmbedding,
     Qwen3_5MoeVitWeight,
@@ -88,17 +87,6 @@ class Qwen35PrefixDetectionTest(unittest.TestCase):
         self.assertEqual((0, 3), tuple(position_ids[1].shape))
 
     def test_detects_legacy_checkpoint_prefixes(self):
-        llm_weight = object.__new__(Qwen35MoeWeight)
-        llm_weight._has_stacked_ckpt = False
-        llm_weight._process_meta(
-            {},
-            {
-                "mtp.layers.0.input_layernorm.weight",
-                "model.language_model.layers.0.input_layernorm.weight",
-            },
-        )
-        self.assertEqual("model.language_model.", llm_weight.prefix)
-
         vit_weight = object.__new__(Qwen3_5MoeVitWeight)
         vit_weight.detect_ckpt_prefix(
             ["model.visual.blocks.0.norm1.weight"],
@@ -106,21 +94,6 @@ class Qwen35PrefixDetectionTest(unittest.TestCase):
         self.assertEqual("model.visual.", vit_weight._ckpt_prefix)
 
     def test_detects_transformers_540_converted_checkpoint_prefixes(self):
-        llm_weight = object.__new__(Qwen35MoeWeight)
-        llm_weight._has_stacked_ckpt = False
-        llm_weight._process_meta(
-            {},
-            {
-                "model.language_model.language_model.language_model.layers.0.input_layernorm.weight",
-                "model.language_model.language_model.language_model.layers.0.mlp.experts.gate_up_proj",
-            },
-        )
-        self.assertEqual(
-            "model.language_model.language_model.language_model.",
-            llm_weight.prefix,
-        )
-        self.assertTrue(llm_weight._has_stacked_ckpt)
-
         vit_weight = object.__new__(Qwen3_5MoeVitWeight)
         vit_weight.detect_ckpt_prefix(
             ["model.language_model.visual.blocks.0.norm1.weight"],
@@ -138,11 +111,6 @@ class Qwen35PrefixDetectionTest(unittest.TestCase):
         )
 
     def test_raises_when_required_prefix_anchor_is_missing(self):
-        llm_weight = object.__new__(Qwen35MoeWeight)
-        llm_weight._has_stacked_ckpt = False
-        with self.assertRaisesRegex(ValueError, "cannot determine prefix"):
-            llm_weight._process_meta({}, {"mtp.layers.0.input_layernorm.weight"})
-
         vit_weight = object.__new__(Qwen3_5MoeVitWeight)
         with self.assertRaisesRegex(ValueError, "cannot determine visual prefix"):
             vit_weight.detect_ckpt_prefix(["model.text.blocks.0.norm1.weight"])

@@ -15,7 +15,7 @@ Optional fused-Triton fast path for ``score_func='sqrtsoftplus' + non-hash``
 """
 
 import os
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -128,6 +128,7 @@ class Gate(nn.Module):
         n_hash_layers: int = 0,
         vocab_size: int = 0,
         layer_weights: Optional[Dict[str, torch.Tensor]] = None,
+        weight_owner=None,
     ):
         """``layer_weights`` is the framework's per-layer dict
         (``ModelWeights.weights[layer_id]``) keyed by ``W``. Reads
@@ -142,11 +143,24 @@ class Gate(nn.Module):
         self.hash = layer_id < n_hash_layers
         self.fuse_hash_gate = False
         self.vocab_size = int(vocab_size)
+        if layer_weights is not None and weight_owner is not None:
+            raise ValueError("Gate accepts one weight owner, not both loading APIs")
+        if weight_owner is not None:
+            self.weight = weight_owner.router_weight
+            self.bias = None if self.hash else weight_owner.router_bias
+            if self.hash:
+                self.tid2eid = weight_owner.router_tid2eid
+            self.bias_vl = (
+                weight_owner._parameters["router_bias_vl"]
+                if "router_bias_vl" in weight_owner._parameters
+                else None
+            )
+            return
         from rtp_llm.utils.model_weight import W
 
         assert (
             layer_weights is not None
-        ), "Gate requires layer_weights (descriptor path)"
+        ), "Gate requires parameter owner or descriptor weights"
         self.weight = layer_weights[W.moe_gate]
         if self.hash:
             assert vocab_size > 0
@@ -266,7 +280,11 @@ class Gate(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, input_ids: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        input_ids: Optional[torch.Tensor] = None,
+        *,
+        routing_metadata: Optional[Any] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # x: [N, dim] flat.  Empty-batch safe — some paths (DP rank with
         # zero local tokens; F.softplus on certain degenerate shapes)
@@ -325,31 +343,46 @@ class Gate(nn.Module):
             scores = F.softplus(scores).sqrt()
 
         original_scores = scores
-        image_mask = (
-            input_ids.reshape(-1) >= self.vocab_size
-            if self._visual_routing_active() and input_ids is not None
-            else None
-        )
+        visual_active = self._visual_routing_active()
+        if visual_active and routing_metadata is not None:
+            image_mask = routing_metadata.image_mask
+            image_mask_column = routing_metadata.image_mask_column
+        elif visual_active and input_ids is not None:
+            image_mask = input_ids.reshape(-1) >= self.vocab_size
+            image_mask_column = image_mask.unsqueeze(-1)
+        else:
+            image_mask = None
+            image_mask_column = None
         if self.bias is not None:
-            if image_mask is None:
+            if image_mask_column is None:
                 scores = scores + self.bias
             else:
                 scores = scores + torch.where(
-                    image_mask.unsqueeze(-1), self.bias_vl, self.bias
+                    image_mask_column, self.bias_vl, self.bias
                 )
 
         if self.hash:
             assert input_ids is not None
-            flat_ids = input_ids.reshape(-1)
+            flat_ids = (
+                routing_metadata.input_ids
+                if routing_metadata is not None
+                else input_ids.reshape(-1)
+            )
             if image_mask is None:
                 indices = self.tid2eid[flat_ids].long()  # [N, topk]
             else:
-                indices = self.tid2eid[torch.where(image_mask, 0, flat_ids)].long()
+                safe_ids = (
+                    routing_metadata.safe_hash_input_ids
+                    if routing_metadata is not None
+                    and routing_metadata.safe_hash_input_ids is not None
+                    else torch.where(image_mask, 0, flat_ids)
+                )
+                indices = self.tid2eid[safe_ids].long()
                 vision_indices = (original_scores + self.bias_vl).topk(
                     self.topk, dim=-1
                 )[1]
                 indices = torch.where(
-                    image_mask.unsqueeze(-1), vision_indices.long(), indices
+                    image_mask_column, vision_indices.long(), indices
                 )
         else:
             indices = None

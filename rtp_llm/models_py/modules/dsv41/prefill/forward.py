@@ -129,18 +129,18 @@ from rtp_llm.models_py.modules.factory.attention.common import (
 )
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 from rtp_llm.ops import ParallelismConfig
-from rtp_llm.ops.compute_ops import (
-    KVCache,
-    PyAttentionInputs,
-    PyModelInputs,
-    PyModelOutputs,
-)
 
 if TYPE_CHECKING:
     # Kept behind TYPE_CHECKING to avoid an import cycle — ``transformer``
     # doesn't depend on ``prefill`` today but this guard makes that
     # non-load-bearing (module loads fine even if the cycle reappears).
     from rtp_llm.models_py.modules.dsv41.transformer import V4Transformer
+    from rtp_llm.ops.compute_ops import (
+        KVCache,
+        PyAttentionInputs,
+        PyModelInputs,
+        PyModelOutputs,
+    )
 
 
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
@@ -228,6 +228,16 @@ def _prefill_post_boundaries(v4, layer_calls) -> Tuple[Optional[bool], ...]:
         has_delayed_post_connection,
     )
 
+    def _plain_prefill_block(layer) -> bool:
+        cls = type(layer)
+        cls_dict = cls.__dict__
+        return cls is Block or (
+            "_dsv41_native_decode_block" in cls_dict
+            and cls_dict["_dsv41_native_decode_block"] is Block
+            and Block in cls.__bases__
+            and cls._forward_prefill_fast_fp8 is Block._forward_prefill_fast_fp8
+        )
+
     fast_body = Block._forward_prefill_fast_fp8
     boundaries = [
         False if inspect.ismethod(call) and call.__func__ is fast_body else None
@@ -238,8 +248,8 @@ def _prefill_post_boundaries(v4, layer_calls) -> Tuple[Optional[bool], ...]:
             continue
         layer, successor = v4.layers[i], v4.layers[i + 1]
         boundaries[i] = (
-            type(layer) is Block
-            and type(successor) is Block
+            _plain_prefill_block(layer)
+            and _plain_prefill_block(successor)
             and has_delayed_post_connection(layer, successor)
         )
     result = tuple(boundaries)
@@ -990,6 +1000,10 @@ def forward_prefill(
     from rtp_llm.models_py.modules.dsv41._cp_collectives import prefill_cp_collectives
     from rtp_llm.models_py.modules.dsv41.hc.v41_mega_mhc import prefill_mhc_stream
 
+    try:
+        expert_token_counts = inputs.expert_token_counts
+    except AttributeError:
+        expert_token_counts = None
     with (
         prefill_mhc_stream(input_ids.device, reuse_capture=prepare_hidden_fn is None) if input_ids.is_cuda else nullcontext()
     ) as eager, prefill_cp_collectives(v4, input_ids.device, eager):
@@ -1003,6 +1017,8 @@ def forward_prefill(
             attn_inputs=attn,
             prepare_hidden_fn=prepare_hidden_fn,
             allow_ced=permits_ced(inputs),
-            expert_token_counts=inputs.expert_token_counts,
+            expert_token_counts=expert_token_counts,
         )  # [T_total, dim]
+    from rtp_llm.ops.compute_ops import PyModelOutputs
+
     return PyModelOutputs(hidden)

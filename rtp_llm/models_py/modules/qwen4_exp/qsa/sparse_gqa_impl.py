@@ -28,7 +28,7 @@ from typing import Optional, Union
 import torch
 
 from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.attn_factory import (
     AttentionImpl,

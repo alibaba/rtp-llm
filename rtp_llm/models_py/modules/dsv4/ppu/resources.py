@@ -70,27 +70,3 @@ def tp_split_strategies():
             )
         },
     }
-
-
-def configure_weight_splits(info):
-    """Specialize only this PPU model's descriptors, leaving global tables intact."""
-    from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight
-    from rtp_llm.models_py.modules.dsv4.ppu.moe.routed_weight import PpuRoutedWeight
-
-    strategies = tp_split_strategies()
-
-    def configure(weight):
-        if weight.name in strategies:
-            if type(weight) is MoeAtomicWeight:
-                return PpuRoutedWeight(**MoeAtomicWeight.extract_params(PpuRoutedWeight, weight, None))
-            table = getattr(weight, "gpt_style_tp_strategy", None)
-            if table is not None:
-                weight.gpt_style_tp_strategy = {**table, weight.name: strategies[weight.name]}
-        children = getattr(weight, "sub_weights", {})
-        for name, child in children.items():
-            children[name] = configure(child)
-        return weight
-
-    for layer in info.layer_weights:
-        layer[:] = [configure(weight) for weight in layer]
-    info.weights[:] = [configure(weight) for weight in info.weights]

@@ -296,11 +296,12 @@ class TestExpertBalancerStep(unittest.TestCase):
             ("PDFUSION", 1, "none", False),
             ("PDFUSION", 2, "none", True),
             ("PDFUSION", 2, "vanilla", True),
-            ("PDFUSION", 2, "eagle3", True),
             ("PDFUSION", 2, "deterministic", True),
             ("PDFUSION", 2, "mtp", False),
             ("PDFUSION", 2, "eagle", False),
+            ("PDFUSION", 2, "eagle3", False),
             ("PDFUSION", 2, "dspark", False),
+            ("PDFUSION", 2, "dflash", False),
             ("PREFILL", 2, "none", False),
             ("DECODE", 2, "none", False),
         ]

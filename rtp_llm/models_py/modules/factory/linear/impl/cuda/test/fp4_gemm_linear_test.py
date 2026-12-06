@@ -158,9 +158,22 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
 
     def _create_fp4_linear(self, with_bias: bool = True):
         """Helper method to create CudaFp4GEMMLinear instance"""
-        processed_weight, processed_scale = CudaImpl.convert_fp4_gemm_weight_params(
-            self.weight, self.weight_scales
-        )
+        from rtp_llm.models_py.utils.quant_layout import swizzle_nvfp4_scales
+
+        if os.getenv("RTP_LLM_FP4_GEMM_BACKEND", "cutlass") == "trtllm":
+            from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
+
+            processed_weight = shuffle_matrix_a(self.weight.view(torch.uint8), 128)
+            processed_scale = (
+                shuffle_matrix_sf_a(self.weight_scales.view(torch.uint8), 128)
+                .reshape(self.weight_scales.shape)
+                .view(torch.float8_e4m3fn)
+            )
+        else:
+            processed_weight = self.weight
+            processed_scale = swizzle_nvfp4_scales(
+                self.weight_scales.view(torch.float8_e4m3fn)
+            ).cuda()
         return CudaFp4GEMMLinear(
             weight=processed_weight,
             weight_scales=processed_scale,
