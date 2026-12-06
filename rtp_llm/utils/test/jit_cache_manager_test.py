@@ -745,6 +745,32 @@ class ScopeTest(JitCacheTestBase):
         self.assertNotEqual(scope.scope_id, online.scope_id)
         self.assertIn("flashinfer", [item.name for item in online.components])
 
+    def test_flashinfer_scope_tracks_patched_source_location_with_same_cubins(self):
+        cubin = "/cache/flashinfer_cubin/site-packages/flashinfer_cubin/__init__.py"
+        previous = "/cache/flashinfer_python-1.0/site-packages/flashinfer/__init__.py"
+        patched = "/cache/flashinfer_python-1.0__source_digest/site-packages/flashinfer/__init__.py"
+
+        def resolve_at(source):
+            def find_spec(package):
+                return types.SimpleNamespace(
+                    origin=source if package == "flashinfer" else cubin
+                )
+
+            with mock.patch.object(
+                jit.importlib.util, "find_spec", side_effect=find_spec
+            ):
+                return self.resolve()
+
+        old_scope = resolve_at(previous)
+        patched_scope = resolve_at(patched)
+        self.assertNotEqual(old_scope.scope_id, patched_scope.scope_id)
+        self.assertNotEqual(old_scope.root, patched_scope.root)
+        self.assertEqual(patched_scope.scope_id, resolve_at(patched).scope_id)
+        self.assertEqual(
+            [item.name for item in old_scope.components],
+            [item.name for item in patched_scope.components],
+        )
+
     def test_artifact_rules_fork_scope_from_incomplete_old_snapshots(self):
         current = self.scope_id()
         old_components = tuple(
@@ -829,13 +855,23 @@ class ScopeTest(JitCacheTestBase):
 
     def test_setup_env_redirects_and_respects_presets(self):
         os.environ["TRITON_CACHE_DIR"] = str(self.root / "preset")
+        configured = self.root / "configured"
         with _fake_probes():
-            scope = jit.setup_jit_cache_env()
+            scope = jit.setup_jit_cache_env(str(configured))
+        self.assertEqual(scope.root, configured / jit.RTP_JIT_VERSION / scope.scope_id)
         self.assertNotIn("triton", {item.name for item in scope.components})
         self.assertEqual(os.environ["TRITON_CACHE_DIR"], str(self.root / "preset"))
         torch_ext = next(x for x in scope.components if x.name == "torch_extensions")
         self.assertEqual(os.environ["TORCH_EXTENSIONS_DIR"], str(torch_ext.local_dir))
         self.assertIn(scope.scope_id, os.environ["TORCH_EXTENSIONS_DIR"])
+
+    def test_explicit_local_root_rejects_relative_paths(self):
+        with self.assertRaises(cache_env.LocalJitDirectoryError):
+            jit.setup_jit_cache_env("relative")
+
+    def test_explicit_local_root_fails_open_without_a_supported_scope(self):
+        with mock.patch.object(jit, "resolve_scope", return_value=None):
+            self.assertIsNone(jit.setup_jit_cache_env(str(self.root)))
 
     def test_setup_env_manages_blank_component_variable(self):
         os.environ["TRITON_CACHE_DIR"] = ""
@@ -1017,6 +1053,8 @@ class ScopeTest(JitCacheTestBase):
             jit.setup_jit_cache_env.cache_clear()
             with self.assertLogs(level="WARNING") as logs:
                 self.assertIsNone(jit.setup_jit_cache_env())
+            with self.assertRaises(cache_env.LocalJitDirectoryError):
+                jit.setup_jit_cache_env(str(self.root))
             scope.root.chmod(0o700)
         self.assertIn("not shared by its owner", "\n".join(logs.output))
 
@@ -1495,6 +1533,7 @@ class ManagerTest(JitCacheTestBase):
 class BackendTest(JitCacheTestBase):
     def make_configs(self, remote="", world_size=1):
         configs = mock.Mock()
+        configs.jit_config.local_jit_dir = ""
         configs.jit_config.remote_jit_dir = remote
         configs.jit_config.jit_cache_setup_timeout_s = 5
         configs.jit_config.manage_jit_cache = True
@@ -1542,7 +1581,7 @@ class BackendTest(JitCacheTestBase):
             result = backend.start_backend_server(controller, configs, pipe_writer)
         self.assertEqual(result, "served")
         rank_start.assert_called_once_with(
-            controller, configs, 3, pipe_writer, service_draining=None
+            controller, configs, 3, pipe_writer, service_draining=None, scr_manifest=None
         )
         jit_start.assert_not_called()
 
@@ -1603,7 +1642,7 @@ class BackendTest(JitCacheTestBase):
         ), mock.patch.object(
             backend,
             "local_rank_start",
-            side_effect=lambda *_, **kwargs: events.append("rank") or "served",
+            side_effect=lambda *_, **_kwargs: events.append("rank") or "served",
         ), mock.patch.object(
             # A hard exit here would truncate the caller's own teardown.
             backend.os,
@@ -1631,6 +1670,9 @@ class BackendTest(JitCacheTestBase):
 
             def start(self):
                 assert backend.signal.SIGTERM not in handlers
+
+            def start_service(self):
+                assert backend.signal.SIGTERM in handlers
 
         backend_module = types.ModuleType("rtp_llm.server.backend_manager")
         backend_module.BackendManager = FakeBackendManager
@@ -1672,7 +1714,8 @@ class BackendTest(JitCacheTestBase):
                 )
             )
             stack.enter_context(mock.patch.object(backend, "_send_pipe_status", status))
-            backend.local_rank_start(None, configs, pipe_writer=object())
+            backend.local_rank_start(None, configs, pipe_writer=object(), prefill_progress_slot="/tmp/rank0.slot")
+        self.assertEqual(configs.runtime_config.prefill_progress_slot, "/tmp/rank0.slot")
         self.assertEqual(status.call_args[0][1], "success")
         self.assertEqual(events, ["device", "tuning", "backend"])
         self.assertEqual(status.call_args.kwargs["max_seq_len"], 4096)
@@ -1700,7 +1743,7 @@ class BackendTest(JitCacheTestBase):
 
     @staticmethod
     def _fake_create(proc):
-        def fake(_gc, _cfg, _ctx, processes, readers, service_draining=None):
+        def fake(_gc, _cfg, _ctx, processes, readers, *_args, **_kwargs):
             processes.append(proc)
             readers.append(mock.Mock())
 
@@ -1880,7 +1923,6 @@ class TipcTest(JitCacheTestBase):
         for name in ("CXX", "CC", "PYTORCH_NVCC"):
             with self.subTest(name=name):
                 self.assertNotEqual(base, build_args({name: "/toolchain/compiler"}))
-
 
 if __name__ == "__main__":
     unittest.main()

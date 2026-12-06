@@ -24,6 +24,7 @@ public:
     grpc::Status init(const EngineInitParams&                                maga_init_params,
                       std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                       py::object                                             mm_process_engine) override;
+    void startServices() override;
 
     void beginShutdown();
     size_t onflightRequestNum() override;
@@ -47,6 +48,15 @@ public:
 
     ::grpc::Status
     GetPeerInfo(::grpc::ServerContext* context, const GetPeerInfoRequestPB* request, GetPeerInfoResponsePB* response);
+
+public:
+    grpc::Status StartWriteBack(grpc::ServerContext*                       context,
+                                const P2PConnectorStartWriteBackRequestPB* request,
+                                P2PConnectorStartWriteBackResponsePB*      response);
+
+    grpc::Status CancelWriteBack(grpc::ServerContext*                        context,
+                                 const P2PConnectorCancelWriteBackRequestPB* request,
+                                 P2PConnectorStartWriteBackResponsePB*       response);
 
 private:
     std::unique_ptr<PrefillRequestLogger> request_logger_;

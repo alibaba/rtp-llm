@@ -64,7 +64,7 @@ bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks) {
         const size_t need_evict = static_cast<size_t>(required_blocks) - free_blocks;
         if (evict_callback_) {
             if (evict_callback_(need_evict) == 0) {
-                RTP_LLM_LOG_DEBUG("ensure free blocks failed, BTC reclaimed no blocks for tag=%s need=%zu",
+                RTP_LLM_LOG_DEBUG("ensure free blocks failed, BTC evict freed no blocks for tag=%s need=%zu",
                                   tag().c_str(),
                                   need_evict);
                 return false;
@@ -72,10 +72,13 @@ bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks) {
             continue;
         }
 
-        RTP_LLM_LOG_WARNING("ensure free blocks failed, no BlockTree eviction callback for tag=%s, free=%zu, need=%d",
-                            tag().c_str(),
-                            free_blocks,
-                            required_blocks);
+        if (prefixReuseEnabled()) {
+            RTP_LLM_LOG_WARNING(
+                "ensure free blocks failed, no BlockTree eviction callback for tag=%s, free=%zu, need=%d",
+                tag().c_str(),
+                free_blocks,
+                required_blocks);
+        }
         return false;
     }
 

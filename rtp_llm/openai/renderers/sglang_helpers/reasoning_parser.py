@@ -27,6 +27,41 @@ class BaseReasoningFormatDetector:
 
         self._buffer = ""
         self.stripped_think_start = False
+        self.after_think = False
+
+    @property
+    def in_reasoning(self) -> bool:
+        return self._in_reasoning
+
+    @in_reasoning.setter
+    def in_reasoning(self, value: bool) -> None:
+        self._in_reasoning = value
+
+    @property
+    def buffer(self) -> str:
+        return self._buffer
+
+    @buffer.setter
+    def buffer(self, value: str) -> None:
+        self._buffer = value
+
+    def flush_buffer(self) -> StreamingParseResult:
+        """Flush any buffered partial text at end of stream."""
+        remaining = self._buffer
+        self._buffer = ""
+        if not remaining:
+            self.after_think = False
+            return StreamingParseResult()
+        if self._in_reasoning:
+            think_start = self.think_start_token
+            if not self.stripped_think_start and think_start in remaining:
+                remaining = remaining.replace(think_start, "", 1)
+                self.stripped_think_start = True
+            return StreamingParseResult(reasoning_text=remaining)
+        if self.after_think:
+            remaining = remaining.lstrip()
+            self.after_think = False
+        return StreamingParseResult(normal_text=remaining)
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
@@ -246,4 +281,21 @@ class ReasoningParser:
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, str]:
         """Streaming call: incremental parsing"""
         ret = self.detector.parse_streaming_increment(chunk_text)
+        return ret.reasoning_text, ret.normal_text
+
+    @property
+    def in_reasoning(self) -> bool:
+        return self.detector.in_reasoning
+
+    @property
+    def buffer(self) -> str:
+        return self.detector.buffer
+
+    @property
+    def after_think(self) -> bool:
+        return self.detector.after_think
+
+    def flush_stream(self) -> Tuple[str, str]:
+        """Flush any buffered partial reasoning or normal text at EOS."""
+        ret = self.detector.flush_buffer()
         return ret.reasoning_text, ret.normal_text

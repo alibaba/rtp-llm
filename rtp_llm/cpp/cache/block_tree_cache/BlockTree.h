@@ -45,7 +45,6 @@ struct BlockTreeInsertResult {
     // Number of logical GroupSetResources the tree took BLOCK_CACHE ownership of.
     size_t accepted_resource_count{0};
     size_t resident_prefix_length{0};
-    bool hard_stop{false};
 };
 
 struct BlockTreeNodeRangeResult {
@@ -64,10 +63,12 @@ public:
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
+    // Normal inserts account the visited path; writeback only leaves new nodes unaccounted.
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     bool                                              is_writeback = false);
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
@@ -117,7 +118,8 @@ private:
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         bool                                              is_writeback);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);
@@ -128,7 +130,7 @@ private:
     ReusableGroupLocations                reusable_group_locations_;
     std::unique_ptr<TreeNode>             root_;
     std::deque<std::unique_ptr<TreeNode>> node_pool_;
-    std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>> pending_node_pool_;
+    std::unordered_map<TreeNode*, std::unique_ptr<TreeNode>> pending_node_pool_;
     // Indexed together with node_pool_ for contiguous snapshot copies.
     CacheKeysType cache_keys_;
     int64_t       key_version_{-1};

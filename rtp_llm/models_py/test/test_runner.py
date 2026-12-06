@@ -5,8 +5,12 @@ import os
 import sys
 import unittest
 
+from rtp_llm.test.utils import hang_watchdog
+
 
 def main():
+    # gpu_lock owns the timeout; preserve its SIGUSR1 diagnostic request.
+    hang_watchdog.install(seconds=0)
     module_name, *selectors = sys.argv[1:]
     gpu_count = int(os.environ.get("GPU_COUNT", "0"))
     if not gpu_count:

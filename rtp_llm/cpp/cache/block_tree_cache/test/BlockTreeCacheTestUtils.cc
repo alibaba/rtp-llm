@@ -225,6 +225,20 @@ BlockIdxType poolMalloc(IBlockPool& pool) {
     return block_transfer_engine_test::poolMalloc(pool);
 }
 
+std::optional<BlockIdList>
+allocateBlocksForTest(GroupSet& group_set, size_t count, Tier tier, BlockTreeRefType ref_type) {
+    auto* pool = group_set.hostOrDiskPool(tier);
+    if (!pool) {
+        return std::nullopt;
+    }
+    return pool->reserveTreeBlocks(count, ref_type);
+}
+
+BlockIdxType allocateBlockForTest(GroupSet& group_set, Tier tier, BlockTreeRefType ref_type) {
+    const auto blocks = allocateBlocksForTest(group_set, 1, tier, ref_type);
+    return blocks ? blocks->front() : NULL_BLOCK_IDX;
+}
+
 MultiNodeBlocks allocateDeviceBlocksForTest(GroupSet& group_set, size_t count) {
     MultiNodeBlocks resource(count);
     for (const auto& pool : group_set.devicePools()) {
@@ -397,7 +411,7 @@ std::shared_ptr<LoadOperation> makeLoadOperationForTest(Tier source_tier, uint64
                                        makeHostPool(1, 1),
                                        makeDiskPool(1, 1, std::make_unique<MemoryDiskBlockIO>()))};
     prepareGroupSetsForTest(groups);
-    const auto source     = groups.front()->allocateSingleBlock(source_tier, BlockTreeRefType::LOAD);
+    const auto source     = allocateBlockForTest(*groups.front(), source_tier, BlockTreeRefType::LOAD);
     auto       descriptor = source_tier == Tier::HOST ? TransferDescriptor::hostToDevice(0, source, {1}) :
                                                         TransferDescriptor::diskToDevice(0, source, {1});
     groups.front()->referenceBlocks(MultiNodeResource{0, Tier::DEVICE, {{nullptr, descriptor.target_blocks}}},
@@ -446,7 +460,7 @@ void prepareGroupSets(std::vector<GroupSetPtr>& group_sets) {
 
     auto topology = block_transfer_engine_test::makeTestTopology(std::move(groups));
     for (size_t group_set_id = 0; group_set_id < group_sets.size(); ++group_set_id) {
-        group_sets[group_set_id]->initialize(group_set_id, topology, {topology->groupTags()[group_set_id]});
+        group_sets[group_set_id]->initialize(group_set_id, topology, {topology->groupTags()[group_set_id]}, {}, 0);
     }
 }
 
@@ -469,10 +483,20 @@ std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
         if (real_gpu) {
             auto layout = block_transfer_engine_test::makeTestBackingLayout(
                 group->payloadBytes(), true, group->usesPhysicalPayloadGeometry());
-            group->initialize(group->groupSetId(), group->topologyPtr(), group->groupTags(), layout);
+            group->initialize(
+                group->groupSetId(), group->topologyPtr(), group->groupTags(), layout, group->evictionBlockBytes());
         }
     }
     return groups;
+}
+
+EvictionTransferBatch chooseTransferVictimsForTest(
+    BlockTreeEvictor& evictor, size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count) {
+    const auto group_type = evictor.tree_->groupSets()[group_set_id]->groupType();
+    auto*      counters =
+        evictor.getEvictionVictimCounters(EvictionVictimTrigger::WATERMARK, source_tier, group_type, /*drop=*/false);
+    return evictor.candidatesFor(group_set_id, source_tier)
+        ->chooseTransferVictims(target_tier, max_victim_count, counters);
 }
 
 void reserveEvictionSourceForTest(BlockTreeEvictor& evictor, const TransferDescriptor& desc) {
@@ -494,11 +518,8 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                                                           std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter,
                                                           RecoveryTestOptions                        recovery) {
     group_sets = workLoopTestGroups(std::move(group_sets));
-    if (config.disk_cache_evict_max_pending_bytes == 0) {
-        config.disk_cache_evict_max_pending_bytes = KVCacheConfig{}.disk_cache_evict_max_pending_bytes;
-    }
     // Fixtures bypass the factory; a full-capacity low watermark suppresses automatic eviction.
-    for (auto* watermark : {&config.watermark_device, &config.watermark_host, &config.watermark_disk}) {
+    for (auto* watermark : {&config.device_watermark, &config.host_watermark, &config.disk_watermark}) {
         if (watermark->low_ratio == 0.0 && watermark->high_ratio == 0.0) {
             *watermark = {1.0, 1.0};
         }
@@ -628,13 +649,13 @@ void BlockTreeCacheTestPeer::setTierWatermarkForTest(BlockTreeCache& cache,
         low_ratio == 0.0 && high_ratio == 0.0 ? TierWatermark{1.0, 1.0} : TierWatermark{low_ratio, high_ratio};
     switch (tier) {
         case Tier::DEVICE:
-            cache.config_.watermark_device = watermark;
+            cache.config_.device_watermark = watermark;
             break;
         case Tier::HOST:
-            cache.config_.watermark_host = watermark;
+            cache.config_.host_watermark = watermark;
             break;
         case Tier::DISK:
-            cache.config_.watermark_disk = watermark;
+            cache.config_.disk_watermark = watermark;
             break;
         default:
             break;
@@ -667,7 +688,7 @@ void BlockTreeCacheTestPeer::markPathMatchedForTest(BlockTreeCache& cache, const
 }
 
 size_t BlockTreeCacheTestPeer::pendingEvictionReleasesForTest(const BlockTreeCache& cache) {
-    std::lock_guard<std::mutex> lock(cache.evictor_.pending_release_mutex_);
+    std::lock_guard<std::mutex> lock(cache.mutex_);
     size_t                      pending = 0;
     for (const auto& [_, count] : cache.evictor_.pending_release_counts_) {
         pending += count;
@@ -676,8 +697,7 @@ size_t BlockTreeCacheTestPeer::pendingEvictionReleasesForTest(const BlockTreeCac
 }
 
 void BlockTreeCacheTestPeer::runMaintenanceForTest(BlockTreeCache& cache) {
-    std::lock_guard<std::mutex> lock(cache.mutex_);
-    cache.checkWatermark();
+    cache.evictor_.checkCapacity();
 }
 
 bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
@@ -689,12 +709,18 @@ bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
         return false;
     }
     if (force_drop) {
-        return cache.evictor_.dropLocked(group_set_id, tier, /*notify_settled=*/true);
+        BlockTreeEvictor::DropBatchContext context;
+        auto                               task = cache.evictor_.chooseDropTask(group_set_id, tier, context);
+        if (!task) {
+            return false;
+        }
+        cache.evictor_.runDropTask(std::move(*task));
+        return true;
     }
-    return cache.evictor_.batchEvictLocked(group_set_id, tier, /*max_victim_count=*/1).madeProgress();
+    return cache.evictor_.batchEvictLocked(group_set_id, tier, /*max_victim_count=*/1);
 }
 
-int BlockTreeCacheTestPeer::reclaimBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier) {
+int BlockTreeCacheTestPeer::dropBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier) {
     std::lock_guard<std::mutex> lock(cache.mutex_);
     if (!cache.config_.isTierEnabled(tier)) {
         return 0;
@@ -704,7 +730,9 @@ int BlockTreeCacheTestPeer::reclaimBlocksForTest(BlockTreeCache& cache, size_t n
     for (size_t attempt = 0; attempt < num_blocks; ++attempt) {
         bool evicted = false;
         for (const GroupSetPtr& group_set : cache.tree_->groupSets()) {
-            if (cache.evictor_.dropLocked(group_set->groupSetId(), tier, /*notify_settled=*/true)) {
+            BlockTreeEvictor::DropBatchContext context;
+            if (auto task = cache.evictor_.chooseDropTask(group_set->groupSetId(), tier, context)) {
+                cache.evictor_.runDropTask(std::move(*task));
                 evicted = true;
                 break;
             }
@@ -1060,11 +1088,11 @@ void FullSWAEnvironment::evictAll(Tier tier) {
     setTierWatermark(tier, 0.0);
 }
 
-void FullSWAEnvironment::reclaimAll() {
+void FullSWAEnvironment::dropAll() {
     releaseRequestRefs();
     for (Tier tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
         for (size_t attempt = 0; attempt < options_.path_length * groups.size() * 4; ++attempt) {
-            if (BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, 1, tier) == 0) {
+            if (BlockTreeCacheTestPeer::dropBlocksForTest(*cache, 1, tier) == 0) {
                 break;
             }
             block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
@@ -1175,7 +1203,7 @@ void FullSWAEnvironment::expectPoolFreeCounts(const std::vector<size_t>& device_
     }
 }
 
-void FullSWAEnvironment::expectFullyReclaimed() const {
+void FullSWAEnvironment::expectAllBlocksFree() const {
     EXPECT_EQ(cache->getStats().tree_node_count, 0u);
     expectPoolFreeCounts(std::vector<size_t>(device_pools.size(), options_.usable_device_blocks),
                          std::vector<size_t>{options_.usable_host_blocks,

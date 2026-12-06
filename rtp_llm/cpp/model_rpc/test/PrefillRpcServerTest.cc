@@ -5,12 +5,17 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <unistd.h>
 
 #include "rtp_llm/cpp/model_rpc/PrefillRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/RemoteRpcServiceImpl.h"
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
+#include "autil/Scope.h"
+#include "rtp_llm/cpp/model_rpc/QueryConverter.h"
+#include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 
 namespace rtp_llm {
 
@@ -356,6 +361,229 @@ bool waitForRegistryEvent(Predicate predicate) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     return predicate();
+}
+
+class BatchCaptureTest: public DeviceTestBase {
+protected:
+    class OneSlotModel: public MockModel {
+    public:
+        using MockModel::MockModel;
+        HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t id, int64_t) override {
+            requests.push_back(id);
+            if (auto held = slot.lock(); held && held->active()) {
+                return {ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "capture slot occupied"};
+            }
+            auto token = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+            slot = token;
+            return HiddenStateCaptureAdmissionResult{std::move(token)};
+        }
+        std::weak_ptr<HiddenStateCaptureReservation> slot;
+        std::vector<int64_t> requests;
+    };
+
+    class CountingEngine: public NormalEngine {
+    public:
+        using NormalEngine::NormalEngine;
+        GenerateStreamPtr makeStream(const std::shared_ptr<GenerateInput>& input) override {
+            made.push_back(input->request_id);
+            return NormalEngine::makeStream(input);
+        }
+        std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+        enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override {
+            auto result = NormalEngine::enqueueMultiple(inputs);
+            for (const auto& stream : result.second) {
+                batch_streams.emplace_back(stream);
+            }
+            return result;
+        }
+        std::vector<int64_t> made;
+        std::vector<std::weak_ptr<GenerateStream>> batch_streams;
+    };
+
+    void startEngine(LocalRpcServer& server, RoleType role, MockModel::ForwardHook forward_hook = {}) {
+        CustomConfig config;
+        config.role_type = role;
+        ModelConfig model_config;
+        RuntimeConfig runtime_config;
+        KVCacheConfig cache_config;
+        auto params = createEngineInitParams(config, model_config, runtime_config, cache_config);
+        params.model_config_.hidden_state_capture_layer_ids = {0};
+        auto previous = std::move(NormalExecutor::test_model_factory);
+        autil::ScopeGuard restore([&] { NormalExecutor::test_model_factory = std::move(previous); });
+        NormalExecutor::test_model_factory = [&](const GptModelInitParams&) {
+            auto model = std::make_unique<OneSlotModel>(model_config.vocab_size, std::move(forward_hook));
+            model_ = model.get();
+            return model;
+        };
+        engine_ = std::make_shared<CountingEngine>(params, nullptr);
+        ASSERT_NE(model_, nullptr);
+        ASSERT_TRUE(engine_->startLoop().ok());
+        server.engine_ = engine_;
+        server.maga_init_params_.model_config_ = params.model_config_;
+        server.maga_init_params_.pd_sep_config.role_type = role;
+        server.meta_ = std::make_shared<RpcServerRuntimeMeta>();
+    }
+
+    static GenerateInputPB capture(int64_t id) {
+        GenerateInputPB input;
+        input.set_request_id(id);
+        input.add_token_ids(1);
+        auto* config = input.mutable_generate_config();
+        config->set_prefill_only(true);
+        config->set_capture_hidden_states(true);
+        config->set_reuse_cache(false);
+        config->set_num_beams(1);
+        config->set_num_return_sequences(1);
+        config->set_timeout_ms(10000);
+        return input;
+    }
+
+    OneSlotModel* model_ = nullptr;
+    std::shared_ptr<CountingEngine> engine_;
+};
+
+TEST_F(BatchCaptureTest, StartupWarmupRunsColdPrefillWithoutDecoding) {
+    class WarmupServer: public PrefillRpcServer {
+    public:
+        bool peer_allowed = true;
+
+    protected:
+        bool isConfiguredWorkerPeer(grpc::ServerContext*) const override {
+            return peer_allowed;
+        }
+    };
+    auto server_ptr = std::make_shared<WarmupServer>();
+    auto& server = *server_ptr;
+    constexpr int    prompt = 3;
+    std::atomic<int> prefill_tokens{0};
+    std::atomic<int> other_forwards{0};
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PREFILL, [&](const GptModelInputs& inputs) {
+        if (!inputs.warmup && !inputs.is_fake_stream) {
+            if (inputs.skip_lm_head && inputs.sequence_lengths.numel() == 0) {
+                prefill_tokens.fetch_add(inputs.combo_tokens.numel());
+            } else {
+                other_forwards.fetch_add(1);
+            }
+        }
+    }));
+    server.maga_init_params_.model_config_.model_type  = "glm_5";
+    server.maga_init_params_.runtime_config.warm_up = true;
+    server.maga_init_params_.runtime_config.model_warm_up = true;
+
+    const char* variable = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE";
+    const char* previous = std::getenv(variable);
+    std::string saved    = previous ? previous : "";
+    auto path = ::testing::TempDir() + "/prefill-startup-warmup-XXXXXX";
+    int fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    autil::ScopeGuard restore([&] {
+        ::unlink(path.c_str());
+        if (previous) {
+            ::setenv(variable, saved.c_str(), 1);
+        } else {
+            ::unsetenv(variable);
+        }
+    });
+    ASSERT_EQ(::setenv(variable, path.c_str(), 1), 0);
+    grpc::ServerContext context;
+    StartupPrefillWarmupRequestPB request;
+    request.set_request_id(301);
+    request.set_input_tokens(prompt);
+    EXPECT_EQ(server.runStartupPrefillWarmup(&context, request).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    ASSERT_EQ(::unlink(path.c_str()), 0);
+    server.peer_allowed = false;
+    EXPECT_EQ(server.runStartupPrefillWarmup(&context, request).error_code(), grpc::StatusCode::PERMISSION_DENIED);
+    server.peer_allowed = true;
+    request.set_input_tokens(1000);
+    ErrorDetailsPB details;
+    auto failure = server.runStartupPrefillWarmup(&context, request);
+    ASSERT_FALSE(failure.ok());
+    ASSERT_TRUE(details.ParseFromString(failure.error_details()));
+    EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN));
+    EXPECT_EQ(prefill_tokens.load(), 0);
+
+    RemoteRpcServiceImpl service;
+    service.prefill_server_ = server_ptr;
+    service.local_server_   = server_ptr;
+    grpc::ServerBuilder builder;
+    int                 port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto rpc_server = builder.BuildAndStart();
+    ASSERT_NE(rpc_server, nullptr);
+    autil::ScopeGuard shutdown([&] { rpc_server->Shutdown(); });
+    auto stub = RpcService::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                                        grpc::InsecureChannelCredentials()));
+    grpc::ClientContext client;
+    client.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
+    EmptyPB response;
+    request.set_input_tokens(prompt);
+    const auto status = stub->RunStartupPrefillWarmup(&client, request, &response);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(prefill_tokens.load(), prompt);
+    EXPECT_EQ(other_forwards.load(), 0);
+}
+
+TEST_F(BatchCaptureTest, FusionBatchPreservesBackpressureAndReleasesRejectedStream) {
+    LocalRpcServer server;
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PDFUSION));
+    BatchGenerateInputPB batch;
+    *batch.add_inputs() = capture(301);
+    *batch.add_inputs() = capture(302);
+    BatchGenerateOutputsPB response;
+    ASSERT_TRUE(server.BatchGenerateCall(nullptr, &batch, &response).ok());
+    EXPECT_EQ(model_->requests, (std::vector<int64_t>{301, 302}));
+    ASSERT_EQ(response.results_size(), 2);
+    ASSERT_TRUE(response.results(0).has_final_output());
+    const auto& output = response.results(0).final_output();
+    EXPECT_EQ(output.request_id(), 301);
+    ASSERT_EQ(output.flatten_output().finished_size(), 1);
+    EXPECT_TRUE(output.flatten_output().finished(0));
+    ASSERT_TRUE(response.results(1).has_error_info());
+    EXPECT_EQ(response.results(1).error_info().error_code(), ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE);
+    EXPECT_EQ(response.results(1).error_info().error_message(), "capture slot occupied");
+
+    ASSERT_EQ(engine_->batch_streams.size(), 2u);
+    EXPECT_TRUE(engine_->batch_streams[1].expired());
+}
+
+TEST_F(BatchCaptureTest, PrefillEnqueueBatchHonorsEarlyCancelWithoutCreatingStreamOrRequestingQuota) {
+    PrefillRpcServer server;
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PREFILL));
+    server.cancel_registry_ = std::make_shared<PDCancelRegistry>(server.meta_);
+    CancelRequestPB cancel;
+    cancel.set_request_id(302);
+    cancel.set_cancel_error_code(static_cast<int64_t>(ErrorCode::CANCELLED));
+    cancel.set_cancel_error_message("cancel arrived before batch");
+    CancelResponsePB ack;
+    ASSERT_TRUE(server.Cancel(nullptr, &cancel, &ack).ok());
+    ASSERT_EQ(ack.status(), CANCEL_STATUS_TOMBSTONED);
+
+    const auto holder = capture(301);
+    const auto stream = engine_->makeStream(QueryConverter::transQuery(&holder));
+    ASSERT_TRUE(stream->hasHiddenStateCaptureReservation());
+    EnqueueBatchRequestPB batch;
+    auto* slot = batch.add_dp_slots();
+    slot->set_dp_rank(0);
+    auto* item = slot->add_requests()->mutable_input();
+    *item = capture(302);
+    auto* config = item->mutable_generate_config();
+    config->set_prefill_only(false);
+    config->set_max_new_tokens(2);
+    config->set_can_use_pd_separation(true);
+
+    EnqueueBatchResponsePB response;
+    ASSERT_TRUE(server.EnqueueBatch(nullptr, &batch, &response).ok());
+    EXPECT_EQ(response.successes_size(), 0);
+    ASSERT_EQ(response.errors_size(), 1);
+    EXPECT_EQ(response.errors(0).request_id(), 302);
+    EXPECT_EQ(response.errors(0).error_info().error_code(), static_cast<int64_t>(ErrorCode::CANCELLED));
+    EXPECT_EQ(response.errors(0).error_info().error_message(), "cancel arrived before batch");
+    EXPECT_TRUE(server.batch_entries_.empty());
+    EXPECT_EQ(engine_->made, (std::vector<int64_t>{301}));
+    EXPECT_TRUE(engine_->batch_streams.empty());
+    EXPECT_EQ(model_->requests, (std::vector<int64_t>{301}));
 }
 }  // namespace
 
@@ -1090,4 +1318,16 @@ TEST(PDCancelRegistryTest, LateAdmissionRetainsOrdinaryCancellationCause) {
     EXPECT_EQ(registry.admit(request, "late109", "", currentTimeMs() + 1000, handle).code(),
               ErrorCode::GENERATE_TIMEOUT);
 }
+TEST(PrefillRpcServerTest, StartWriteBackRejectsMissingEngine) {
+    PrefillRpcServer                     server;
+    grpc::ServerContext                  context;
+    P2PConnectorStartWriteBackRequestPB  request;
+    P2PConnectorStartWriteBackResponsePB response;
+    const auto                           status = server.StartWriteBack(&context, &request, &response);
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(response.error_code(), ErrorCodePB::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED);
+    EXPECT_EQ(response.error_message(), "cache manager is unavailable");
+    EXPECT_TRUE(response.stopped());
+}
+
 }  // namespace rtp_llm

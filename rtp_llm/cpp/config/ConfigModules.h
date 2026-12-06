@@ -13,6 +13,14 @@
 
 namespace rtp_llm {
 
+struct RpcKeepaliveConfig {
+    int time_ms = 10000;
+    int timeout_ms = 5000;
+};
+
+void configureRpcKeepalive(RpcKeepaliveConfig config);
+RpcKeepaliveConfig rpcKeepaliveConfig();
+
 enum class HiddenStateCaptureDtype : int32_t {
     BF16     = 0,
     FP8_E4M3 = 1,
@@ -138,6 +146,7 @@ enum class FMHAType {
 
 struct FMHAConfig {
     bool deterministic_gemm                  = false;
+    bool indexer_native_mtp = true;
     bool enable_flashinfer_trtllm_gen        = true;
     bool enable_flashinfer_trt_fmha_v2       = true;
     bool enable_paged_flashinfer_trt_fmha_v2 = true;
@@ -167,20 +176,25 @@ struct KVCacheConfig {
     std::string                             multi_task_prompt     = "";
     std::string                             multi_task_prompt_str = "";
     std::map<std::string, std::vector<int>> multi_task_prompt_tokens;
-    int64_t                                 reserve_block_ratio           = 5;
-    int64_t                                 memory_cache_size_mb          = 0;
-    int64_t                                 memory_cache_sync_timeout_ms  = 10000;
-    std::string                             disk_cache_paths              = "";
-    int64_t                                 disk_cache_size_mb            = 0;
-    bool                                    disk_cache_buffered_io        = true;
-    int64_t                                 disk_cache_sync_timeout_ms    = 3000;
-    // Evict/store override; -1 inherits the load timeout above.
-    int64_t disk_cache_evict_timeout_ms                     = 3000;
-    int64_t disk_cache_evict_max_pending_bytes              = 100 * 1024 * 1024;
-    int64_t disk_cache_staging_block_count                  = 128;
-    int64_t memory_cache_max_descriptors_per_transfer_batch = 32;
-    int     block_tree_task_pool_size          = 4;
-    int64_t block_tree_transfer_worker_count   = 2;
+    int64_t                                 reserve_block_ratio       = 5;
+    int64_t                                 memory_cache_size_mb      = 0;
+    int64_t                                 device_host_timeout_ms    = 10000;
+    std::string                             disk_cache_paths          = "";
+    int64_t                                 disk_cache_size_mb        = 0;
+    bool                                    disk_cache_buffered_io    = true;
+    int64_t                                 disk_to_device_timeout_ms = 3000;
+    int64_t                                 host_to_disk_timeout_ms   = 3000;
+
+    std::string block_tree_last_tier_evict_strategy               = "on_demand";
+    int64_t     device_cache_evict_max_pending_bytes              = 0;
+    int64_t     memory_cache_max_descriptors_per_transfer_batch   = 32;
+    int64_t     host_cache_evict_max_pending_bytes                = 100 * 1024 * 1024;
+    int64_t     disk_cache_staging_block_count                    = 128;
+    std::optional<int64_t> disk_cache_full_staging_block_count;
+    std::optional<int64_t> disk_cache_swa_staging_block_count;
+    std::optional<int64_t> disk_cache_linear_staging_block_count;
+    int         block_tree_task_pool_size                         = 4;
+    int64_t     block_tree_transfer_worker_count                  = 2;
     int64_t block_tree_business_queue_max_size = 10000;
     int64_t block_tree_transfer_queue_max_size = 10000;
     int64_t block_tree_frozen_force_release_timeout_ms   = 300000;
@@ -352,6 +366,11 @@ struct HWKernelConfig {
     bool             enable_fuse_kernels             = true;
     bool             glm5_cp_opt                     = false;
     bool             enable_glm5_cmp                 = false;
+    bool             indexer_fused_topk              = false;
+    bool glm5_eh_fusion = true;
+    bool glm5_cmp_moe_dual_stream = true;
+    bool fused_router_pad = true;
+    bool             glm5_cp_defer_padded_scatter    = false;
     std::string      to_string() const;
 };
 
@@ -399,7 +418,20 @@ struct SpeculativeExecutionConfig {
     int64_t sp_dspark_mask_token_id = -1;
     // True: gamma query rows, including the anchor prediction. False:
     // one conditioning anchor followed by gamma prediction rows.
-    bool        sp_dspark_sample_from_anchor = true;
+    bool sp_dspark_sample_from_anchor = true;
+    // DeepSeek V4.1 only. observe preserves fixed-width sampling; bounded
+    // verifies a confidence-selected prefix using a budget fixed before draw.
+    std::string sp_dspark_confidence_mode        = "off";
+    double      sp_dspark_confidence_temperature = 1.0;
+    // Average draft positions per request (not including the anchor), or -1
+    // for the full gamma budget. Also the cold-start budget in adaptive mode.
+    int64_t sp_dspark_verify_budget = -1;
+    // dense preserves the legacy physical width; packed computes only each
+    // selected prefix and its anchor in DeepSeek V4.1 decode.
+    std::string sp_dspark_verify_mode = "dense";
+    // fixed uses the configured budget; adaptive chooses it from historical
+    // confidence and measured GPU round times before sampling the next round.
+    std::string sp_dspark_verify_budget_mode = "fixed";
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
 
@@ -431,6 +463,10 @@ struct VitConfig {
 };
 
 struct CacheStoreConfig {
+    bool    p2p_writeback_enable                = false;
+    bool    p2p_writeback_require_device_prefix = true;
+    double  p2p_writeback_max_kv_ratio          = 0.3;
+
     bool    cache_store_rdma_mode               = false;
     int     thread_count                        = 32;
     int     rdma_connect_timeout_ms             = 250;
@@ -451,7 +487,7 @@ struct CacheStoreConfig {
     int64_t p2p_cancelled_keys_ttl_ms           = 3600 * 1000;
     int     cache_store_tcp_anet_rpc_thread_num     = 3;
     int     cache_store_tcp_anet_rpc_queue_num      = 100;
-    int     cache_store_tcp_worker_queue_size        = 500;
+    int     cache_store_tcp_worker_queue_size        = 5000;
     int     rdma_transfer_worker_thread_count        = 16;
     int     rdma_transfer_worker_queue_size           = 100;
     bool    p2p_rdma_enable_h2d_copy                  = false;
@@ -519,14 +555,16 @@ struct GrammarConfig {
     int         compile_queue_size = 2;
     std::string tokenizer_info_json;
     // Total byte cap split between xgrammar's cache and the engine verdict LRU; <=0 = unlimited.
-    int64_t     compiler_cache_bytes = 2L * 1024L * 1024L * 1024L;
+    int64_t compiler_cache_bytes = 2L * 1024L * 1024L * 1024L;
+    // Positive wall-clock budget in ms for each CPU MTP verification or committed update.
+    // Each stage tracks its own streak; three consecutive overruns disable grammar for the stream.
+    int         update_timeout_ms = 10;
     std::string to_string() const;
 };
 
 struct RuntimeConfig {
     int64_t max_generate_batch_size = 1;
 
-    int64_t max_block_size_per_item = 16;
 
     int64_t reserve_runtime_mem_mb = 0;
     bool    warm_up                = false;
@@ -543,9 +581,16 @@ struct RuntimeConfig {
 
     std::string              model_name = "";
     std::vector<std::string> worker_grpc_addrs;
+    // All engine ranks in world-rank order, unlike the TP-only worker addresses.
+    std::vector<std::string> shutdown_worker_grpc_addrs;
     std::vector<std::string> worker_addrs;
 
     std::string specify_gpu_arch = "";
+
+    int64_t torch_cuda_pool_prealloc_mb        = -1;
+    int64_t torch_cuda_pool_prealloc_safety_mb = 8192;
+    // The worker sets its own slot after spawn. It must not be inherited through a config pickle.
+    std::string prefill_progress_slot;
 
     std::string to_string() const;
 };
@@ -698,6 +743,8 @@ struct GrpcMapsConfig {
 struct GrpcConfig: GrpcMapsConfig {
     /// If > 0, passed to gRPC sync server as ``MAX_POLLERS`` (per completion queue).
     int max_server_pollers = 0;
+    int grpc_keepalive_time_ms    = RpcKeepaliveConfig{}.time_ms;
+    int grpc_keepalive_timeout_ms = RpcKeepaliveConfig{}.timeout_ms;
     GrpcConfig() {};
     GrpcConfig(const std::string& json_str);
     std::string to_string() const;

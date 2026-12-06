@@ -59,7 +59,7 @@ public:
     std::optional<P2PRoutingContext> p2pRouting() const override {
         return routing_ctx_;
     }
-    void fillRoutingContext(GenerateStream* stream) {
+    void fillRoutingContext(GenerateStream* stream, uint64_t writeback_kv_step = 0) {
         if (stream && !routing_ctx_.has_value()) {
             auto& routing                   = routing_ctx_.emplace();
             routing.request_id              = stream->streamId();
@@ -70,6 +70,7 @@ public:
             routing.prefill_cp_size         = stream->getPrefillCpSize();
             routing.prefill_pipeline_layout = stream->prefillPipelineLayout();
             routing.decode_needs_compute    = stream->needsDecodeAfterPrefill();
+            routing.writeback_kv_step       = writeback_kv_step;
         }
     }
 
@@ -188,16 +189,22 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                                       payload.remote_reuse_len,
                                       payload.memory_reuse_len,
                                       payload.disk_reuse_len,
-                                      payload.prefill_use_independent_block_pools);
+                                      payload.prefill_use_independent_block_pools,
+                                      payload.writeback_first_use_len);
     }
 
     torch::Tensor probs;
     torch::Tensor hidden;
+#if USING_CUDA || USING_ROCM
+    constexpr bool pin_proposal = true;
+#else
+    constexpr bool pin_proposal = false;
+#endif
     try {
         // A shape such as [0] describes an empty tensor, not a proposal.
         // Decode before checking numel so malformed shapes/bytes still fail.
-        probs  = TensorPbConvert::pbToTorch(payload.propose_probs);
-        hidden = TensorPbConvert::pbToTorch(payload.propose_hidden);
+        probs  = TensorPbConvert::pbToTorch(payload.propose_probs, pin_proposal);
+        hidden = TensorPbConvert::pbToTorch(payload.propose_hidden, pin_proposal);
     } catch (const std::exception& error) {
         stream->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
                                        std::string("invalid P2P speculative tensor: ") + error.what());
@@ -229,12 +236,17 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
             memcpy(output->tokens.data_ptr<int>(),
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
-            // Wire snapshots are CPU-owned; speculative execution consumes device tensors.
+#if USING_CUDA || USING_ROCM
+            // MTP uploads the proposal on its execution stream when this request enters a batch.
+            output->all_probs     = std::move(probs);
+            output->hidden_states = std::move(hidden);
+#else
             output->all_probs     = probs.to(torch::kCUDA);
             output->hidden_states = hidden.to(torch::kCUDA);
             output->tensors_holder.emplace_back(std::move(probs));
             output->tensors_holder.emplace_back(std::move(hidden));
-            stream->setSPOutputBuffer(output);
+#endif
+            stream->setSPOutputBuffer(std::move(output));
         }
     }
 
@@ -430,11 +442,17 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
     int total_blocks = curBlocksNum();
     RTP_LLM_CHECK(nums == total_blocks);
 
+    if (kv_cache_write_event_) {
+        // Cache publication, P2P senders and block reuse can run outside the compute stream.
+        kv_cache_write_event_->synchronize();
+        kv_cache_write_event_.reset();
+    }
     if (total_blocks > 0) {
         const bool side_channel_only = resource_context_.role_type == RoleType::DECODE && stream_->queryPdSep()
                                        && !stream_->needsDecodeAfterPrefill();
-        if (!side_channel_only && reuseCache() && !stream_->hasErrorWithoutLock()
-            && stream_->getStatus() == StreamState::FINISHED) {
+        const bool finished_successfully =
+            !side_channel_only && !stream_->hasErrorWithoutLock() && stream_->getStatus() == StreamState::FINISHED;
+        if (reuseCache() && finished_successfully) {
             const Tier target_tier = insertTarget();
             RTP_LLM_LOG_DEBUG("tryReleaseKVBlock: stream=%ld, inserting cache, curBlocksNum=%d, target_tier=%s",
                               stream_->streamId(),
@@ -444,6 +462,9 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 InsertInfo insert_info{
                     batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
                 insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
+                if (reuse_accounting_done_) {
+                    insert_info.reuse_accounting = std::move(reuse_accounting_);
+                }
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
@@ -454,6 +475,16 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 reuseCache(),
                 stream_->hasErrorWithoutLock(),
                 StreamStateToString(stream_->getStatus()).c_str());
+        }
+
+        if (finished_successfully && writebackEligible()) {
+            MetaImpl meta(false, false, "");
+            meta.fillRoutingContext(stream_, writeback_kv_step_);
+            resource_context_.cache_manager->asyncWriteBack(batch_kv_cache_resource_,
+                                                            stream_->completeTokenIdsPtr(),
+                                                            stream_->inputLength(),
+                                                            stream_->writebackKVReadyTokenCount(),
+                                                            meta);
         }
 
         FreeInfo free_info{batch_kv_cache_resource_, stream_->completeTokenIdsPtr()};
@@ -476,6 +507,7 @@ int StreamCacheResource::estimatePeakNeedBlocks(int                seq_len,
                                                 int                reserve_step,
                                                 int                target_batch_size,
                                                 const std::string& pool_tag) const {
+    configureWritebackRetention();
     return resource_context_.cache_manager->estimatePeakNeedBlocks(batch_kv_cache_resource_,
                                                                    seq_len,
                                                                    common_seq_len,
@@ -510,6 +542,7 @@ void StreamCacheResource::publishReuseLengths(int total, int host, int disk, int
 
 // TODO(xinfei.sxf) 保证这个函数的原子性
 absl::Status StreamCacheResource::initKVBlock() {
+    configureWritebackRetention();
     RTP_LLM_PROFILE_FUNCTION();
     // Decode side: first malloc should NOT use device cache, regardless of runtime config.
     // Follow-up allocations (incrKVBlock) use enableCacheLookup().
@@ -578,10 +611,34 @@ absl::Status StreamCacheResource::initKVBlock() {
     // HOST/DISK reuse is published after the asynchronous load completes.
     publishReuseLengths(result.reuse_len, 0, 0, 0);
     allocator_load_context_ = std::move(result.async_context);
-    return allocator_load_context_ ? absl::OkStatus() : prepareLinearReplayResources();
+    if (!reuse_accounting_done_ && resource_context_.role_type != RoleType::DECODE) {
+        reuse_accounting_ = std::move(result.reuse_accounting);
+    }
+    if (allocator_load_context_) {
+        return absl::OkStatus();
+    }
+    const auto status = prepareLinearReplayResources();
+    if (status.ok()) {
+        finalizeReuseAccounting();
+    }
+    return status;
+}
+
+void StreamCacheResource::finalizeReuseAccounting() {
+    if (reuse_accounting_done_ || resource_context_.role_type == RoleType::DECODE) {
+        return;
+    }
+    const int    tokens           = reuseBlockTokens();
+    const size_t first_use_blocks = reuse_accounting_.unaccountedBlocks(stream_->initialReuseLength() / tokens);
+    stream_->setWritebackFirstUseLength(static_cast<int>(first_use_blocks) * tokens);
+    reuse_accounting_.unaccounted_blocks.resize(first_use_blocks);
+    reuse_accounting_done_ = true;
 }
 
 void StreamCacheResource::clearCacheReuseState() {
+    reuse_accounting_.unaccounted_blocks.clear();
+    reuse_accounting_done_ = false;
+    stream_->setWritebackFirstUseLength(0);
     stream_->setReuseLength(0);
     stream_->setMtpTokenIndex(0);
     stream_->setInitialReuseLength(0);
@@ -710,7 +767,11 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
         return absl::DeadlineExceededError("match-to-ready deadline exceeded");
     }
     if (load_success) {
-        return prepareLinearReplayResources();
+        const auto status = prepareLinearReplayResources();
+        if (status.ok()) {
+            finalizeReuseAccounting();
+        }
+        return status;
     }
     if (linear_checkpoint_hole) {
         return absl::FailedPreconditionError(
@@ -726,6 +787,7 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
         return absl::InternalError("allocator load materialization failed");
     }
     if (resource_context_.role_type == RoleType::PREFILL) {
+        finalizeReuseAccounting();
         return absl::OkStatus();
     }
     const std::string error_text = error.ToString();
@@ -750,18 +812,23 @@ bool StreamCacheResource::deferAllocatorLoadRelease() {
 }
 
 void StreamCacheResource::reportCacheReuseMetrics() {
-    if (stream_->metrics_reporter_ == nullptr || !reuseCache()) {
+    if (stream_->metrics_reporter_ == nullptr) {
         return;
     }
+    cache_reuse_metrics_.writeback_reuse_len =
+        resource_context_.role_type == RoleType::PREFILL ?
+            std::clamp<int64_t>(stream_->writebackFirstUseLength(), 0, std::max(0, stream_->initialReuseLength())) :
+            -1;
     cache_reuse_metrics_.kv_cache_reuse_length            = stream_->initialReuseLength();
     cache_reuse_metrics_.stream_cache_device_reuse_length = stream_->deviceReuseLength();
     cache_reuse_metrics_.stream_cache_memory_reuse_length = stream_->hostReuseLength();
     cache_reuse_metrics_.stream_cache_disk_reuse_length   = stream_->diskReuseLength();
     cache_reuse_metrics_.stream_cache_remote_reuse_length = stream_->remoteReuseLength();
-    cache_reuse_metrics_.report_reuse_metrics             = true;
+    cache_reuse_metrics_.report_reuse_metrics             = reuseCache();
     kmonitor::MetricsTags tags;
-    stream_->metrics_reporter_->report<RtpLLMCacheReuseMetrics, RtpLLMCacheReuseMetricsCollector>(
-        &tags, &cache_reuse_metrics_);
+    auto                  metrics = cache_reuse_metrics_;
+    metrics.report_reuse_lengths  = true;
+    stream_->metrics_reporter_->report<RtpLLMCacheReuseMetrics, RtpLLMCacheReuseMetricsCollector>(&tags, &metrics);
 }
 
 std::optional<absl::Status> StreamCacheResource::pollAllocatorLoad() {
@@ -1190,7 +1257,7 @@ const CacheKeysType& StreamCacheResource::cacheKeys(int32_t batch_id) const {
     return batch_kv_cache_resource_->cacheKeys(batch_id);
 }
 
-void StreamCacheResource::fakeInitKVBlock(size_t reserved_blocks) {
+void StreamCacheResource::fakeInitKVBlock(size_t reserved_blocks, BlockIdxType block_id) {
     fake_inited_ = true;
     batch_kv_cache_resource_->resetBatchSize(stream_->maxBatchSize());
     const auto topology = resource_context_.cache_manager ?
@@ -1199,7 +1266,7 @@ void StreamCacheResource::fakeInitKVBlock(size_t reserved_blocks) {
     batch_kv_cache_resource_->initGroups(topology);
 
     reserved_blocks = std::max(1ul, reserved_blocks);
-    batch_kv_cache_resource_->resizeBlocks(reserved_blocks, 0);
+    batch_kv_cache_resource_->resizeBlocks(reserved_blocks, block_id);
 }
 
 int StreamCacheResource::mallocFailedTimes() const {
@@ -1217,10 +1284,42 @@ void StreamCacheResource::reportMallocRetry() const {
 }
 
 bool StreamCacheResource::reuseCache() const {
-    // AND logic: global REUSE_CACHE=1 AND per-request reuse_cache both must be true.
-    // Per-request field flows frontend → FlexLB → engine via protobuf.
-    return !stream_->generateConfig()->isPrefillOnly() && resource_context_.reuse_cache
-           && (resource_context_.ignore_request_cache_switches || stream_->reuseCache());
+    if (stream_->generateConfig()->isPrefillOnly() || stream_->bypass_cache_for_admitted_capture_) {
+        return false;
+    }
+    return resource_context_.reuse_cache && (resource_context_.ignore_request_cache_switches || stream_->reuseCache());
+}
+
+bool StreamCacheResource::resolveWritebackEnabled(bool                       deployment_enabled,
+                                                  const std::optional<bool>& request_enabled) noexcept {
+    return deployment_enabled && request_enabled.value_or(true);
+}
+
+bool StreamCacheResource::writebackEligible() const {
+    // The HTTP API uses 0 for its default single-sequence response format.
+    if (!stream_ || stream_->isFakeStream() || stream_->hasNumBeams() || stream_->numReturnSequences() > 1
+        || !stream_->needsDecodeAfterPrefill()) {
+        return false;
+    }
+    const auto& generate_config = stream_->generateConfig();
+    if (!generate_config || !resource_context_.cache_manager
+        || !resolveWritebackEnabled(resource_context_.cache_manager->writebackEnabled(),
+                                    generate_config->enable_p2p_writeback)) {
+        return false;
+    }
+    const auto prefill = stream_->prefillAddr();
+    return !prefill.first.empty() && prefill.second != 0 && !stream_->uniqueKey().empty();
+}
+
+void StreamCacheResource::configureWritebackRetention() const {
+    int alignment_tokens = 0;
+    if (writebackEligible()) {
+        const int block_tokens = resource_context_.cache_manager->cacheConfig().seq_size_per_block;
+        const int cp_size      = std::max(1, stream_->getPrefillCpSize());
+        RTP_LLM_CHECK(block_tokens > 0 && cp_size <= std::numeric_limits<int>::max() / block_tokens);
+        alignment_tokens = block_tokens * cp_size;
+    }
+    batch_kv_cache_resource_->setWritebackAlignmentTokens(alignment_tokens);
 }
 
 bool StreamCacheResource::enableMemoryCache() const {

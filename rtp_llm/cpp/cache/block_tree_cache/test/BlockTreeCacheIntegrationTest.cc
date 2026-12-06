@@ -609,15 +609,8 @@ BlockTreeMatchResult makePartialReadyDeviceContext(FullSWAEnvironment& environme
 class OneShotWatermarkTestPeer {
 public:
     static void runDevicePass(BlockTreeCache& cache, double ratio) {
-        ASSERT_EQ(cache.task_pool_->pending_tasks_.load(), 0);
-        {
-            std::lock_guard<std::mutex> lock(cache.mutex_);
-            cache.config_.watermark_host   = {1.0, 1.0};
-            cache.config_.watermark_disk   = {1.0, 1.0};
-            cache.config_.watermark_device = {ratio, std::nextafter(ratio, 1.0)};
-            cache.checkWatermark();
-            cache.config_.watermark_device = {1.0, 1.0};
-        }
+        block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(cache);
+        cache.evictor_.scheduleWatermarkEvictions(Tier::DEVICE, TierWatermark{ratio, std::nextafter(ratio, 1.0)});
         block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(cache);
         EXPECT_EQ(cache.task_pool_->pending_tasks_.load(), 0);
     }
@@ -636,8 +629,8 @@ TEST_F(BlockTreeCacheIntegrationTest, WatermarkChecksLowerTierBeforeUpperTier) {
     BlockTreeCacheConfig config;
     config.enable_host_cache                  = true;
     config.enable_disk_cache                  = true;
-    config.watermark_device                   = {/*low_ratio=*/0.01, /*high_ratio=*/0.02};
-    config.watermark_host                     = {/*low_ratio=*/0.01, /*high_ratio=*/0.02};
+    config.device_watermark                   = {/*low_ratio=*/0.01, /*high_ratio=*/0.02};
+    config.host_watermark                     = {/*low_ratio=*/0.01, /*high_ratio=*/0.02};
     config.task_pool_size                     = 1;
     config.max_descriptors_per_transfer_batch = 1;
 
@@ -650,7 +643,7 @@ TEST_F(BlockTreeCacheIntegrationTest, WatermarkChecksLowerTierBeforeUpperTier) {
 
     const MultiNodeBlocks device_blocks = allocateDeviceBlocksForTest(*group, 1, BlockTreeRefType::CACHE);
     ASSERT_EQ(device_blocks.size(), 1u);
-    const BlockIdxType host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_block));
 
     std::vector<std::vector<GroupSetResource>> device_resources(1, std::vector<GroupSetResource>(1));
@@ -670,10 +663,86 @@ TEST_F(BlockTreeCacheIntegrationTest, WatermarkChecksLowerTierBeforeUpperTier) {
     EXPECT_EQ(descriptors.front().source_tier, Tier::HOST);
     EXPECT_EQ(descriptors.front().target_tier, Tier::DISK);
 
-    BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::DEVICE);
-    BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
-    BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::DISK);
+    BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::DEVICE);
+    BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
+    BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::DISK);
     BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+}
+
+TEST_F(BlockTreeCacheIntegrationTest, DeviceWatermarkEvictsTwoBlocksThroughOneTransferSlot) {
+    auto device = makeDevicePool({{16, 0}}, 4, "device_watermark_one_transfer_slot");
+    auto host   = makeHostPool(16, 2);
+    ASSERT_NE(device, nullptr);
+    ASSERT_NE(host, nullptr);
+    auto                 group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, host, nullptr);
+    BlockTreeCacheConfig config;
+    config.enable_host_cache     = true;
+    config.transfer_worker_count = config.transfer_queue_max_size = config.task_pool_size = 1;
+    config.max_descriptors_per_transfer_batch                                             = 1;
+    auto cache = makeBlockTreeCacheForTest({group}, config);
+    ASSERT_NE(cache, nullptr);
+    for (int64_t key : {1, 2}) {
+        const auto blocks = allocateDeviceBlocksForTest(*group, 1);
+        ASSERT_EQ(blocks.size(), 1u);
+        std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(1));
+        resources[0][0].device_blocks = blocks.front();
+        cache->insert({key}, resources, Tier::DEVICE);
+        device->decRef(blocks.front());
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::DEVICE, 0.01, 0.5);
+    ASSERT_TRUE(cache->task_pool_->submitCompletion([&] {
+        cache->evictor_.checkCapacity();
+        EXPECT_EQ(BlockTreeCacheTestPeer::pendingEvictionReleasesForTest(*cache), 1u);
+        EXPECT_EQ(host->freeBlocksNum(), 1u);
+    }));
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(device->usedBlocksNum(), 0u);
+    EXPECT_EQ(cache->getStats().host_heap_total_size, 2u);
+}
+
+TEST_F(BlockTreeCacheIntegrationTest, QueuedLoadRunsAfterEvictionSettlementBeforeHostWatermarkDrop) {
+    auto device = makeDevicePool({{16, 0}}, 4, "queued_load_host_watermark");
+    auto host   = makeHostPool(16, 2);
+    ASSERT_NE(device, nullptr);
+    ASSERT_NE(host, nullptr);
+    auto                 group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, host, nullptr);
+    BlockTreeCacheConfig config;
+    config.enable_host_cache                  = true;
+    config.last_tier_evict_mode               = LastTierEvictionMode::WATERMARK;
+    config.max_descriptors_per_transfer_batch = 1;
+    config.task_pool_size                     = 1;
+    auto cache                                = makeBlockTreeCacheForTest({group}, config);
+    ASSERT_NE(cache, nullptr);
+    auto engine = std::make_shared<ManuallyCompletedPerRankBlockTransferEngine>(cache->groupSets(), false);
+    ManualTransferCleanupGuard cleanup(engine);
+    engine->enableManualCompletion();
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, engine);
+    for (int64_t key : {1, 2}) {
+        const auto blocks = allocateDeviceBlocksForTest(*group, 1);
+        ASSERT_EQ(blocks.size(), 1u);
+        std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(1));
+        resources[0][0].device_blocks = blocks.front();
+        cache->insert({key}, resources, Tier::DEVICE);
+        device->decRef(blocks.front());
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    ASSERT_TRUE(BlockTreeCacheTestPeer::evictOneForGroupSetForTest(*cache, 0, Tier::DEVICE));
+    ASSERT_TRUE(BlockTreeCacheTestPeer::evictOneForGroupSetForTest(*cache, 0, Tier::DEVICE));
+    ASSERT_TRUE(engine->waitUntilSubmitted(2, kRaceWaitTimeout));
+    waitForCacheTasksToDrain(*cache);
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::HOST, 0.25, 0.75);
+    ASSERT_TRUE(cache->task_pool_->submitCompletion([&] {
+        EXPECT_TRUE(cache->task_pool_->submit(BlockTreeTaskClass::LOAD, [&] {
+            EXPECT_EQ(BlockTreeCacheTestPeer::pendingEvictionReleasesForTest(*cache), 0u);
+            EXPECT_EQ(device->usedBlocksNum(), 0u);
+            EXPECT_EQ(cache->getStats().host_heap_total_size, 2u);
+        }));
+        EXPECT_TRUE(engine->complete(0, ErrorInfo::OkStatus()));
+        EXPECT_TRUE(engine->complete(1, ErrorInfo::OkStatus()));
+    }));
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(host->usedBlocksNum(), 0u);
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, HostDiskOnlyLifecycle) {
@@ -685,8 +754,8 @@ TEST_F(BlockTreeCacheIntegrationTest, HostDiskOnlyLifecycle) {
     auto full     = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, disk_pool);
     auto topology = block_transfer_engine_test::makeTestTopology(
         {block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 256)});
-    full->initialize(0, topology, topology->groupTags());
-    const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    full->initialize(0, topology, topology->groupTags(), {}, 0);
+    const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
     std::vector<GroupSetPtr> groups = {full};
 
@@ -863,8 +932,8 @@ TEST_F(BlockTreeCacheIntegrationTest, OneShotPrimaryFailureDoesNotBlockIndepende
     environment->expectPayloads();
 
     environment->scripted_per_rank_transfer_engine->clear();
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, UncommittedLoadContextReleasesSourceReferences) {
@@ -891,8 +960,8 @@ TEST_F(BlockTreeCacheIntegrationTest, UncommittedLoadContextReleasesSourceRefere
         }
     }
 
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedEvictionContextSettlement) {
@@ -910,7 +979,7 @@ TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedEvictio
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, nullptr);
         auto topology = block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(
             defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, kBlockBytes)});
-        full->initialize(0, topology, topology->groupTags());
+        full->initialize(0, topology, topology->groupTags(), {}, 0);
 
         BlockTreeCacheConfig config;
         config.enable_device_cache  = true;
@@ -986,7 +1055,7 @@ TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedLoadCon
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, disk_pool);
         auto topology = block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(
             defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, kBlockBytes)});
-        full->initialize(0, topology, topology->groupTags());
+        full->initialize(0, topology, topology->groupTags(), {}, 0);
         std::vector<GroupSetPtr> groups = {full};
         BlockTreeCacheConfig     config;
         config.enable_device_cache = true;
@@ -1001,7 +1070,7 @@ TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedLoadCon
         ManualTransferCleanupGuard cleanup_guard(manual_transfer_engine);
         BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, manual_transfer_engine);
 
-        const BlockIdxType source_block = full->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+        const BlockIdxType source_block = allocateBlockForTest(*full, Tier::DISK, BlockTreeRefType::CACHE);
         ASSERT_NE(source_block, NULL_BLOCK_IDX);
         std::vector<std::vector<GroupSetResource>> source_resources(1, std::vector<GroupSetResource>(1));
         source_resources[0][0].disk_block = source_block;
@@ -1123,7 +1192,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightEvictionAndDisca
     PausableTransferReleaseGuard release_guard(pausable_copy);
     BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, pausable_copy);
 
-    const BlockIdxType host_source = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_source = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_source));
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(1));
     resources[0][0].device_blocks = {10};
@@ -1143,11 +1212,11 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightEvictionAndDisca
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::EVICTING);
     const auto before_drop = cache->getKeySnapshot();
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     EXPECT_EQ(cache->tree()->size(), 0u);
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
-    EXPECT_EQ(cache->tree()->pending_node_pool_.at(200).get(), path[1]);
+    EXPECT_EQ(cache->tree()->pending_node_pool_.count(path[1]), 1u);
     EXPECT_EQ(path[1]->parent, nullptr);
     EXPECT_TRUE(path[1]->group_set_resources[0].transfer_detached);
     expectEvictionTimeSamples(metrics_reporter, Tier::DEVICE, "force_drop", 1);
@@ -1161,10 +1230,12 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightEvictionAndDisca
     resources[1][0]               = GroupSetResource{};
     resources[1][0].device_blocks = {12};
     cache->insert({100, 200}, resources, Tier::DEVICE);
-    ASSERT_EQ(cache->tree()->findNode({100, 200}).size(), 1u);
+    const auto replacement = cache->tree()->findNode({100, 200});
+    ASSERT_EQ(replacement.size(), 2u);
+    EXPECT_NE(replacement.back(), path[1]);
     const auto reinserted = cache->getKeySnapshot();
-    EXPECT_EQ(reinserted.keys, (CacheKeysType{100}));
-    EXPECT_EQ(device_pool->refCount(12), 0u);
+    EXPECT_EQ(reinserted.keys, (CacheKeysType{100, 200}));
+    EXPECT_EQ(device_pool->refCount(12), 1u);
 
     pausable_copy->release();
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
@@ -1179,9 +1250,8 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightEvictionAndDisca
     EXPECT_EQ(cache->getKeySnapshot().keys, reinserted.keys);
     EXPECT_EQ(cache->getKeySnapshot().version, reinserted.version);
 
-    cache->insert({100, 200}, resources, Tier::DEVICE);
-    EXPECT_EQ(cache->getKeySnapshot().keys, (CacheKeysType{100, 200}));
-    EXPECT_EQ(cache->tree()->findNode({100, 200}).size(), 2u);
+    EXPECT_EQ(cache->tree()->findNode({100, 200}), replacement);
+    EXPECT_EQ(device_pool->refCount(12), 1u);
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesPendingLoadAndFailsForFallback) {
@@ -1196,7 +1266,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesPendingLoadAndFailsForFa
     auto cache = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full}, config, nullptr, nullptr, metrics_reporter);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType host_source = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_source = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_source));
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(1));
     resources[0][0].device_blocks = {10};
@@ -1211,10 +1281,10 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesPendingLoadAndFailsForFa
     auto path = cache->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::LOAD_PENDING);
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
-    EXPECT_EQ(cache->tree()->pending_node_pool_.at(200).get(), path[1]);
+    EXPECT_EQ(cache->tree()->pending_node_pool_.count(path[1]), 1u);
     EXPECT_TRUE(path[1]->group_set_resources[0].transfer_detached);
     expectEvictionTimeSamples(metrics_reporter, Tier::DEVICE, "force_drop", 1);
     expectEvictionTimeSamples(metrics_reporter, Tier::HOST, "force_drop", 1);
@@ -1265,7 +1335,7 @@ TEST_F(BlockTreeCacheIntegrationTest, AbortDetachedMultiGroupLoadDeletesPendingN
     for (size_t group_set_id = 0; group_set_id < groups.size(); ++group_set_id) {
         resources[0][group_set_id].device_blocks = {10};
         resources[1][group_set_id].host_block =
-            groups[group_set_id]->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            allocateBlockForTest(*groups[group_set_id], Tier::HOST, BlockTreeRefType::CACHE);
         ASSERT_FALSE(isNullBlockIdx(resources[1][group_set_id].host_block));
     }
     ASSERT_TRUE(insertGroupSetResources(*cache, {100, 200}, resources));
@@ -1276,7 +1346,7 @@ TEST_F(BlockTreeCacheIntegrationTest, AbortDetachedMultiGroupLoadDeletesPendingN
     EXPECT_EQ(context->loadDescs()[0].node, context->loadDescs()[1].node);
     releaseRequestRefsForTest(*cache, result.matched_device_resources);
 
-    ASSERT_EQ(cache->evictForGroup("group0", 1), 1);
+    ASSERT_EQ(cache->evictForGroupSet({0, 0}, 1), 1);
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
     const auto after_drop = cache->getKeySnapshot();
     EXPECT_TRUE(after_drop.keys.empty());
@@ -1308,7 +1378,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightLoadAndDiscardsI
     const size_t       device_free_before = device_pool->freeBlocksNum();
     const size_t       host_free_before   = host_pool->freeBlocksNum();
     const BlockIdList  prefix_blocks{10};
-    const BlockIdxType host_source = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_source = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_source));
 
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(1));
@@ -1332,10 +1402,10 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightLoadAndDiscardsI
     auto path = cache->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::LOADING);
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
-    EXPECT_EQ(cache->tree()->pending_node_pool_.at(200).get(), path[1]);
+    EXPECT_EQ(cache->tree()->pending_node_pool_.count(path[1]), 1u);
     EXPECT_TRUE(path[1]->group_set_resources[0].transfer_detached);
     expectEvictionTimeSamples(metrics_reporter, Tier::DEVICE, "force_drop", 1);
     expectEvictionTimeSamples(metrics_reporter, Tier::HOST, "force_drop", 1);
@@ -1391,8 +1461,8 @@ TEST_F(BlockTreeCacheIntegrationTest, EvictorPreservesRequestReferencedBlocksUnt
     EXPECT_TRUE(environment->allResourcesAtTier(Tier::HOST));
     environment->expectPayloads();
     environment->expectPoolFreeCounts({16, 16, 16}, {12, 12}, {16, 16});
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 class BlockTreeCacheEvictionFailureTest: public ::testing::TestWithParam<EvictionFailureStage> {};
@@ -1480,8 +1550,8 @@ TEST_P(BlockTreeCacheEvictionFailureTest, Evictor_EvictionFailure_RestoresSource
     } else {
         environment->expectPoolFreeCounts({16, 16, 16}, {16, 8}, {12, 12});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 INSTANTIATE_TEST_SUITE_P(EvictionFailure,
@@ -1564,8 +1634,8 @@ TEST_F(BlockTreeCacheIntegrationTest, MatchDuringEvictionRetainsSourceAndJoinsLo
             target.first->decRef(target.second);
         }
         block_tree_cache_test::releaseRequestRefsForTest(*environment->cache, during.matched_device_resources);
-        environment->reclaimAll();
-        environment->expectFullyReclaimed();
+        environment->dropAll();
+        environment->expectAllBlocksFree();
     }
 
     // --- H2D load: a second match joins the in-flight copy and reuses its
@@ -1701,8 +1771,8 @@ TEST_F(BlockTreeCacheIntegrationTest, MatchDuringEvictionRetainsSourceAndJoinsLo
         for (const auto& [pool, block] : request_targets) {
             releaseDeviceBlocks(*environment->cache, pool, {block});
         }
-        environment->reclaimAll();
-        environment->expectFullyReclaimed();
+        environment->dropAll();
+        environment->expectAllBlocksFree();
     }
 }
 
@@ -1829,8 +1899,8 @@ TEST_P(JoinedParentSettlementTest, OwnedChildPublishesOnlyAfterJoinedParentSettl
     for (const auto& [pool, block] : request_targets) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 INSTANTIATE_TEST_SUITE_P(ParentSettlement,
@@ -1945,12 +2015,12 @@ TEST_F(BlockTreeCacheIntegrationTest, ReverseEvictionTieredEndToEnd) {
     environment->releaseMatch(rematch);
 
     context.reset();
-    environment->reclaimAll();
+    environment->dropAll();
     for (const auto& [pool, block] : request_targets) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, EvictionExplicitNoneCascadesAtLeafWithoutCopy) {
@@ -2086,7 +2156,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DiskLoadRequestOnlyKeepsDiskResidency) {
     ASSERT_NE(cache, nullptr);
 
     const size_t       disk_free_before = disk_pool->freeBlocksNum();
-    const BlockIdxType source_block     = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+    const BlockIdxType source_block     = allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(source_block));
     std::vector<uint8_t> record(disk_pool->strideBytes(), 0);
     block_transfer_engine_test::encodeTestRecord(record.data(), payload_bytes);
@@ -2135,6 +2205,44 @@ TEST_F(BlockTreeCacheIntegrationTest, DiskLoadRequestOnlyKeepsDiskResidency) {
 }
 
 class BlockTreeCacheLowerTierTest: public ::testing::TestWithParam<Tier> {};
+
+TEST_P(BlockTreeCacheLowerTierTest, LastTierWatermarkContinuesUntilLowWithoutFurtherInserts) {
+    const Tier tier   = GetParam();
+    auto       device = makeDevicePool({{16, 0}}, 8, "last_tier_watermark");
+    auto       host   = makeHostPool(16, 4);
+    auto       disk   = tier == Tier::DISK ? makeDiskPool(16, 4, std::make_unique<MemoryDiskBlockIO>()) : nullptr;
+    ASSERT_NE(device, nullptr);
+    ASSERT_NE(host, nullptr);
+    auto        group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, host, disk);
+    const auto* pool  = group->hostOrDiskPool(tier);
+    ASSERT_NE(pool, nullptr);
+
+    BlockTreeCacheConfig config;
+    config.enable_host_cache                  = true;
+    config.enable_disk_cache                  = tier == Tier::DISK;
+    config.last_tier_evict_mode               = LastTierEvictionMode::WATERMARK;
+    config.max_descriptors_per_transfer_batch = 1;
+    config.task_pool_size                     = 1;
+    auto cache                                = makeBlockTreeCacheForTest({group}, config);
+    ASSERT_NE(cache, nullptr);
+    for (int64_t key = 0; key < 4; ++key) {
+        const auto block = allocateBlockForTest(*group, tier, BlockTreeRefType::CACHE);
+        ASSERT_FALSE(isNullBlockIdx(block));
+        std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(1));
+        resources[0][0].setBlocks(tier, {block});
+        ASSERT_TRUE(insertGroupSetResources(*cache, {key}, resources));
+    }
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    ASSERT_EQ(pool->freeBlocksNum(), 0u);
+
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, tier, 0.25, 0.75);
+    const auto schedule_capacity_check = cache->capacityChangeCallback();
+    schedule_capacity_check();
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    EXPECT_EQ(pool->freeBlocksNum(), 3u);
+    const auto stats = cache->getStats();
+    EXPECT_EQ(tier == Tier::DISK ? stats.disk_heap_total_size : stats.host_heap_total_size, 1u);
+}
 
 TEST_P(BlockTreeCacheLowerTierTest, FullSWA_MatchLowerTierOnlyReturnsContextWithoutPublishing) {
     if (!cudaAvailable()) {
@@ -2205,13 +2313,13 @@ TEST_P(BlockTreeCacheLowerTierTest, FullSWA_MatchLowerTierOnlyReturnsContextWith
     } else {
         environment->expectPoolFreeCounts({12, 12, 14}, {16, 16}, {16, 14});
     }
-    environment->reclaimAll();
+    environment->dropAll();
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*environment->cache);
     for (const auto& [pool, block] : request_targets) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_P(BlockTreeCacheLowerTierTest, TransferExceptionSettlesContextAndReleasesAllWorkerHolds) {
@@ -2403,8 +2511,8 @@ TEST_P(BlockTreeCacheLowerTierTest, SettlementStateMismatchRollsBackWholeBatch) 
     for (const TargetBlockRef& target : target_refs) {
         releaseDeviceBlocks(*environment->cache, target.pool, {target.block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_P(BlockTreeCacheLowerTierTest, AbortCommittedLoadReturnsFalseAndTransferCompletes) {
@@ -2500,8 +2608,8 @@ TEST_P(BlockTreeCacheLowerTierTest, AbortCommittedLoadReturnsFalseAndTransferCom
     for (const auto& [pool, block] : target_blocks) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_P(BlockTreeCacheLowerTierTest, AbortCompletionRaceDoesNotChangeCommittedResult) {
@@ -2583,12 +2691,12 @@ TEST_P(BlockTreeCacheLowerTierTest, AbortCompletionRaceDoesNotChangeCommittedRes
     }
 
     context.reset();
-    environment->reclaimAll();
+    environment->dropAll();
     for (const auto& [pool, block] : target_blocks) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_P(BlockTreeCacheLowerTierTest, TransferExceptionSettlesLoadAndRestoresCandidates) {
@@ -2733,8 +2841,8 @@ TEST_P(BlockTreeCacheLowerTierTest, TransferExceptionSettlesLoadAndRestoresCandi
     for (const auto& [pool, block] : target_blocks) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, DiskLoadDirectTransferExceptionRestoresSource) {
@@ -2826,12 +2934,12 @@ TEST_F(BlockTreeCacheIntegrationTest, DiskLoadDirectTransferExceptionRestoresSou
     ASSERT_NE(retry_context, nullptr);
     retry_context.reset();
     context.reset();
-    environment->reclaimAll();
+    environment->dropAll();
     for (const auto& [pool, block] : target_blocks) {
         releaseDeviceBlocks(*environment->cache, pool, {block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, MixedHostDiskContextAbortRestoresSources) {
@@ -2886,8 +2994,8 @@ TEST_F(BlockTreeCacheIntegrationTest, MixedHostDiskContextAbortRestoresSources) 
         }
     }
     environment->expectPayloads();
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, MixedHostDiskFailureKeepsSuccessfulHostTargets) {
@@ -2974,19 +3082,27 @@ TEST_F(BlockTreeCacheIntegrationTest, MixedHostDiskFailureKeepsSuccessfulHostTar
     ASSERT_TRUE(context->commit());
     context->waitDone();
     BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*environment->cache);
-    const auto completion_events         = completion_profile->finish();
-    size_t     logical_completion_stages = 0;
+    const auto               completion_events = completion_profile->finish();
+    std::vector<std::string> logical_completion_stages;
     for (const auto& event : completion_events) {
         if (event.name.find("scope=business_completion,operation=load") == std::string::npos)
             continue;
-        ++logical_completion_stages;
+        logical_completion_stages.emplace_back(event.record.stage);
         EXPECT_NE(event.name.find("mixed_to_device"), std::string::npos);
         EXPECT_NE(event.name.find("batch=0:" + std::to_string(descriptor_count) + ","), std::string::npos)
             << event.name;
         EXPECT_EQ(event.name.find("incomplete=1"), std::string::npos);
     }
-    // Shared operations no longer need a separate join-registry settlement stage.
-    EXPECT_GE(logical_completion_stages, 9u);
+    std::sort(logical_completion_stages.begin(), logical_completion_stages.end());
+    EXPECT_EQ(logical_completion_stages,
+              (std::vector<std::string>{"completion_cleanup",
+                                        "completion_execute",
+                                        "completion_join_notify",
+                                        "completion_notify",
+                                        "completion_queue_wait",
+                                        "completion_total",
+                                        "completion_tree_update",
+                                        "completion_watermark"}));
     ASSERT_TRUE(context->done());
     EXPECT_FALSE(context->success());
     EXPECT_EQ(environment->scripted_per_rank_transfer_engine->submittedBatchCount(),
@@ -3032,12 +3148,12 @@ TEST_F(BlockTreeCacheIntegrationTest, MixedHostDiskFailureKeepsSuccessfulHostTar
 
     result.async_context.reset();
     context.reset();
-    environment->reclaimAll();
+    environment->dropAll();
     for (const auto& target : target_blocks) {
         releaseDeviceBlocks(*environment->cache, target.pool, {target.block});
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 INSTANTIATE_TEST_SUITE_P(HostAndDisk,
@@ -3090,8 +3206,8 @@ TEST_F(BlockTreeCacheIntegrationTest, FullSWA_MatchPublishesOnlyReadyBoundary) {
     environment->releaseMatch(result);
     context.reset();
     environment->releaseRequestRefs();
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, LoadingHostChildSkipsDeviceParentUntilSettlement) {
@@ -3121,7 +3237,7 @@ TEST_F(BlockTreeCacheIntegrationTest, LoadingHostChildSkipsDeviceParentUntilSett
     MultiNodeBlocks parent_blocks = allocateDeviceBlocksForTest(*full, 1);
     ASSERT_EQ(parent_blocks.size(), 1u);
     ASSERT_EQ(parent_blocks.front().size(), 1u);
-    const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
 
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(1));
@@ -3236,13 +3352,13 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadRequestReleaseKeepsCandidateMemb
     context.reset();
     environment->releaseMatch(result);
     EXPECT_EQ(environment->cache->getStats().device_heap_total_size, device_candidates_after_release);
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
     for (const auto& [pool, block] : device_sources) {
         EXPECT_FALSE(pool->isAllocated(block));
     }
 
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourcesCandidates) {
@@ -3333,9 +3449,9 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourc
     }
     // FULL only checks its primary blocks. Freshly loaded SWA targets lose their
     // CACHE references during the cascade but stay allocated for the request.
-    const auto version_before_reclaim = environment->cache->getKeySnapshot().version;
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
-    EXPECT_GT(environment->cache->getKeySnapshot().version, version_before_reclaim);
+    const auto version_before_drop = environment->cache->getKeySnapshot().version;
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
+    EXPECT_GT(environment->cache->getKeySnapshot().version, version_before_drop);
     EXPECT_EQ(environment->cache->getStats().tree_node_count, tree_nodes_before - 2);
     for (const auto& [pool, block] : request_target_blocks) {
         EXPECT_TRUE(pool->isAllocated(block));
@@ -3345,7 +3461,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourc
         EXPECT_FALSE(pool->isAllocated(block));
     }
     // The ready prefix still has two cached FULL blocks after dropping the suffix.
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
     EXPECT_EQ(environment->cache->getStats().tree_node_count, 0u);
     for (const auto& [pool, block] : device_sources) {
         EXPECT_FALSE(pool->isAllocated(block));
@@ -3355,8 +3471,8 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourc
     EXPECT_TRUE(context->success());
     context.reset();
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*environment->cache);
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 
 TEST_F(BlockTreeCacheIntegrationTest, SparseDisconnectedSWADoesNotPublishVacuousReadyPrefix) {
@@ -3382,7 +3498,7 @@ TEST_F(BlockTreeCacheIntegrationTest, SparseDisconnectedSWADoesNotPublishVacuous
         environment->groups[1]->unreferenceBlocks(device_resource, BlockTreeRefType::CACHE);
         if (path_index >= 2) {
             const BlockIdxType host_block =
-                environment->groups[1]->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+                allocateBlockForTest(*environment->groups[1], Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_NE(host_block, NULL_BLOCK_IDX);
             swa_resource.setBlocks(Tier::HOST, {host_block});
             swa_host_blocks.push_back(host_block);
@@ -3421,8 +3537,8 @@ TEST_F(BlockTreeCacheIntegrationTest, SparseDisconnectedSWADoesNotPublishVacuous
     for (BlockIdxType host_block : swa_host_blocks) {
         EXPECT_EQ(environment->host_pools[1]->treeRefCount(host_block), 1u);
     }
-    environment->reclaimAll();
-    environment->expectFullyReclaimed();
+    environment->dropAll();
+    environment->expectAllBlocksFree();
 }
 }  // namespace
 }  // namespace rtp_llm

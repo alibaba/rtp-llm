@@ -1,4 +1,5 @@
 #pragma once
+#include "rtp_llm/cpp/cache/connector/Meta.h"
 
 #include <atomic>
 #include <cassert>
@@ -33,6 +34,8 @@ using BlockTreeCacheLayoutConstPtr = std::shared_ptr<const BlockTreeCacheLayout>
 class PrefillCacheHitMetricsReporter;
 class KVCacheAllocationWaitState;
 class P2PConnector;
+class WritebackSourceBudget;
+class WritebackStepTracker;
 class Meta;
 class KVCacheEventReporter;
 
@@ -53,6 +56,9 @@ public:
 
     // 初始化和配置相关
     bool init();
+    bool prepare();
+    bool startServices();
+    void updateRuntimeEndpoints(const RuntimeConfig& runtime_config, const std::string& pod_ip);
     bool initialized() const {
         return coordinator_manager_ != nullptr;
     }
@@ -125,6 +131,28 @@ public:
         int layer_id, const std::string& group_tag, int block_id, int partition_count, int partition_id) const;
 
     GroupedCacheLayerLayout allLayerCacheBase() const;
+    // SCR: every owning GPU KV allocation, including speculative caches, must be
+    // registered with the checkpoint so a restore rebinds the captured device memory.
+    std::vector<torch::Tensor> gpuCacheTensors() const {
+        std::vector<torch::Tensor> tensors;
+        if (!coordinator_manager_) {
+            return tensors;
+        }
+        const auto layout = coordinator_manager_->allLayerCacheBase();
+        for (const auto& group_config : layout.topology().groups()) {
+            for (const auto& buffer : layout.group(group_config.tag).layers()) {
+                // Pinned-host groups (CacheMemoryPlacement::HOST_PINNED) are not
+                // device state; registering them would make the checkpoint
+                // consumer reject the whole KV hint.
+                for (const auto* tensor : {&buffer.kv_addr, &buffer.kv_scale_addr}) {
+                    if (tensor->defined() && tensor->is_cuda()) {
+                        tensors.push_back(*tensor);
+                    }
+                }
+            }
+        }
+        return tensors;
+    }
 
     // for main model; grouped layout preserves layers that own multiple cache groups
     GroupedCacheLayerLayout getMainModelGroupedCacheLayerLayout() const;
@@ -152,6 +180,9 @@ public:
     size_t      availableTokensNum() const;
     size_t      totalBlocksNum() const;
     size_t      maxAvailableTokensNum() const;
+    int         maxWarmupInputTokens(int max_input_tokens, int reserve_step) const {
+        return coordinator_manager_->maxWarmupInputTokens(max_input_tokens, reserve_step);
+    }
     KVCacheInfo getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const;
 
     // 系统资源管理
@@ -222,6 +253,27 @@ public:
         return cp_slot_mapper_;
     }
 
+    bool writebackEnabled() const;
+    // Call once per non-skipped Decode model step, from the executor on each TP/PP rank.
+    uint64_t beginWritebackStep();
+    void     publishWritebackStep(uint64_t step, const std::shared_ptr<torch::Event>& event = {});
+
+    std::shared_ptr<AsyncContext> asyncWriteBack(const BatchKVCacheResourcePtr& resource,
+                                                 const CompleteTokenIdsPtr&     tokens,
+                                                 int                            input_length,
+                                                 int                            kv_ready_token_count,
+                                                 const Meta&                    meta) noexcept;
+
+    void handleWrite(const P2PConnectorStartWriteBackRequestPB& request,
+                     P2PConnectorStartWriteBackResponsePB&      response,
+                     std::function<bool()>                      is_cancelled = nullptr);
+
+    void cancelP2PWrite(const P2PConnectorCancelWriteBackRequestPB& request,
+                        P2PConnectorStartWriteBackResponsePB&       response);
+
+    bool hasP2PWriteback() const;
+    void stopWriteback(int64_t steady_deadline_ms = 0);
+
 private:
     void                              initLinearReplayPool();
     std::function<void()>             allocationChangeCallback() const;
@@ -237,12 +289,14 @@ private:
     std::shared_ptr<LinearReplayRetirementQueue> linear_replay_retirement_;
 
     const kmonitor::MetricsReporterPtr metrics_reporter_;
-    const KVCacheConfig                kv_cache_config_;
+    KVCacheConfig                      kv_cache_config_;
     const ParallelismConfig            parallelism_config_;
-    const RuntimeConfig                runtime_config_;
+    RuntimeConfig                      runtime_config_;
     const SpeculativeExecutionConfig   sp_config_;
     const PDSepConfig                  pd_sep_config_;
     const CacheStoreConfig             cache_store_config_;
+    uint64_t                                            writeback_step_ = 0;
+    std::shared_ptr<WritebackStepTracker> writeback_step_tracker_;
     const bool                         use_device_malloc_block_pool_;
     const bool                         warmup_;
     const BlockTreeCacheLayoutConstPtr block_tree_layout_;
@@ -263,6 +317,7 @@ private:
     mutable std::mutex                 cache_status_snapshot_mutex_;
     std::shared_ptr<const KVCacheInfo> cache_status_snapshot_;
     std::shared_ptr<P2PConnector>      p2p_connector_;
+    std::shared_ptr<WritebackSourceBudget> writeback_source_budget_;
     std::string                        p2p_pipeline_layout_;
 
     mutable std::mutex          cache_store_mutex_;

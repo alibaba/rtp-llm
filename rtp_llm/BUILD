@@ -9,6 +9,7 @@ exports_files(
 )
 
 exports_files([
+    "BUILD",
     "ops/libth_transformer_config.pyi",
     "ops/librtp_compute_ops/__init__.pyi",
 ])
@@ -91,11 +92,14 @@ arch_with_version_dep = select({
 })
 
 requirement([
+    "quack-kernels",
+    "flash-attn-4",
     "sentencepiece",
     "transformers",
     "pynvml",
     "tiktoken",
     "protobuf",
+    "grpcio",
     "grpcio-tools",
     "setuptools",
     "Pillow",
@@ -171,18 +175,33 @@ py_library(
 )
 
 py_library(
+    name = "scr_lifecycle",
+    srcs = ["utils/scr/__init__.py", "utils/scr/lifecycle.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "utils",
     srcs = glob([
         "utils/**/*.py",
     ], exclude = _JIT_CACHE_SRCS + _JIT_CACHE_ENV_SRCS + [
+        "utils/numa.py",
         "utils/warmup.py",
+        "utils/torch_extension_lock.py",
+        "utils/scr/__init__.py",
+        "utils/scr/lifecycle.py",
         "utils/test/*.py",
         "utils/test/**/*.py",
+        "utils/scr/test/*.py",
+        "utils/scr/test/**/*.py",
     ]),
     data = glob(["utils/moe_luts/*"]),
     deps = [
         ":request_id_generator",
         ":jit_cache_env",
+        ":torch_extension_lock",
+        ":scr_lifecycle",
+        ":numa",
         ":torch",
         ":safetensors",
         #":decord",
@@ -195,8 +214,19 @@ py_library(
 )
 
 py_library(
+    name = "numa",
+    srcs = ["utils/numa.py"],
+)
+
+py_library(
     name = "warmup",
     srcs = ["utils/warmup.py"],
+)
+
+py_library(
+    name = "torch_extension_lock",
+    srcs = ["utils/torch_extension_lock.py"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -223,8 +253,15 @@ py_library(
         "eplb/*.py",
     ]),
     deps = [
+        ":device",
+        ":torch",
         ":utils",
-    ],
+    ] + select({
+        "@//:using_cuda13_x86": [":deep_ep"],
+        "@//:using_cuda13_arm": [":deep_ep"],
+        "@//:using_cuda": [":deep_ep"],
+        "//conditions:default": [],
+    }) + triton_deps(["triton"]),
 )
 
 py_library(
@@ -335,8 +372,8 @@ py_library(
     }) + select({
         # cuda13 tests use the matching cubins from the pip lock.
         # The jit-cache wheel is installed through Requires-Dist in runtime images.
-        "@//:using_cuda13_x86": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "flash-mla", "fast-hadamard-transform", "tilelang"],
-        "@//:using_cuda13_arm": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "flash-mla", "flash-mla-legacy", "tilelang"],
+        "@//:using_cuda13_x86": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "quack-kernels", "flash-attn-4", "flash-mla", "flash-mla-legacy", "fast-hadamard-transform", "tilelang"],
+        "@//:using_cuda13_arm": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "quack-kernels", "flash-attn-4", "flash-mla", "flash-mla-legacy", "tilelang"],
         "@//:using_cuda12_9_x86": flashinfer_with_cache + flashmla,
         "@//:using_cuda12_arm": flashinfer_with_cache + ["flash-mla", "fast-hadamard-transform"],
         "@//:cuda_pre_12_9": flashinfer,
@@ -380,6 +417,7 @@ py_library(
     srcs = glob([
         "vipserver/*.py",
     ]),
+    deps = [":requests"],
 )
 
 filegroup(
@@ -478,6 +516,20 @@ py_library(
 )
 
 py_library(
+    name = "anthropic_api",
+    srcs = glob([
+        "anthropic/*.py",
+    ]),
+    deps = [
+        ":config",
+        ":openai_api",
+        ":orjson",
+        ":pydantic",
+        ":utils",
+    ],
+)
+
+py_library(
     name = "telemetry",
     srcs = glob([
         "telemetry/*.py",
@@ -499,6 +551,7 @@ py_library(
         "frontend/**/*.py",
     ], exclude = ["frontend/request_id_generator.py"]),
     deps = [
+        ":anthropic_api",
         ":openai_api",
         ":request_id_generator",
         ":telemetry",
@@ -542,6 +595,7 @@ py_library(
         ":utils",
         ":config_ops",
         ":warmup",
+        ":numa",
         ":jit_cache_manager_lib",
         "//rtp_llm/models_py/kernel_tuning",
     ],
@@ -605,6 +659,7 @@ py_library(
         "//rtp_llm/cpp/model_rpc:model_rpc_client",
         "//rtp_llm/dash_sc:dash_sc_grpc_server",
         ":openai_api",
+        ":anthropic_api",
         ":lora",
         ":sdk",
         ":frontend",
@@ -692,6 +747,14 @@ setuptools_req = select({
     "//conditions:default": ["setuptools==60.5.0"],
 })
 
+# FlashInfer's fabric probe requires the NVML fabric UUID as bytes.
+cuda13_nvml_reqs = ["pynvml==13.0.1", "nvidia-ml-py==13.610.43"]
+nvml_reqs = select({
+    "@//:using_cuda13_x86": cuda13_nvml_reqs,
+    "@//:using_cuda13_arm": cuda13_nvml_reqs,
+    "//conditions:default": ["pynvml"],
+})
+
 whl_reqs = [
     "filelock>=3.20.0",
     "jinja2",
@@ -702,7 +765,6 @@ whl_reqs = [
     "fastapi==0.115.6",
     "uvicorn==0.30.0",
     "dacite",
-    "pynvml",
     "thrift",
     "numpy<2.0a0,>=1.25",
     "psutil",
@@ -747,7 +809,7 @@ whl_reqs = [
     # OTel trace runtime; keep the pinned protobuf compatibility constraint.
     "opentelemetry-sdk==1.44.0",
     "opentelemetry-exporter-otlp-proto-http==1.15.0",
-] + grpcio_tools_req + setuptools_req + whl_deps() + platform_deps() + xft_dep + ml_pin_reqs()
+] + grpcio_tools_req + setuptools_req + nvml_reqs + whl_deps() + platform_deps() + xft_dep + ml_pin_reqs()
 
 # Frontend-only requirement set: the frontend lane is CPU serving (HTTP + gRPC
 # client + tokenizer), so the engine's platform CUDA tree (whl_deps: torch-cuda,
@@ -804,7 +866,7 @@ whl_reqs_frontend = [
     # The PPU vendor lock pins the transformers 4.57.1 family and carries no
     # xgrammar; mirror it so the frontend wheel metadata matches its lock.
     "@//:using_ppu": ["transformers==4.57.1"],
-    "//conditions:default": ["transformers==5.2.0", "xgrammar==0.2.5"],
+    "//conditions:default": ["transformers==5.2.0", "xgrammar==0.2.9"],
 })
 
 py_wheel(
@@ -847,7 +909,7 @@ whl_reqs_dash_sc_grpc = [
     "grpcio>=1.57.0",
     "jsonschema==4.26.0",
     "protobuf>=4.25",
-    "xgrammar==0.2.5",
+    "xgrammar==0.2.9",
 ]
 
 py_wheel(
@@ -979,6 +1041,7 @@ py_library(
         ":utils",
         ":ops",
         ":openai_api",
+        ":anthropic_api",
         ":pydantic",
         "//rtp_llm/test/utils:test_util",
         "@rtp_deps//:extension_lib",

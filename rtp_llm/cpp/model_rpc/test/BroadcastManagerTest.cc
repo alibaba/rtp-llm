@@ -13,6 +13,14 @@
 
 namespace rtp_llm::test {
 
+TEST(BroadcastDiagnosticsTest, SanitizesAndBoundsPeerErrorTextForLogs) {
+    using Result = BroadcastResult<FunctionRequestPB, FunctionResponsePB>;
+    EXPECT_EQ(Result::errorForLog("OSS_ACCESS_ID=id&OSS_ACCESS_KEY=key Bearer token\nsk-secret"),
+              "OSS_ACCESS_ID=<redacted>&OSS_ACCESS_KEY=<redacted> Bearer <redacted> sk-<redacted>");
+    const std::string limit(4096, 'x');
+    EXPECT_EQ(Result::errorForLog(limit + "tail"), limit);
+}
+
 TEST(BroadcastDiagnosticsTest, ProgressCompletionDoesNotCopyRegisteredCallable) {
     using Result = BroadcastResult<int, int>;
     struct Callback {
@@ -1103,6 +1111,17 @@ TEST_F(BroadcastManagerTest, FailedBroadcastCompletesInEitherRankOrder) {
 
 TEST_F(BroadcastManagerTest, WorkerNum) {
     EXPECT_EQ(manager_->workerNum(), 2u);
+}
+
+TEST(BroadcastFirstErrorTest, RpcStatusCodeIsOnlyAvailableAfterCompletion) {
+    using Result = BroadcastResult<FunctionRequestPB, FunctionResponsePB>;
+    auto call    = std::make_shared<Result::WorkerRpcContext>();
+    call->status = grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "legacy handler");
+    auto result  = std::make_shared<Result>(std::vector<std::shared_ptr<Result::WorkerRpcContext>>{call});
+    EXPECT_EQ(result->rpcStatusCode(0), grpc::StatusCode::UNKNOWN);
+    result->finishRank(0, true);
+    EXPECT_EQ(result->rpcStatusCode(0), grpc::StatusCode::UNIMPLEMENTED);
+    EXPECT_EQ(result->rpcStatusCode(1), grpc::StatusCode::UNKNOWN);
 }
 
 }  // namespace rtp_llm::test

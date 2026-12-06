@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,43 @@ class FlashinferCacheTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    def test_same_version_patch_gets_a_distinct_stable_copy(self):
+        source = self.root / "pip_cuda13_torch_flashinfer" / "flashinfer"
+        source.mkdir(parents=True)
+        kernel = source / "kernel.py"
+        kernel.write_text("allocate = 'make_fragment'\n")
+        cache = self.root / "cache"
+        cache.mkdir()
+        with patch.object(
+            setup, "get_package_info", return_value=("0.6.9", str(source), None)
+        ):
+            old = Path(setup.copy_package_with_lock("flashinfer", cache))
+            kernel.write_text("allocate = 'make_rmem_tensor'\n")
+            new = Path(setup.copy_package_with_lock("flashinfer", cache))
+            self.assertNotEqual(old, new)
+            self.assertIn("make_fragment", (old / "flashinfer/kernel.py").read_text())
+            self.assertIn(
+                "make_rmem_tensor", (new / "flashinfer/kernel.py").read_text()
+            )
+            self.assertEqual(
+                str(new), setup.copy_package_with_lock("flashinfer", cache)
+            )
+
+    def test_source_identity_ignores_action_path_and_bytecode(self):
+        sources = [
+            self.root / action / "pip_flashinfer" / "flashinfer"
+            for action in ("a", "b")
+        ]
+        for source in sources:
+            source.mkdir(parents=True)
+            (source / "kernel.py").write_text("allocate = 'make_rmem_tensor'\n")
+        (sources[0] / "__pycache__").mkdir()
+        (sources[0] / "__pycache__/kernel.pyc").write_bytes(b"cached")
+        self.assertEqual(
+            setup._cache_key("flashinfer", "0.6.9", sources[0], None),
+            setup._cache_key("flashinfer", "0.6.9", sources[1], None),
+        )
 
     def make_op(self, relative, compiler=None):
         op = self.root / relative
@@ -62,6 +100,30 @@ class FlashinferCacheTest(unittest.TestCase):
             f.write(f"cflags = -isystem {include}\n")
         setup._evict_dangling_flashinfer_ops(self.root)
         self.assertFalse(op.exists())
+
+    def test_patched_wheel_uses_its_own_cached_copy(self):
+        paths = []
+        cache = self.root / "cache"
+        cache.mkdir()
+        for contents in ("original", "patched"):
+            runfiles = self.root / contents
+            site = runfiles / "pip_gpu_cuda13_torch_flashinfer_python" / "site-packages"
+            package = site / "flashinfer"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text(contents)
+            metadata = site / "flashinfer_python-0.7.5.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_text(
+                "Name: flashinfer-python\nVersion: 0.7.5\n"
+            )
+            (metadata / "RECORD").write_text(f"flashinfer/__init__.py,{contents}\n")
+            with patch.dict(os.environ, {"RUNFILES_DIR": str(runfiles)}):
+                cached_site = Path(setup.copy_package_with_lock("flashinfer", cache))
+            self.assertEqual(
+                (cached_site / "flashinfer/__init__.py").read_text(), contents
+            )
+            paths.append(cached_site)
+        self.assertNotEqual(*paths)
 
 
 if __name__ == "__main__":

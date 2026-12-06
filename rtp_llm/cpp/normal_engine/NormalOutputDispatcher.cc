@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 #include "rtp_llm/cpp/utils/TensorDebugUtils.h"
+#include <cstring>
 #include <vector>
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
@@ -812,6 +813,7 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
         top_logprob_token_ids,
         top_logprobs,
         stream->generateConfig()->return_logprobs ? stream->logprobsContentOffset(new_tokens, 1) : 0};
+    update_info.kv_ready_token_count = stream->seqLength();
     stream->update(update_info, true, recorded_timings, cur_batch_size);
 }
 

@@ -220,7 +220,7 @@ void BlockTreeCacheMetricsReporter::reportEvictionMetrics(const EvictionVictimMe
                         &tags, &collector);
                     // Zero deltas keep previously active reason series current during idle periods.
                     for (size_t i = 0; i < counters.skipped.size(); ++i) {
-                        collector.skip_reason = kEvictionVictimSkipReasonNames[i];
+                        collector.skip_reason = kEvictionCandidateSkipReasonNames[i];
                         collector.skipped     = counters.skipped[i];
                         metrics_reporter_
                             ->report<RtpLLMCacheEvictionMetrics, RtpLLMCacheEvictionVictimMetricsCollector>(&tags,
@@ -410,15 +410,6 @@ void BlockTreeCacheMetricsReporter::reportEvictionMetrics(const TransferDescript
     collector.group_type   = metricCacheGroupTypeName(group_set->groupType());
     collector.trigger_type = trigger_type;
     metrics_reporter_->report<RtpLLMCacheEvictionMetrics, RtpLLMCacheEvictionMetricsCollector>(nullptr, &collector);
-}
-
-void BlockTreeCacheMetricsReporter::reportInsertHardStop() const {
-    if (metrics_reporter_ == nullptr) {
-        return;
-    }
-    if (auto* metrics = metrics_reporter_->getMetricsGroup<RtpLLMCacheInsertMetrics>()) {
-        metrics->report(&metrics_reporter_->getTags());
-    }
 }
 
 void BlockTreeCacheMetricsReporter::reportInvariantViolation(size_t      group_set_id,

@@ -130,6 +130,7 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
     generate_config->return_incremental        = config_proto->return_incremental();
     generate_config->return_hidden_states      = config_proto->return_hidden_states();
     generate_config->return_all_hidden_states  = config_proto->return_all_hidden_states();
+    generate_config->capture_hidden_states     = config_proto->capture_hidden_states();
     generate_config->hidden_states_cut_dim     = config_proto->hidden_states_cut_dim();
     generate_config->normalized_hidden_states  = config_proto->normalized_hidden_states();
     generate_config->calculate_loss            = config_proto->calculate_loss();
@@ -155,9 +156,12 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
         generate_config->return_all_probs =
             config_proto->return_all_probs() ? ReturnAllProbsMode::DEFAULT : ReturnAllProbsMode::NONE;
     }
+    generate_config->return_logprobs = config_proto->return_logprobs();
+    generate_config->top_logprobs = static_cast<int>(config_proto->top_logprobs());
     generate_config->return_softmax_probs  = config_proto->return_softmax_probs();
     generate_config->can_use_pd_separation = config_proto->can_use_pd_separation();
     generate_config->gen_timeline          = config_proto->gen_timeline();
+    generate_config->profile_light         = config_proto->profile_light();
     generate_config->profile_step          = config_proto->profile_step();
     generate_config->profile_trace_name    = config_proto->profile_trace_name();
     generate_config->ignore_eos            = config_proto->ignore_eos();
@@ -232,6 +236,7 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
     generate_config->enable_memory_cache = config_proto->enable_memory_cache();
     generate_config->enable_remote_cache = config_proto->enable_remote_cache();
     generate_config->enable_disk_cache   = config_proto->enable_disk_cache();
+    TRANS_OPTIONAL(enable_p2p_writeback);
     generate_config->unique_key          = config_proto->unique_key();
     TRANS_OPTIONAL(trace_id);
     TRANS_OPTIONAL(group_timeout);
@@ -462,6 +467,7 @@ void fillAuxMetadata(AuxInfoPB* aux_info, const AuxInfo& info, const std::string
     aux_info->set_step_output_len(info.step_output_len);
     aux_info->set_pd_sep(info.pd_sep);
     aux_info->set_total_reuse_len(info.reuse_len);
+    aux_info->set_writeback_first_use_len(info.writeback_first_use_len);
     aux_info->set_local_reuse_len(info.local_reuse_len);
     aux_info->set_remote_reuse_len(info.remote_reuse_len);
     aux_info->set_memory_reuse_len(info.memory_reuse_len);
@@ -476,6 +482,8 @@ void fillAuxMetadata(AuxInfoPB* aux_info, const AuxInfo& info, const std::string
     aux_info->set_decode_remote_reuse_len(info.decode_remote_reuse_len);
     aux_info->set_decode_memory_reuse_len(info.decode_memory_reuse_len);
     aux_info->set_decode_disk_reuse_len(info.decode_disk_reuse_len);
+    aux_info->set_xgrammar_update_timeout(info.xgrammar_update_timeout);
+    aux_info->set_speculative_verified_draft_tokens(info.speculative_verified_draft_tokens);
     aux_info->set_speculative_draft_rounds(info.speculative_draft_rounds);
     for (const auto accepted_tokens : info.speculative_accepted_tokens_per_pos) {
         aux_info->add_speculative_accepted_tokens_per_pos(accepted_tokens);

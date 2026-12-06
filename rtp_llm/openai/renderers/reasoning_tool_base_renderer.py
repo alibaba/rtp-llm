@@ -25,6 +25,7 @@ from rtp_llm.openai.renderers.custom_renderer import (
     RendererParams,
     StreamResponseObject,
     StreamStatus,
+    ThinkStatus,
 )
 from rtp_llm.openai.renderers.sglang_helpers.format_convert_helper import (
     rtp_tools_to_sglang_tools,
@@ -33,12 +34,16 @@ from rtp_llm.openai.renderers.sglang_helpers.format_convert_helper import (
 from rtp_llm.openai.renderers.sglang_helpers.function_call.base_format_detector import (
     BaseFormatDetector,
 )
+from rtp_llm.openai.renderers.sglang_helpers.function_call.core_types import (
+    StreamingParseResult,
+)
 from rtp_llm.openai.renderers.sglang_helpers.reasoning_parser import ReasoningParser
 from rtp_llm.openai.renderers.sglang_helpers.token_normalizer import (
     TokenNormalizer,
     expand_prev_window,
 )
 from rtp_llm.utils.base_model_datatypes import GenerateOutput
+from rtp_llm.utils.word_util import truncate_response_with_stop_words
 
 
 class ReasoningToolStreamStatus(StreamStatus):
@@ -105,6 +110,248 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         self, request: ChatCompletionRequest
     ) -> Optional[List[GPTToolDefinition]]:
         return request.tools
+
+    def _filter_extracted_tool_calls(
+        self,
+        request: ChatCompletionRequest,
+        tool_calls: Optional[List[ToolCall]],
+    ) -> Optional[List[ToolCall]]:
+        return tool_calls
+
+    def _flush_reasoning_content(
+        self,
+        reasoning_parser: Optional[ReasoningParser],
+    ) -> Tuple[str, str]:
+        if not reasoning_parser:
+            return "", ""
+        flush_fn = getattr(reasoning_parser, "flush_stream", None)
+        if not callable(flush_fn):
+            return "", ""
+        try:
+            return flush_fn()
+        except Exception as e:
+            logging.error(f"推理文本刷新失败: {e}")
+            return "", ""
+
+    async def _flush_tool_calls_content(
+        self,
+        detector: Optional[BaseFormatDetector],
+        tools: Optional[List[GPTToolDefinition]],
+        text: str,
+    ) -> Tuple[Optional[List[ToolCall]], str]:
+        if not detector:
+            return None, text
+        finish_fn = getattr(detector, "finish", None)
+        if not tools:
+            if callable(finish_fn):
+                try:
+                    parse_result = (
+                        detector.parse_streaming_increment(text, [])
+                        if text
+                        else StreamingParseResult()
+                    )
+                    finish_result = finish_fn([])
+                    combined = StreamingParseResult(
+                        normal_text=(parse_result.normal_text or "")
+                        + (finish_result.normal_text or ""),
+                        calls=[],
+                    )
+                    _, remaining = streaming_parse_result_to_tool_calls(combined)
+                    return None, remaining
+                except Exception as e:
+                    logging.error(f"工具调用刷新失败: {e}, 当前文本: {text}")
+                    return None, text
+            remaining_buf = detector._buffer if getattr(detector, "_buffer", "") else ""
+            detector._buffer = ""
+            return None, remaining_buf + text
+
+        sglang_tools = rtp_tools_to_sglang_tools(tools)
+        try:
+            normal_parts: List[str] = []
+            calls = []
+            if text:
+                inc_result = detector.parse_streaming_increment(text, sglang_tools)
+                if inc_result.normal_text:
+                    normal_parts.append(inc_result.normal_text)
+                if inc_result.calls:
+                    calls.extend(inc_result.calls)
+            if callable(finish_fn):
+                finish_result = finish_fn(sglang_tools)
+                if finish_result.normal_text:
+                    normal_parts.append(finish_result.normal_text)
+                if finish_result.calls:
+                    calls.extend(finish_result.calls)
+            if not normal_parts and not calls:
+                return None, ""
+            tool_calls, remaining_text = streaming_parse_result_to_tool_calls(
+                StreamingParseResult(
+                    normal_text="".join(normal_parts),
+                    calls=calls,
+                )
+            )
+            return tool_calls or None, remaining_text
+        except Exception as e:
+            logging.error(f"工具调用刷新失败: {e}, 当前文本: {text}")
+            return None, text
+
+    @override
+    async def _flush_buffer(
+        self,
+        buffer_list: List[StreamStatus],
+        stop_words_str: List[str],
+        is_streaming: bool,
+        think_status_list: List[ThinkStatus],
+    ):
+        has_stream_parsers = is_streaming and any(
+            isinstance(buf, ReasoningToolStreamStatus)
+            and (buf.detector is not None or buf.reasoning_parser is not None)
+            for buf in buffer_list
+        )
+        if not has_stream_parsers:
+            return await super()._flush_buffer(
+                buffer_list, stop_words_str, is_streaming, think_status_list
+            )
+
+        output_items: List[OutputDelta] = []
+        for buffer, think_status in zip(buffer_list, think_status_list):
+            if buffer.output is None:
+                raise Exception("last output should not be None")
+            aux_info = buffer.output.aux_info
+            pending_output = buffer.delta_output_string
+            buffer.delta_output_string = ""
+            if (
+                buffer.request.logprobs
+                and not pending_output
+                and len(buffer.output_ids) > len(buffer.last_output_ids)
+            ):
+                decoded_string, _ = self._prepare_decoded_string_for_emit(
+                    buffer,
+                    self.tokenizer.decode(buffer.tokens_to_decode),
+                    is_streaming,
+                    is_final=True,
+                )
+                pending_output = decoded_string[
+                    len(self.tokenizer.decode(buffer.prev_token_id)) :
+                ]
+            if not think_status.decision_made:
+                pending_output = think_status.think_buffer + pending_output
+                think_status.decision_made = True
+                think_status.in_think_mode = False
+                think_status.think_buffer = ""
+                think_status.decision_token_ids = []
+
+            if isinstance(buffer, ReasoningToolStreamStatus) and (
+                buffer.detector is not None or buffer.reasoning_parser is not None
+            ):
+                trunc_pending = truncate_response_with_stop_words(
+                    pending_output, stop_words_str, is_streaming
+                )
+                if len(trunc_pending) < len(pending_output):
+                    buffer.finish_reason = FinisheReason.stop
+                    if buffer.matched_stop_sequence is None:
+                        buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                            buffer.request, pending_output, len(trunc_pending)
+                        )
+
+                chunk_r, chunk_n = (
+                    self._extract_reasoning_content(
+                        buffer.reasoning_parser, trunc_pending, is_streaming=True
+                    )
+                    if trunc_pending
+                    else ("", "")
+                )
+                flush_r, flush_n = self._flush_reasoning_content(
+                    buffer.reasoning_parser
+                )
+                flushed_r = chunk_r + flush_r
+                after_reasoning = chunk_n + flush_n
+
+                tool_calls, remaining_after_tools = (
+                    await self._flush_tool_calls_content(
+                        buffer.detector,
+                        self._effective_tools(buffer.request),
+                        after_reasoning,
+                    )
+                )
+                tool_calls = self._filter_extracted_tool_calls(
+                    buffer.request, tool_calls
+                )
+                trunc_normal = truncate_response_with_stop_words(
+                    remaining_after_tools, stop_words_str, is_streaming
+                )
+                if len(trunc_normal) < len(remaining_after_tools):
+                    buffer.finish_reason = FinisheReason.stop
+                    if buffer.matched_stop_sequence is None:
+                        buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                            buffer.request,
+                            remaining_after_tools,
+                            len(trunc_normal),
+                        )
+
+                self._trim_compact_logprobs(buffer, trunc_normal)
+                if tool_calls:
+                    buffer.generating_tool_call = True
+
+                has_any_output = bool(flushed_r or tool_calls or trunc_normal)
+                if flushed_r or tool_calls:
+                    output_val = DeltaMessage(
+                        content=trunc_normal or None,
+                        tool_calls=tool_calls or None,
+                        reasoning_content=flushed_r or None,
+                    )
+                else:
+                    output_val = trunc_normal
+
+                output_items.append(
+                    OutputDelta(
+                        output_val,
+                        (
+                            self._take_compact_logprobs(buffer)
+                            if buffer.compact_logprobs
+                            else (
+                                await self._generate_log_probs(buffer, buffer.output)
+                                if has_any_output
+                                else None
+                            )
+                        ),
+                        aux_info.input_len,
+                        aux_info.output_len,
+                        aux_info.reuse_len,
+                        multimodal_lengths=aux_info.multimodal_lengths,
+                    )
+                )
+                continue
+
+            trunc_string = truncate_response_with_stop_words(
+                pending_output, stop_words_str, is_streaming
+            )
+            self._trim_compact_logprobs(buffer, trunc_string)
+            if (
+                len(trunc_string) < len(pending_output)
+                and buffer.matched_stop_sequence is None
+            ):
+                buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                    buffer.request, pending_output, len(trunc_string)
+                )
+            output_items.append(
+                OutputDelta(
+                    trunc_string,
+                    (
+                        self._take_compact_logprobs(buffer)
+                        if buffer.compact_logprobs
+                        else (
+                            await self._generate_log_probs(buffer, buffer.output)
+                            if trunc_string
+                            else None
+                        )
+                    ),
+                    aux_info.input_len,
+                    aux_info.output_len,
+                    aux_info.reuse_len,
+                    multimodal_lengths=aux_info.multimodal_lengths,
+                )
+            )
+        return await self._generate_stream_response(output_items, think_status_list)
 
     @override
     def should_process_think(self, request: ChatCompletionRequest):

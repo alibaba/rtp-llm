@@ -2,7 +2,7 @@ import json
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models.deepseek_v2 import DeepSeekV2, DeepSeekV2Weight
@@ -33,6 +33,87 @@ class Glm5KVCacheTest(TestCase):
         self.assertIs(DeepSeekV2.get_weight_cls(), DeepSeekV2Weight)
         self.assertIs(Glm5.get_weight_cls(), Glm5Weight)
         self.assertIs(Glm5Mtp.get_weight_cls(), Glm5MtpWeight)
+
+    def test_mtp_shares_only_compatible_full_checkpoint_weights(self):
+        shared = (W.embedding, W.lm_head)
+        owner = Mock(merge_lora=True)
+        load_config = owner.model_weights_loader.get_load_config.return_value
+        def config(
+            *,
+            draft=False,
+            model_type=None,
+            ckpt_path="/tmp/glm5",
+            mtp_layer_offset=78,
+            output_vocab_ids=(),
+            vocab_size=256,
+            hidden_size=128,
+            data_type="bf16",
+            tie_word_embeddings=False,
+            enable_fp32_lm_head=True,
+            enable_output_vocab_pruning=False,
+            normalize_lm_head_weight=False,
+            logit_scale=1.0
+        ):
+            cfg = self.config(
+                model_type or ("glm_5_mtp" if draft else "glm_5"), is_mtp=draft
+            )
+            cfg.ckpt_path = ckpt_path
+            cfg.mtp_layer_offset = mtp_layer_offset
+            cfg.output_vocab_ids = list(output_vocab_ids)
+            cfg.vocab_size = vocab_size
+            cfg.hidden_size = hidden_size
+            cfg.data_type = data_type
+            cfg.tie_word_embeddings = tie_word_embeddings
+            cfg.enable_fp32_lm_head = enable_fp32_lm_head
+            cfg.enable_output_vocab_pruning = enable_output_vocab_pruning
+            cfg.normalize_lm_head_weight = normalize_lm_head_weight
+            cfg.logit_scale = logit_scale
+            return cfg
+
+        for target_opts, draft_opts, merged_lora, expected in (
+            (
+                dict(output_vocab_ids=[1, 3, 5]),
+                dict(output_vocab_ids=[1, 3, 5]),
+                False,
+                shared,
+            ),
+            ({}, {}, True, ()),
+            (
+                dict(output_vocab_ids=[1, 3, 5]),
+                dict(output_vocab_ids=[1, 5, 3]),
+                False,
+                (),
+            ),
+            (dict(model_type="deepseek_v3"), {}, False, ()),
+            ({}, dict(mtp_layer_offset=0), False, ()),
+            ({}, dict(ckpt_path="/tmp/other"), False, ()),
+            ({}, dict(vocab_size=257), False, ()),
+            ({}, dict(hidden_size=129), False, ()),
+            ({}, dict(data_type="fp16"), False, ()),
+            ({}, dict(tie_word_embeddings=True), False, ()),
+            ({}, dict(enable_fp32_lm_head=False), False, ()),
+            (dict(enable_output_vocab_pruning=True), {}, False, ()),
+            ({}, dict(enable_output_vocab_pruning=True), False, ()),
+            (dict(normalize_lm_head_weight=True), {}, False, ()),
+            (
+                dict(normalize_lm_head_weight=True),
+                dict(normalize_lm_head_weight=True),
+                False,
+                (),
+            ),
+            (dict(logit_scale=0.5), {}, False, ()),
+            (dict(logit_scale=0.5), dict(logit_scale=0.5), False, ()),
+        ):
+            with self.subTest(
+                target=target_opts, draft=draft_opts, merged_lora=merged_lora
+            ):
+                target = config(**target_opts)
+                draft = config(draft=True, **draft_opts)
+                owner.model_config = target
+                load_config.merge_lora = merged_lora
+                self.assertEqual(
+                    Glm5Mtp.speculative_weight_alias_names(owner, draft), expected
+                )
 
     def test_checkpoint_architecture_controls_layer_sharing(self):
         with tempfile.TemporaryDirectory() as directory:

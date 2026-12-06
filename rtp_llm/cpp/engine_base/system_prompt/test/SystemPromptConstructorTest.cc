@@ -94,6 +94,7 @@ createFocusedEngine(int64_t max_context_batch_size = 128, int64_t max_batch_toke
     };
     auto engine                        = std::make_shared<EngineType>(params, nullptr);
     NormalExecutor::test_model_factory = nullptr;
+    THROW_IF_STATUS_ERROR(engine->startLoop());
     return engine;
 }
 
@@ -216,7 +217,7 @@ TEST_F(SystemPromptConstructorTest, testSecondTaskFailureReleasesEarlierRequestO
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), 1u);
     EXPECT_EQ(manager->blockTreeCache()->getStats().device_heap_total_size, 0u);
 
-    EXPECT_EQ(block_tree_cache_test::BlockTreeCacheTestPeer::reclaimBlocksForTest(
+    EXPECT_EQ(block_tree_cache_test::BlockTreeCacheTestPeer::dropBlocksForTest(
                   *manager->blockTreeCache(), /*num_blocks=*/100, Tier::DEVICE),
               0);
     EXPECT_EQ(manager->freeBlocksNum(), free_before - 1);

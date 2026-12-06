@@ -1186,7 +1186,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossF
     for (const GroupSetPtr& group_set : cache->groupSets()) {
         ASSERT_NE(group_set->hostPool(), nullptr);
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            const BlockIdxType source_block = group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType source_block =
+                block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(source_block));
             ASSERT_NO_FATAL_FAILURE(initializeHostBlock(*cache, *group_set, source_block));
             slots[path_index][group_set->groupSetId()].host_block = source_block;
@@ -1344,7 +1345,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
                 ASSERT_NE(group_set->hostPool(), nullptr);
                 for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
                     const BlockIdxType source_block =
-                        group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+                        block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
                     ASSERT_FALSE(isNullBlockIdx(source_block));
                     ASSERT_NO_FATAL_FAILURE(initializeHostBlock(*cache, *group_set, source_block));
                     slots[path_index][group_set_id].host_block = source_block;
@@ -1448,13 +1449,18 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearTailOnly) {
-    auto config    = makeTinyHybridConfig();
+    auto config = makeTinyHybridConfig();
+    auto groups = config.topology().groups();
+    auto layers = config.topology().layers();
+    for (const std::string tag : {"ple_conv_state", "ple_ngram_ctx"}) {
+        auto spec = makeTestFixedStateSpec(config.seq_size_per_block);
+        spec->tag = tag;
+        groups.push_back({tag, spec, defaultCacheGroupPolicy(CacheGroupType::LINEAR), groups.front().block_num});
+        layers.front().group_tags.push_back(tag);
+    }
+    config.setTopology(std::move(groups), std::move(layers));
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
-
-    // Config order: group_id=0 linear, group_id=1 full.
-    const int linear_group_id = 0;
-    const int full_group_id   = 1;
 
     // Seed through the allocator's normal insert path. First capture the resource
     // dependency chain, then deliberately replace it with inconsistent metadata:
@@ -1509,8 +1515,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     block_tree_cache_test::releaseRequestRefsForTest(*allocator->blockTreeCacheOwner(),
                                                      seeded_match.matched_device_resources);
 
-    const auto& full_blocks   = seeded_blocks[static_cast<size_t>(full_group_id)];
-    const auto& linear_blocks = seeded_blocks[static_cast<size_t>(linear_group_id)];
+    const auto& full_blocks = seeded_blocks[config.topology().groupIdForTag("full1")];
 
     // Request has 4 keys, but allocator drops the last for matching.
     auto batch_res = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{100, 101, 102, 103});
@@ -1531,12 +1536,16 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     EXPECT_EQ(full_out[1], full_blocks[1]);
     EXPECT_FALSE(isNullBlockIdx(full_out[2]));
 
-    // Linear group: only the tail resource of the reused prefix is filled; earlier resources stay NULL.
-    const auto& linear_out = batch_res->blocks(0, "linear");
-    ASSERT_EQ(linear_out.size(), 3u);
-    EXPECT_TRUE(isNullBlockIdx(linear_out[0]));
-    EXPECT_EQ(linear_out[1], linear_blocks.back());  // reused tail at pos=1
-    EXPECT_FALSE(isNullBlockIdx(linear_out[2]));     // allocated tail for common length
+    // Each state group restores only the checkpoint at the end of the prefix.
+    for (const std::string tag : {"linear", "ple_conv_state", "ple_ngram_ctx"}) {
+        SCOPED_TRACE(tag);
+        const auto& state_blocks = seeded_blocks[config.topology().groupIdForTag(tag)];
+        const auto& state_out    = batch_res->blocks(0, tag);
+        ASSERT_EQ(state_out.size(), 3u);
+        EXPECT_TRUE(isNullBlockIdx(state_out[0]));
+        EXPECT_EQ(state_out[1], state_blocks.back());
+        EXPECT_FALSE(isNullBlockIdx(state_out[2]));
+    }
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, DisableReuseKeepsOnlyLinearTailOnInitMalloc) {
@@ -2191,9 +2200,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryPrefixHitDoesNotRemat
     EXPECT_EQ(std::count_if(ids.begin(), ids.end(), [](auto id) { return !isNullBlockIdx(id); }), 2);
     // An evicted historical checkpoint must stay absent; this request never
     // recomputed it and cannot republish an allocated-but-uninitialized state.
-    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroup("linear", 5), 5);
-    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto linear_set = groupSetIdForTag(*allocator->blockTreeCacheOwner(), "linear");
+    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroupSet({linear_set, 0}, 5), 5);
+    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto path       = allocator->blockTreeCacheOwner()->tree()->findNode({100, 101, 102, 103, 104});
     ASSERT_EQ(path.size(), 5u);
     EXPECT_FALSE(path.back()->group_set_resources[linear_set].hasTier(Tier::DEVICE));
@@ -2694,7 +2703,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, PdDecodeLinearTailOnlySkipsLinearL
     for (const GroupSetPtr& group_set : cache->groupSets()) {
         ASSERT_NE(group_set->hostPool(), nullptr);
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            const BlockIdxType source_block = group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType source_block =
+                block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(source_block));
             slots[path_index][group_set->groupSetId()].host_block = source_block;
         }
@@ -3649,6 +3659,173 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, FreshReusePeakCoversThreeBoundaryD
     EXPECT_EQ(countValidBlocks(batch_res->blocks(0, "linear")), 2);
     EXPECT_EQ(countValidBlocks(batch_res->blocks(0, "full1")), 5);
     EXPECT_EQ(allocator->freeBlocksNum(), 1);
+}
+
+class WritebackMultiGroupAllocatorTest: public ::testing::Test {
+protected:
+    std::shared_ptr<TestHybridTypeCoordinatorCacheManager> allocator_;
+    CacheKeysType                                          keys_{11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122, 133};
+
+    void SetUp() override {
+        rtp_llm::initLogger();
+        createDevice();
+        auto config = makeFullSwaLinearCacheConfig();
+        allocator_  = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+        KVCacheConfig tiered_config;
+        tiered_config.enable_memory_cache  = true;
+        tiered_config.memory_cache_size_mb = 1;
+        allocator_->setBlockTreeCacheConfigForTest(tiered_config);
+        ASSERT_TRUE(allocator_->init());
+    }
+
+    void seedSparsePrefix(std::optional<CacheGroupType> missing_group = std::nullopt) {
+        const auto                                 cache = allocator_->blockTreeCacheOwner();
+        const CacheKeysType                        prefix(keys_.begin(), keys_.begin() + 4);
+        std::vector<std::vector<GroupSetResource>> slots(4, std::vector<GroupSetResource>(cache->groupSets().size()));
+        std::vector<std::pair<DeviceBlockPoolPtr, BlockIndicesType>> holds;
+        for (const auto& group : cache->groupSets()) {
+            const size_t count = group->computeReuseBlockCount(4);
+            ASSERT_EQ(group->devicePools().size(), 1u);
+            const auto pool   = group->devicePools().front();
+            auto       blocks = pool->malloc(count);
+            ASSERT_TRUE(blocks.has_value());
+            pool->incRef(*blocks);
+            for (size_t i = 0; i < count; ++i) {
+                if (missing_group == group->groupType() && i == 0) {
+                    continue;
+                }
+                slots[4 - count + i][group->groupSetId()].device_blocks = {(*blocks)[i]};
+            }
+            holds.emplace_back(pool, *blocks);
+        }
+        cache->insert(prefix, slots, Tier::DEVICE);
+        for (const auto& [pool, blocks] : holds) {
+            pool->decRef(blocks);
+        }
+    }
+};
+
+TEST_F(WritebackMultiGroupAllocatorTest, SparsePrefixUsesGroupReuseRangesAndPublishesOnlyFilledSuffixBlocks) {
+    seedSparsePrefix();
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 0;
+    const auto                        error = allocator_->admitWriteBackDecodeCache(keys_, 4, resource, start, load);
+    ASSERT_TRUE(error.ok()) << error.ToString();
+    ASSERT_NE(resource, nullptr);
+    EXPECT_EQ(start, 4u);
+    EXPECT_EQ(load, nullptr);
+    EXPECT_TRUE(isNullBlockIdx(resource->blocks("swa")[7]));
+    EXPECT_TRUE(isNullBlockIdx(resource->blocks("linear")[7]));
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("swa")[10]));
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("swa")[11]));
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("linear")[11]));
+
+    const auto pool   = allocator_->cacheGroups().front()->blockPool();
+    const auto prefix = resource->blocks("full")[0];
+    const auto suffix = resource->blocks("full")[11];
+    EXPECT_EQ(pool->refCount(prefix), 2u);
+    EXPECT_EQ(pool->refCount(suffix), 1u);
+    const auto committed = allocator_->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000);
+    ASSERT_TRUE(committed.ok()) << committed.ToString();
+    EXPECT_EQ(pool->refCount(suffix), 2u);
+    resource.reset();
+    EXPECT_EQ(pool->refCount(prefix), 1u);
+    EXPECT_EQ(pool->refCount(suffix), 1u);
+
+    const auto cache = allocator_->blockTreeCacheOwner();
+    const auto path  = cache->tree()->findNode(keys_);
+    ASSERT_EQ(path.size(), keys_.size());
+    for (const auto& group : cache->groupSets()) {
+        if (group->groupType() != CacheGroupType::FULL) {
+            EXPECT_TRUE(path[7]->group_set_resources[group->groupSetId()].is_empty());
+        }
+    }
+    auto match = cache->match(keys_);
+    EXPECT_EQ(match.matched_device_blocks, keys_.size());
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
+}
+
+class WritebackMissingGroupAllocatorTest:
+    public WritebackMultiGroupAllocatorTest,
+    public ::testing::WithParamInterface<CacheGroupType> {};
+
+TEST_P(WritebackMissingGroupAllocatorTest, RejectsAdmissionWithoutTakingReferences) {
+    seedSparsePrefix(GetParam());
+    const auto                        pool = allocator_->cacheGroups().front()->blockPool();
+    const auto                        free = pool->freeBlocksNum();
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 0;
+    EXPECT_TRUE(allocator_->admitWriteBackDecodeCache(keys_, 4, resource, start, load).hasError());
+    EXPECT_TRUE(allocator_->admitWriteBackDecodeCache(keys_, 4, resource, start, load, false).hasError());
+    EXPECT_EQ(resource, nullptr);
+    EXPECT_EQ(load, nullptr);
+    EXPECT_EQ(pool->freeBlocksNum(), free);
+}
+
+INSTANTIATE_TEST_SUITE_P(FullSwaLinear,
+                         WritebackMissingGroupAllocatorTest,
+                         ::testing::Values(CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::LINEAR));
+
+TEST_F(WritebackMultiGroupAllocatorTest, SparseLocalLoadTargetsOutsideTransferTailAreMaterialized) {
+    seedSparsePrefix();
+    const auto                                 cache = allocator_->blockTreeCacheOwner();
+    const CacheKeysType                        local(keys_.begin(), keys_.begin() + 8);
+    std::vector<std::vector<GroupSetResource>> slots(8, std::vector<GroupSetResource>(cache->groupSets().size()));
+    for (const auto& group : cache->groupSets()) {
+        const size_t first = std::max<size_t>(4, 8 - group->computeReuseBlockCount(8));
+        for (size_t i = first; i < 8; ++i) {
+            const auto block = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
+            ASSERT_FALSE(isNullBlockIdx(block));
+            slots[i][group->groupSetId()].host_block = block;
+        }
+    }
+    ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, local, slots));
+    const auto                        pool = allocator_->cacheGroups().front()->blockPool();
+    const auto                        free = pool->freeBlocksNum();
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 0;
+    EXPECT_TRUE(allocator_->admitWriteBackDecodeCache(keys_, 8, resource, start, load).hasError());
+    const auto error = allocator_->admitWriteBackDecodeCache(keys_, 8, resource, start, load, false);
+    ASSERT_TRUE(error.ok()) << error.ToString();
+    ASSERT_NE(load, nullptr);
+    EXPECT_EQ(start, 8u);
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("swa")[6]));
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("swa")[7]));
+    EXPECT_FALSE(isNullBlockIdx(resource->blocks("linear")[7]));
+    for (const auto& desc : load->loadDescs()) {
+        EXPECT_EQ(desc.target_blocks.size(), cache->groupSets()[desc.group_set_id]->groupTags().size());
+        for (const auto block : desc.target_blocks) {
+            EXPECT_FALSE(isNullBlockIdx(block));
+        }
+    }
+    EXPECT_TRUE(cache->abortPendingLoad(load));
+    load.reset();
+    resource.reset();
+    EXPECT_EQ(pool->freeBlocksNum(), free);
+}
+
+TEST_F(WritebackMultiGroupAllocatorTest, BusySwaWindowRejectsAdmissionWithoutTakingReferences) {
+    seedSparsePrefix();
+    const auto  cache    = allocator_->blockTreeCacheOwner();
+    const auto  path     = cache->tree()->findNode(keys_);
+    const auto& group    = *std::find_if(cache->groupSets().begin(), cache->groupSets().end(), [](const auto& group) {
+        return group->groupType() == CacheGroupType::SWA;
+    });
+    auto&       value    = path[2]->group_set_resources[group->groupSetId()];
+    value.transfer_state = GroupSetTransferState::EVICTING;
+    const auto                        pool = allocator_->cacheGroups().front()->blockPool();
+    const auto                        free = pool->freeBlocksNum();
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 0;
+    EXPECT_TRUE(allocator_->admitWriteBackDecodeCache(keys_, 4, resource, start, load).hasError());
+    EXPECT_TRUE(allocator_->admitWriteBackDecodeCache(keys_, 4, resource, start, load, false).hasError());
+    EXPECT_EQ(resource, nullptr);
+    EXPECT_EQ(pool->freeBlocksNum(), free);
+    value.transfer_state = GroupSetTransferState::IDLE;
 }
 
 }  // namespace test

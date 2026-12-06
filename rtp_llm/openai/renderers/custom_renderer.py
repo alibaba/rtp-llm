@@ -138,6 +138,7 @@ class StreamStatus:
     responded_string = ""
     delta_output_string = ""
     has_real_aux_info: bool = True
+    matched_stop_sequence: Optional[str] = None
 
     def __init__(self, request: ChatCompletionRequest):
         self.request = request
@@ -151,6 +152,7 @@ class StreamStatus:
         self.reasoning_logprob_ready_text: str = ""
         self.reasoning_logprob_context_ids: List[int] = []
         self.reasoning_logprob_stopped: bool = False
+        self.matched_stop_sequence: Optional[str] = None
 
     def update_output(
         self,
@@ -233,9 +235,11 @@ class StreamStatusSync:
     tokenizer = None
     responded_string = ""
     delta_output_string = ""
+    matched_stop_sequence: Optional[str] = None
 
     def __init__(self, request: ChatCompletionRequest):
         self.request = request
+        self.matched_stop_sequence: Optional[str] = None
 
     def update_output_sync(
         self,
@@ -312,6 +316,7 @@ class OutputDelta:
     multimodal_lengths: Optional[Dict[int, int]] = None
     extra_outputs: Optional[ChatCompletionExtraOutputs] = None
     output_ids: List[int] = field(default_factory=list)
+    think_tokens: Optional[int] = None
 
 
 @dataclass
@@ -366,6 +371,10 @@ class RenderedInputs:
 
 
 class CustomChatRenderer:
+    tokenizer: Optional[BaseTokenizer] = None
+    think_mode: Union[bool, int] = False
+    default_thinking_mode: ThinkingMode = ThinkingMode.DISABLED
+
     def __init__(
         self,
         tokenizer: BaseTokenizer,
@@ -437,7 +446,10 @@ class CustomChatRenderer:
         )
 
     def get_reasoning_format(self) -> ReasoningFormat:
-        return ReasoningFormat.from_generate_env_config(self.generate_env_config)
+        return ReasoningFormat.from_generate_env_config(
+            self.generate_env_config,
+            tokenizer=self.tokenizer,
+        )
 
     def add_extra_stop_words(self, extra_stop_words: List[str]):
         self.extra_stop_words.extend(extra_stop_words)
@@ -1076,6 +1088,50 @@ class CustomChatRenderer:
 
         return final_result
 
+    @staticmethod
+    def _match_user_stop_sequence(
+        request: ChatCompletionRequest, text: str, truncated_len: int
+    ) -> Optional[str]:
+        if truncated_len >= len(text):
+            return None
+        raw_stop = request.stop
+        if isinstance(raw_stop, str):
+            user_stops = [raw_stop] if raw_stop else []
+        elif isinstance(raw_stop, list):
+            user_stops = [seq for seq in raw_stop if isinstance(seq, str) and seq]
+        else:
+            user_stops = []
+        for seq in user_stops:
+            if text.startswith(seq, truncated_len):
+                return seq
+        return None
+
+    def _record_truncated_user_stop_sequence(
+        self, status: Union[StreamStatus, StreamStatusSync]
+    ) -> None:
+        if (
+            self.tokenizer is None
+            or status.matched_stop_sequence is not None
+            or len(status.output_ids) >= len(status.output_ids_list)
+        ):
+            return
+        raw_stop = status.request.stop
+        if not isinstance(raw_stop, (str, list)) or not raw_stop:
+            return
+        full_text = self.tokenizer.decode(status.output_ids_list)
+        kept_text = self.tokenizer.decode(status.output_ids)
+        if full_text.startswith(kept_text):
+            matched = self._match_user_stop_sequence(
+                status.request, full_text, len(kept_text)
+            )
+        else:
+            removed_text = self.tokenizer.decode(
+                status.output_ids_list[len(status.output_ids) :]
+            ).lstrip("\ufffd")
+            matched = self._match_user_stop_sequence(status.request, removed_text, 0)
+        if matched is not None:
+            status.matched_stop_sequence = matched
+
     def _process_stop_words(
         self,
         delta_string: str,
@@ -1128,6 +1184,10 @@ class CustomChatRenderer:
             )
             if len(truncated) < len(delta_string):
                 status.finish_reason = FinisheReason.stop
+                if status.matched_stop_sequence is None:
+                    status.matched_stop_sequence = self._match_user_stop_sequence(
+                        status.request, delta_string, len(truncated)
+                    )
 
         # Check if should buffer (only if didn't truncate at complete stop word)
         # In non-streaming mode, never buffer since all tokens arrive at once
@@ -1143,6 +1203,7 @@ class CustomChatRenderer:
         self, status, output, check_finish_func, remove_stop_word_ids_func
     ):
         status.update_output(output, check_finish_func, remove_stop_word_ids_func)
+        self._record_truncated_user_stop_sequence(status)
         self._accumulate_compact_logprobs(
             status, output.output_ids, self._compact_payload(output)
         )
@@ -1222,6 +1283,20 @@ class CustomChatRenderer:
             ]
         )
 
+    def _count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        encode = getattr(self.tokenizer, "encode", None)
+        if callable(encode):
+            try:
+                return len(encode(text, add_special_tokens=False))
+            except TypeError:
+                return len(encode(text))
+        tokenize = getattr(self.tokenizer, "tokenize", None)
+        if callable(tokenize):
+            return len(tokenize(text))
+        return 0
+
     def _split_reasoning_text_and_content(
         self, item: OutputDelta, think_status: ThinkStatus
     ):
@@ -1262,6 +1337,8 @@ class CustomChatRenderer:
                 think_status.decision_token_ids = []
 
             if output_len == 0:
+                if think_status.enable_think_mode and item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
                 return DeltaMessage(content="")
             update_think_tokens = think_status.in_think_mode
             while processing_index < output_len:
@@ -1298,9 +1375,21 @@ class CustomChatRenderer:
                     think_status.think_buffer = ""
 
             if think_status.enable_think_mode and update_think_tokens:
-                if not think_status.is_streaming:
-                    think_status.think_tokens = item.output_length - len(
-                        self.tokenizer.tokenize(content or "")
+                if item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
+                elif not think_status.in_think_mode:
+                    end_and_content_tokens = self._count_tokens(
+                        self.think_end_tag + (content or "")
+                    )
+                    think_status.think_tokens = max(
+                        think_status.think_tokens,
+                        item.output_length - end_and_content_tokens,
+                    )
+                elif think_status.is_streaming:
+                    pending_tokens = self._count_tokens(think_status.think_buffer)
+                    think_status.think_tokens = max(
+                        think_status.think_tokens,
+                        item.output_length - pending_tokens,
                     )
                 else:
                     think_status.think_tokens = item.output_length
@@ -1310,6 +1399,7 @@ class CustomChatRenderer:
 
         elif isinstance(item.output_str, DeltaMessage):
             message = item.output_str
+            ran_adaptive_split = False
             if (
                 think_status.thinking_mode == ThinkingMode.ADAPTIVE
                 and message.reasoning_content is None
@@ -1319,6 +1409,7 @@ class CustomChatRenderer:
                 # A tool detector may wrap otherwise unparsed text in a
                 # DeltaMessage. Run that text through the same adaptive state
                 # machine while preserving any parsed tool calls.
+                ran_adaptive_split = True
                 item.output_str = message.content
                 try:
                     split_message = self._split_reasoning_text_and_content(
@@ -1345,15 +1436,18 @@ class CustomChatRenderer:
                 think_status.decision_made = True
                 think_status.in_think_mode = False
 
-            if not think_status.is_streaming:
-                think_status.think_tokens = len(
-                    self.tokenizer.tokenize(message.reasoning_content or "")
-                )
-            else:
-                has_content_or_tool_calls = message.content or message.tool_calls
-                has_reasoning = message.reasoning_content
-                if has_reasoning and not has_content_or_tool_calls:
-                    think_status.think_tokens = item.output_length
+            if not ran_adaptive_split:
+                if not think_status.is_streaming:
+                    think_status.think_tokens = self._count_tokens(
+                        message.reasoning_content or ""
+                    )
+                elif item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
+                else:
+                    has_content_or_tool_calls = message.content or message.tool_calls
+                    has_reasoning = message.reasoning_content
+                    if has_reasoning and not has_content_or_tool_calls:
+                        think_status.think_tokens = item.output_length
             return message
 
         else:
@@ -1458,6 +1552,16 @@ class CustomChatRenderer:
                 pending_output, stop_words_str, is_streaming
             )
             self._trim_compact_logprobs(buffer, trunc_string)
+            if (
+                len(trunc_string) < len(pending_output)
+                and buffer.matched_stop_sequence is None
+            ):
+                buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                    buffer.request, pending_output, len(trunc_string)
+                )
+            # Attach the last token's logprob only when pending text is being
+            # flushed; with empty pending text the entry would duplicate the
+            # last one already emitted (empty-delta chunk with a stale logprob).
             output_items.append(
                 OutputDelta(
                     trunc_string,
@@ -1525,6 +1629,7 @@ class CustomChatRenderer:
                         content="",
                     ),
                     finish_reason=buffer.finish_reason,
+                    matched_stop_sequence=buffer.matched_stop_sequence,
                 )
                 for i, buffer in enumerate(buffer_list)
             ],
@@ -1738,6 +1843,7 @@ class CustomChatRenderer:
             functools.partial(self._check_finish_reason, max_new_tokens=max_new_tokens),
             self._remove_stop_word_ids,
         )
+        self._record_truncated_user_stop_sequence(status)
         decoded_prev_token = self.tokenizer.decode(status.prev_token_id)
         decoded_string = self.tokenizer.decode(status.tokens_to_decode)
         # For some tokenizers (e.g. ChatGLM), decode a single token differs from decode a list of tokens.
@@ -1853,6 +1959,13 @@ class CustomChatRenderer:
             trunc_string = truncate_response_with_stop_words(
                 buffer.delta_output_string, stop_words_str, is_streaming
             )
+            if (
+                len(trunc_string) < len(buffer.delta_output_string)
+                and buffer.matched_stop_sequence is None
+            ):
+                buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                    buffer.request, buffer.delta_output_string, len(trunc_string)
+                )
             output_items.append(
                 OutputDelta(
                     trunc_string,
@@ -1898,6 +2011,7 @@ class CustomChatRenderer:
                         content="",
                     ),
                     finish_reason=buffer.finish_reason,
+                    matched_stop_sequence=buffer.matched_stop_sequence,
                 )
                 for i, buffer in enumerate(buffer_list)
             ],

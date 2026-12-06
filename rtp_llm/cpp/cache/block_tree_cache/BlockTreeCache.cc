@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
 
@@ -39,35 +40,25 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
     transfer_dispatcher_(std::move(transfer_dispatcher)),
     task_pool_(std::move(task_pool)),
     metrics_reporter_(std::move(metrics_reporter)),
-    evictor_(
-        tree_.get(),
-        config_.device_eviction_policy,
-        config_.host_eviction_policy,
-        config_.disk_eviction_policy,
-        transfer_dispatcher_.get(),
-        task_pool_.get(),
-        *metrics_reporter_,
-        mutex_,
-        config_.host_cache_sync_timeout_ms,
-        config_.disk_cache_evict_timeout_ms,
-        config_.max_descriptors_per_transfer_batch,
-        [this](Tier tier) { return config_.isTierEnabled(tier); },
-        [this](bool check_watermark) { onWorkflowSettledLocked(check_watermark); },
-        config_.disk_cache_evict_max_pending_bytes),
+    evictor_(tree_.get(),
+             config_,
+             transfer_dispatcher_.get(),
+             task_pool_.get(),
+             *metrics_reporter_,
+             mutex_,
+             [this] { scheduleCapacityCheck(); }),
     loader_(tree_.get(),
             evictor_,
             transfer_dispatcher_.get(),
             task_pool_.get(),
             *metrics_reporter_,
             mutex_,
-            config_.disk_cache_sync_timeout_ms,
-            config_.host_cache_sync_timeout_ms,
+            config_.disk_to_device_timeout_ms,
+            config_.device_host_timeout_ms,
             config_.enable_device_cache,
             storage_backend_,
-            [this](bool check_watermark) { onWorkflowSettledLocked(check_watermark); }),
-    storer_(tree_.get(), evictor_, *metrics_reporter_, storage_backend_, [this](bool check_watermark) {
-        onWorkflowSettledLocked(check_watermark);
-    }),
+            [this] { scheduleCapacityCheck(); }),
+    storer_(tree_.get(), evictor_, storage_backend_, [this] { scheduleCapacityCheck(); }),
     reclaimer_(std::move(reclaimer)),
     capacity_callback_state_(std::make_shared<CapacityCallbackState>(this)) {
     metrics_reporter_->initEvictionMetricGroupTypes(tree_->groupSets());
@@ -157,26 +148,20 @@ std::function<void()> BlockTreeCache::capacityChangeCallback() const {
     return [state = capacity_callback_state_] {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->owner) {
-            state->owner->onCapacityChanged();
+            state->owner->scheduleCapacityCheck();
         }
     };
 }
 
-void BlockTreeCache::onCapacityChanged() {
-    if (stopping_.load() || watermark_check_pending_.exchange(true)) {
+void BlockTreeCache::scheduleCapacityCheck() {
+    if (stopping_.load() || !evictor_.capacityCheckEnabled()) {
         return;
     }
-    // Capacity callbacks can run under mutex_ while tree references are released.
-    // Queue the check and coalesce wakeups instead of reacquiring that mutex inline.
-    if (!task_pool_->submitCompletion([this] {
-            watermark_check_pending_.store(false);
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!stopping_.load()) {
-                checkWatermark();
-            }
-        })) {
-        watermark_check_pending_.store(false);
-    }
+    task_pool_->submit(BlockTreeTaskClass::CAPACITY_CHECK, [this] {
+        if (!stopping_.load()) {
+            evictor_.checkCapacity();
+        }
+    });
 }
 
 bool BlockTreeCache::executeFunction(BlockTreeCache*          cache,
@@ -266,6 +251,124 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
+ErrorInfo BlockTreeCache::matchForExternalInsert(const CacheKeysType&  cache_keys,
+                                                 size_t                required_prefix_blocks,
+                                                 BlockTreeMatchResult& match_result,
+                                                 bool                  require_device_prefix) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto                  error = validateWritebackPrefixLocked(
+            cache_keys, tree_->findNode(cache_keys), required_prefix_blocks, require_device_prefix);
+        if (error.hasError()) {
+            return error;
+        }
+        // Take the prefix references before eviction can invalidate the admission result.
+        match_result = loader_.matchLocked(cache_keys, {}, /*enable_storage_backend=*/false);
+    }
+    metrics_reporter_->reportCacheReuseTimeMetrics(match_result.reuse_time_metrics);
+    return ErrorInfo::OkStatus();
+}
+
+ErrorInfo BlockTreeCache::validateWritebackPrefixLocked(const CacheKeysType&          cache_keys,
+                                                        const std::vector<TreeNode*>& path,
+                                                        size_t                        required_prefix_blocks,
+                                                        bool                          require_device_prefix) const {
+    // Check that the request targets a valid DEVICE cache range.
+    if (!config_.enable_device_cache || cache_keys.empty() || required_prefix_blocks > cache_keys.size()
+        || tree_->groupSets().empty()) {
+        return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED,
+                         "external insert requires a device cache and a valid key range");
+    }
+
+    // Check that the complete required prefix still exists in the tree.
+    if (path.size() < required_prefix_blocks) {
+        return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED, "prefix_evicted_or_demoted");
+    }
+
+    // Use each group's normal reuse range: FULL prefix, SWA window, or LINEAR endpoint state.
+    for (size_t gid = 0; gid < tree_->groupSets().size(); ++gid) {
+        const auto reuse_blocks =
+            std::min(tree_->groupSets()[gid]->computeReuseBlockCount(required_prefix_blocks), required_prefix_blocks);
+        for (size_t i = required_prefix_blocks - reuse_blocks; i < required_prefix_blocks; ++i) {
+            const auto& resource     = path[i]->group_set_resources[gid];
+            const bool  device_ready = resource.hasCompleteDeviceValue()
+                                      && resource.device_blocks.size() == tree_->groupSets()[gid]->devicePools().size();
+            const bool loadable =
+                !require_device_prefix && (resource.hasTier(Tier::HOST) || resource.hasTier(Tier::DISK));
+            if (!resource.isValidSteadyState() || resource.transfer_detached || (!device_ready && !loadable)) {
+                return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED, "prefix_evicted_or_demoted");
+            }
+        }
+    }
+    return ErrorInfo::OkStatus();
+}
+
+ErrorInfo BlockTreeCache::insertExternalBlocks(const CacheKeysType&                              cache_keys,
+                                               size_t                                            start_block,
+                                               const std::vector<std::vector<GroupSetResource>>& resources,
+                                               int64_t                                           deadline_ms) {
+    StorageWriteTask storage_write;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        // Do not publish a writeback after its request deadline.
+        if (currentTimeMs() >= deadline_ms) {
+            return ErrorInfo(ErrorCode::GENERATE_TIMEOUT, "external insert expired before publication");
+        }
+
+        // Confirm that matched and locally loaded blocks are still published on DEVICE.
+        auto       path         = tree_->findNode(cache_keys);
+        const auto prefix_error = validateWritebackPrefixLocked(cache_keys, path, start_block);
+        if (prefix_error.hasError()) {
+            return prefix_error;
+        }
+
+        const auto& groups = tree_->groupSets();
+        if (resources.size() != cache_keys.size()
+            || std::any_of(
+                resources.begin(), resources.end(), [&](const auto& row) { return row.size() != groups.size(); })) {
+            return ErrorInfo(ErrorCode::INVALID_PARAMS, "external insert resource shape does not match target");
+        }
+
+        // A concurrent Prefill or eviction can claim suffix slots after admission.
+        // Validate the final reuse window of each group before publishing any blocks.
+        for (size_t gid = 0; gid < groups.size(); ++gid) {
+            const auto&  group        = groups[gid];
+            const size_t reuse_blocks = std::min(group->computeReuseBlockCount(cache_keys.size()), cache_keys.size());
+            const size_t reuse_begin  = cache_keys.size() - reuse_blocks;
+            for (size_t i = start_block; i < cache_keys.size(); ++i) {
+                const GroupSetResource* existing = i < path.size() ? &path[i]->group_set_resources[gid] : nullptr;
+                if (existing && (!existing->isValidSteadyState() || existing->transfer_detached)) {
+                    return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED,
+                                     "writeback publication incomplete: existing suffix unavailable");
+                }
+                if (i >= reuse_begin) {
+                    // Writeback can adopt DEVICE data or fill an empty slot.
+                    const auto& value = existing && !existing->is_removable() ? *existing : resources[i][gid];
+                    if (!value.hasCompleteDeviceValue() || value.device_blocks.size() != group->devicePools().size()) {
+                        return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED,
+                                         "writeback publication incomplete: final reuse endpoint unavailable");
+                    }
+                }
+            }
+        }
+
+        storer_.publishDeviceLocked(cache_keys, resources, /*is_resident=*/false, /*is_writeback=*/true);
+        path = tree_->findNode(cache_keys);
+        if (validateWritebackPrefixLocked(cache_keys, path, cache_keys.size()).hasError()) {
+            return ErrorInfo(ErrorCode::CACHE_STORE_STORE_FAILED,
+                             "writeback publication incomplete: final reuse endpoint unavailable");
+        }
+        // The transfer only supplies the suffix. Pin the actual published blocks for every remote key.
+        storage_write = storer_.preparePublishedWriteLocked(cache_keys, path);
+    }
+    // Persist the published blocks when a storage backend is configured.
+    if (storage_write) {
+        storage_backend_->write(std::move(storage_write));
+    }
+    return ErrorInfo::OkStatus();
+}
+
 void BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
                             const std::vector<std::vector<GroupSetResource>>& resources,
                             Tier                                              target_tier) {
@@ -278,7 +381,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               bool                                              is_resident,
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
-                              size_t                                            remote_reuse_end) {
+                              size_t                                            remote_reuse_end,
+                              const ReuseAccounting&                            accounting) {
     size_t           resident_prefix_length = 0;
     StorageWriteTask storage_write;
     {
@@ -290,7 +394,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                                             resident_prefix_length,
                                             request_id,
                                             remote_reuse_begin,
-                                            remote_reuse_end);
+                                            remote_reuse_end,
+                                            accounting);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));
@@ -298,26 +403,16 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
     return resident_prefix_length;
 }
 
-int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
+size_t BlockTreeCache::evictForGroupSet(ReusableGroupLocation requesting_member, size_t num_blocks) {
     CacheLockGuard lock(mutex_,
                         "force_drop",
                         CacheStageContext::forLock(metrics_reporter_.get(), "force_drop", Tier::DEVICE, Tier::NONE));
     if (!config_.isTierEnabled(Tier::DEVICE)) {
         return 0;
     }
-    const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);
-    if (location == nullptr) {
-        return 0;
-    }
-    const size_t reclaimed =
-        evictor_.reclaimDeviceBlocksLocked(location->group_set_id, location->member_group_id, num_blocks);
-    RTP_LLM_LOG_DEBUG("tag=%.*s group_set[%zu] reclaimed %zu/%zu device blocks",
-                      static_cast<int>(group_tag.size()),
-                      group_tag.data(),
-                      location->group_set_id,
-                      reclaimed,
-                      num_blocks);
-    return static_cast<int>(reclaimed);
+    const auto [group_set_id, member_group_id] = requesting_member;
+    const size_t initial_free = groupSets().at(group_set_id)->devicePools().at(member_group_id)->freeBlocksNum();
+    return evictor_.batchDropLocked(group_set_id, Tier::DEVICE, num_blocks, initial_free, member_group_id).freed;
 }
 
 BlockIndicesType BlockTreeCache::matchedBlocksForGroup(std::string_view                      group_tag,
@@ -377,22 +472,6 @@ BlockTreeKeySnapshot BlockTreeCache::getKeySnapshot(int64_t latest_version) cons
 
 bool BlockTreeCache::abortPendingLoad(const std::shared_ptr<AsyncContext>& context) {
     return loader_.abortPendingLoad(context);
-}
-
-void BlockTreeCache::onWorkflowSettledLocked(bool check_watermark) {
-    if (check_watermark) {
-        checkWatermark();
-    }
-}
-
-void BlockTreeCache::checkWatermark() {
-    for (Tier tier : {Tier::DISK, Tier::HOST, Tier::DEVICE}) {
-        const auto watermark = config_.watermarkForTier(tier);
-        if (!config_.isTierEnabled(tier)) {
-            continue;
-        }
-        evictor_.scheduleWatermarkEvictionsLocked(tier, watermark);
-    }
 }
 
 }  // namespace rtp_llm

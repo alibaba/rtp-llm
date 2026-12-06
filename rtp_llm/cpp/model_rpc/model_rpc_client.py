@@ -28,6 +28,10 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     MultimodalInputPB,
     MultimodalInputsPB,
     RoleAddrPB,
+    StartupPrefillWarmupRequestPB,
+    StatusVersionPB,
+    TensorPB,
+    WorkerStatusPB,
 )
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
     MultimodalRpcServiceStub,
@@ -88,20 +92,12 @@ def _selected_pd_separation(
     generate_config: GenerateConfig,
     enqueued_by_master: bool,
 ) -> Optional[bool]:
-    if selected_role in (RoleType.PDFUSION, RoleType.PREFILL):
-        return False
-    if selected_role != RoleType.DECODE:
-        return None
-    if enqueued_by_master:
+    if selected_role in (RoleType.PREFILL, RoleType.DECODE):
+        generate_config.validate_pd_separation()
         return True
-    # Match Decode's request-level PD eligibility checks.
-    return (
-        generate_config.max_new_tokens > 1
-        and generate_config.num_beams <= 1
-        and not generate_config.variable_num_beams
-        and generate_config.num_return_sequences <= 1
-        and generate_config.can_use_pd_separation
-    )
+    if selected_role == RoleType.PDFUSION:
+        return False
+    return None
 
 
 def _engine_reported_finished(outputs: Optional[GenerateOutputs]) -> bool:
@@ -572,13 +568,51 @@ class StreamState:
         self.prefill_aux_info_observed = False
 
 
+def _validate_tensor_payload_fields(tensor: TensorPB) -> None:
+    # trans_tensor validates only the payload selected by data_type.
+    dtype = tensor.data_type
+    if dtype != TensorPB.FP32 and tensor.fp32_data:
+        field = "fp32_data"
+    elif dtype != TensorPB.INT32 and tensor.int32_data:
+        field = "int32_data"
+    elif dtype != TensorPB.FP16 and tensor.fp16_data:
+        field = "fp16_data"
+    elif dtype != TensorPB.BF16 and tensor.bf16_data:
+        field = "bf16_data"
+    else:
+        return
+    raise ValueError(f"unexpected non-empty {field} for data_type={dtype}")
+
+
 def _validate_prefill_only_response(
     input_py: GenerateInput, outputs_pb: GenerateOutputsPB, stream_state: StreamState
 ) -> None:
     if not input_py.generate_config.is_prefill_only():
         return
 
-    aux_infos = outputs_pb.flatten_output.aux_info
+    output_pb = outputs_pb.flatten_output
+    if output_pb.HasField("output_ids"):
+        # Validate raw tensors before trans_output skips scalar/empty frames.
+        # Reuse normal tensor decoding, including the legacy empty sentinel.
+        tensor = output_pb.output_ids
+        try:
+            _validate_tensor_payload_fields(tensor)
+            token_count = trans_tensor(tensor).numel()
+            violation = f"output_ids contains {token_count} tokens" if token_count else None
+        except (ValueError, RuntimeError) as error:
+            violation = f"invalid output_ids: {error}"
+        if violation is not None:
+            logger.error(
+                "prefill-only response contract violation: request_id=%s, %s",
+                input_py.request_id,
+                violation,
+            )
+            raise FtRuntimeException(
+                ExceptionType.EXECUTION_EXCEPTION,
+                f"prefill-only request [{input_py.request_id}] received {violation}",
+            )
+
+    aux_infos = output_pb.aux_info
     if not aux_infos:
         return
 
@@ -852,6 +886,9 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.return_all_hidden_states = (
         input_py.generate_config.return_all_hidden_states
     )
+    generate_config_pb.capture_hidden_states = (
+        input_py.generate_config.capture_hidden_states
+    )
     generate_config_pb.hidden_states_cut_dim = (
         input_py.generate_config.hidden_states_cut_dim
     )
@@ -883,6 +920,7 @@ def trans_input(input_py: GenerateInput):
         input_py.generate_config.can_use_pd_separation
     )
     generate_config_pb.gen_timeline = input_py.generate_config.gen_timeline
+    generate_config_pb.profile_light = input_py.generate_config.profile_light
     generate_config_pb.profile_step = input_py.generate_config.profile_step
     generate_config_pb.profile_trace_name = input_py.generate_config.profile_trace_name
     generate_config_pb.global_request_id = input_py.generate_config.global_request_id
@@ -899,6 +937,10 @@ def trans_input(input_py: GenerateInput):
         input_py.generate_config.enable_remote_cache
     )
     generate_config_pb.enable_disk_cache = input_py.generate_config.enable_disk_cache
+    if input_py.generate_config.enable_p2p_writeback is not None:
+        generate_config_pb.enable_p2p_writeback.value = (
+            input_py.generate_config.enable_p2p_writeback
+        )
     trans_option_cast(
         generate_config_pb, input_py.generate_config, "trace_id", functools.partial(str)
     )
@@ -1292,7 +1334,12 @@ def trans_output(
                 output_len=aux_info_pb.output_len,
                 step_output_len=aux_info_pb.step_output_len,
                 pd_sep=aux_info_pb.pd_sep,
+                xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
                 reuse_len=aux_info_pb.total_reuse_len,
+                actual_reuse_len=(
+                    aux_info_pb.total_reuse_len + aux_info_pb.writeback_first_use_len
+                ),
+                writeback_first_use_len=aux_info_pb.writeback_first_use_len,
                 local_reuse_len=aux_info_pb.local_reuse_len,
                 remote_reuse_len=aux_info_pb.remote_reuse_len,
                 memory_reuse_len=aux_info_pb.memory_reuse_len,
@@ -1308,6 +1355,11 @@ def trans_output(
                 decode_memory_reuse_len=aux_info_pb.decode_memory_reuse_len,
                 decode_disk_reuse_len=aux_info_pb.decode_disk_reuse_len,
                 speculative_draft_rounds=aux_info_pb.speculative_draft_rounds,
+                speculative_verified_draft_tokens=(
+                    aux_info_pb.speculative_verified_draft_tokens
+                    if aux_info_pb.HasField("speculative_verified_draft_tokens")
+                    else -1
+                ),
                 speculative_accepted_tokens_per_pos=list(
                     aux_info_pb.speculative_accepted_tokens_per_pos
                 ),
@@ -1365,6 +1417,39 @@ def trans_output(
 
         if all_custom_output is not None:
             output_py.custom_output = all_custom_output[i]
+        if has_logprobs_placement:
+            logprobs_offset = int(logprobs_offsets[i])
+            logprobs_count = int(logprobs_counts[i])
+            if logprobs_offset < 0 or logprobs_count < 0:
+                raise ValueError("logprobs offset/count must be non-negative")
+            if all_output_ids is not None:
+                padded_output_token_count = int(all_output_ids[i].numel())
+                if logprobs_offset + logprobs_count > padded_output_token_count:
+                    raise ValueError(
+                        "compact logprobs placement exceeds the output_ids token span"
+                    )
+            output_py.logprobs_offset = logprobs_offset
+            output_py.logprobs_count = logprobs_count
+            output_py.token_logprobs = compact_logprob_slice(
+                all_token_logprobs, i, logprobs_count, "token_logprobs"
+            )
+            output_py.top_logprob_token_ids = compact_logprob_slice(
+                all_top_logprob_token_ids,
+                i,
+                logprobs_count,
+                "top_logprob_token_ids",
+            )
+            output_py.top_logprobs = compact_logprob_slice(
+                all_top_logprobs, i, logprobs_count, "top_logprobs"
+            )
+        else:
+            # Legacy RPC responses carried one probability row per output id.
+            if all_token_logprobs is not None:
+                output_py.token_logprobs = all_token_logprobs[i]
+            if all_top_logprob_token_ids is not None:
+                output_py.top_logprob_token_ids = all_top_logprob_token_ids[i]
+            if all_top_logprobs is not None:
+                output_py.top_logprobs = all_top_logprobs[i]
 
         if has_logprobs_placement:
             logprobs_offset = int(logprobs_offsets[i])
@@ -1452,18 +1537,31 @@ class ModelRpcClient(object):
     async def close(self) -> None:
         await self._channel_pool.close()
 
+    async def run_startup_prefill_warmup(
+        self, address: str, input_tokens: int, request_id: int, timeout_s: float
+    ) -> None:
+        channel = await self._channel_pool.get(address)
+        try:
+            await RpcServiceStub(channel).RunStartupPrefillWarmup(
+                StartupPrefillWarmupRequestPB(request_id=request_id, input_tokens=input_tokens),
+                timeout=timeout_s,
+            )
+        except grpc.RpcError as error:
+            self._handle_grpc_error(error, f"startup Prefill warmup [{request_id}]", address)
+
+    async def get_worker_status(
+        self, address: str, timeout_s: float, *, include_warmup_input_limit: bool = False
+    ) -> WorkerStatusPB:
+        channel = await self._channel_pool.get(address)
+        return await RpcServiceStub(channel).GetWorkerStatus(
+            StatusVersionPB(include_warmup_input_limit=include_warmup_input_limit),
+            timeout=timeout_s,
+        )
+
     def _get_explicit_target(self, input_py: GenerateInput) -> RoleAddr | None:
-        prefill = None
         for role_addr in input_py.generate_config.role_addrs:
             if role_addr.role in (RoleType.DECODE, RoleType.PDFUSION) and role_addr.ip:
                 return role_addr
-            if role_addr.role == RoleType.PREFILL and role_addr.ip and prefill is None:
-                prefill = role_addr
-        if self._role_type in (RoleType.FRONTEND, RoleType.PDFUSION):
-            if not _selected_pd_separation(
-                RoleType.DECODE, input_py.generate_config, input_py.enqueued_by_master
-            ):
-                return prefill
         return None
 
     def _get_explicit_target_address(self, input_py: GenerateInput) -> str | None:
@@ -1624,7 +1722,7 @@ class ModelRpcClient(object):
         code = error.error_code
         if code == 0:
             code = ExceptionType.UNKNOWN_ERROR.value
-        elif 0 < code <= 27:
+        elif 0 < code <= ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE:
             names = {
                 "MALLOC_FAILED": "MALLOC_ERROR",
                 "P2P_CONNECTOR_WORKER_READ_CANCELED": "P2P_CONNECTOR_WORKER_READ_CANCELLED",
@@ -1714,9 +1812,10 @@ class ModelRpcClient(object):
         if explicit_target is not None:
             selected_role = explicit_target.role
         if selected_role == RoleType.PREFILL:
-            # A directly submitted request has no Decode peer to attach to a handoff.
-            # Keep any business unique_key, but prevent it from enabling a handoff.
-            input_pb.generate_config.can_use_pd_separation = False
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
+                "PD requests must enter Decode; Prefill local decode is unsupported",
+            )
         logging.debug(
             f"request: [{input_py.request_id}] send to address: {target_address}"
         )
@@ -1787,9 +1886,13 @@ class ModelRpcClient(object):
                     break
                 if response.error_info.error_code or response.error_info.error_message:
                     self._raise_pb_error(response.error_info, f"request={input_pb.request_id}")
+                if response.frontend_metric_only:
+                    # Progress frames cannot complete generation, even if they carry finished bits.
+                    if input_py.generate_config.frontend_metric_streaming:
+                        yield trans_output(input_py, response, stream_state, response_role_addrs=response_role_addrs)
+                    continue
                 output_py = trans_output(input_py, response, stream_state, response_role_addrs=response_role_addrs)
-                if not output_py.frontend_metric_only:
-                    last_output = output_py
+                last_output = output_py
                 if _is_finished_response(response):
                     terminal_seen = True
                 if terminal_seen:
@@ -1991,9 +2094,20 @@ class ModelRpcClient(object):
                 response_iterator.cancel()
 
     async def batch_generate(
-        self, inputs: list[GenerateInput], *, allow_partial: bool = False
+        self,
+        inputs: list[GenerateInput],
+        *,
+        allow_partial: bool = False,
+        preserve_capture_backpressure: bool = False,
     ) -> list[GenerateOutputs | FtRuntimeException]:
-        """Return results in input order, optionally preserving per-item RPC errors."""
+        """Return results in input order; by default any failure raises.
+
+        allow_partial preserves all item errors. preserve_capture_backpressure
+        preserves only a strict zero-token capture's pre-admission rejection.
+        Neither mode returns partial results on transport or conversion failure.
+        """
+        if allow_partial and preserve_capture_backpressure:
+            raise FtRuntimeException(ExceptionType.INVALID_PARAMS, "batch error modes are mutually exclusive")
         if not inputs:
             return []
         selected_targets = [self._get_explicit_target(inp) for inp in inputs]
@@ -2007,6 +2121,16 @@ class ModelRpcClient(object):
                 ExceptionType.UNSUPPORTED_OPERATION,
                 "batch route is incompatible with its Prefill admission",
             )
+
+        for role, inp in zip(selected_roles, inputs):
+            effective_role = role if role is not None else self._role_type
+            if effective_role == RoleType.PREFILL:
+                raise FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS,
+                    "PD batches must enter Decode; Prefill local decode is unsupported",
+                )
+            if effective_role == RoleType.DECODE:
+                inp.generate_config.validate_pd_separation()
 
         # Keep validation/normalization inside trans_input off caller-owned configs.
         # Each item retains its own positive request timeout; non-positive values
@@ -2081,10 +2205,23 @@ class ModelRpcClient(object):
                 span, item_metadata = start_batch_item_span(inp.request_id, i)
                 item_spans.append(span)
                 input_pb = trans_input(inp)
+                if preserve_capture_backpressure:
+                    config_pb = input_pb.generate_config
+                    if not (
+                        config_pb.max_new_tokens == 0
+                        and config_pb.prefill_only
+                        and config_pb.capture_hidden_states
+                        and not config_pb.reuse_cache
+                    ):
+                        raise FtRuntimeException(
+                            ExceptionType.INVALID_PARAMS,
+                            "preserve_capture_backpressure requires every input to "
+                            "use effective max_new_tokens == 0, "
+                            "capture_hidden_states=True, and reuse_cache=False "
+                            f"(invalid batch item {i})",
+                        )
                 if input_pb.multimodal_inputs:
                     await self._wait_greennet_verdict(inp, input_pb)
-                if selected_roles[i] == RoleType.PREFILL:
-                    input_pb.generate_config.can_use_pd_separation = False
                 carrier = dict(item_metadata)
                 if carrier.get("traceparent"):
                     input_pb.request_info.trace_context.traceparent = carrier[
@@ -2154,11 +2291,19 @@ class ModelRpcClient(object):
                             exception_type,
                             f"batch item {i} failed: {self._client_backend_message(exception_type, error_message)}",
                         )
-                        if not allow_partial:
-                            raise item_error
-                        results.append(item_error)
-                        continue
+                        if allow_partial or (
+                            preserve_capture_backpressure
+                            and error.error_code == ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+                        ):
+                            results.append(item_error)
+                            continue
+                        raise item_error
                     conversion_index = i
+                    if result_pb.final_output.frontend_metric_only:
+                        raise FtRuntimeException(
+                            ExceptionType.EXECUTION_EXCEPTION,
+                            f"batch item {i} returned a metric-only frame as final_output",
+                        )
                     stream_state = StreamState()
                     output = trans_output(
                         batch_inputs[i], result_pb.final_output, stream_state,

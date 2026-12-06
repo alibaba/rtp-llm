@@ -88,6 +88,9 @@ public:
     bool                          return_incremental        = false;
     bool                          return_hidden_states      = false;
     bool                          return_all_hidden_states  = false;
+    // Zero-token opt-in requires capture admission; positive generation and bare zero remain best-effort.
+    // Explicit prompt capture requires reuse_cache=false.
+    bool                          capture_hidden_states     = false;
     bool                          normalized_hidden_states  = false;
     bool                          return_output_ids         = false;
     bool                          return_input_ids          = false;
@@ -117,8 +120,9 @@ public:
     int                max_thinking_tokens = 0;
     std::vector<int>   begin_think_token_ids;
     std::vector<int>   end_think_token_ids;
-    bool               gen_timeline = false;
-    int                profile_step = 3;
+    bool               gen_timeline  = false;
+    bool               profile_light = false;
+    int                profile_step  = 3;
     std::string        profile_trace_name;
     bool               ignore_eos          = false;
     bool               reuse_cache         = true;
@@ -126,6 +130,7 @@ public:
     bool               enable_memory_cache = true;
     bool               enable_disk_cache   = true;
     bool               enable_remote_cache = true;
+    std::optional<bool> enable_p2p_writeback;
     std::string        trace_id;
     std::optional<int> group_timeout;
     std::string        unique_key;
@@ -147,6 +152,10 @@ public:
 
     bool isPrefillOnly() const {
         return max_new_tokens == 0;
+    }
+
+    bool requiresHiddenStateCaptureAdmission() const {
+        return isPrefillOnly() && capture_hidden_states;
     }
 
     void enforcePromptScoringConstraints() {
@@ -210,6 +219,9 @@ public:
         if (return_all_probs != ReturnAllProbsMode::NONE) {
             throw std::invalid_argument("max_new_tokens == 0 does not support return_all_probs");
         }
+        if (return_logprobs) {
+            throw std::invalid_argument("max_new_tokens == 0 does not support return_logprobs");
+        }
         if (return_cum_log_probs) {
             throw std::invalid_argument("max_new_tokens == 0 does not support return_cum_log_probs");
         }
@@ -264,6 +276,9 @@ public:
         auto summarize_optional_string = [](const std::optional<std::string>& field) {
             return field.has_value() ? "len=" + std::to_string(field->size()) : std::string("<unset>");
         };
+        auto summarize_optional_bool = [](const std::optional<bool>& field) -> const char* {
+            return field.has_value() ? (*field ? "true" : "false") : "<unset>";
+        };
         std::stringstream debug_string;
         debug_string << "GenerateConfig {"
                      << "max_new_tokens:" << max_new_tokens << ", min_new_tokens:" << min_new_tokens
@@ -272,6 +287,7 @@ public:
                      << ", return_logits:" << return_logits << ", return_incremental: " << return_incremental
                      << ", return_hidden_states:" << return_hidden_states
                      << ", return_all_hidden_states:" << return_all_hidden_states
+                     << ", capture_hidden_states:" << capture_hidden_states
                      << ", hidden_states_cut_dim:" << hidden_states_cut_dim
                      << ", normalized_hidden_states:" << normalized_hidden_states
                      << ", return_output_ids:" << return_output_ids << ", return_input_ids:" << return_input_ids
@@ -282,6 +298,7 @@ public:
                      << ", json_schema: " << summarize_optional_string(json_schema)
                      << ", regex: " << summarize_optional_string(regex) << ", ebnf: " << summarize_optional_string(ebnf)
                      << ", structural_tag: " << summarize_optional_string(structural_tag)
+                     << ", return_logprobs: " << return_logprobs << ", top_logprobs: " << top_logprobs
                      << ", stop_words_list:" << vectorsToString(stop_words_list)
                      << ", grammar_terminate_without_stop_token: " << grammar_terminate_without_stop_token
                      << ", can_use_pd_separation: " << can_use_pd_separation << ", pd_separation: " << pd_separation
@@ -289,10 +306,12 @@ public:
                      << ", max_thinking_tokens: " << max_thinking_tokens
                      << ", begin_think_token_ids: " << vectorToString(begin_think_token_ids)
                      << ", end_think_token_ids: " << vectorToString(end_think_token_ids)
-                     << ", gen_timeline: " << gen_timeline << ", profile_step: " << profile_step
-                     << ", reuse_cache: " << reuse_cache << ", enable_device_cache: " << enable_device_cache
+                     << ", gen_timeline: " << gen_timeline << ", profile_light: " << profile_light
+                     << ", profile_step: " << profile_step << ", reuse_cache: " << reuse_cache
+                     << ", enable_device_cache: " << enable_device_cache
                      << ", enable_memory_cache: " << enable_memory_cache << ", enable_disk_cache: " << enable_disk_cache
                      << ", enable_remote_cache: " << enable_remote_cache << ", unique_key: " << unique_key
+                     << ", enable_p2p_writeback: " << summarize_optional_bool(enable_p2p_writeback)
                      << ", combo_token_size: " << combo_token_size
                      << ", banned_combo_token_ids_size: " << banned_combo_token_ids.size()
                      << ", enable_cross_sequence_ban: " << enable_cross_sequence_ban
@@ -361,6 +380,7 @@ public:
         JSONIZE(return_incremental);
         JSONIZE(return_hidden_states);
         JSONIZE(return_all_hidden_states);
+        JSONIZE(capture_hidden_states);
         JSONIZE(hidden_states_cut_dim);
         JSONIZE(normalized_hidden_states);
         JSONIZE(return_output_ids);
@@ -401,6 +421,8 @@ public:
                 // field absent or other parse error — keep prior value
             }
         }
+        JSONIZE(return_logprobs);
+        JSONIZE(top_logprobs);
         JSONIZE(sp_advice_prompt);
         JSONIZE(sp_advice_prompt_token_ids);
         JSONIZE(in_think_mode);
@@ -411,6 +433,7 @@ public:
         JSONIZE(begin_think_token_ids);
         JSONIZE(end_think_token_ids);
         JSONIZE(gen_timeline);
+        JSONIZE(profile_light);
         JSONIZE(profile_step);
         JSONIZE(profile_trace_name);
         JSONIZE(reuse_cache);
@@ -418,6 +441,7 @@ public:
         JSONIZE(enable_memory_cache);
         JSONIZE(enable_disk_cache);
         JSONIZE(enable_remote_cache);
+        JSONIZE_OPTIONAL(enable_p2p_writeback);
         JSONIZE(aux_info);
         JSONIZE_OPTIONAL(group_timeout);
         JSONIZE(unique_key);

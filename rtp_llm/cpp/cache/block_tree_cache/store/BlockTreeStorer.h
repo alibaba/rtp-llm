@@ -6,8 +6,8 @@
 #include <optional>
 #include <vector>
 
+#include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
@@ -17,13 +17,10 @@ namespace rtp_llm {
 class BlockTreeStorer {
 public:
     // Invoked with the shared cache mutex held.
-    using SettledFn = std::function<void(bool check_watermark)>;
-
     BlockTreeStorer(BlockTree*                      tree,
                     BlockTreeEvictor&               evictor,
-                    BlockTreeCacheMetricsReporter&  metrics_reporter,
                     std::shared_ptr<StorageBackend> storage_backend,
-                    SettledFn                       settled);
+                    std::function<void()>           schedule_capacity_check);
 
     StorageWriteTask storeLocked(const CacheKeysType&                              cache_keys,
                                  const std::vector<std::vector<GroupSetResource>>& resources,
@@ -32,13 +29,18 @@ public:
                                  size_t&                                           resident_prefix_length,
                                  std::optional<int64_t>                            request_id         = {},
                                  size_t                                            remote_reuse_begin = 0,
-                                 size_t                                            remote_reuse_end   = 0);
+                                 size_t                                            remote_reuse_end   = 0,
+                                 const ReuseAccounting&                            accounting = {});
+
+    size_t           publishDeviceLocked(const CacheKeysType&                              cache_keys,
+                                         const std::vector<std::vector<GroupSetResource>>& resources,
+                                         bool                                              is_resident,
+                                         bool                                              is_writeback = false,
+                                         const ReuseAccounting&                            accounting = {});
+    StorageWriteTask preparePublishedWriteLocked(const CacheKeysType& keys, const std::vector<TreeNode*>& path) const;
 
 private:
-    void           publishDeviceLocked(const CacheKeysType&                              cache_keys,
-                                       const std::vector<std::vector<GroupSetResource>>& resources,
-                                       bool                                              is_resident,
-                                       size_t&                                           resident_prefix_length);
+    std::vector<StorageBlockHandle> deviceHandles(const std::vector<GroupSetResource>& groups) const;
     StorageRequest makeStorageRequest(const CacheKeysType&                              cache_keys,
                                       const std::vector<std::vector<GroupSetResource>>& resources,
                                       const std::optional<int64_t>&                     request_id,
@@ -47,9 +49,8 @@ private:
 
     BlockTree*                      tree_;
     BlockTreeEvictor&               evictor_;
-    BlockTreeCacheMetricsReporter&  metrics_reporter_;
     std::shared_ptr<StorageBackend> storage_backend_;
-    SettledFn                       settled_;
+    std::function<void()>           schedule_capacity_check_;
 };
 
 }  // namespace rtp_llm

@@ -46,6 +46,11 @@ class ServerConfig:
     """Port layout: base = start_port + rank_id * worker_info_port_num."""
 
     def __init__(self):
+        self.enable_scr: bool = False
+        self.prefill_stall_thresholds: str = ""
+        self.prefill_core_dir: str = "/tmp/rtp_llm_prefill_cores"
+        self.prefill_core_timeout_s: float = 10.0
+        self.prefill_gpu_core: bool = False
         self.frontend_metrics_enable = False
         self.frontend_server_count = 4
         self.vit_server_count = 1
@@ -145,6 +150,7 @@ class ServerConfig:
 
     def to_string(self):
         return (
+            f"enable_scr: {self.enable_scr}\n"
             f"frontend_server_count: {self.frontend_server_count}\n"
             f"vit_server_count: {self.vit_server_count}\n"
             f"start_port: {self.start_port}\n"
@@ -441,6 +447,10 @@ class MMTransportConfig:
 
 
 class VitConfig:
+    gpu_batch_max_bytes: int = 0
+    gpu_graph_cache_max_entries: int = 0
+    gpu_graph_cache_max_bytes: int = 0
+
     # Single source of truth for the multimodal embedding timeout default,
     # shared by the --mm_timeout_ms / MM_TIMEOUT_MS server arg and the
     # MMScheduler fallback so the three never drift.
@@ -455,9 +465,6 @@ class VitConfig:
 
     def __init__(self):
         self.vit_separation: VitSeparation = VitSeparation.VIT_SEPARATION_LOCAL
-        self.vit_trt: int = 0
-        self.trt_cache_enabled: int = 0
-        self.trt_cache_path: Optional[str] = None
         self.download_headers: str = ""
         self.enable_oss_internal_endpoint_rewrite: bool = True
         self.mm_image_max_file_size_kb: int = (
@@ -487,7 +494,6 @@ class VitConfig:
         self.vit_concurrency: int = 64
         self.vit_max_queue_size: int = 64
         self.biencoder_preprocess: bool = False
-        self.extra_input_in_mm_embedding = ""
         self.mm_timeout_ms: int = VitConfig.DEFAULT_MM_TIMEOUT_MS
         self.extra_data_path: str = ""
         self.local_extra_data_path: str = ""
@@ -549,9 +555,6 @@ class VitConfig:
         rdma = transport.rdma
         return (
             f"vit_separation: {self.vit_separation}\n"
-            f"vit_trt: {self.vit_trt}\n"
-            f"trt_cache_enabled: {self.trt_cache_enabled}\n"
-            f"trt_cache_path: {self.trt_cache_path}\n"
             f"download_headers: {self.download_headers}\n"
             "enable_oss_internal_endpoint_rewrite: "
             f"{self.enable_oss_internal_endpoint_rewrite}\n"
@@ -576,7 +579,6 @@ class VitConfig:
             f"vit_concurrency: {self.vit_concurrency}\n"
             f"vit_max_queue_size: {self.vit_max_queue_size}\n"
             f"biencoder_preprocess: {self.biencoder_preprocess}\n"
-            f"extra_input_in_mm_embedding: {self.extra_input_in_mm_embedding}\n"
             f"mm_timeout_ms: {self.mm_timeout_ms}\n"
             f"extra_data_path: {self.extra_data_path}\n"
             f"local_extra_data_path: {self.local_extra_data_path}\n"
@@ -770,12 +772,14 @@ class MasterConfig:
 
 class JITConfig:
     def __init__(self):
+        self.local_jit_dir: str = ""
         self.remote_jit_dir: str = ""
         self.jit_cache_setup_timeout_s: int = 180
         self.manage_jit_cache: bool = True
 
     def to_string(self):
         return (
+            f"local_jit_dir: {self.local_jit_dir}\n"
             f"remote_jit_dir: {self.remote_jit_dir}\n"
             f"jit_cache_setup_timeout_s: {self.jit_cache_setup_timeout_s}\n"
             f"manage_jit_cache: {self.manage_jit_cache}"
@@ -854,7 +858,7 @@ class GrammarAdmissionConfig:
     queue_timeout_s: float = 30.0
     compile_timeout_s: float = 30.0
     sandbox_pool_size: int = 0
-    sandbox_process_memory_limit_mb: int = 1024
+    sandbox_process_memory_limit_mb: int = 8192
     compiler_cache_bytes: int = 1024 * 1024 * 1024
     result_cache_max_entries: int = 2048
 

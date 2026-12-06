@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "autil/EnvUtil.h"
 #include <limits>
+#include <mutex>
 #include <map>
 #include <sstream>
 #include <algorithm>
@@ -10,6 +11,21 @@
 #include <regex>
 
 namespace rtp_llm {
+
+namespace {
+std::mutex rpc_keepalive_mutex;
+RpcKeepaliveConfig rpc_keepalive;
+}
+
+void configureRpcKeepalive(RpcKeepaliveConfig config) {
+    std::lock_guard<std::mutex> lock(rpc_keepalive_mutex);
+    rpc_keepalive = config;
+}
+
+RpcKeepaliveConfig rpcKeepaliveConfig() {
+    std::lock_guard<std::mutex> lock(rpc_keepalive_mutex);
+    return rpc_keepalive;
+}
 
 // NcclCommConfig
 std::string NcclCommConfig::to_string() const {
@@ -128,14 +144,19 @@ std::string KVCacheConfig::to_string() const {
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
         << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
-        << "memory_cache_sync_timeout_ms: " << memory_cache_sync_timeout_ms << "\n"
+        << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
         << "disk_cache_buffered_io: " << disk_cache_buffered_io << "\n"
-        << "disk_cache_sync_timeout_ms: " << disk_cache_sync_timeout_ms << "\n"
-        << "disk_cache_evict_timeout_ms: " << disk_cache_evict_timeout_ms << "\n"
-        << "disk_cache_evict_max_pending_bytes: " << disk_cache_evict_max_pending_bytes << "\n"
+        << "disk_to_device_timeout_ms: " << disk_to_device_timeout_ms << "\n"
+        << "host_to_disk_timeout_ms: " << host_to_disk_timeout_ms << "\n"
+        << "block_tree_last_tier_evict_strategy: " << block_tree_last_tier_evict_strategy << "\n"
+        << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
+        << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
         << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
+        << "disk_cache_full_staging_block_count: " << disk_cache_full_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_swa_staging_block_count: " << disk_cache_swa_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_linear_staging_block_count: " << disk_cache_linear_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
         << "block_tree_task_pool_size: " << block_tree_task_pool_size << "\n"
@@ -242,6 +263,7 @@ std::string HWKernelConfig::to_string() const {
         << "enable_decode_cascade_attention: " << enable_decode_cascade_attention << "\n"
         << "disable_dpc_random: " << disable_dpc_random << "\n"
         << "rocm_disable_custom_ag: " << rocm_disable_custom_ag << "\n"
+        << "indexer_fused_topk: " << indexer_fused_topk << "\n"
         << "enable_fuse_kernels: " << enable_fuse_kernels << ", glm5_cp_opt: " << glm5_cp_opt
         << ", enable_glm5_cmp: " << enable_glm5_cmp;
     return oss.str();
@@ -338,7 +360,12 @@ std::string SpeculativeExecutionConfig::to_string() const {
         << "quantization: " << quantization << "\n"
         << "checkpoint_path: " << checkpoint_path << "\n"
         << "sp_dspark_mask_token_id: " << sp_dspark_mask_token_id << ", "
-        << "sp_dspark_sample_from_anchor: " << sp_dspark_sample_from_anchor;
+        << "sp_dspark_sample_from_anchor: " << sp_dspark_sample_from_anchor << "\n"
+        << "sp_dspark_confidence_mode: " << sp_dspark_confidence_mode << "\n"
+        << "sp_dspark_confidence_temperature: " << sp_dspark_confidence_temperature << "\n"
+        << "sp_dspark_verify_budget: " << sp_dspark_verify_budget << "\n"
+        << "sp_dspark_verify_mode: " << sp_dspark_verify_mode << "\n"
+        << "sp_dspark_verify_budget_mode: " << sp_dspark_verify_budget_mode;
     return oss.str();
 }
 
@@ -388,7 +415,10 @@ std::string CacheStoreConfig::to_string() const {
         << "p2p_rdma_enable_h2d_copy: " << p2p_rdma_enable_h2d_copy << "\n"
         << "p2p_rdma_staging_total_bytes: " << p2p_rdma_staging_total_bytes << "\n"
         << "p2p_prefill_sender_thread_count: " << p2p_prefill_sender_thread_count << "\n"
-        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n";
+        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n"
+        << "p2p_writeback_enable: " << p2p_writeback_enable << "\n"
+        << "p2p_writeback_require_device_prefix: " << p2p_writeback_require_device_prefix << "\n"
+        << "p2p_writeback_max_kv_ratio: " << p2p_writeback_max_kv_ratio << "\n";
     return oss.str();
 }
 
@@ -443,6 +473,7 @@ std::string GrammarConfig::to_string() const {
         << "compile_concurrency: " << compile_concurrency << "\n"
         << "compile_queue_size: " << compile_queue_size << "\n"
         << "compiler_cache_bytes: " << compiler_cache_bytes << "\n"
+        << "update_timeout_ms: " << update_timeout_ms << "\n"
         << "tokenizer_info_json_size: " << tokenizer_info_json.size();
     return oss.str();
 }
@@ -451,7 +482,8 @@ std::string GrammarConfig::to_string() const {
 std::string RuntimeConfig::to_string() const {
     std::ostringstream oss;
     oss << "max_generate_batch_size: " << max_generate_batch_size << "\n"
-        << "max_block_size_per_item: " << max_block_size_per_item << "\n"
+        << "torch_cuda_pool_prealloc_mb: " << torch_cuda_pool_prealloc_mb << "\n"
+        << "torch_cuda_pool_prealloc_safety_mb: " << torch_cuda_pool_prealloc_safety_mb << "\n"
         << "reserve_runtime_mem_mb: " << reserve_runtime_mem_mb << "\n"
         << "warm_up: " << warm_up << "\n"
         << "warm_up_with_loss: " << warm_up_with_loss << "\n"
@@ -558,6 +590,8 @@ std::string GrpcConfig::to_string() const {
     std::ostringstream oss;
     append_grpc_maps_to_stream(oss, *this);
     oss << "max_server_pollers: " << max_server_pollers << "\n";
+    oss << "grpc_keepalive_time_ms: " << grpc_keepalive_time_ms << "\n";
+    oss << "grpc_keepalive_timeout_ms: " << grpc_keepalive_timeout_ms << "\n";
     return oss.str();
 }
 

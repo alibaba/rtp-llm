@@ -388,12 +388,12 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
     config.enable_device_cache            = true;
     config.enable_memory_cache            = true;
     config.memory_cache_size_mb           = lower_cache_size_mb;
-    config.memory_cache_sync_timeout_ms   = 5000;
+    config.device_host_timeout_ms         = 5000;
     config.enable_disk_cache              = layout == TierLayout::HOST_DISK;
     config.disk_cache_paths               = layout == TierLayout::HOST_DISK ? disk_path : "";
     config.disk_cache_size_mb             = layout == TierLayout::HOST_DISK ? lower_cache_size_mb : 0;
     config.disk_cache_buffered_io         = true;
-    config.disk_cache_sync_timeout_ms     = 5000;
+    config.disk_to_device_timeout_ms      = 5000;
     config.disk_cache_staging_block_count = 8;
     config.enable_crc                     = true;
     config.reuse_cache_tail_blocks        = std::numeric_limits<int>::max();
@@ -1362,7 +1362,7 @@ inline void reclaimAndExpectInitialPools(const std::shared_ptr<KVCacheManager>& 
     ASSERT_NE(cache, nullptr);
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     for (const Tier tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
-        BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/4096, tier);
+        BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/4096, tier);
         block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     }
     const auto stats = cache->getStats();
@@ -1394,6 +1394,8 @@ protected:
         EXPECT_EQ(::access(disk_root.c_str(), F_OK), -1);
         EXPECT_EQ(errno, ENOENT);
     }
+
+    void verifyDiskPrefixReuseAfterWatermarkEviction();
 
     void initManager(uint32_t device_blocks, int64_t lower_cache_size_mb = 8, int cp_size = 1) {
         ASSERT_FALSE(disk_dir_.path().empty());
@@ -1717,6 +1719,8 @@ protected:
             ASSERT_EQ(pool->write(bad_block, record.data(), pool->strideBytes()), BlockIOStatus::OK);
         }
 
+        const auto original_path = cache->tree()->findNode(seed.cache_keys);
+        ASSERT_EQ(original_path.size(), seed.cache_keys.size());
         if (pending_child) {
             ASSERT_TRUE(engine->armPause());
         }
@@ -1750,10 +1754,10 @@ protected:
             EXPECT_TRUE(cache->tree()->findNode(seed.cache_keys).empty());
             EXPECT_EQ(cache->tree()->pending_node_pool_.size(), pending_child ? 1u : 0u);
             if (pending_child) {
-                const auto pending_node = cache->tree()->pending_node_pool_.find(seed.cache_keys.back());
-                ASSERT_NE(pending_node, cache->tree()->pending_node_pool_.end());
-                EXPECT_EQ(pending_node->second->parent, nullptr);
-                for (const auto& resource : pending_node->second->group_set_resources) {
+                auto* child = original_path.back();
+                ASSERT_EQ(cache->tree()->pending_node_pool_.count(child), 1u);
+                EXPECT_EQ(child->parent, nullptr);
+                for (const auto& resource : child->group_set_resources) {
                     EXPECT_TRUE(resource.transfer_detached);
                     EXPECT_EQ(resource.transfer_state, GroupSetTransferState::LOAD_PENDING);
                 }

@@ -1,7 +1,13 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include <atomic>
+
 #include "autil/EnvUtil.h"
+#include "autil/StringUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "kmonitor/client/KMonitorFactory.h"
+#include "kmonitor/client/KMonitorWorker.h"
+#include "kmonitor/client/core/MetricsConfig.h"
+#include "kmonitor/client/core/MetricsSystem.h"
 #include "rtp_llm/cpp/metrics/KmonParam.h"
 
 namespace rtp_llm {
@@ -21,7 +27,6 @@ AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheOperationMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMCachePoolMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheTransferMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheEvictionMetrics);
-AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheInsertMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheInvariantMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMCacheReuseMetrics);
 AUTIL_LOG_SETUP(rtp_llm, RtpLLMExecutorMetrics);
@@ -301,6 +306,25 @@ void RtpEmbeddingGlobalMetrics::report(const kmonitor::MetricsTags*        tags,
     }
 }
 
+bool RtpEmbeddingStageMetrics::init(kmonitor::MetricsGroupManager* manager) {
+    REGISTER_GAUGE_MUTABLE_METRIC(tokenizer_latency_us_metric, "rtp_llm_tokenizer_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(vision_latency_us_metric, "rtp_llm_vision_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(result_process_latency_us_metric, "rtp_llm_result_process_latency_us");
+    return true;
+}
+
+void RtpEmbeddingStageMetrics::report(const kmonitor::MetricsTags* tags, RtpEmbeddingStageMetricsCollector* collector) {
+    if (collector->tokenizer_latency_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(tokenizer_latency_us_metric, collector->tokenizer_latency_us);
+    }
+    if (collector->vision_latency_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(vision_latency_us_metric, collector->vision_latency_us);
+    }
+    if (collector->result_process_latency_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(result_process_latency_us_metric, collector->result_process_latency_us);
+    }
+}
+
 bool RtpEmbeddingStreamMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(total_latency_us_metric, "rtp_llm_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(wait_latency_us_metric, "rtp_llm_wait_latency_us");
@@ -347,14 +371,17 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMSch
 
 bool RtpLLMEngineMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(step_latency_us_metric, "rtp_llm_step_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(step_interval_us_metric, "rtp_llm_step_interval_us");
     return true;
 }
 
 void RtpLLMEngineMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMEngineMetricsCollector* collector) {
     REPORT_GAUGE(step_latency_us);
+    REPORT_GAUGE(step_interval_us);
 }
 
 bool RtpLLMGrammarMetrics::init(kmonitor::MetricsGroupManager* manager) {
+    REGISTER_QPS_MUTABLE_METRIC(update_timeout_qps_metric, "rtp_llm_grammar_update_timeout_qps");
     REGISTER_QPS_MUTABLE_METRIC(compile_qps_metric, "rtp_llm_grammar_compile_qps");
     REGISTER_QPS_MUTABLE_METRIC(compile_invalid_qps_metric, "rtp_llm_grammar_compile_invalid_qps");
     REGISTER_QPS_MUTABLE_METRIC(cache_hit_qps_metric, "rtp_llm_grammar_cache_hit_qps");
@@ -366,6 +393,10 @@ bool RtpLLMGrammarMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(compiler_cache_budget_bytes_metric, "rtp_llm_grammar_compiler_cache_budget_bytes");
     REGISTER_GAUGE_MUTABLE_METRIC(verdict_cache_budget_bytes_metric, "rtp_llm_grammar_verdict_cache_budget_bytes");
     return true;
+}
+
+void RtpLLMGrammarMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMGrammarUpdateMetricsCollector* collector) {
+    REPORT_QPS(update_timeout_qps);
 }
 
 void RtpLLMGrammarMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMGrammarMetricsCollector* collector) {
@@ -383,6 +414,16 @@ void RtpLLMGrammarMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMGramm
 }
 
 bool RtpLLMHiddenStateCaptureMetrics::init(kmonitor::MetricsGroupManager* manager) {
+    REGISTER_QPS_MUTABLE_METRIC(admission_rejected_qps_metric, "rtp_llm_hidden_state_capture_admission_rejected_qps");
+    REGISTER_QPS_MUTABLE_METRIC(eligibility_skip_qps_metric, "rtp_llm_hidden_state_capture_eligibility_skip_qps");
+    REGISTER_QPS_MUTABLE_METRIC(batch_cancelled_requests_metric, "rtp_llm_hidden_state_capture_batch_cancelled_requests");
+    REGISTER_QPS_MUTABLE_METRIC(skip_capacity_qps_metric, "rtp_llm_hidden_state_capture_skip_capacity_qps");
+    REGISTER_QPS_MUTABLE_METRIC(skip_config_qps_metric, "rtp_llm_hidden_state_capture_skip_config_qps");
+    REGISTER_QPS_MUTABLE_METRIC(skip_unavailable_qps_metric, "rtp_llm_hidden_state_capture_skip_unavailable_qps");
+    REGISTER_GAUGE_MUTABLE_METRIC(quota_samples_metric, "rtp_llm_hidden_state_capture_quota_samples");
+    REGISTER_GAUGE_MUTABLE_METRIC(quota_bytes_metric, "rtp_llm_hidden_state_capture_quota_bytes");
+    REGISTER_GAUGE_MUTABLE_METRIC(quota_tokens_metric, "rtp_llm_hidden_state_capture_quota_tokens");
+    REGISTER_QPS_MUTABLE_METRIC(pending_put_dropped_samples_qps_metric, "rtp_llm_hidden_state_capture_pending_put_dropped_samples_qps");
     REGISTER_QPS_MUTABLE_METRIC(batch_qps_metric, "rtp_llm_hidden_state_capture_batch_qps");
     REGISTER_QPS_MUTABLE_METRIC(publish_success_qps_metric, "rtp_llm_hidden_state_capture_publish_success_qps");
     REGISTER_QPS_MUTABLE_METRIC(failure_qps_metric, "rtp_llm_hidden_state_capture_failure_qps");
@@ -424,6 +465,33 @@ bool RtpLLMHiddenStateCaptureMetrics::init(kmonitor::MetricsGroupManager* manage
 
 void RtpLLMHiddenStateCaptureMetrics::report(const kmonitor::MetricsTags*              tags,
                                              RtpLLMHiddenStateCaptureMetricsCollector* collector) {
+    REPORT_QPS(admission_rejected_qps);
+    REPORT_QPS(eligibility_skip_qps);
+    if (collector->admission_rejected_qps || collector->eligibility_skip_qps) {
+        using Reason = RtpLLMHiddenStateCaptureMetricsCollector::SkipReason;
+        switch (collector->skip_reason) {
+            case Reason::CAPACITY:
+                RTP_REPORT_MUTABLE_QPS(skip_capacity_qps_metric);
+                break;
+            case Reason::CONFIG:
+                RTP_REPORT_MUTABLE_QPS(skip_config_qps_metric);
+                break;
+            case Reason::UNAVAILABLE:
+                RTP_REPORT_MUTABLE_QPS(skip_unavailable_qps_metric);
+                break;
+        }
+    }
+    if (collector->batch_cancelled_requests > 0) {
+        RTP_REPORT_MUTABLE_METRIC(batch_cancelled_requests_metric, collector->batch_cancelled_requests);
+    }
+    if (collector->has_quota) {
+        RTP_REPORT_MUTABLE_METRIC(quota_samples_metric, collector->quota_samples);
+        RTP_REPORT_MUTABLE_METRIC(quota_bytes_metric, collector->quota_bytes);
+        RTP_REPORT_MUTABLE_METRIC(quota_tokens_metric, collector->quota_tokens);
+    }
+    if (collector->pending_put_dropped_samples > 0) {
+        RTP_REPORT_MUTABLE_METRIC(pending_put_dropped_samples_qps_metric, collector->pending_put_dropped_samples);
+    }
     REPORT_QPS(batch_qps);
     REPORT_QPS(publish_success_qps);
     REPORT_QPS(failure_qps);
@@ -542,6 +610,14 @@ bool RtpLLMSpeculativeEngineMetrics::init(kmonitor::MetricsGroupManager* manager
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_accept_rate_metric, "rtp_llm_sp_avg_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric, "rtp_llm_sp_avg_fix_accept_rate");
     REGISTER_GAUGE_MUTABLE_METRIC(sp_estimate_tpot_us_metric, "rtp_llm_sp_estimate_tpot_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(verify_budget_metric, "rtp_llm_sp_verify_budget");
+    REGISTER_GAUGE_MUTABLE_METRIC(decided_draft_token_num_metric, "rtp_llm_sp_decided_draft_token_num");
+    REGISTER_GAUGE_MUTABLE_METRIC(total_verify_draft_token_num_metric, "rtp_llm_sp_total_verify_draft_token_num");
+    REGISTER_GAUGE_MUTABLE_METRIC(acceptance_metrics_dropped_metric, "rtp_llm_sp_acceptance_metrics_dropped");
+    REGISTER_GAUGE_MUTABLE_METRIC(main_thread_wait_bookkeeping_us_metric,
+                                  "rtp_llm_mtp_main_thread_wait_bookkeeping_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(main_thread_wait_spec_verify_us_metric,
+                                  "rtp_llm_mtp_main_thread_wait_spec_verify_us");
     return true;
 }
 
@@ -552,14 +628,41 @@ void RtpLLMSpeculativeEngineMetrics::report(const kmonitor::MetricsTags*        
     RTP_REPORT_MUTABLE_METRIC(score_step_latency_us_metric, collector->score_step_latency_us);
     RTP_REPORT_MUTABLE_METRIC(speculative_sampler_latency_us_metric, collector->speculative_sampler_latency_us);
 
-    if (collector->total_propose_token_num > 0 && collector->total_stream_num > 0) {
+    if (collector->main_thread_wait_bookkeeping_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(main_thread_wait_bookkeeping_us_metric, collector->main_thread_wait_bookkeeping_us);
+    }
+    if (collector->main_thread_wait_spec_verify_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(main_thread_wait_spec_verify_us_metric, collector->main_thread_wait_spec_verify_us);
+    }
+
+    // Decisions are host metadata for the current round. Acceptance arrives
+    // asynchronously, so its denominator must use the completed round's budget.
+    if (collector->verify_budget >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(verify_budget_metric, collector->verify_budget);
+        if (collector->decided_draft_token_num >= 0) {
+            RTP_REPORT_MUTABLE_METRIC(decided_draft_token_num_metric, collector->decided_draft_token_num);
+        }
+        RTP_REPORT_MUTABLE_METRIC(acceptance_metrics_dropped_metric, collector->acceptance_metrics_dropped);
+    }
+
+    double verify_draft_token_num = static_cast<double>(collector->total_verify_draft_token_num);
+    if (collector->total_verify_draft_token_num == -1) {
+        verify_draft_token_num = static_cast<double>(collector->total_stream_num) * collector->spec_steps;
+    }
+    if (collector->total_stream_num > 0 && verify_draft_token_num >= 0) {
         RTP_REPORT_MUTABLE_METRIC(total_propose_token_num_metric, collector->total_propose_token_num);
         RTP_REPORT_MUTABLE_METRIC(total_accepted_token_num_metric, collector->total_accepted_token_num);
-        double avg_accept_num = (double)collector->total_accepted_token_num / collector->total_stream_num;
+        if (collector->total_verify_draft_token_num >= 0) {
+            RTP_REPORT_MUTABLE_METRIC(total_verify_draft_token_num_metric, collector->total_verify_draft_token_num);
+        }
+        const double accepted_token_num = static_cast<double>(collector->total_accepted_token_num);
+        const double avg_accept_num     = accepted_token_num / collector->total_stream_num;
         RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_token_num_metric, avg_accept_num);
-        RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_rate_metric, avg_accept_num / (collector->spec_steps + 1));
-        if (collector->spec_steps > 0) {
-            RTP_REPORT_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric, (avg_accept_num - 1) / collector->spec_steps);
+        RTP_REPORT_MUTABLE_METRIC(sp_avg_accept_rate_metric,
+                              accepted_token_num / (verify_draft_token_num + collector->total_stream_num));
+        if (verify_draft_token_num > 0) {
+            RTP_REPORT_MUTABLE_METRIC(sp_avg_fix_accept_rate_metric,
+                                  (accepted_token_num - collector->total_stream_num) / verify_draft_token_num);
         }
         if (avg_accept_num > 0) {
             RTP_REPORT_MUTABLE_METRIC(sp_estimate_tpot_us_metric, collector->estimateTpotUs());
@@ -924,15 +1027,6 @@ void RtpLLMCacheEvictionMetrics::report(const kmonitor::MetricsTags*            
     reportKmonMetric(choose_victim_qps_metric, &not_selected_tags, collector->calls - collector->selected);
 }
 
-bool RtpLLMCacheInsertMetrics::init(kmonitor::MetricsGroupManager* manager) {
-    REGISTER_QPS_MUTABLE_METRIC(insert_hard_stop_qps_metric, "rtp_llm_kv_cache_insert_hard_stop_qps");
-    return true;
-}
-
-void RtpLLMCacheInsertMetrics::report(const kmonitor::MetricsTags* tags) {
-    reportKmonMetric(insert_hard_stop_qps_metric, tags, 1);
-}
-
 bool RtpLLMCacheInvariantMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_QPS_MUTABLE_METRIC(violation_qps_metric, "rtp_llm_kv_cache_invariant_violation_qps");
     return true;
@@ -1019,6 +1113,7 @@ void RtpLLMRemoteCacheSDKMetrics::report(const kmonitor::MetricsTags*          t
 
 bool RtpLLMCacheReuseMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(device_input_length_metric, "rtp_llm_device_input_length");
+    REGISTER_GAUGE_MUTABLE_METRIC(writeback_reuse_len_metric, "rtp_llm_writeback_reuse_len");
     REGISTER_GAUGE_MUTABLE_METRIC(kv_cache_reuse_length_metric, "rtp_llm_kv_cache_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_device_reuse_length_metric, "rtp_llm_stream_cache_device_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_memory_reuse_length_metric, "rtp_llm_stream_cache_memory_reuse_length");
@@ -1040,6 +1135,11 @@ bool RtpLLMCacheReuseMetrics::init(kmonitor::MetricsGroupManager* manager) {
 }
 
 void RtpLLMCacheReuseMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMCacheReuseMetricsCollector* collector) {
+    if (collector->report_reuse_lengths && collector->writeback_reuse_len >= 0) {
+        kmonitor::MetricsTags reuse_tags = tags ? *tags : kmonitor::MetricsTags{};
+        reuse_tags.AddTag("side", "prefill");
+        reportKmonMetric(writeback_reuse_len_metric, &reuse_tags, collector->writeback_reuse_len);
+    }
     if (collector->report_reuse_metrics) {
         RTP_REPORT_MUTABLE_METRIC(device_input_length_metric, collector->device_input_length);
         RTP_REPORT_MUTABLE_METRIC(kv_cache_reuse_length_metric, collector->kv_cache_reuse_length);
@@ -1081,38 +1181,17 @@ void RtpLLMCacheReuseMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMCa
 }
 
 bool RtpLLmEplbMetrics::init(kmonitor::MetricsGroupManager* manager) {
-    REGISTER_QPS_MUTABLE_METRIC(update_weights_qps_metric, "rtp_llm_update_weights_qps");
-    REGISTER_QPS_MUTABLE_METRIC(update_layer_weights_qps_metric, "rtp_llm_update_layer_weights_qps");
-    REGISTER_GAUGE_MUTABLE_METRIC(update_weights_latency_ms_metric, "rtp_llm_update_weights_latency_ms");
-    REGISTER_GAUGE_MUTABLE_METRIC(gpu_loads_metric, "rtp_llm_gpu_loads");
+    REGISTER_GAUGE_MUTABLE_METRIC(step_latency_us_metric, "rtp_llm_eplb_step_latency_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(moe_lb_metric, "rtp_llm_moe_lb");
     return true;
 }
 
 void RtpLLmEplbMetrics::report(const kmonitor::MetricsTags* tags, RtpLLmEplbMetricsCollector* collector) {
-    // ep stats metrics
-    int  num_layer = collector->gpu_loads.size();
-    auto ep_tag    = kmonitor::MetricsTags("ep_rank", std::to_string(collector->ep_rank));
-    tags->MergeTags(&ep_tag);
-    for (int i = 0; i < num_layer; ++i) {
-        auto layer_tag = kmonitor::MetricsTags("layer", std::to_string(collector->layer_begin + i));
-        ep_tag.MergeTags(&layer_tag);
-        if (gpu_loads_metric) {
-            reportKmonMetric(gpu_loads_metric, &layer_tag, collector->gpu_loads[i]);
-        }
+    if (collector->step_latency_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(step_latency_us_metric, collector->step_latency_us);
     }
-
-    // update weights metrics
-    if (collector->update_weights_qps) {
-        RTP_REPORT_MUTABLE_QPS(update_weights_qps_metric);
-        RTP_REPORT_MUTABLE_METRIC(update_weights_latency_ms_metric, collector->update_weights_latency_ms);
-
-        // report layer qps
-        auto layer_tag = kmonitor::MetricsTags("layer", std::to_string(collector->update_layer_id));
-        tags->MergeTags(&layer_tag);
-        if (update_layer_weights_qps_metric) {
-            reportKmonMetric(update_layer_weights_qps_metric, &layer_tag, 1);
-        }
-        collector->update_weights_qps = false;
+    if (collector->moe_lb >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(moe_lb_metric, collector->moe_lb);
     }
 }
 
@@ -1265,6 +1344,46 @@ void RtpLLMCacheStoreMetrics::report(const kmonitor::MetricsTags*              t
 #undef REPORT_QPS
 #undef REPORT_GAUGE
 
+namespace {
+
+std::atomic<bool> kmonitorTransportDeferred{false};
+
+bool deferKmonitorTransportForScr() {
+    const auto phase = autil::EnvUtil::getEnv("SCR_PHASE", "");
+    // Match Python lifecycle.template_phase_active(), including "on".
+    auto enabled = autil::EnvUtil::getEnv("RTPLLM_ENABLE_SCR", "");
+    autil::StringUtil::trim(enabled);
+    autil::StringUtil::toLowerCase(enabled);
+    return (enabled == "1" || enabled == "true" || enabled == "yes" || enabled == "on")
+           && (phase == "checkpoint" || phase == "restore");
+}
+
+void fillKmonitorConfig(kmonitor::MetricsConfig& metricsConfig, const KmonParam& param) {
+    metricsConfig.set_tenant_name(param.kmonitorTenant);
+    metricsConfig.set_service_name(param.kmonitorServiceName);
+    std::string sink_address = param.kmonitorSinkAddress;
+    if (!param.kmonitorPort.empty()) {
+        sink_address += ":" + param.kmonitorPort;
+    }
+    metricsConfig.set_sink_address(sink_address.c_str());
+    metricsConfig.set_enable_log_file_sink(param.kmonitorEnableLogFileSink);
+    metricsConfig.set_manually_mode(param.kmonitorManuallyMode);
+    metricsConfig.set_inited(true);
+    metricsConfig.AddGlobalTag("hippo_slave_ip", param.hippoSlaveIp);
+    for (const auto& pair : param.kmonitorTags) {
+        metricsConfig.AddGlobalTag(pair.first, pair.second);
+    }
+    setHippoTags(metricsConfig);
+}
+
+}  // namespace
+
+bool kmonitorReportsDeferredForScr() {
+    // Startup sets this before constructing reporters. Release publishes the
+    // updated config before any periodic reporter can register or emit metrics.
+    return kmonitorTransportDeferred.load(std::memory_order_acquire);
+}
+
 bool initKmonitorFactory() {
     KmonParam param;
     param.init();
@@ -1284,31 +1403,22 @@ bool initKmonitorFactory() {
     }
 
     kmonitor::MetricsConfig metricsConfig;
-    metricsConfig.set_tenant_name(param.kmonitorTenant);
-    metricsConfig.set_service_name(param.kmonitorServiceName);
-    std::string sink_address = param.kmonitorSinkAddress;
-    if (!param.kmonitorPort.empty()) {
-        sink_address += ":" + param.kmonitorPort;
-    }
-    metricsConfig.set_sink_address(sink_address.c_str());
-    metricsConfig.set_enable_log_file_sink(param.kmonitorEnableLogFileSink);
-    // metricsConfig.set_enable_prometheus_sink(param.kmonitorEnablePrometheusSink);
-    metricsConfig.set_manually_mode(param.kmonitorManuallyMode);
-    metricsConfig.set_inited(true);
-    metricsConfig.AddGlobalTag("hippo_slave_ip", param.hippoSlaveIp);
-    for (auto& pair : param.kmonitorTags) {
-        metricsConfig.AddGlobalTag(pair.first, pair.second);
-    }
-    setHippoTags(metricsConfig);
+    const bool deferTransport = deferKmonitorTransportForScr();
+    fillKmonitorConfig(metricsConfig, param);
     if (!kmonitor::KMonitorFactory::Init(metricsConfig)) {
         RTP_LLM_LOG_ERROR("init kmonitor factory failed with");
         return false;
     }
+    kmonitorTransportDeferred = deferTransport;
 
     // registerBuildInMetrics to refresh sg_buildin_kmonitor for KMonitorWorker::Start
     kmonitor::KMonitorFactory::registerBuildInMetrics(nullptr, param.kmonitorMetricsPrefix);
     RTP_LLM_LOG_INFO("KMonitorFactory::registerBuildInMetrics() finished");
 
+    if (deferTransport) {
+        RTP_LLM_LOG_INFO("KMonitor transport deferred until SCR steady-point returns");
+        return true;
+    }
     kmonitor::KMonitorFactory::Start();
     RTP_LLM_LOG_INFO("KMonitorFactory::Start() finished");
     return true;
@@ -1317,6 +1427,38 @@ bool initKmonitorFactory() {
 void stopKmonitorFactory() {
     stopKmonServiceStatus();
     kmonitor::KMonitorFactory::Shutdown();
+    kmonitorTransportDeferred = false;
+}
+
+bool resumeKmonitorAfterScr() {
+    if (!kmonitorTransportDeferred) {
+        return true;
+    }
+    auto* worker = kmonitor::KMonitorFactory::GetWorker();
+    auto* factoryConfig = kmonitor::KMonitorFactory::GetConfig();
+    if (worker == nullptr || worker->getMetricsSystem() == nullptr || factoryConfig == nullptr) {
+        return false;
+    }
+    KmonParam param;
+    param.init();
+    kmonitor::MetricsConfig resumedConfig;
+    fillKmonitorConfig(resumedConfig, param);
+    // Copying common tags clears the seed's identity, including host when
+    // Start() cannot rediscover it. Updating global tags alone leaves it stale.
+    *factoryConfig = resumedConfig;
+    auto* system = worker->getMetricsSystem();
+    // havenask@3c973500 defines CommonTags/GetTagsMap and directly includes
+    // <map>/<set> in MetricsSystem.h. Start refreshes common tags before Init.
+    // Only SCR needs to replace identity captured by registered metric handles.
+    system->SetOutputTagKeys({"hippo_slave_ip", "host_ip", "container_ip", "hippo_role", "hippo_app", "hippo_group",
+                             "host", "hippo_cluster"});
+    kmonitor::KMonitorFactory::Start();
+    if (!system->Started()) {
+        return false;
+    }
+    kmonitorTransportDeferred = false;
+    RTP_LLM_LOG_INFO("SCR native Kmonitor activated with refreshed runtime identity");
+    return true;
 }
 
 void setHippoTags(kmonitor::MetricsConfig& config) {

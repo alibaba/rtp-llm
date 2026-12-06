@@ -227,6 +227,9 @@ class CacheStoreConfig:
     p2p_rdma_staging_total_bytes: int
     p2p_prefill_sender_thread_count: int
     p2p_prefill_sender_queue_size: int
+    p2p_writeback_enable: bool
+    p2p_writeback_require_device_prefix: bool
+    p2p_writeback_max_kv_ratio: float
 
     def __getstate__(self) -> tuple:
         ...
@@ -346,12 +349,11 @@ class DataType:
         ...
 
 class EPLBConfig:
-    balance_method: str
-    eplb_balance_layer_per_step: int
-    eplb_control_step: int
-    eplb_force_repack: int
+    eplb_rearrange_after_prefill: bool
+    eplb_rearrange_p2p_groups: int
+    eplb_metrics_report_interval: int
+    eplb_metrics_snapshot_max_files: int
     eplb_stats_window_size: int
-    eplb_test_mode: bool
     eplb_update_time: int
     redundant_expert: int
     def __getstate__(self) -> tuple:
@@ -445,6 +447,7 @@ class GrammarConfig:
     num_workers: int
     terminate_without_stop_token: bool
     tokenizer_info_json: str
+    update_timeout_ms: int
 
     def __getstate__(self) -> tuple:
         ...
@@ -462,6 +465,7 @@ class GrammarConfig:
 class FMHAConfig:
     absorb_opt_len: int
     deterministic_gemm: bool
+    indexer_native_mtp: bool
     disable_flashinfer_hybrid_prefill: bool
     disable_flashinfer_native: bool
     enable_flashinfer_trtllm_gen: bool
@@ -595,6 +599,8 @@ class GrammarConfig:
     def to_string(self) -> str:
         ...
 class GrpcConfig:
+    grpc_keepalive_time_ms: int
+    grpc_keepalive_timeout_ms: int
     def __getstate__(self) -> tuple:
         ...
     @typing.overload
@@ -626,9 +632,14 @@ class HWKernelConfig:
     deterministic_attn: bool
     enable_cuda_graph: bool
     enable_cuda_graph_debug_mode: bool
+    indexer_fused_topk: bool
+    glm5_eh_fusion: bool
+    glm5_cmp_moe_dual_stream: bool
+    fused_router_pad: bool
     enable_fuse_kernels: bool
     enable_glm5_cmp: bool
     enable_stable_scatter_add: bool
+    glm5_cp_defer_padded_scatter: bool
     glm5_cp_opt: bool
     prefill_capture_seq_lens: list[int]
     generation_prefill_capture_token_buckets: list[int]
@@ -766,15 +777,20 @@ class KVCacheConfig:
     memory_cache_size_mb: int
     memory_cache_swa_block_ratio: float
     dsv41_decoder_swa_pool_blocks: int
-    memory_cache_sync_timeout_ms: int
+    device_host_timeout_ms: int
     disk_cache_paths: str
     disk_cache_size_mb: int
     disk_cache_buffered_io: bool
-    disk_cache_sync_timeout_ms: int
-    disk_cache_evict_timeout_ms: int
-    disk_cache_evict_max_pending_bytes: int
-    disk_cache_staging_block_count: int
+    disk_to_device_timeout_ms: int
+    host_to_disk_timeout_ms: int
+    block_tree_last_tier_evict_strategy: str
+    device_cache_evict_max_pending_bytes: int
     memory_cache_max_descriptors_per_transfer_batch: int
+    host_cache_evict_max_pending_bytes: int
+    disk_cache_staging_block_count: int
+    disk_cache_full_staging_block_count: int | None
+    disk_cache_swa_staging_block_count: int | None
+    disk_cache_linear_staging_block_count: int | None
     multi_task_prompt: str
     multi_task_prompt_str: str
     multi_task_prompt_tokens: dict[str, list[int]]
@@ -935,6 +951,7 @@ class LinearAttentionConfig:
     def to_string(self) -> str:
         ...
 class MMModelConfig:
+    hash_embedding_features: bool
     include_sep_tokens: bool
     is_multimodal: bool
     mm_position_ids_style: int
@@ -1092,6 +1109,11 @@ class ModelConfig:
     hidden_size: int
     hidden_state_capture_dtype: HiddenStateCaptureDtype
     hidden_state_capture_layer_ids: list[int]
+    hidden_state_capture_max_inflight_samples: int
+    hidden_state_capture_max_inflight_bytes: int
+    hidden_state_capture_max_inflight_tokens: int
+    hidden_state_capture_max_pending_batches: int
+    hidden_state_capture_poll_interval_ms: int
     hybrid_attention_config: HybridAttentionConfig
     input_embedding_scalar: float
     input_vocab_size: int
@@ -1201,6 +1223,12 @@ class MoeConfig:
     def to_string(self) -> str:
         ...
 class MultimodalInput:
+    @staticmethod
+    def get_log_strings(inputs: list[MultimodalInput]) -> list[str]:
+        ...
+    @staticmethod
+    def get_precomputed_features(inputs: list[MultimodalInput], default_timeout_ms: int, default_type: int, tensor_type: int) -> typing.Optional[tuple[list[torch.Tensor], int, bool]]:
+        ...
     mm_preprocess_config: ...
     mm_type: int
     tensor: torch.Tensor
@@ -1631,9 +1659,11 @@ class RopeStyle:
 class RuntimeConfig:
     enable_linear_replay: bool
     output_dispatcher_worker_count: int
-    max_block_size_per_item: int
     max_generate_batch_size: int
     model_name: str
+    prefill_progress_slot: str
+    torch_cuda_pool_prealloc_mb: int
+    torch_cuda_pool_prealloc_safety_mb: int
     reserve_runtime_mem_mb: int
     specify_gpu_arch: str
     use_batch_decode_scheduler: bool
@@ -1642,6 +1672,7 @@ class RuntimeConfig:
     model_warm_up: bool
     worker_addrs: list[str]
     worker_grpc_addrs: list[str]
+    shutdown_worker_grpc_addrs: list[str]
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -1674,6 +1705,11 @@ class SpeculativeExecutionConfig:
     model_type: str
     quantization: str
     tree_decode_config: str
+    sp_dspark_confidence_mode: str
+    sp_dspark_confidence_temperature: float
+    sp_dspark_verify_budget: int
+    sp_dspark_verify_mode: str
+    sp_dspark_verify_budget_mode: str
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:

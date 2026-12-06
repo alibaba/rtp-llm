@@ -13,6 +13,26 @@
 
 namespace rtp_llm {
 
+bool hasRealPdPrefillRequest(const GptModelInputs& inputs) {
+    if (inputs.skip_run || inputs.warmup || inputs.is_fake_stream || inputs.is_target_verify || inputs.is_draft_extend
+        || !inputs.input_lengths.defined() || inputs.input_lengths.dim() != 1 || !inputs.sequence_lengths.defined()
+        || inputs.sequence_lengths.dim() != 1) {
+        return false;
+    }
+
+    const auto  context_batch_size = inputs.input_lengths.size(0) - inputs.sequence_lengths.size(0);
+    const auto& pd_flags           = inputs.request_pd_separation;
+    if (context_batch_size <= 0 || !pd_flags.defined() || !pd_flags.device().is_cpu() || pd_flags.dim() != 1
+        || pd_flags.scalar_type() != torch::kBool || !pd_flags.is_contiguous()
+        || pd_flags.numel() != context_batch_size) {
+        return false;
+    }
+
+    // Startup preRuns can reach the Prefill executor with real-shaped inputs and PD disabled per request.
+    const auto* flags = pd_flags.data_ptr<bool>();
+    return std::any_of(flags, flags + context_batch_size, [](bool pd_enabled) { return pd_enabled; });
+}
+
 namespace {
 
 struct KvBlockTableShapeHint {
@@ -64,6 +84,34 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
                             "cache payload row count must match its group tags (groups)");
     if (rows.size() <= 1) {
         return tensor;
+    }
+    bool is_identity = true;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] != static_cast<int64_t>(i)) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        return tensor;
+    }
+    if (tensor.is_cuda()) {
+        auto host_idx = torch::empty({static_cast<int64_t>(rows.size())},
+                                     torch::TensorOptions(torch::kInt64).pinned_memory(true));
+        std::memcpy(host_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
+        auto cuda_idx = host_idx.to(tensor.device(), /*non_blocking=*/true);
+        return tensor.index_select(0, cuda_idx);
+    }
+    if (tensor.is_contiguous() && tensor.size(0) > 0) {
+        auto result = torch::empty(tensor.sizes(), tensor.options().pinned_memory(tensor.is_pinned()));
+        const size_t row_bytes =
+            static_cast<size_t>(tensor.numel() / tensor.size(0)) * static_cast<size_t>(tensor.element_size());
+        const char* src_base = static_cast<const char*>(tensor.data_ptr());
+        char*       dst_base = static_cast<char*>(result.data_ptr());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            std::memcpy(dst_base + i * row_bytes, src_base + static_cast<size_t>(rows[i]) * row_bytes, row_bytes);
+        }
+        return result;
     }
     auto result = tensor.index_select(0, torch::tensor(rows, torch::kInt64).to(tensor.device()));
     return tensor.is_pinned() && !result.is_pinned() ? result.pin_memory() : result;
@@ -206,6 +254,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.shutdown, GptModelInputControlFlag::kControlShutdown);
     encode_flag(inputs.is_fake_stream, GptModelInputControlFlag::kControlFakeStream);
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
+    encode_flag(inputs.uniform_verify_lengths && inputs.is_target_verify,
+                GptModelInputControlFlag::kControlUniformVerify);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
@@ -371,6 +421,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     inputs.shutdown                  = has_flag(GptModelInputControlFlag::kControlShutdown);
     inputs.is_fake_stream            = has_flag(GptModelInputControlFlag::kControlFakeStream);
     inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
+    inputs.uniform_verify_lengths    = has_flag(GptModelInputControlFlag::kControlUniformVerify);
     inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
     inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
@@ -768,14 +819,19 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         if (is_root) {
             auto* base = static_cast<uint8_t*>(cpu_packed.data_ptr());
             for (auto& e : cpu_entries) {
-                auto contig = e.tensor->contiguous();
-                std::memcpy(base + e.offset, contig.data_ptr(), e.nbytes);
+                if (e.tensor->is_contiguous()) {
+                    std::memcpy(base + e.offset, e.tensor->data_ptr(), e.nbytes);
+                } else {
+                    auto contig = e.tensor->contiguous();
+                    std::memcpy(base + e.offset, contig.data_ptr(), e.nbytes);
+                }
             }
         }
     }
 
     if (gpu_total_bytes > 0) {
-        gpu_packed = torch::empty({gpu_total_bytes}, torch::TensorOptions(torch::kUInt8).device(torch::kCUDA));
+        const auto target_dev = gpu_entries.front().tensor->device();
+        gpu_packed            = torch::empty({gpu_total_bytes}, torch::TensorOptions(torch::kUInt8).device(target_dev));
         if (is_root) {
             auto*              packed_base = static_cast<uint8_t*>(gpu_packed.data_ptr());
             FusedD2DCopyParams fused_params;

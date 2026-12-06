@@ -7,6 +7,7 @@ all experts on one device). Used to validate end-to-end correctness with
 mock per-layer KV cache before wiring into RTP-LLM's GptModelBase.
 """
 
+import copy
 import logging
 import os
 from dataclasses import dataclass, field
@@ -199,7 +200,7 @@ def _build_block(
 
 
 class V4Transformer(nn.Module):
-    """Standalone V4 forward. No TP/EP/PP sharding (world_size=1)."""
+    """V4 forward with framework-provided parallelism and weights."""
 
     def __init__(self, args: V4Args, mw):
         """``mw`` is the framework's ``ModelWeights`` (with ``.global_weights``
@@ -494,7 +495,8 @@ class V4Transformer(nn.Module):
         self, cp_info, cp_size: int, cp_rank: int, kv_cache_sharded: bool = False
     ) -> None:
         """Bind / clear the framework's Context-Parallel metadata for the
-        NEXT forward.  Only stashes the raw metadata; the derived
+        NEXT forward. Stores a shallow snapshot without retaining the
+        owning request inputs; the derived
         ``CPContext`` (global positions, stripped restore indices, etc.)
         is built inside ``forward`` once chunk_length is known and then
         propagated to every layer's attn + compressor + indexer via
@@ -504,7 +506,7 @@ class V4Transformer(nn.Module):
         HCA / INDEXER paged pools are RR-sharded across CP ranks, and
         attention's compressed-K reader takes the CP-aware path.
         """
-        self._cp_info = cp_info
+        self._cp_info = copy.copy(cp_info)
         self._cp_size = int(cp_size)
         self._cp_rank = int(cp_rank)
         self._kv_cache_sharded = bool(kv_cache_sharded)
@@ -561,7 +563,11 @@ class V4Transformer(nn.Module):
         for layer_idx, layer in enumerate(self.layers):
             with layer_forward_range(layer_idx):
                 h = layer.forward_decode(
-                    h, attn_metadata, input_ids_2d, kv_cache=kv_cache
+                    h,
+                    attn_metadata,
+                    input_ids_2d,
+                    kv_cache=kv_cache,
+                    expert_load=None,
                 )
         h = self._hc_head_reduce(h)  # [B, q_len, dim]
         # Framework RMSNorm wants 2D — flatten to [T_total, dim] and
@@ -675,6 +681,7 @@ class V4Transformer(nn.Module):
                         cu_seqlens,
                         kv_cache=kv_cache,
                         block_tables_by_type=block_tables_by_type,
+                        expert_load=None,
                     )
         h = h_flat.unsqueeze(0)  # [1, S, hc, d]
         h = self._hc_head_reduce(h)  # [B, S, d]

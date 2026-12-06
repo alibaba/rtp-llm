@@ -772,42 +772,38 @@ document.write(`
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_mode</span></code></p></td>
-<td><p>EPLB mode</p></td>
+<td><p>Startup mode. STATS collects counts. EPLB and ALL can rearrange experts when the interval is positive. Non-NONE modes require full-world EP, PP=1 and colocated FFN.</p></td>
 <td><p>“NONE”</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--balance_method</span></code></p></td>
-<td><p>EPLB load balancing method.</p></td>
-<td><p>“mix”</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--redundant_expert</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--redundant_expert</span></code></p></td>
 <td><p>Number of redundant experts.</p></td>
 <td><p>0</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_update_time</span></code></p></td>
-<td><p>EPLB execution cycle.</p></td>
-<td><p>5000</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_update_time</span></code></p></td>
+<td><p>Rearrangement interval in model steps. Zero disables rearrangement.</p></td>
+<td><p>0</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_balance_layer_per_step</span></code></p></td>
-<td><p>Number of layers updated per EPLB update.</p></td>
-<td><p>1</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_force_repack</span></code></p></td>
-<td><p>Globally repack EPLB experts.</p></td>
-<td><p>False</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_stats_window_size</span></code></p></td>
-<td><p>EPLB statistics window size.</p></td>
-<td><p>10</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_control_step</span></code></p></td>
-<td><p>(DEBUG) EPLB synchronization control parameter cycle.</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_stats_window_size</span></code></p></td>
+<td><p>Statistics window in steps. When rearrangement is enabled, use a value from 1 through the update interval.</p></td>
 <td><p>100</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_test_mode</span></code></p></td>
-<td><p>(DEBUG) Enables ExpertBalancer test mode</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_rearrange_after_prefill</span></code></p></td>
+<td><p>Include PDFUSION prefill counts for rearrangement on the next decode step.</p></td>
 <td><p>False</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--fake_balance_expert</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_rearrange_p2p_groups</span></code></p></td>
+<td><p>Number of P2P groups for cross-domain expert rearrangement.</p></td>
+<td><p>1</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_metrics_report_interval</span></code></p></td>
+<td><p>Load reporting interval, independent of rearrangement. Zero disables reporting. The default uses 100 steps for prefill and 1000 for decode/fusion.</p></td>
+<td><p>-1</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--eplb_metrics_snapshot_max_files</span></code></p></td>
+<td><p>Maximum number of rotating expert-count snapshots per instance. Zero disables snapshots.</p></td>
+<td><p>0</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--fake_balance_expert</span></code></p></td>
 <td><p>(DEBUG) Enables expert pseudo-balancing mechanism.</p></td>
 <td><p>False</p></td>
 </tr>

@@ -4,8 +4,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <exception>
 #include <limits>
 #include <map>
 #include <string>
@@ -24,45 +22,39 @@
 namespace rtp_llm {
 
 BlockTreeEvictor::BlockTreeEvictor(BlockTree*                     tree,
-                                   EvictionPolicy                 device_policy,
-                                   EvictionPolicy                 host_policy,
-                                   EvictionPolicy                 disk_policy,
+                                   const BlockTreeCacheConfig&    config,
                                    const BlockTransferDispatcher* transfer_dispatcher,
                                    BlockTreeTaskPool*             task_pool,
                                    BlockTreeCacheMetricsReporter& metrics_reporter,
                                    std::mutex&                    mutex,
-                                   int                            host_timeout_ms,
-                                   int                            disk_timeout_ms,
-                                   size_t                         max_descriptors_per_batch,
-                                   IsTierEnabledFn                is_tier_enabled,
-                                   SettledFn                      settled,
-                                   size_t                         disk_cache_evict_max_pending_bytes):
+                                   std::function<void()>          schedule_capacity_check):
     tree_(tree),
+    config_(config),
     task_pool_(task_pool),
     metrics_reporter_(&metrics_reporter),
     mutex_(&mutex),
-    is_tier_enabled_(std::move(is_tier_enabled)),
-    settled_(std::move(settled)),
+    schedule_capacity_check_(std::move(schedule_capacity_check)),
     task_runner_(
         std::make_unique<EvictionTaskRunner>(tree->groupSets(), transfer_dispatcher, task_pool, metrics_reporter)),
-    host_timeout_ms_(host_timeout_ms),
-    disk_timeout_ms_(disk_timeout_ms),
-    max_descriptors_per_batch_(max_descriptors_per_batch),
-    disk_cache_evict_max_pending_bytes_(disk_cache_evict_max_pending_bytes) {
-    // GroupSetFactory has already validated that group_set_id equals the vector
-    // position. Own one heap per (group resource, tier).
-    heaps_.resize(tree_->groupSets().size());
+    watermark_strategies_{
+        WatermarkEvictionStrategy::create(Tier::DEVICE, config, tree->groupSets().size(), metrics_reporter),
+        WatermarkEvictionStrategy::create(Tier::HOST, config, tree->groupSets().size(), metrics_reporter),
+        WatermarkEvictionStrategy::create(Tier::DISK, config, tree->groupSets().size(), metrics_reporter)},
+    on_demand_strategy_(metrics_reporter) {
+    group_contexts_.resize(tree_->groupSets().size());
     for (size_t group_set_id = 0; group_set_id < tree_->groupSets().size(); ++group_set_id) {
-        auto& tier_heaps  = heaps_[group_set_id];
-        tier_heaps.device = std::make_unique<EvictionHeap>(device_policy);
-        tier_heaps.host   = std::make_unique<EvictionHeap>(host_policy);
-        tier_heaps.disk   = std::make_unique<EvictionHeap>(disk_policy);
-        tier_heaps.next_device_reclaim_log.resize(tree_->groupSets()[group_set_id]->devicePools().size());
+        auto& group_context = group_contexts_[group_set_id];
+        group_context.device =
+            std::make_unique<EvictionCandidates>(*tree_, group_set_id, Tier::DEVICE, config.device_eviction_policy);
+        group_context.host =
+            std::make_unique<EvictionCandidates>(*tree_, group_set_id, Tier::HOST, config.host_eviction_policy);
+        group_context.disk =
+            std::make_unique<EvictionCandidates>(*tree_, group_set_id, Tier::DISK, config.disk_eviction_policy);
+        group_context.next_device_evict_log.resize(tree_->groupSets()[group_set_id]->devicePools().size());
     }
 }
 
 BlockTreeEvictor::~BlockTreeEvictor() {
-    std::lock_guard<std::mutex> lock(pending_release_mutex_);
     for (const auto& [pool, count] : pending_release_counts_) {
         RTP_LLM_CHECK_WITH_INFO(count == 0,
                                 "pending eviction releases remain: pool=%s address=%p count=%zu",
@@ -72,46 +64,29 @@ BlockTreeEvictor::~BlockTreeEvictor() {
     }
 }
 
-EvictionHeap* BlockTreeEvictor::heapFor(size_t group_set_id, Tier tier) const {
-    const auto& tier_heaps = heaps_[group_set_id];
+EvictionCandidates* BlockTreeEvictor::candidatesFor(size_t group_set_id, Tier tier) const {
     switch (tier) {
         case Tier::DEVICE:
-            return tier_heaps.device.get();
+            return group_contexts_[group_set_id].device.get();
         case Tier::HOST:
-            return tier_heaps.host.get();
+            return group_contexts_[group_set_id].host.get();
         case Tier::DISK:
-            return tier_heaps.disk.get();
+            return group_contexts_[group_set_id].disk.get();
         default:
             return nullptr;
     }
 }
 
-bool BlockTreeEvictor::isEvictable(TreeNode* node, size_t group_set_id, Tier source_tier) const {
-    const GroupSetResource& resource = node->group_set_resources[group_set_id];
-    return !node->is_resident && resource.transfer_state == GroupSetTransferState::IDLE
-           && resource.getTopTier() == source_tier
-           && (tree_->groupSets()[group_set_id]->groupType() != CacheGroupType::FULL
-               || tree_->isLeafAtTier(node, group_set_id, source_tier));
-}
-
 void BlockTreeEvictor::suspendCandidate(TreeNode* node, size_t group_set_id, Tier source_tier) {
-    if (source_tier != Tier::NONE) {
-        heapFor(group_set_id, source_tier)->erase(node);
+    if (auto* candidates = candidatesFor(group_set_id, source_tier)) {
+        candidates->suspend(node);
     }
 }
 
 void BlockTreeEvictor::admitCandidate(TreeNode* node, size_t group_set_id, Tier target_tier) {
-    if (node->parent == nullptr || node->is_resident || target_tier == Tier::NONE
-        || node->group_set_resources[group_set_id].transfer_state != GroupSetTransferState::IDLE) {
-        return;
+    if (auto* candidates = candidatesFor(group_set_id, target_tier)) {
+        candidates->admit(node);
     }
-    const GroupSetPtr& group_set = tree_->groupSets()[group_set_id];
-    EvictionHeap*      heap      = heapFor(group_set_id, target_tier);
-    if (group_set->groupType() == CacheGroupType::FULL && !tree_->isLeafAtTier(node, group_set_id, target_tier)) {
-        heap->erase(node);
-        return;
-    }
-    heap->upsert(node, node->group_set_resources[group_set_id].candidate_meta);
 }
 
 void BlockTreeEvictor::updateFullCandidate(TreeNode* parent) {
@@ -152,7 +127,7 @@ void BlockTreeEvictor::onLoaded(TreeNode* node, size_t group_set_id) {
 void BlockTreeEvictor::onInserted(const BlockTreeInsertResult& result) {
     updatePendingReleaseBlocks(result.revoked_evictions, /*reserve=*/false, /*revoked=*/true);
     for (TreeNode* node : result.newly_resident_nodes) {
-        eraseNodeFromAllHeaps(node);
+        removeAllCandidatesForNode(node);
     }
     for (const auto& candidate : result.replaced_candidates) {
         suspendCandidate(candidate.node, candidate.group_set_id, candidate.source_tier);
@@ -197,86 +172,48 @@ uint64_t BlockTreeEvictor::nextAccessSeq() {
 }
 
 void BlockTreeEvictor::onMatched(TreeNode* node, size_t group_set_id) {
-    const GroupSetResource& resource = node->group_set_resources[group_set_id];
-    const Tier              tier     = resource.getTopTier();
-    if (tier != Tier::NONE) {
-        heapFor(group_set_id, tier)->updateIfPresent(node, resource.candidate_meta);
+    if (auto* candidates = candidatesFor(group_set_id, node->group_set_resources[group_set_id].getTopTier())) {
+        candidates->onMatched(node);
     }
 }
 
 CandidateStats BlockTreeEvictor::candidateStats() const {
     CandidateStats stats;
-    for (const auto& tier_heaps : heaps_) {
-        stats.device_candidates += tier_heaps.device->size();
-        stats.host_candidates += tier_heaps.host->size();
-        stats.disk_candidates += tier_heaps.disk->size();
+    for (const auto& group_context : group_contexts_) {
+        stats.device_candidates += group_context.device->size();
+        stats.host_candidates += group_context.host->size();
+        stats.disk_candidates += group_context.disk->size();
     }
     return stats;
 }
 
 size_t BlockTreeEvictor::candidateCount(size_t group_set_id, Tier tier) const {
-    const EvictionHeap* heap = heapFor(group_set_id, tier);
-    return heap == nullptr ? 0 : heap->size();
+    const auto* candidates = candidatesFor(group_set_id, tier);
+    return candidates ? candidates->size() : 0;
 }
 
 std::vector<TreeNode*> BlockTreeEvictor::candidateNodes(size_t group_set_id, Tier tier) const {
-    const EvictionHeap* heap = heapFor(group_set_id, tier);
-    return heap == nullptr ? std::vector<TreeNode*>{} : heap->nodes();
+    const auto* candidates = candidatesFor(group_set_id, tier);
+    return candidates ? candidates->nodes() : std::vector<TreeNode*>{};
 }
 
 EvictionVictimMetrics BlockTreeEvictor::getAndResetEvictionVictimMetrics() const {
     return eviction_victim_metrics_.getAndReset();
 }
 
-size_t BlockTreeEvictor::reclaimDeviceBlocksLocked(size_t group_set_id, size_t member_group_id, size_t num_blocks) {
-    const GroupSetPtr&   group_set          = tree_->groupSets()[group_set_id];
-    const auto&          device_pool        = group_set->devicePools()[member_group_id];
-    const size_t         initial_free       = device_pool->freeBlocksNum();
-    size_t               reclaimed          = 0;
-    bool                 eviction_triggered = false;
-    auto                 scope              = DropScope::CASCADE;
-    EvictionBatchContext eviction_batch_context;
-    while (reclaimed < num_blocks) {
-        if (!dropLocked(group_set_id,
-                        Tier::DEVICE,
-                        /*notify_settled=*/true,
-                        EvictionVictimTrigger::FORCE_DROP,
-                        &eviction_batch_context,
-                        scope)) {
-            const auto type = group_set->groupType();
-            if (scope == DropScope::PRIMARY_ONLY || (type != CacheGroupType::SWA && type != CacheGroupType::LINEAR)) {
-                break;
-            }
-            // Retry with a narrower plan and reconsider candidates rejected by the cascade pass.
-            scope                  = DropScope::PRIMARY_ONLY;
-            eviction_batch_context = {};
-            continue;
-        }
-        eviction_triggered        = true;
-        const size_t current_free = device_pool->freeBlocksNum();
-        reclaimed                 = current_free > initial_free ? current_free - initial_free : 0;
-    }
-    if (eviction_triggered) {
-        metrics_reporter_->reportEvictionTriggered(Tier::DEVICE, group_set->groupType(), /*force_drop=*/true);
-    }
-    metrics_reporter_->reportEvictionBlocks(Tier::DEVICE,
-                                            group_set->groupType(),
-                                            /*force_drop=*/true,
-                                            num_blocks,
-                                            std::min(reclaimed, num_blocks));
-    if (reclaimed == 0 && num_blocks > 0) {
-        logZeroDeviceReclaimLocked(
-            group_set_id, member_group_id, num_blocks, eviction_batch_context.rejected_candidates.size());
-    }
-    return reclaimed;
+EvictionVictimCounters* BlockTreeEvictor::getEvictionVictimCounters(EvictionVictimTrigger trigger,
+                                                                    Tier                  tier,
+                                                                    CacheGroupType        group_type,
+                                                                    bool                  drop) {
+    return metrics_reporter_->enabled() ? &eviction_victim_metrics_.at(trigger, tier, group_type, drop) : nullptr;
 }
 
-void BlockTreeEvictor::logZeroDeviceReclaimLocked(size_t group_set_id,
-                                                  size_t member_group_id,
-                                                  size_t required_blocks,
-                                                  size_t rejected_candidates) {
-    auto&      tier_heaps = heaps_[group_set_id];
-    auto&      next_log   = tier_heaps.next_device_reclaim_log[member_group_id];
+void BlockTreeEvictor::logZeroDeviceEvictLocked(size_t group_set_id,
+                                                size_t member_group_id,
+                                                size_t required_blocks,
+                                                size_t rejected_candidate_count) {
+    auto&      group_context = group_contexts_[group_set_id];
+    auto&      next_log      = group_context.next_device_evict_log[member_group_id];
     const auto now        = std::chrono::steady_clock::now();
     if (now < next_log) {
         return;
@@ -286,36 +223,18 @@ void BlockTreeEvictor::logZeroDeviceReclaimLocked(size_t group_set_id,
     const auto& group_set  = tree_->groupSets()[group_set_id];
     const auto& pool       = group_set->devicePools()[member_group_id];
     const auto  stats      = pool->referenceStats();
-    const auto& heap       = *tier_heaps.device;
-    const auto  candidates = heap.size();
-    // Frozen state is read from every member pool after the diagnostic rate limit.
-    const bool has_unfrozen_candidate =
-        heap.best([&group_set, group_set_id](TreeNode* node) {
-                const auto& blocks = node->group_set_resources[group_set_id].device_blocks;
-                for (size_t i = 0; i < blocks.size(); ++i) {
-                    if (!isNullBlockIdx(blocks[i]) && group_set->devicePools()[i]->isFrozen(blocks[i])) {
-                        return false;
-                    }
-                }
-                return true;
-            })
-            .has_value();
+    const auto  candidate_count        = group_context.device->size();
+    const bool  has_unfrozen_candidate = group_context.device->hasUnfrozenDeviceCandidate();
     // A candidate covers at most one block in the requested member pool. The
     // difference is only a lower bound, since candidates may share blocks or hold other references.
     const auto cache_only_outside_heap_min =
-        stats.tree.cache_only_blocks - std::min(stats.tree.cache_only_blocks, candidates);
-    size_t pending_eviction_releases = 0;
-    {
-        std::lock_guard<std::mutex> lock(pending_release_mutex_);
-        const auto                  pending = pending_release_counts_.find(pool.get());
-        if (pending != pending_release_counts_.end()) {
-            pending_eviction_releases = pending->second;
-        }
-    }
+        stats.tree.cache_only_blocks - std::min(stats.tree.cache_only_blocks, candidate_count);
+    const auto   pending                   = pending_release_counts_.find(pool.get());
+    const size_t pending_eviction_releases = pending == pending_release_counts_.end() ? 0 : pending->second;
 
     // Reference counts can overlap. Candidate counts are tree nodes, not physical blocks.
     RTP_LLM_LOG_WARNING(
-        "BTC on-demand DEVICE reclaim returned zero: pool=%s group_set=%zu group_type=%s required_blocks=%zu "
+        "BTC on-demand DEVICE evict freed no blocks: pool=%s group_set=%zu group_type=%s required_blocks=%zu "
         "total_blocks=%zu free_blocks=%zu active_blocks=%zu cache_only_blocks=%zu cache_only_outside_heap_min=%zu "
         "device_candidate_nodes=%zu has_unfrozen_candidate=%d rejected_candidate_nodes=%zu pending_eviction_releases=%zu "
         "cache_ref_blocks=%zu load_ref_blocks=%zu eviction_ref_blocks=%zu "
@@ -329,9 +248,9 @@ void BlockTreeEvictor::logZeroDeviceReclaimLocked(size_t group_set_id,
         stats.tree.active_blocks,
         stats.tree.cache_only_blocks,
         cache_only_outside_heap_min,
-        candidates,
+        candidate_count,
         has_unfrozen_candidate,
-        rejected_candidates,
+        rejected_candidate_count,
         pending_eviction_releases,
         stats.tree.blocksWithRef(BlockTreeRefType::CACHE),
         stats.tree.blocksWithRef(BlockTreeRefType::LOAD),
@@ -342,171 +261,116 @@ void BlockTreeEvictor::logZeroDeviceReclaimLocked(size_t group_set_id,
         stats.pd_connector_ref_blocks);
 }
 
-bool BlockTreeEvictor::dropLocked(size_t                group_set_id,
-                                  Tier                  source_tier,
-                                  bool                  notify_settled,
-                                  EvictionVictimTrigger trigger,
-                                  EvictionBatchContext* eviction_batch_context,
-                                  DropScope             scope) {
-    std::optional<TransferDescriptor> eviction_desc =
-        chooseVictim(group_set_id, source_tier, /*force_drop=*/true, eviction_batch_context, trigger, scope);
-    if (!eviction_desc.has_value()) {
-        return false;
-    }
-    runDropTask(std::move(*eviction_desc),
-                notify_settled,
-                trigger == EvictionVictimTrigger::WATERMARK ? "watermark" : "force_drop",
-                eviction_batch_context,
-                scope);
-    return true;
-}
-
-bool BlockTreeEvictor::batchDropLocked(size_t  group_set_id,
-                                       Tier    source_tier,
-                                       size_t  max_victim_count,
-                                       size_t& scheduled_count) {
-    std::vector<IBlockPool*> source_pools;
-    const GroupSetPtr&       group_set = tree_->groupSets()[group_set_id];
-    if (source_tier == Tier::DEVICE) {
-        for (const DeviceBlockPoolPtr& pool : group_set->devicePools()) {
-            source_pools.push_back(pool.get());
-        }
-    } else if (source_tier == Tier::HOST && group_set->hostPool() != nullptr) {
-        source_pools.push_back(group_set->hostPool().get());
-    } else if (source_tier == Tier::DISK && group_set->diskPool() != nullptr) {
-        source_pools.push_back(group_set->diskPool().get());
-    }
-
-    scheduled_count                      = 0;
-    bool                 processed       = false;
-    size_t               remaining_count = max_victim_count;
-    EvictionBatchContext eviction_batch_context;
-    while (remaining_count > 0) {
-        std::vector<size_t> used_before;
-        used_before.reserve(source_pools.size());
-        for (IBlockPool* pool : source_pools) {
-            used_before.push_back(pool->usedBlocksNum());
-        }
-        if (!dropLocked(group_set_id, source_tier, false, EvictionVictimTrigger::WATERMARK, &eviction_batch_context)) {
+EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                group_set_id,
+                                                      Tier                  source_tier,
+                                                      size_t                required_block_count,
+                                                      std::optional<size_t> initial_free,
+                                                      std::optional<size_t> member_group_id) {
+    const auto& group_set          = *tree_->groupSets()[group_set_id];
+    auto*       watermark_strategy = initial_free ? nullptr : watermarkStrategy(source_tier);
+    const bool  device_request     = initial_free && source_tier == Tier::DEVICE;
+    const auto* pool =
+        device_request ? group_set.devicePools()[member_group_id.value()].get() : group_set.hostOrDiskPool(source_tier);
+    const size_t     batch_limit = watermark_strategy ?
+                                       watermark_strategy->evictionBatchSize(group_set, required_block_count) :
+                                       required_block_count;
+    DropBatchContext context;
+    context.watermark_drop = watermark_strategy != nullptr;
+    context.drop_pool      = initial_free && !device_request ? pool : nullptr;
+    EvictionBatchResult result{required_block_count};
+    auto                drop_mode = DropMode::CASCADE;
+    for (size_t drops = 0; result.freed < batch_limit && (device_request || drops < batch_limit);) {
+        const bool may_drop_again = device_request || drops + 1 < batch_limit;
+        auto       task           = chooseDropTask(group_set_id, source_tier, context, drop_mode, may_drop_again);
+        if (!task) {
+            const auto group_type = group_set.groupType();
+            if (device_request && drop_mode == DropMode::CASCADE
+                && (group_type == CacheGroupType::SWA || group_type == CacheGroupType::LINEAR)) {
+                drop_mode = DropMode::PRIMARY_ONLY;
+                context.rejected_prefix_scope.reset();
+                context.rejected_candidates.clear();
+                context.endpoint_matchable.clear();
+                continue;
+            }
             break;
         }
-        processed                  = true;
-        size_t physically_released = std::numeric_limits<size_t>::max();
-        for (size_t pool_index = 0; pool_index < source_pools.size(); ++pool_index) {
-            const size_t used_after = source_pools[pool_index]->usedBlocksNum();
-            physically_released =
-                std::min(physically_released, used_before[pool_index] - std::min(used_before[pool_index], used_after));
+        runDropTask(std::move(*task), &context);
+        ++drops;
+        result.dropped = true;
+        if (watermark_strategy) {
+            const size_t remaining_count =
+                watermark_strategy->computeWatermarkEvictCount(group_set, pending_release_counts_);
+            result.freed =
+                std::max(result.freed, required_block_count - std::min(required_block_count, remaining_count));
+        } else {
+            const size_t current_free = pool->freeBlocksNum();
+            result.freed              = current_free - std::min(current_free, *initial_free);
         }
-        scheduled_count += std::min(physically_released, remaining_count);
-        const size_t progress = std::min(std::max<size_t>(1, physically_released), remaining_count);
-        remaining_count -= progress;
     }
-    if (processed) {
-        settled_(false);
+    context.rejected_prefix_scope.reset();
+    if (watermark_strategy) {
+        result.needs_next_batch = watermark_strategy->finishBatchDrop(group_set, result);
+    } else {
+        on_demand_strategy_.finishBatchDrop(source_tier, group_set, result);
+        if (device_request && result.freed == 0 && result.required != 0) {
+            logZeroDeviceEvictLocked(
+                group_set_id, *member_group_id, result.required, context.rejected_candidates.size());
+        }
     }
-    return processed;
+    return result;
 }
 
 bool BlockTreeEvictor::submitEvictionTask(std::vector<TransferDescriptor>    descriptors,
                                           std::vector<EvictionTimingMetrics> timings) {
-    const TransferDescriptor& descriptor = descriptors.front();
-    const auto                timeout    = std::chrono::milliseconds(
-        descriptor.source_tier == Tier::DISK || descriptor.target_tier == Tier::DISK ? disk_timeout_ms_ :
-                                                                                       host_timeout_ms_);
+    const auto timeout =
+        std::chrono::milliseconds(descriptors.front().source_tier == Tier::HOST ? config_.host_to_disk_timeout_ms :
+                                                                                  config_.device_host_timeout_ms);
     auto task_ptr =
         std::make_shared<EvictionTransferTask>(TransferTask(std::move(descriptors), timeout), std::move(timings));
+    updatePendingRelease(task_ptr->descriptors(), true);
     for (size_t i = 0; i < task_ptr->descriptors().size(); ++i) {
         const auto& desc = task_ptr->descriptors()[i];
-        heaps_[desc.group_set_id].pending_timings.emplace(std::make_pair(desc.node, desc.generation),
-                                                          task_ptr->timings[i]);
+        group_contexts_[desc.group_set_id].pending_timings.emplace(std::make_pair(desc.node, desc.generation),
+                                                                   task_ptr->timings[i]);
     }
-    updatePendingRelease(task_ptr->descriptors(), true);
     if (!task_runner_->submit(task_ptr,
                               [this, task_ptr](bool success) { scheduleEvictionSettlement(task_ptr, success); })) {
         for (const auto& desc : task_ptr->descriptors()) {
-            heaps_[desc.group_set_id].pending_timings.erase({desc.node, desc.generation});
+            group_contexts_[desc.group_set_id].pending_timings.erase({desc.node, desc.generation});
         }
         updatePendingRelease(task_ptr->descriptors(), false);
-        rollbackTransferLocked(task_ptr->descriptors());
+        unreferenceTargetBlocks(task_ptr->descriptors());
         metrics_reporter_->reportEvictionFinished(*task_ptr, tree_->groupSets(), false, {}, 0);
         return false;
+    }
+    for (const auto& desc : task_ptr->descriptors()) {
+        auto& resource = desc.node->group_set_resources[desc.group_set_id];
+        suspendCandidate(desc.node, desc.group_set_id, desc.source_tier);
+        resource.eviction_access_seq = resource.candidate_meta.last_access_seq;
+        resource.transfer_state      = GroupSetTransferState::EVICTING;
     }
     return true;
 }
 
-BlockTreeEvictor::BatchEvictResult
-BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count) {
-    if (max_victim_count == 0) {
-        return {};
+size_t BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count) {
+    auto* watermark_strategy = watermarkStrategy(source_tier);
+    if (!watermark_strategy || watermark_strategy->targetTier() == Tier::NONE) {
+        return 0;
     }
-    const Tier target_tier = watermarkTargetTier(source_tier);
-    if (target_tier == Tier::NONE) {
-        BatchEvictResult result;
-        result.direct_progress = batchDropLocked(group_set_id, source_tier, max_victim_count, result.scheduled_count);
-        if (result.scheduled_count != 0 && task_pool_ != nullptr) {
-            try {
-                // Continue only after physical reclamation, and let LOAD run between batches.
-                result.async_submitted =
-                    task_pool_->submit(BlockTreeTaskClass::BACKGROUND, [this, group_set_id, source_tier] {
-                        CacheLockGuard lock(
-                            *mutex_,
-                            "watermark",
-                            CacheStageContext::forLock(metrics_reporter_, "watermark", source_tier, Tier::NONE));
-                        --heaps_[group_set_id].watermark_rounds[static_cast<size_t>(source_tier)].pending_count;
-                        settled_(true);
-                        finishWatermarkRoundLocked(group_set_id, source_tier);
-                    });
-            } catch (const std::exception& error) {
-                RTP_LLM_LOG_ERROR("failed to enqueue drop settlement: %s", error.what());
-            } catch (...) {
-                RTP_LLM_LOG_ERROR("failed to enqueue drop settlement with unknown exception");
-            }
-            if (result.async_submitted) {
-                // The callback must acquire our cache mutex before consuming this count.
-                ++heaps_[group_set_id].watermark_rounds[static_cast<size_t>(source_tier)].pending_count;
-            }
-        }
-        return result;
+    const Tier  target_tier = watermark_strategy->targetTier();
+    const auto& group_set   = *tree_->groupSets()[group_set_id];
+    auto*       counters =
+        getEvictionVictimCounters(EvictionVictimTrigger::WATERMARK, source_tier, group_set.groupType(), /*drop=*/false);
+    auto batch =
+        candidatesFor(group_set_id, source_tier)->chooseTransferVictims(target_tier, max_victim_count, counters);
+    if (batch.descriptors.empty()) {
+        return 0;
     }
-
-    std::vector<TransferDescriptor>    descriptors;
-    std::vector<EvictionTimingMetrics> timings;
-    EvictionBatchContext               eviction_batch_context;
-    for (size_t victim_count = 0; victim_count < max_victim_count; ++victim_count) {
-        auto eviction_desc = chooseVictim(group_set_id,
-                                          source_tier,
-                                          /*force_drop=*/false,
-                                          &eviction_batch_context,
-                                          EvictionVictimTrigger::WATERMARK);
-        if (!eviction_desc.has_value()) {
-            break;
-        }
-        if (descriptors.empty()) {
-            descriptors.reserve(max_victim_count);
-            timings.reserve(max_victim_count);
-        }
-        auto& desc     = *eviction_desc;
-        auto& resource = desc.node->group_set_resources[desc.group_set_id];
-        timings.emplace_back(resource.candidate_meta);
-        // Reserve the source before selecting the next victim.
-        suspendCandidate(desc.node, desc.group_set_id, desc.source_tier);
-        resource.eviction_access_seq = resource.candidate_meta.last_access_seq;
-        resource.transfer_state      = GroupSetTransferState::EVICTING;
-        tree_->refreshPublishedState(desc.node);
-        descriptors.push_back(std::move(desc));
-    }
-    if (descriptors.empty()) {
-        return {/*direct_progress=*/false,
-                /*async_submitted=*/false,
-                /*scheduled_count=*/0};
-    }
-
-    const auto& group_set     = tree_->groupSets()[group_set_id];
-    auto        target_blocks = group_set->allocateBlocks(descriptors.size(), target_tier, BlockTreeRefType::EVICT);
-    if (!target_blocks.has_value()) {
-        const IBlockPool* pool = target_tier == Tier::HOST ?
-                                     static_cast<const IBlockPool*>(group_set->hostPool().get()) :
-                                     static_cast<const IBlockPool*>(group_set->diskPool().get());
+    const size_t victim_count = batch.descriptors.size();
+    auto*        target_pool = group_set.hostOrDiskPool(target_tier);
+    const auto   target_blocks =
+        target_pool ? target_pool->reserveTreeBlocks(victim_count, BlockTreeRefType::EVICT) : std::nullopt;
+    if (!target_blocks) {
         RTP_LLM_INTERVAL_LOG(5,
                              WARN,
                              "eviction target allocation failed: group_set=%zu source=%s target=%s blocks=%zu "
@@ -514,32 +378,24 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
                              group_set_id,
                              tierName(source_tier),
                              tierName(target_tier),
-                             descriptors.size(),
-                             pool ? pool->debugString().c_str() : "<null>");
-        rollbackTransferLocked(descriptors);
+                             victim_count,
+                             target_pool ? target_pool->debugString().c_str() : "<null>");
         metrics_reporter_->reportEvictionFinished(
-            EvictionTransferTask(TransferTask(std::move(descriptors), std::chrono::milliseconds(0)),
-                                 std::move(timings)),
+            EvictionTransferTask(TransferTask(std::move(batch.descriptors), std::chrono::milliseconds(0)),
+                                 std::move(batch.timings)),
             tree_->groupSets(),
             false,
             {},
             0);
-        return {/*direct_progress=*/false,
-                /*async_submitted=*/false,
-                /*scheduled_count=*/0};
+        return 0;
     }
-    for (size_t desc_index = 0; desc_index < descriptors.size(); ++desc_index) {
-        descriptors[desc_index].target_blocks = {(*target_blocks)[desc_index]};
+    for (size_t i = 0; i < victim_count; ++i) {
+        batch.descriptors[i].target_blocks = {(*target_blocks)[i]};
     }
-    const size_t async_scheduled_count = descriptors.size();
-    const bool   submitted             = submitEvictionTask(std::move(descriptors), std::move(timings));
-    return {/*direct_progress=*/false,
-            /*async_submitted=*/submitted,
-            /*scheduled_count=*/submitted ? async_scheduled_count : 0};
+    return submitEvictionTask(std::move(batch.descriptors), std::move(batch.timings)) ? victim_count : 0;
 }
 
-void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const EvictionTransferTask> task,
-                                                  bool                                        success) noexcept {
+void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const EvictionTransferTask> task, bool success) {
     auto stage_context = CacheStageContext::forTransfer(*metrics_reporter_, task->transfer_task, "evict");
     auto timers        = CompletionStageTimers::create(stage_context);
     auto settle        = [this, task = std::move(task), success, stage_context, timers]() noexcept {
@@ -547,61 +403,26 @@ void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const Eviction
         block_tree_cache_detail::ScopeRollback finish([&] { timers.finish(success); });
         auto execute = TransferStageTimer::scope(stage_context, "completion_execute", "business_completion", success);
         size_t            cancelled_blocks           = 0;
-        bool              has_valid_eviction         = false;
+        bool              has_valid_eviction;
         std::vector<bool> skip_eviction_metrics;
         skip_eviction_metrics.reserve(task->descriptors().size());
+        const auto&        descriptor = task->descriptors().front();
+        TransferStageTimer watermark_timer;
         {
             CacheLockGuard lock(*mutex_, "watermark", stage_context);
-            updatePendingRelease(task->descriptors(), false);
-            for (const TransferDescriptor& desc : task->descriptors()) {
-                heaps_[desc.group_set_id].pending_timings.erase({desc.node, desc.generation});
-                const auto& resource          = desc.node->group_set_resources[desc.group_set_id];
-                const bool  is_valid_eviction = desc.isCurrentOwner() && !resource.transfer_detached;
-                const bool  cancelled_by_access =
-                    is_valid_eviction && success
-                    && resource.candidate_meta.last_access_seq != resource.eviction_access_seq;
-                cancelled_blocks += cancelled_by_access;
-                skip_eviction_metrics.push_back(!is_valid_eviction || cancelled_by_access);
-                has_valid_eviction |= is_valid_eviction;
-            }
-
-            if (success) {
-                {
-                    auto update = TransferStageTimer::scope(
-                        stage_context, "completion_tree_update", "business_completion", success);
-                    completeEvict(task->descriptors());
-                }
-                {
-                    auto cleanup =
-                        TransferStageTimer::scope(stage_context, "completion_cleanup", "business_completion", success);
-                    settleEviction(task->descriptors());
-                }
-            } else {
-                auto rollback =
-                    TransferStageTimer::scope(stage_context, "completion_rollback", "business_completion", success);
-                rollbackTransferLocked(task->descriptors());
-            }
-            const auto& descriptor = task->descriptors().front();
-
-            {
-                auto watermark =
-                    TransferStageTimer::scope(stage_context, "completion_watermark", "business_completion", success);
-                const bool is_host_disk = descriptor.source_tier == Tier::HOST && descriptor.target_tier == Tier::DISK;
-                auto&      round =
-                    heaps_[descriptor.group_set_id].watermark_rounds[static_cast<size_t>(descriptor.source_tier)];
-                // Keep the round active while settled_ rechecks watermarks.
-                settled_(success && has_valid_eviction);
-                if (is_host_disk) {
-                    if (!success) {
-                        round.watermark.reset();
-                    }
-                    scheduleWatermarkEvictionsLocked(Tier::HOST);
-                }
-                if (!is_host_disk || !round.watermark.has_value()) {
-                    finishWatermarkRoundLocked(descriptor.group_set_id, descriptor.source_tier);
-                }
+            has_valid_eviction =
+                settleEvictLocked(task->descriptors(), success, cancelled_blocks, skip_eviction_metrics, stage_context);
+            watermark_timer = TransferStageTimer(stage_context, "completion_watermark", "business_completion");
+            if (!success) {
+                watermarkStrategy(descriptor.source_tier)->stopWatermark(descriptor.group_set_id);
             }
         }
+        if (success && has_valid_eviction) {
+            schedule_capacity_check_();
+        } else {
+            scheduleWatermarkEvictions(descriptor.source_tier);
+        }
+        watermark_timer.finish(success);
         if (has_valid_eviction) {
             auto metrics =
                 TransferStageTimer::scope(stage_context, "completion_metrics", "business_completion", success);
@@ -610,300 +431,194 @@ void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const Eviction
         }
     };
 
-    bool submitted = false;
-    try {
-        submitted = task_pool_->submitCompletion(settle);
-    } catch (const std::exception& error) {
-        RTP_LLM_LOG_ERROR("failed to enqueue eviction settlement: %s", error.what());
-    } catch (...) {
-        RTP_LLM_LOG_ERROR("failed to enqueue eviction settlement with unknown exception");
-    }
-    if (!submitted) {
+    if (!task_pool_->submitCompletion(settle)) {
         RTP_LLM_LOG_WARNING("eviction completion queue is closed; settling inline");
         settle();
     }
 }
 
-std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(size_t                group_set_id,
-                                                                 Tier                  tier,
-                                                                 bool                  force_drop,
-                                                                 EvictionBatchContext* eviction_batch_context,
-                                                                 EvictionVictimTrigger trigger,
-                                                                 DropScope             scope) {
-    EvictionHeap* heap = heapFor(group_set_id, tier);
-    if (heap == nullptr) {
+bool BlockTreeEvictor::settleEvictLocked(DescriptorView           descs,
+                                         bool                     success,
+                                         size_t&                  cancelled_blocks,
+                                         std::vector<bool>&       skip_eviction_metrics,
+                                         const CacheStageContext& stage_context) {
+    bool has_valid_eviction = false;
+    {
+        auto cleanup = TransferStageTimer::scope(stage_context, "completion_cleanup", "business_completion", success);
+        updatePendingRelease(descs, false);
+        for (const TransferDescriptor& desc : descs) {
+            group_contexts_[desc.group_set_id].pending_timings.erase({desc.node, desc.generation});
+            const auto& resource          = desc.node->group_set_resources[desc.group_set_id];
+            const bool  is_valid_eviction = desc.isCurrentOwner() && !resource.transfer_detached;
+            const bool  cancelled_by_access =
+                is_valid_eviction && success && resource.candidate_meta.last_access_seq != resource.eviction_access_seq;
+            cancelled_blocks += cancelled_by_access;
+            skip_eviction_metrics.push_back(!is_valid_eviction || cancelled_by_access);
+            has_valid_eviction |= is_valid_eviction;
+        }
+    }
+
+    auto settlement = TransferStageTimer::scope(
+        stage_context, success ? "completion_tree_update" : "completion_rollback", "business_completion", success);
+    if (success) {
+        commitTransferLocked(descs);
+    } else {
+        rollbackTransferLocked(descs);
+    }
+    return has_valid_eviction;
+}
+
+std::optional<EvictionDropTask> BlockTreeEvictor::chooseDropTask(
+    size_t group_set_id, Tier source_tier, DropBatchContext& context, DropMode drop_mode, bool may_drop_again) {
+    auto* candidates = candidatesFor(group_set_id, source_tier);
+    if (candidates == nullptr) {
         return std::nullopt;
     }
 
-    // Instrumentation adds no allocation, atomics, extra locks, or reporting in the selection loop.
-    auto* counters =
-        metrics_reporter_->enabled() ?
-            &eviction_victim_metrics_.at(trigger, tier, tree_->groupSets()[group_set_id]->groupType(), force_drop) :
-            nullptr;
-    if (counters != nullptr) {
-        counters->candidates_sum += heap->size();
-    }
-    const auto begin    = counters ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    bool       selected = false;
-    block_tree_cache_detail::ScopeRollback record([&] {
-        if (counters != nullptr) {
-            counters->observed = true;
-            ++counters->calls;
-            counters->selected += selected;
-            counters->latency_sum_ns +=
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+    const auto group_type = tree_->groupSets()[group_set_id]->groupType();
+    const auto trigger  = context.watermark_drop ? EvictionVictimTrigger::WATERMARK : EvictionVictimTrigger::FORCE_DROP;
+    auto*      counters   = getEvictionVictimCounters(trigger, source_tier, group_type, /*drop=*/true);
+    std::optional<EvictionDropTask> task;
+    const auto                      can_reclaim = [&](TreeNode* node) {
+        const auto& resource = node->group_set_resources[group_set_id];
+        if (source_tier != Tier::DEVICE) {
+            return !context.drop_pool
+                   || context.drop_pool->canReclaimCacheBlock(source_tier == Tier::HOST ? resource.host_block :
+                                                                                          resource.disk_block);
         }
-    });
-    EvictionBatchContext                   local_eviction_batch_context;
-    if (eviction_batch_context == nullptr) {
-        eviction_batch_context = &local_eviction_batch_context;
-    }
-    struct SelectionContext {
-        EvictionVictimCounters* counters;
-        EvictionBatchContext*   eviction_batch_context;
-
-        bool skip(EvictionVictimSkipReason reason) const {
-            if (counters != nullptr) {
-                ++counters->skipped[static_cast<size_t>(reason)];
-            }
+        if (!canReclaimDeviceBlocks(group_set_id, resource.device_blocks)) {
             return false;
         }
-    } context{counters, eviction_batch_context};
-    const auto can_evict_uncached = [this, group_set_id, tier, force_drop, scope, &context](TreeNode* node) {
-        if (force_drop && tier == Tier::DEVICE && isEvictable(node, group_set_id, tier)) {
-            const TransferDescriptor desc(node,
-                                          group_set_id,
-                                          /*path_index=*/0,
-                                          tier,
-                                          Tier::NONE,
-                                          node->group_set_resources[group_set_id].getBlocks(tier),
-                                          /*initial_owner=*/true);
-            if (!canReclaimDeviceDrop(desc, context.eviction_batch_context, scope)) {
-                return context.skip(EvictionVictimSkipReason::NOT_RECLAIMABLE);
-            }
+        if (group_type == CacheGroupType::FULL) {
+            return drop_mode == DropMode::CASCADE;
         }
-        if (!force_drop) {
-            const GroupSetPtr&      group_set = tree_->groupSets()[group_set_id];
-            const GroupSetResource& resource  = node->group_set_resources[group_set_id];
-            if (tier == Tier::DEVICE) {
-                for (size_t i = 0; i < resource.device_blocks.size(); ++i) {
-                    if (!isNullBlockIdx(resource.device_blocks[i])) {
-                        if (group_set->devicePools()[i]->hasRequestRef(resource.device_blocks[i])) {
-                            return context.skip(EvictionVictimSkipReason::REQUEST_REF);
-                        }
-                        if (group_set->devicePools()[i]->isFrozen(resource.device_blocks[i])) {
-                            return context.skip(EvictionVictimSkipReason::FROZEN);
-                        }
-                    }
-                }
-            } else if ((tier == Tier::HOST && !isNullBlockIdx(resource.host_block)
-                        && group_set->hostPool()->isFrozen(resource.host_block))
-                       || (tier == Tier::DISK && !isNullBlockIdx(resource.disk_block)
-                           && group_set->diskPool()->isFrozen(resource.disk_block))) {
-                return context.skip(EvictionVictimSkipReason::FROZEN);
-            }
-        }
-        if (force_drop || tier != Tier::DEVICE
-            || tree_->groupSets()[group_set_id]->groupType() != CacheGroupType::FULL) {
-            return true;
-        }
-        const bool children_idle =
-            std::none_of(node->children.begin(), node->children.end(), [group_set_id](const auto& child_entry) {
-                const GroupSetTransferState state =
-                    child_entry.second->group_set_resources[group_set_id].transfer_state;
-                return state == GroupSetTransferState::LOAD_PENDING || state == GroupSetTransferState::LOADING;
-            });
-        return children_idle || context.skip(EvictionVictimSkipReason::CHILD_LOADING);
+        task = chooseDeviceDropTask(planDropTask(node, group_set_id, source_tier, &context), drop_mode);
+        return task.has_value();
     };
-    // Keep the std::function passed to best() at its original two-pointer capture size.
-    const auto can_evict = [&context, &can_evict_uncached](TreeNode* node) {
-        if (context.counters != nullptr) {
-            ++context.counters->scanned_candidates;
-        }
-        if (context.eviction_batch_context->rejected_candidates.count(node) != 0) {
-            return context.skip(EvictionVictimSkipReason::CACHED_REJECTION);
-        }
-        if (!can_evict_uncached(node)) {
-            // Request releases may happen concurrently. Retry those candidates in
-            // the next pass instead of repeatedly locking their pools in this one.
-            context.eviction_batch_context->rejected_candidates.insert(node);
-            return false;
-        }
-        return true;
-    };
-    std::optional<EvictionEntry> entry;
-    while ((entry = heap->best(can_evict)).has_value()) {
-        if (isEvictable(entry->node, group_set_id, tier)) {
-            break;
-        }
-        context.skip(EvictionVictimSkipReason::INVALID_CANDIDATE);
-        const GroupSetResource& resource = entry->node->group_set_resources[group_set_id];
-        RTP_LLM_LOG_ERROR("invalid eviction candidate: node=%p key=%ld group_set_id=%zu source_tier=%s "
-                          "top_tier=%s transfer_state=%d",
-                          static_cast<void*>(entry->node),
-                          entry->node->cache_key,
-                          group_set_id,
-                          tierName(tier),
-                          tierName(resource.getTopTier()),
-                          static_cast<int>(resource.transfer_state));
-        heap->erase(entry->node);
+    TreeNode* victim = candidates->chooseDropVictim(context.rejected_candidates,
+                                                    std::ref(can_reclaim),
+                                                    may_drop_again ? &context.rejected_prefix_scope : nullptr,
+                                                    counters);
+    if (victim && !task) {
+        task.emplace(planDropTask(victim, group_set_id, source_tier, &context));
     }
-    if (!entry.has_value()) {
-        return std::nullopt;
-    }
-
-    GroupSetResource& resource    = entry->node->group_set_resources[group_set_id];
-    Tier              target_tier = Tier::NONE;
-    if (!force_drop) {
-        if (tier == Tier::DEVICE && is_tier_enabled_(Tier::HOST)) {
-            target_tier = Tier::HOST;
-        } else if (tier == Tier::HOST && is_tier_enabled_(Tier::DISK)) {
-            target_tier = Tier::DISK;
-        }
-    }
-    TransferDescriptor victim(entry->node,
-                              group_set_id,
-                              /*path_index=*/0,
-                              tier,
-                              target_tier,
-                              resource.getBlocks(tier),
-                              /*initial_owner=*/true);
-    selected = true;
-    return victim;
+    return task;
 }
 
-Tier BlockTreeEvictor::watermarkTargetTier(Tier source_tier) const {
-    if (source_tier == Tier::DEVICE && is_tier_enabled_(Tier::HOST)) {
-        return Tier::HOST;
-    }
-    if (source_tier == Tier::HOST && is_tier_enabled_(Tier::DISK)) {
-        return Tier::DISK;
-    }
-    return Tier::NONE;
+WatermarkEvictionStrategy* BlockTreeEvictor::watermarkStrategy(Tier tier) const {
+    return watermark_strategies_[static_cast<size_t>(tier)].get();
 }
 
-size_t
-BlockTreeEvictor::watermarkLogicalBatchLimit(const GroupSet& group_set, Tier source_tier, Tier target_tier) const {
-    if (source_tier != Tier::HOST || target_tier != Tier::DISK || !group_set.diskPool()) {
-        return max_descriptors_per_batch_;
-    }
-    size_t available_bytes = disk_cache_evict_max_pending_bytes_;
-    bool   has_pending     = false;
-    for (const auto& pending_group : tree_->groupSets()) {
-        const size_t count =
-            heaps_[pending_group->groupSetId()].watermark_rounds[static_cast<size_t>(Tier::HOST)].pending_count;
-        if (count == 0) {
+bool BlockTreeEvictor::capacityCheckEnabled() const {
+    return config_.usesWatermark(Tier::DEVICE) || config_.usesWatermark(Tier::HOST)
+           || config_.usesWatermark(Tier::DISK);
+}
+
+void BlockTreeEvictor::checkCapacity() {
+    bool needs_next_batch = false;
+    for (Tier tier : {Tier::DISK, Tier::HOST, Tier::DEVICE}) {
+        if (!config_.usesWatermark(tier)) {
             continue;
         }
-        has_pending        = true;
-        const size_t bytes = pending_group->diskPool()->evictionBlockBytes();
-        if (count > available_bytes / bytes) {
-            return 0;
+        TierWatermark watermark;
+        {
+            std::lock_guard<std::mutex> lock(*mutex_);
+            watermark = config_.watermarkForTier(tier);
         }
-        available_bytes -= count * bytes;
+        needs_next_batch |= scheduleWatermarkEvictions(tier, watermark);
     }
-    size_t count = available_bytes / group_set.diskPool()->evictionBlockBytes();
-    if (count == 0 && !has_pending) {
-        count = 1;
-    }
-    return std::min(count, max_descriptors_per_batch_);
-}
-
-void BlockTreeEvictor::scheduleWatermarkEvictionsLocked(Tier tier, std::optional<TierWatermark> tier_watermark) {
-    const Tier   target_tier        = watermarkTargetTier(tier);
-    const bool   direct_drop        = target_tier == Tier::NONE;
-    const bool   is_host_disk       = tier == Tier::HOST && target_tier == Tier::DISK;
-    const auto&  group_sets         = tree_->groupSets();
-    const size_t first_group        = is_host_disk ? next_disk_evict_group_ : 0;
-    bool         waiting_for_budget = false;
-    for (size_t i = 0; i < group_sets.size(); ++i) {
-        const size_t group_index = (first_group + i) % group_sets.size();
-        const auto&  group_set   = group_sets[group_index];
-        auto&        round       = heaps_[group_set->groupSetId()].watermark_rounds[static_cast<size_t>(tier)];
-        if (direct_drop && round.pending_count != 0) {
-            continue;
-        }
-        if (tier_watermark.has_value()
-            && (!is_host_disk
-                || (!round.watermark.has_value() && round.required_count == 0 && round.pending_count == 0))) {
-            round.watermark = tier_watermark;
-        }
-        if (!round.watermark.has_value()) {
-            continue;
-        }
-        const auto& watermark      = *round.watermark;
-        size_t      required_count = computeWatermarkEvictCount(*group_set, tier, watermark);
-        if (round.required_count == 0) {
-            round.required_count = required_count;
-        }
-        bool eviction_reported = (is_host_disk || direct_drop) && round.scheduled_count != 0;
-        while (required_count > 0 && !waiting_for_budget) {
-            const size_t batch_count =
-                std::min(required_count, watermarkLogicalBatchLimit(*group_set, tier, target_tier));
-            if (batch_count == 0) {
-                waiting_for_budget = true;
-                // Let pending writes drain so smaller groups cannot starve this block.
-                next_disk_evict_group_ = group_index;
-                break;
-            }
-            const BatchEvictResult result = batchEvictLocked(group_set->groupSetId(), tier, batch_count);
-            round.scheduled_count += result.scheduled_count;
-            if (result.madeProgress() && !eviction_reported) {
-                metrics_reporter_->reportEvictionTriggered(tier, group_set->groupType(), /*force_drop=*/false);
-                eviction_reported = true;
-            }
-            if (!result.madeProgress()) {
-                if (!is_host_disk || round.pending_count == 0) {
-                    round.watermark.reset();
-                }
-                break;
-            }
-            if (is_host_disk && result.async_submitted) {
-                next_disk_evict_group_ = (group_index + 1) % group_sets.size();
-            }
-            // Even rejected drop settlement must not turn into an inline drain.
-            if (result.async_submitted || direct_drop) {
-                break;
-            }
-
-            const size_t remaining_count = computeWatermarkEvictCount(*group_set, tier, watermark);
-            if (remaining_count >= required_count) {
-                break;
-            }
-            required_count = remaining_count;
-        }
-        if (!is_host_disk || !round.watermark.has_value() || required_count == 0) {
-            finishWatermarkRoundLocked(group_set->groupSetId(), tier);
-        }
+    if (needs_next_batch) {
+        schedule_capacity_check_();
     }
 }
 
-void BlockTreeEvictor::finishWatermarkRoundLocked(size_t group_set_id, Tier source_tier) {
-    auto& round = heaps_[group_set_id].watermark_rounds[static_cast<size_t>(source_tier)];
-    if (round.pending_count != 0) {
-        return;
+bool BlockTreeEvictor::scheduleWatermarkEvictions(Tier tier, std::optional<TierWatermark> watermark) {
+    if (tier >= Tier::REMOTE || !watermarkStrategy(tier)) {
+        return false;
     }
-    if (round.required_count != 0) {
-        metrics_reporter_->reportEvictionBlocks(source_tier,
-                                                tree_->groupSets()[group_set_id]->groupType(),
-                                                /*force_drop=*/false,
-                                                round.required_count,
-                                                round.scheduled_count);
+    auto&                       watermark_strategy = *watermarkStrategy(tier);
+    std::lock_guard<std::mutex> schedule_lock(watermark_mutex_);
+    const size_t                group_set_count    = tree_->groupSets().size();
+    const size_t                first_group_set_id = watermark_strategy.nextGroupSetId();
+    bool                        waiting_for_budget = false;
+    bool                        needs_next_batch   = false;
+    const auto                  stage_context =
+        CacheStageContext::forLock(metrics_reporter_, "watermark", tier, watermark_strategy.targetTier());
+    for (size_t i = 0; i < group_set_count; ++i) {
+        CacheLockGuard lock(*mutex_, "watermark", stage_context);
+        needs_next_batch |= scheduleWatermarkGroupLocked(
+            (first_group_set_id + i) % group_set_count, tier, watermark, waiting_for_budget);
     }
-    round = {};
+    return needs_next_batch;
+}
+
+bool BlockTreeEvictor::scheduleWatermarkGroupLocked(size_t                       group_set_id,
+                                                    Tier                         tier,
+                                                    std::optional<TierWatermark> watermark,
+                                                    bool&                        waiting_for_budget) {
+    const auto& group_set          = *tree_->groupSets()[group_set_id];
+    auto&       watermark_strategy = *watermarkStrategy(tier);
+    if (!watermark_strategy.startWatermark(group_set_id, watermark)) {
+        watermark_strategy.finishTransferRound(group_set);
+        return false;
+    }
+    const Tier   target_tier = watermark_strategy.targetTier();
+    const size_t required    = watermark_strategy.computeWatermarkEvictCount(group_set, pending_release_counts_);
+    if (target_tier == Tier::NONE) {
+        return batchDropLocked(
+                   group_set_id, tier, required, /*initial_free=*/std::nullopt, /*member_group_id=*/std::nullopt)
+            .needs_next_batch;
+    }
+    size_t batch_limit = watermark_strategy.transferBatchSize(group_set, required, waiting_for_budget);
+    if (batch_limit == 0) {
+        return false;
+    }
+    if (const auto* target_pool = group_set.hostOrDiskPool(target_tier);
+        target_pool && !watermarkStrategy(target_tier)) {
+        const size_t initial_free         = target_pool->freeBlocksNum();
+        const size_t required_block_count = batch_limit - std::min(batch_limit, initial_free);
+        const auto   drop_result =
+            batchDropLocked(group_set_id, target_tier, required_block_count, initial_free, std::nullopt);
+        batch_limit =
+            watermark_strategy.transferBatchSizeAfterDrop(group_set, batch_limit, drop_result, waiting_for_budget);
+        if (drop_result.dropped && !waiting_for_budget) {
+            batch_limit = std::min(batch_limit,
+                                   watermark_strategy.computeWatermarkEvictCount(group_set, pending_release_counts_));
+        }
+    } else if (target_pool) {
+        batch_limit = std::min(batch_limit, target_pool->freeBlocksNum());
+    }
+    if (!waiting_for_budget) {
+        watermark_strategy.finishTransferBatchScheduling(group_set, batchEvictLocked(group_set_id, tier, batch_limit));
+    }
+    return false;
 }
 
 void BlockTreeEvictor::updatePendingRelease(DescriptorView descs, bool reserve) {
-    updatePendingReleaseBlocks(descs, reserve, /*revoked=*/false);
-    for (const auto& desc : descs) {
-        auto& pending_count =
-            heaps_[desc.group_set_id].watermark_rounds[static_cast<size_t>(desc.source_tier)].pending_count;
-        if (reserve) {
-            ++pending_count;
-        } else {
-            RTP_LLM_CHECK(pending_count > 0);
-            --pending_count;
+    if (descs.empty()) {
+        return;
+    }
+    const auto& first    = descs.front();
+    const auto& group    = *tree_->groupSets()[first.group_set_id];
+    auto&       strategy = *watermarkStrategy(first.source_tier);
+    if (reserve) {
+        size_t                                 count = 0;
+        block_tree_cache_detail::ScopeRollback rollback([&] {
+            for (size_t i = 0; i < count; ++i) {
+                strategy.updatePending(group, false);
+            }
+        });
+        for (; count < descs.size(); ++count) {
+            strategy.updatePending(group, true);
         }
+        updatePendingReleaseBlocks(descs, true, false);
+        rollback.dismiss();
+        return;
+    }
+
+    updatePendingReleaseBlocks(descs, false, false);
+    for (size_t i = 0; i < descs.size(); ++i) {
+        strategy.updatePending(group, false);
     }
 }
 
@@ -920,7 +635,7 @@ void BlockTreeEvictor::updatePendingReleaseBlocks(DescriptorView descs, bool res
     for (const TransferDescriptor& desc : descs) {
         if (!reserve) {
             if (revoked) {
-                if (heaps_[desc.group_set_id].pending_timings.count({desc.node, desc.generation}) == 0) {
+                if (group_contexts_[desc.group_set_id].pending_timings.count({desc.node, desc.generation}) == 0) {
                     continue;
                 }
             } else if (!desc.isCurrentOwner()) {
@@ -944,7 +659,6 @@ void BlockTreeEvictor::updatePendingReleaseBlocks(DescriptorView descs, bool res
         }
     }
 
-    std::lock_guard<std::mutex> lock(pending_release_mutex_);
     if (reserve) {
         for (const auto& [pool, delta] : deltas) {
             pending_release_counts_[pool] += delta;
@@ -968,9 +682,7 @@ void BlockTreeEvictor::updatePendingReleaseBlocks(DescriptorView descs, bool res
 }
 
 // ---- Migration pipeline (begin -> copy -> finish) ----
-void BlockTreeEvictor::collectFullPrune(const TransferDescriptor&                  eviction_desc,
-                                        EvictionDropTask&                          task,
-                                        std::vector<std::pair<TreeNode*, size_t>>& detached_resources) const {
+void BlockTreeEvictor::collectFullPrune(const TransferDescriptor& eviction_desc, EvictionDropTask& task) const {
     if (task.hasFullPrune() || tree_->groupSets()[eviction_desc.group_set_id]->groupType() != CacheGroupType::FULL) {
         return;
     }
@@ -993,7 +705,7 @@ void BlockTreeEvictor::collectFullPrune(const TransferDescriptor&               
             const size_t            group_set_id = group_set->groupSetId();
             const GroupSetResource& resource     = node->group_set_resources[group_set_id];
             if (resource.transfer_state != GroupSetTransferState::IDLE) {
-                detached_resources.emplace_back(node, group_set_id);
+                task.detached_resources.emplace_back(node, group_set_id);
                 continue;
             }
             const Tier source_tier = resource.getTopTier();
@@ -1012,25 +724,21 @@ void BlockTreeEvictor::collectFullPrune(const TransferDescriptor&               
     std::reverse(task.full_prune_nodes_bottom_up.begin(), task.full_prune_nodes_bottom_up.end());
 }
 
-void BlockTreeEvictor::runDropTask(TransferDescriptor    eviction_desc,
-                                   bool                  notify_settled,
-                                   const char*           trigger_type,
-                                   EvictionBatchContext* eviction_batch_context,
-                                   DropScope             scope) {
-    const EvictionDropTask task = createDropTask(std::move(eviction_desc), trigger_type, eviction_batch_context, scope);
-    for (const TransferDescriptor& dependent_desc : task.dependent_prune_descs) {
-        completeDrop(dependent_desc);
+void BlockTreeEvictor::runDropTask(EvictionDropTask&& planned_task, DropBatchContext* context) {
+    const EvictionDropTask task = createDropTask(std::move(planned_task), context);
+    for (const auto& desc : task.dependent_prune_descs) {
+        commitDropLocked(desc);
     }
     if (!task.primary_desc.node->group_set_resources[task.primary_desc.group_set_id].transfer_detached) {
-        completeDrop(task.primary_desc);
+        commitDropLocked(task.primary_desc);
     }
-    for (const TransferDescriptor& cascade_desc : task.cascade_descs) {
-        completeDrop(cascade_desc);
+    for (const auto& desc : task.cascade_descs) {
+        commitDropLocked(desc);
     }
     if (task.hasFullPrune()) {
         TreeNode* const boundary_node = task.primary_desc.node->parent;
         for (TreeNode* node : task.full_prune_nodes_bottom_up) {
-            eraseNodeFromAllHeaps(node);
+            removeAllCandidatesForNode(node);
             tree_->removeNode(node);
         }
         TreeNode* survivor = tree_->removeNodeAndEmptyAncestors(boundary_node);
@@ -1038,13 +746,11 @@ void BlockTreeEvictor::runDropTask(TransferDescriptor    eviction_desc,
     } else {
         settleSingleEviction(task.primary_desc.node);
     }
-    if (notify_settled) {
-        settled_(false);
-    }
-    metrics_reporter_->reportEvictionFinished(task, tree_->groupSets(), trigger_type);
+    metrics_reporter_->reportEvictionFinished(
+        task, tree_->groupSets(), context && context->watermark_drop ? "watermark" : "force_drop");
 }
 
-void BlockTreeEvictor::completeDrop(const TransferDescriptor& desc) {
+void BlockTreeEvictor::commitDropLocked(const TransferDescriptor& desc) {
     const GroupSetPtr& group_set = tree_->groupSets()[desc.group_set_id];
     auto&              resource  = desc.node->group_set_resources[desc.group_set_id];
     RTP_LLM_CHECK_WITH_INFO(resource.transfer_state == GroupSetTransferState::IDLE,
@@ -1065,14 +771,13 @@ void BlockTreeEvictor::completeDrop(const TransferDescriptor& desc) {
                             desc.node->cache_key);
 }
 
-void BlockTreeEvictor::completeEvict(DescriptorView descs) {
+void BlockTreeEvictor::commitTransferLocked(DescriptorView descs) {
     const TransferDescriptor&       first     = descs.front();
     const GroupSetPtr&              group_set = tree_->groupSets()[first.group_set_id];
-    MultiNodeResource               source_holder{first.group_set_id, first.source_tier, {}};
+    std::vector<MultiNodeResource>  source_holders;
     MultiNodeResource               target_holder{first.group_set_id, first.target_tier, {}};
     MultiNodeResource               active_target_holder{first.group_set_id, first.target_tier, {}};
     std::vector<TransferDescriptor> restore_descs;
-    source_holder.node_blocks.reserve(descs.size());
     target_holder.node_blocks.reserve(descs.size());
     active_target_holder.node_blocks.reserve(descs.size());
 
@@ -1100,7 +805,7 @@ void BlockTreeEvictor::completeEvict(DescriptorView descs) {
             continue;
         }
         active_target_holder.node_blocks.emplace_back(desc.node, desc.target_blocks);
-        source_holder.node_blocks.emplace_back(desc.node, desc.source_blocks);
+        appendBlocks(source_holders, desc.group_set_id, desc.source_tier, desc.source_blocks);
 
         resource.evictFromTier(desc.source_tier);
         resource.transfer_state = GroupSetTransferState::IDLE;
@@ -1122,17 +827,16 @@ void BlockTreeEvictor::completeEvict(DescriptorView descs) {
         group_set->referenceBlocks(active_target_holder, BlockTreeRefType::CACHE);
     }
     group_set->unreferenceBlocks(target_holder, BlockTreeRefType::EVICT);
-    if (!source_holder.node_blocks.empty()) {
-        group_set->unreferenceBlocks(source_holder, BlockTreeRefType::CACHE);
-    }
+    unreferenceBlocks(tree_->groupSets(), source_holders, BlockTreeRefType::CACHE);
 
     restoreSource(restore_descs);
+    cleanupTransferNodesLocked(descs);
 }
 
 void BlockTreeEvictor::rollbackTransferLocked(DescriptorView descs) {
     unreferenceTargetBlocks(descs);
     restoreSource(descs);
-    settleEviction(descs);
+    cleanupTransferNodesLocked(descs);
 }
 
 // Restore a reserved source after a failed/aborted move: clear the in-flight
@@ -1165,23 +869,17 @@ void BlockTreeEvictor::restoreSource(DescriptorView eviction_descs) {
 }
 
 void BlockTreeEvictor::discardDetachedTransfer(DescriptorView transfer_descs) {
-    std::map<std::pair<size_t, Tier>, MultiNodeResource> source_holders;
+    std::vector<MultiNodeResource> source_holders;
     for (const TransferDescriptor& desc : transfer_descs) {
         GroupSetResource& resource     = desc.node->group_set_resources[desc.group_set_id];
         const Tier        serving_tier = resource.getTopTier();
-        auto&             holder       = source_holders
-                           .try_emplace(std::make_pair(desc.group_set_id, serving_tier),
-                                        MultiNodeResource{desc.group_set_id, serving_tier, {}})
-                           .first->second;
-        holder.node_blocks.emplace_back(desc.node, resource.getBlocks(serving_tier));
+        appendBlocks(source_holders, desc.group_set_id, serving_tier, resource.getBlocks(serving_tier));
         resource.evictFromTier(serving_tier);
         resource.transfer_state    = GroupSetTransferState::IDLE;
         resource.transfer_detached = false;
         tree_->refreshPublishedState(desc.node);
     }
-    for (const auto& [key, holder] : source_holders) {
-        tree_->groupSets()[holder.group_set_id]->unreferenceBlocks(holder, BlockTreeRefType::CACHE);
-    }
+    unreferenceBlocks(tree_->groupSets(), source_holders, BlockTreeRefType::CACHE);
     for (const auto& desc : transfer_descs) {
         updateFullCandidate(desc.node->parent, desc.group_set_id);
     }
@@ -1205,14 +903,7 @@ void BlockTreeEvictor::invalidateSources(const std::vector<InvalidationSource>& 
             tree_->refreshPublishedState(node);
             continue;
         }
-        runDropTask(TransferDescriptor(node,
-                                       source.group_set_id,
-                                       /*path_index=*/0,
-                                       source.source_tier,
-                                       Tier::NONE,
-                                       resource.getBlocks(source.source_tier),
-                                       /*initial_owner=*/true),
-                    /*notify_settled=*/false);
+        runDropTask(planDropTask(node, source.group_set_id, source.source_tier, nullptr));
     }
 }
 
@@ -1234,19 +925,15 @@ void BlockTreeEvictor::unreferenceTargetBlocks(DescriptorView descs) {
     }
 }
 
-void BlockTreeEvictor::settleEviction(DescriptorView descs) {
-    std::map<std::pair<size_t, Tier>, MultiNodeResource> source_holders;
+void BlockTreeEvictor::cleanupTransferNodesLocked(DescriptorView descs) {
+    std::vector<MultiNodeResource> source_holders;
     std::unordered_map<TreeNode*, size_t>                pending_nodes;
     std::unordered_set<TreeNode*>                        refresh_nodes;
     pending_nodes.reserve(descs.size());
     refresh_nodes.reserve(descs.size());
     for (const TransferDescriptor& desc : descs) {
         if (!desc.isCurrentOwner()) {
-            auto& holder = source_holders
-                               .try_emplace(std::make_pair(desc.group_set_id, desc.source_tier),
-                                            MultiNodeResource{desc.group_set_id, desc.source_tier, {}})
-                               .first->second;
-            holder.node_blocks.emplace_back(desc.node, desc.source_blocks);
+            appendBlocks(source_holders, desc.group_set_id, desc.source_tier, desc.source_blocks);
             ++pending_nodes[desc.node];
         }
         if (desc.node->parent == nullptr) {
@@ -1256,9 +943,7 @@ void BlockTreeEvictor::settleEviction(DescriptorView descs) {
         }
     }
 
-    for (const auto& [key, holder] : source_holders) {
-        tree_->groupSets()[holder.group_set_id]->unreferenceBlocks(holder, BlockTreeRefType::EVICT);
-    }
+    unreferenceBlocks(tree_->groupSets(), source_holders, BlockTreeRefType::EVICT);
     tree_->removePendingNodes(pending_nodes);
     for (TreeNode* node : refresh_nodes) {
         updateFullCandidate(node);
@@ -1268,7 +953,7 @@ void BlockTreeEvictor::settleEviction(DescriptorView descs) {
 void BlockTreeEvictor::settleSingleEviction(TreeNode* node) {
     if (tree_->isRemovable(node)) {
         RTP_LLM_LOG_DEBUG("deleting empty node key=%ld", node->cache_key);
-        eraseNodeFromAllHeaps(node);
+        removeAllCandidatesForNode(node);
         TreeNode* survivor = tree_->removeNodeAndEmptyAncestors(node);
         updateFullCandidate(survivor);
     } else {
@@ -1276,87 +961,78 @@ void BlockTreeEvictor::settleSingleEviction(TreeNode* node) {
     }
 }
 
-void BlockTreeEvictor::eraseNodeFromAllHeaps(TreeNode* node) {
-    for (const GroupSetPtr& group_set : tree_->groupSets()) {
-        for (Tier tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
-            heapFor(group_set->groupSetId(), tier)->erase(node);
-        }
+void BlockTreeEvictor::removeAllCandidatesForNode(TreeNode* node) {
+    for (const auto& group_context : group_contexts_) {
+        group_context.device->suspend(node);
+        group_context.host->suspend(node);
+        group_context.disk->suspend(node);
     }
 }
 
-bool BlockTreeEvictor::canReclaimDeviceDrop(const TransferDescriptor& desc,
-                                            EvictionBatchContext*     eviction_batch_context,
-                                            DropScope                 scope) const {
-    const auto can_reclaim = [this](const TransferDescriptor& candidate) {
-        if (candidate.source_tier != Tier::DEVICE) {
-            return true;
+bool BlockTreeEvictor::canReclaimDeviceBlocks(size_t group_set_id, const BlockIdList& blocks) const {
+    const auto& pools = tree_->groupSets()[group_set_id]->devicePools();
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (!isNullBlockIdx(blocks[i]) && !pools[i]->canReclaimCacheBlock(blocks[i])) {
+            return false;
         }
-        const auto& pools = tree_->groupSets()[candidate.group_set_id]->devicePools();
-        for (size_t i = 0; i < candidate.source_blocks.size(); ++i) {
-            if (!isNullBlockIdx(candidate.source_blocks[i])
-                && !pools[i]->canReclaimCacheBlock(candidate.source_blocks[i])) {
-                return false;
-            }
-        }
-        return true;
-    };
-    if (!can_reclaim(desc)) {
-        return false;
     }
-    if (tree_->groupSets()[desc.group_set_id]->groupType() == CacheGroupType::FULL) {
-        // FULL usually shares request ownership with its related resources. Rarely,
-        // an upward cascade can reach a request-held ancestor whose SWA was dropped.
-        // Check only the primary resource to avoid planning the closure twice; any
-        // held related block stays physically alive through its request reference.
-        return scope == DropScope::CASCADE;
-    }
-    std::vector<std::pair<TreeNode*, size_t>> detached_resources;
-    const EvictionDropTask task = planDropTask(desc, detached_resources, eviction_batch_context, DropScope::CASCADE);
-    if (scope == DropScope::PRIMARY_ONLY) {
+    return true;
+}
+
+std::optional<EvictionDropTask> BlockTreeEvictor::chooseDeviceDropTask(EvictionDropTask task,
+                                                                       DropMode         drop_mode) const {
+    if (drop_mode == DropMode::PRIMARY_ONLY) {
         // A request-held FULL sibling must actually be in the original cascade.
         for (const auto& sibling : task.cascade_descs) {
             const auto& group_set = tree_->groupSets()[sibling.group_set_id];
-            if (sibling.node != desc.node || group_set->groupType() != CacheGroupType::FULL) {
+            if (sibling.node != task.primary_desc.node || group_set->groupType() != CacheGroupType::FULL) {
                 continue;
             }
             for (size_t i = 0; i < sibling.source_blocks.size(); ++i) {
                 const auto block = sibling.source_blocks[i];
                 if (!isNullBlockIdx(block) && group_set->devicePools()[i]->hasRequestRef(block)) {
-                    return true;
+                    EvictionDropTask primary_task;
+                    primary_task.primary_desc   = std::move(task.primary_desc);
+                    primary_task.primary_timing = task.primary_timing;
+                    return primary_task;
                 }
             }
         }
-        return false;
+        return std::nullopt;
     }
     // FULL pruning and cascades must not discard cache entries backed by held
     // device blocks either. Planning does not reserve or detach any resource.
-    return std::all_of(task.cascade_descs.begin(), task.cascade_descs.end(), can_reclaim)
-           && std::all_of(task.dependent_prune_descs.begin(), task.dependent_prune_descs.end(), can_reclaim)
-           && std::none_of(detached_resources.begin(), detached_resources.end(), [](const auto& entry) {
-                  return entry.first->group_set_resources[entry.second].hasTier(Tier::DEVICE);
-              });
-}
-
-EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor                         eviction_desc,
-                                                std::vector<std::pair<TreeNode*, size_t>>& detached_resources,
-                                                EvictionBatchContext*                      eviction_batch_context,
-                                                DropScope                                  scope) const {
-    EvictionDropTask task;
-    task.primary_timing =
-        EvictionTimingMetrics(eviction_desc.node->group_set_resources[eviction_desc.group_set_id].candidate_meta);
-    task.primary_desc = std::move(eviction_desc);
-    if (scope == DropScope::PRIMARY_ONLY) {
+    const auto can_reclaim_related = [this](const TransferDescriptor& desc) {
+        return desc.source_tier != Tier::DEVICE || canReclaimDeviceBlocks(desc.group_set_id, desc.source_blocks);
+    };
+    if (std::all_of(task.cascade_descs.begin(), task.cascade_descs.end(), can_reclaim_related)
+        && std::all_of(task.dependent_prune_descs.begin(), task.dependent_prune_descs.end(), can_reclaim_related)
+        && std::none_of(task.detached_resources.begin(), task.detached_resources.end(), [](const auto& entry) {
+               return entry.first->group_set_resources[entry.second].hasTier(Tier::DEVICE);
+           })) {
         return task;
     }
-    const TransferDescriptor& primary_desc = task.primary_desc;
-    const Tier                target_tier  = primary_desc.target_tier;
-    collectFullPrune(primary_desc, task, detached_resources);
-    TreeNode* const                           primary_node     = primary_desc.node;
-    const size_t                              primary_group_id = primary_desc.group_set_id;
-    const Tier                                source_tier      = primary_desc.source_tier;
-    const auto&                               group_sets       = tree_->groupSets();
-    if (primary_node->group_set_resources[primary_group_id].transfer_state != GroupSetTransferState::IDLE) {
-        detached_resources.emplace_back(primary_node, primary_group_id);
+    return std::nullopt;
+}
+
+EvictionDropTask BlockTreeEvictor::planDropTask(TreeNode*         primary_node,
+                                                size_t            primary_group_id,
+                                                Tier              source_tier,
+                                                DropBatchContext* context) const {
+    const auto&      primary_resource = primary_node->group_set_resources[primary_group_id];
+    EvictionDropTask task;
+    task.primary_timing = EvictionTimingMetrics(primary_resource.candidate_meta);
+    task.primary_desc   = TransferDescriptor(primary_node,
+                                           primary_group_id,
+                                           /*path_index=*/0,
+                                           source_tier,
+                                           Tier::NONE,
+                                           primary_resource.getBlocks(source_tier),
+                                           /*initial_owner=*/true);
+    collectFullPrune(task.primary_desc, task);
+    const auto& group_sets = tree_->groupSets();
+    if (primary_resource.transfer_state != GroupSetTransferState::IDLE) {
+        task.detached_resources.emplace_back(primary_node, primary_group_id);
     }
     std::vector<std::pair<TreeNode*, size_t>> busy_root_cascades;
 
@@ -1366,7 +1042,7 @@ EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor              
                                         group_set_id,
                                         /*path_index=*/0,
                                         source_tier,
-                                        target_tier,
+                                        Tier::NONE,
                                         resource.getBlocks(source_tier),
                                         /*initial_owner=*/true);
     };
@@ -1401,16 +1077,17 @@ EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor              
             busy_root_cascades.emplace_back(primary_node, group_set_id);
             continue;
         }
-        if (!isEvictable(primary_node, group_set_id, source_tier)) {
+        if (!isEvictable(*tree_, *primary_node, group_set_id, source_tier)) {
             continue;
         }
 
         append_desc(primary_node, group_set_id);
-        collectFullPrune(task.cascade_descs.back(), task, detached_resources);
+        collectFullPrune(task.cascade_descs.back(), task);
     }
 
     if (task.hasFullPrune()) {
-        detached_resources.insert(detached_resources.end(), busy_root_cascades.begin(), busy_root_cascades.end());
+        task.detached_resources.insert(
+            task.detached_resources.end(), busy_root_cascades.begin(), busy_root_cascades.end());
         // Keep the later closure-root cleanup, using one serving tier per resource.
         // Primary and cascade descriptors already own their selected root resources.
         TreeNode* const closure_root = task.full_prune_nodes_bottom_up.back();
@@ -1425,9 +1102,9 @@ EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor              
             const GroupSetResource& resource = closure_root->group_set_resources[group_set_id];
             if (resource.transfer_state != GroupSetTransferState::IDLE) {
                 const auto entry = std::make_pair(closure_root, group_set_id);
-                if (std::find(detached_resources.begin(), detached_resources.end(), entry)
-                    == detached_resources.end()) {
-                    detached_resources.push_back(entry);
+                if (std::find(task.detached_resources.begin(), task.detached_resources.end(), entry)
+                    == task.detached_resources.end()) {
+                    task.detached_resources.push_back(entry);
                 }
             } else if (!resource.is_empty()) {
                 const Tier tier = resource.getTopTier();
@@ -1442,20 +1119,15 @@ EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor              
         }
     }
 
-    if (detached_resources.empty()) {
-        selectUpwardCascades(task, eviction_batch_context);
+    if (task.detached_resources.empty()) {
+        selectUpwardCascades(task, context);
     }
 
     return task;
 }
 
-EvictionDropTask BlockTreeEvictor::createDropTask(TransferDescriptor    eviction_desc,
-                                                  const char*           trigger_type,
-                                                  EvictionBatchContext* eviction_batch_context,
-                                                  DropScope             scope) {
-    std::vector<std::pair<TreeNode*, size_t>> detached_resources;
-    EvictionDropTask task = planDropTask(std::move(eviction_desc), detached_resources, eviction_batch_context, scope);
-    const auto&      group_sets = tree_->groupSets();
+EvictionDropTask BlockTreeEvictor::createDropTask(EvictionDropTask task, DropBatchContext* context) {
+    const auto& group_sets = tree_->groupSets();
 
     task.dependent_prune_timings.resize(task.dependent_prune_descs.size());
     for (size_t i = 0; i < task.dependent_prune_descs.size(); ++i) {
@@ -1468,8 +1140,8 @@ EvictionDropTask BlockTreeEvictor::createDropTask(TransferDescriptor    eviction
         task.cascade_timings.emplace_back(desc.node->group_set_resources[desc.group_set_id].candidate_meta);
     }
 
-    if (eviction_batch_context != nullptr) {
-        auto& endpoint_matchable = eviction_batch_context->endpoint_matchable;
+    if (context != nullptr) {
+        auto& endpoint_matchable = context->endpoint_matchable;
         // Removing a subtree preserves every surviving prefix. Interior resource
         // changes can invalidate descendant windows, so discard the whole snapshot.
         if (task.hasFullPrune() || task.primary_desc.node->children.empty()) {
@@ -1485,7 +1157,7 @@ EvictionDropTask BlockTreeEvictor::createDropTask(TransferDescriptor    eviction
         }
     }
 
-    for (const auto& [node, group_set_id] : detached_resources) {
+    for (const auto& [node, group_set_id] : task.detached_resources) {
         GroupSetResource& resource = node->group_set_resources[group_set_id];
         if (resource.transfer_detached) {
             continue;
@@ -1494,21 +1166,22 @@ EvictionDropTask BlockTreeEvictor::createDropTask(TransferDescriptor    eviction
         const TransferDescriptor desc{
             node, group_set_id, 0, tier, Tier::NONE, resource.getBlocks(tier), /*initial_owner=*/true};
         const auto timing = resource.transfer_state == GroupSetTransferState::EVICTING ?
-                                heaps_[group_set_id].pending_timings.at({node, resource.generation}) :
+                                group_contexts_[group_set_id].pending_timings.at({node, resource.generation}) :
                                 EvictionTimingMetrics(resource.candidate_meta);
         if (node == task.primary_desc.node && group_set_id == task.primary_desc.group_set_id) {
             task.primary_timing = timing;
         } else {
-            metrics_reporter_->reportEvictionDescriptor(desc, timing, group_sets, trigger_type, true);
+            metrics_reporter_->reportEvictionDescriptor(
+                desc, timing, group_sets, context && context->watermark_drop ? "watermark" : "force_drop", true);
         }
         resource.transfer_detached = true;
         tree_->refreshPublishedState(node);
     }
+
     return task;
 }
 
-void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
-                                            EvictionBatchContext* eviction_batch_context) const {
+void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask& task, DropBatchContext* context) const {
     const TransferDescriptor& primary_desc = task.primary_desc;
     TreeNode* const           primary_node = primary_desc.node;
     const Tier                target_tier  = primary_desc.target_tier;
@@ -1549,8 +1222,7 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
 
     std::vector<TreeNode*> ancestors;
     std::vector<bool>      endpoint_matchable;
-    if (eviction_batch_context == nullptr
-        || eviction_batch_context->endpoint_matchable.count(primary_node->parent) == 0) {
+    if (context == nullptr || context->endpoint_matchable.count(primary_node->parent) == 0) {
         for (TreeNode* node = primary_node->parent; node != tree_->root(); node = node->parent) {
             ancestors.push_back(node);
         }
@@ -1570,16 +1242,16 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
                 }
             }
             endpoint_matchable.push_back(all_groups_valid);
-            if (eviction_batch_context != nullptr) {
-                eviction_batch_context->endpoint_matchable[node] = all_groups_valid;
+            if (context != nullptr) {
+                context->endpoint_matchable[node] = all_groups_valid;
             }
         }
     }
 
     size_t path_index = ancestors.size();
     for (TreeNode* parent = primary_node->parent; parent != tree_->root(); parent = parent->parent) {
-        const bool matchable = eviction_batch_context ? eviction_batch_context->endpoint_matchable.at(parent) :
-                                                        endpoint_matchable[--path_index];
+        const bool matchable =
+            context ? context->endpoint_matchable.at(parent) : endpoint_matchable[--path_index];
         if (parent->is_resident || matchable) {
             break;
         }
@@ -1608,69 +1280,6 @@ void BlockTreeEvictor::selectUpwardCascades(EvictionDropTask&     task,
             break;
         }
     }
-}
-
-size_t
-BlockTreeEvictor::computeWatermarkEvictCount(const GroupSet& group_set, Tier tier, const TierWatermark& watermark) {
-    if (tier != Tier::DEVICE && tier != Tier::HOST && tier != Tier::DISK) {
-        return 0;
-    }
-
-    std::vector<IBlockPool*> pools;
-    if (tier == Tier::DEVICE) {
-        for (const DeviceBlockPoolPtr& pool : group_set.devicePools()) {
-            pools.push_back(pool.get());
-        }
-    } else if (tier == Tier::HOST && group_set.hostPool() != nullptr) {
-        pools.push_back(group_set.hostPool().get());
-    } else if (tier == Tier::DISK && group_set.diskPool() != nullptr) {
-        pools.push_back(group_set.diskPool().get());
-    }
-
-    bool   has_pending    = false;
-    bool   high_reached   = false;
-    size_t required_count = 0;
-    for (IBlockPool* pool : pools) {
-        size_t pending_count = 0;
-        {
-            std::lock_guard<std::mutex> lock(pending_release_mutex_);
-            const auto                  pending = pending_release_counts_.find(pool);
-            if (pending != pending_release_counts_.end()) {
-                pending_count = pending->second;
-            }
-        }
-        const size_t used  = pool->usedBlocksNum();
-        const size_t total = pool->totalBlocksNum();
-        if (pending_count > 0) {
-            RTP_LLM_CHECK_WITH_INFO(pending_count <= used,
-                                    "pending eviction releases exceed used blocks: "
-                                    "pool=%s address=%p pending=%zu used=%zu total=%zu low_ratio=%f high_ratio=%f",
-                                    pool->poolName().c_str(),
-                                    static_cast<void*>(pool),
-                                    pending_count,
-                                    used,
-                                    total,
-                                    watermark.low_ratio,
-                                    watermark.high_ratio);
-        }
-        const size_t effective_used = used - pending_count;
-        const size_t high_used_blocks =
-            static_cast<size_t>(std::ceil(static_cast<double>(total) * watermark.high_ratio));
-        const size_t low_used_blocks =
-            static_cast<size_t>(std::floor(static_cast<double>(total) * watermark.low_ratio));
-        has_pending  = has_pending || pending_count != 0;
-        high_reached = high_reached || effective_used >= high_used_blocks;
-        required_count =
-            std::max(required_count, effective_used > low_used_blocks ? effective_used - low_used_blocks : 0);
-    }
-
-    bool& triggered = heaps_[group_set.groupSetId()].watermark_triggered[static_cast<size_t>(tier)];
-    if (required_count == 0 && !has_pending) {
-        triggered = false;
-    } else if (high_reached) {
-        triggered = true;
-    }
-    return triggered ? required_count : 0;
 }
 
 }  // namespace rtp_llm

@@ -20,22 +20,7 @@ py_test(
     ),
     main = "disk_path_preparation_test.py",
     imports = [".."],
-    deps = [
-        "//rtp_llm/test/utils:device_resource",
-        "//rtp_llm/test/utils:maga_server_manager",
-        "//rtp_llm/test/utils:test_util",
-        "//rtp_llm:dashscope",
-        "//rtp_llm:fastapi",
-        "//rtp_llm:jieba",
-        "//rtp_llm:json5",
-        "//rtp_llm:openai",
-        "//rtp_llm:partial_json_parser",
-        "//rtp_llm:psutil",
-        "//rtp_llm:pydantic",
-        "//rtp_llm:testlib",
-        "//rtp_llm:tiktoken",
-        "//rtp_llm:uvicorn",
-    ],
+    deps = SMOKE_FRAMEWORK_DEPS,
 )
 
 
@@ -47,22 +32,19 @@ py_test(
     ),
     main = "test/openai_comparer_test.py",
     imports = [".."],
-    deps = [
-        "//rtp_llm/test/utils:device_resource",
-        "//rtp_llm/test/utils:maga_server_manager",
-        "//rtp_llm/test/utils:test_util",
-        "//rtp_llm:dashscope",
-        "//rtp_llm:fastapi",
-        "//rtp_llm:jieba",
-        "//rtp_llm:json5",
-        "//rtp_llm:openai",
-        "//rtp_llm:partial_json_parser",
-        "//rtp_llm:psutil",
-        "//rtp_llm:pydantic",
-        "//rtp_llm:testlib",
-        "//rtp_llm:tiktoken",
-        "//rtp_llm:uvicorn",
-    ],
+    deps = SMOKE_FRAMEWORK_DEPS,
+)
+
+py_test(
+    name = "anthropic_comparer_test",
+    srcs = glob(
+        ["*.py", "test/anthropic_comparer_test.py"],
+        exclude = ["entry.py"],
+    ),
+    main = "test/anthropic_comparer_test.py",
+    imports = [".."],
+    env = {"GPU_COUNT": "0"},
+    deps = SMOKE_FRAMEWORK_DEPS,
 )
 
 py_test(
@@ -90,10 +72,42 @@ py_test(
     ],
 )
 
+py_test(
+    name = "writeback_acceptance_test",
+    srcs = [
+        "writeback_acceptance.py",
+        "writeback_acceptance_test.py",
+    ],
+)
+
 exports_files([
     "entry.py",
     "data/prompt_candidates.json",
 ])
+
+py_test(
+    name = "writeback_smoke_test",
+    srcs = glob(["*.py"], exclude = ["entry.py"]),
+    main = "writeback_smoke_test.py",
+    imports = [".."],
+    data = ["data/model/qwen25/q_r_dp_sep_p2p_writeback.json"],
+    deps = [
+        "//rtp_llm/test/utils:device_resource",
+        "//rtp_llm/test/utils:maga_server_manager",
+        "//rtp_llm/test/utils:test_util",
+        "//rtp_llm:dashscope",
+        "//rtp_llm:fastapi",
+        "//rtp_llm:jieba",
+        "//rtp_llm:json5",
+        "//rtp_llm:openai",
+        "//rtp_llm:partial_json_parser",
+        "//rtp_llm:psutil",
+        "//rtp_llm:pydantic",
+        "//rtp_llm:testlib",
+        "//rtp_llm:tiktoken",
+        "//rtp_llm:uvicorn",
+    ],
+)
 
 filegroup(
     name = "smoke_model_configs",
@@ -142,6 +156,7 @@ ppu_suites()
 test_suite(
     name = "maga_model_smoke_light",
     tests = [
+        ":scr_checkpoint_steady_state_test",
         ":smoke_h20_dense",
         ":smoke_h20_eagle",
         ":smoke_sm8x_basic",
@@ -225,6 +240,62 @@ smoke_test(
         "SMOKE_ASSERT_VIT_CACHE_AFFINITY": "1",
         "SMOKE_AFFINITY_RECHECK_DELAY_SECONDS": "125",
     },
+)
+
+py_library(
+    name = "scr_checkpoint_probe",
+    srcs = ["scr_checkpoint_probe.py"],
+    deps = ["//rtp_llm:psutil"],
+)
+
+py_library(
+    name = "scr_checkpoint_worker",
+    srcs = ["scr_checkpoint_worker.py"],
+    deps = [":scr_checkpoint_probe"],
+)
+
+py_test(
+    name = "scr_checkpoint_probe_test",
+    srcs = ["scr_checkpoint_probe_test.py"],
+    env = {"GPU_COUNT": "0", "PYTHONNOUSERSITE": "1"},
+    deps = [":scr_checkpoint_probe"],
+)
+
+cc_binary(
+    name = "libscr_pinned_probe.so",
+    srcs = ["scr_pinned_probe.cc"],
+    linkshared = True,
+    linkopts = ["-ldl", "-pthread"],
+    tags = ["manual"],
+    deps = ["@local_config_cuda//cuda:cupti_headers"],
+)
+
+py_test(
+    name = "scr_pinned_probe_test",
+    srcs = ["scr_pinned_probe_test.py"],
+    data = [
+        ":libscr_pinned_probe.so",
+        "@local_config_cuda//cuda:cupti_dsos",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    env = {"GPU_COUNT": "1", "PYTHONNOUSERSITE": "1"},
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["H20_CU13"],
+    deps = [":scr_checkpoint_probe"],
+)
+
+custom_smoke_test(
+    name = "scr_checkpoint_steady_state_test",
+    main = "scr_checkpoint_steady_state_test.py",
+    smoke_args = "--tp_size 4 --dp_size 1 --world_size 4 --act_type FP16 --warm_up 0 --max_seq_len 1024 --kv_cache_mem_mb 64",
+    gpu_type = ["H20_CU13"],
+    tags = ["scr_checkpoint"],
+    data = [
+        "//rtp_llm:sdk",
+        ":libscr_pinned_probe.so",
+        "@local_config_cuda//cuda:cupti_dsos",
+    ],
+    deps = [":scr_checkpoint_worker"],
 )
 
 custom_smoke_test(

@@ -48,11 +48,6 @@ flashinfer_deps = [
     "//rtp_llm:flashinfer-cubin",
 ]
 
-CUDA13_ARM_ONLY = select({
-    "@//:using_cuda13_arm": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
-
 # Library for attention reference implementation
 py_library(
     name = "atten_test_util",
@@ -72,14 +67,14 @@ py_test (
     ],
     env = {"GPU_COUNT": "1"},
     tags = [
-        "SM100_ARM_CU13",
+        "SM103_CU13",
         "open_skip",
     ],
     exec_properties = {
-        "gpu": "SM100_ARM_CU13",
+        "gpu": "SM103_CU13",
         "gpu_count": "1",
     },
-    target_compatible_with = CUDA13_ARM_ONLY,
+    target_compatible_with = CUDA13_X86_ONLY,
 )
 
 flashinfer_test_deps = py_test_deps + select({

@@ -151,7 +151,8 @@ bool BlockTree::isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tie
 BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                              cache_keys,
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             bool                                              collect_path,
-                                            bool                                              is_resident) {
+                                            bool                                              is_resident,
+                                            bool                                              is_writeback) {
     BlockTreeInsertResult result;
     if (resources.size() != cache_keys.size()) {
         RTP_LLM_LOG_WARNING("key/resource size mismatch, keys=%zu resources=%zu", cache_keys.size(), resources.size());
@@ -178,13 +179,14 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
         }
     }
 
-    return insertNodeImpl(cache_keys, resources, collect_path, is_resident);
+    return insertNodeImpl(cache_keys, resources, collect_path, is_resident, is_writeback);
 }
 
 BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&                              cache_keys,
                                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                                 bool                                              collect_path,
-                                                bool                                              is_resident) {
+                                                bool                                              is_resident,
+                                                bool                                              is_writeback) {
     BlockTreeInsertResult result;
     if (collect_path) {
         result.path.reserve(cache_keys.size());
@@ -223,10 +225,6 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
 
     for (size_t i = 0; i < cache_keys.size(); ++i) {
         CacheKeyType key = cache_keys[i];
-        if (pending_node_pool_.count(key)) {
-            result.hard_stop = true;
-            break;
-        }
         auto         it  = current->children.find(key);
         if (it != current->children.end()) {
             TreeNode* child = it->second;
@@ -309,9 +307,10 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 result.adopted_nodes.emplace_back(current, std::move(adopted_group_set_ids));
             }
         } else {
-            TreeNode* child              = createNode(key, current, resources[i]);
-            current->children[key]       = child;
-            current                      = child;
+            TreeNode* child                        = createNode(key, current, resources[i]);
+            current->children[key]                 = child;
+            current                                = child;
+            current->unaccounted_writeback_version = is_writeback ? key_version_ : -1;
             for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
                 const GroupSetResource& resource = current->group_set_resources[group_set_id];
                 const Tier              tier     = resource.getTopTier();
@@ -368,7 +367,7 @@ void BlockTree::removeNode(TreeNode* node) {
 
     if (node->parent == nullptr) {
         RTP_LLM_CHECK(node->non_owner_transfer_ref_count == 0);
-        pending_node_pool_.erase(node->cache_key);
+        pending_node_pool_.erase(node);
         return;
     }
     removePublishedKey(node->cache_key);
@@ -383,7 +382,7 @@ void BlockTree::removeNode(TreeNode* node) {
     }
     node->index = std::numeric_limits<size_t>::max();
     if (!canReleaseNode(node)) {
-        pending_node_pool_.emplace(node->cache_key, std::move(node_pool_.back()));
+        pending_node_pool_.emplace(node, std::move(node_pool_.back()));
     }
     node_pool_.pop_back();
     cache_keys_.pop_back();

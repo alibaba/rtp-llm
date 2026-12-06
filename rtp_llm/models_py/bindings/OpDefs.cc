@@ -161,6 +161,7 @@ void registerPyOpDefs(pybind11::module& m) {
 
     pybind11::class_<PyContextParallelParams>(m, "PyContextParallelParams")
         .def(pybind11::init<>())
+        .def("__copy__", [](const PyContextParallelParams& params) { return params; })
         .def_readwrite("prefill_qkv_restore_indice_cpu", &PyContextParallelParams::prefill_qkv_restore_indice_cpu)
         .def_readwrite("prefill_qkv_padding_mask_cpu", &PyContextParallelParams::prefill_qkv_padding_mask_cpu)
         .def_readwrite("prefill_mm_spans", &PyContextParallelParams::prefill_mm_spans)
@@ -176,9 +177,12 @@ void registerPyOpDefs(pybind11::module& m) {
         .def(pybind11::init<>())
         .def_readwrite("is_prefill", &PyAttentionInputs::is_prefill)
         .def_readwrite("is_cuda_graph", &PyAttentionInputs::is_cuda_graph)
+        .def_readwrite("uniform_verify_lengths", &PyAttentionInputs::uniform_verify_lengths)
+        .def_readwrite("requires_uniform_verify_lengths", &PyAttentionInputs::requires_uniform_verify_lengths)
         .def_readwrite("is_target_verify", &PyAttentionInputs::is_target_verify)
         .def_readwrite("is_draft_extend", &PyAttentionInputs::is_draft_extend)
         .def_readwrite("linear_replay", &PyAttentionInputs::linear_replay)
+        .def_readwrite("is_packed_target_verify", &PyAttentionInputs::is_packed_target_verify)
         .def_readwrite("prefix_lengths", &PyAttentionInputs::prefix_lengths)
         .def_readwrite("sequence_lengths", &PyAttentionInputs::sequence_lengths)
         .def_readwrite("input_lengths", &PyAttentionInputs::input_lengths)
@@ -280,7 +284,13 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("need_all_logits", &PyModelInputs::need_all_logits)
         .def_readwrite("need_all_hidden_states", &PyModelInputs::need_all_hidden_states)
         .def_readwrite("engram_token_windows", &PyModelInputs::engram_token_windows)
+        .def_readwrite("engram_token_windows_host",
+                       &PyModelInputs::engram_token_windows_host,
+                       "CP-local host history retained only for normal prefill")
+        .def_readwrite("expert_token_counts", &PyModelInputs::expert_token_counts)
         .def_readwrite("input_ids", &PyModelInputs::input_ids, "Input token IDs tensor")
+        .def_readwrite("input_ids_host", &PyModelInputs::input_ids_host, "Optional host input token IDs")
+        .def_readwrite("text_tokens_mask_host", &PyModelInputs::text_tokens_mask_host, "Optional host text token mask")
         .def_readwrite("input_hiddens", &PyModelInputs::input_hiddens, "Input hidden states tensor")
         .def_readwrite("combo_position_ids", &PyModelInputs::combo_position_ids, "Combo position IDs tensor")
         .def_readwrite("embedding_inputs", &PyModelInputs::embedding_inputs, "Embedding inputs structure")
@@ -313,6 +323,12 @@ void registerPyOpDefs(pybind11::module& m) {
             "A PyAttentionInputs value or a tag-to-PyAttentionInputs mapping")
         .def_readwrite(
             "bert_embedding_inputs", &PyModelInputs::bert_embedding_inputs, "BERT embedding inputs structure")
+        .def_property_readonly("prefill_layer_progress", [](const PyModelInputs& inputs) -> pybind11::object {
+            if (inputs.prefill_layer_progress) {
+                return pybind11::cpp_function(inputs.prefill_layer_progress);
+            }
+            return pybind11::none();
+        })
         .def_readwrite("capture_hidden_states",
                        &PyModelInputs::capture_hidden_states,
                        "Capture configured hidden states for this homogeneous target-prefill batch")
@@ -327,13 +343,25 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("hidden_states"),
              pybind11::arg("mtp_target_hidden_states"),
              "Initialize with hidden states and speculative target features")
-        .def_readwrite("hidden_states", &PyModelOutputs::hidden_states, "Hidden states output tensor")
+        .def(pybind11::init<torch::Tensor, torch::Tensor, torch::Tensor>(),
+             pybind11::arg("hidden_states"),
+             pybind11::arg("mtp_target_hidden_states"),
+             pybind11::arg("dspark_confidence_hidden_logits"),
+             "Initialize with hidden states, target features and scalar V4.1 confidence contributions")
+        .def_readwrite("hidden_states", &PyModelOutputs::hidden_states, "Canonical hidden states output tensor")
+        .def_readwrite("captured_hidden_states",
+                       &PyModelOutputs::captured_hidden_states,
+                       "Optional packed hidden states for capture side path")
+        .def_readwrite("capture_error", &PyModelOutputs::capture_error, "Recoverable capture-side diagnostic")
         .def_readwrite("mtp_target_hidden_states",
                        &PyModelOutputs::mtp_target_hidden_states,
                        "Optional target features consumed by speculative decoding")
         .def_readwrite("pp_intermediates",
                        &PyModelOutputs::pp_intermediates,
-                       "PP stage-boundary tensors to send to the downstream stage (empty on last stage)");
+                       "PP stage-boundary tensors to send to the downstream stage (empty on last stage)")
+        .def_readwrite("dspark_confidence_hidden_logits",
+                       &PyModelOutputs::dspark_confidence_hidden_logits,
+                       "Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits");
 }
 
 }  // namespace torch_ext

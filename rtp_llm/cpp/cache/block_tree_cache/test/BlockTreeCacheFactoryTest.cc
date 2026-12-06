@@ -708,7 +708,7 @@ TEST_F(BlockTreeCacheFactoryTest, FactoryConsumesNegotiatedBlockCounts) {
     ASSERT_EQ(layout->sizing.group_sets.size(), 1u);
     EXPECT_EQ(layout->sizing.group_sets[0].first_tag, config.groups().front().tag);
     EXPECT_EQ(layout->sizing.group_sets[0].pool_stride, layout->backing_layouts[0].pool_stride);
-    EXPECT_EQ(layout->disk_eviction_block_bytes.at(CacheGroupType::FULL), layout->backing_layouts[0].pool_stride);
+    EXPECT_EQ(layout->eviction_block_bytes.at(CacheGroupType::FULL), layout->backing_layouts[0].pool_stride);
     EXPECT_EQ(layout->sizing.host_budget_bytes, 1024u * 1024u);
     layout->block_nums.emplace();
     layout->block_nums->host[CacheGroupType::FULL] = 5;
@@ -724,7 +724,7 @@ TEST_F(BlockTreeCacheFactoryTest, FactoryConsumesNegotiatedBlockCounts) {
     ASSERT_NE(cache->groupSets().front()->diskPool(), nullptr);
     EXPECT_EQ(cache->groupSets().front()->diskPool()->totalBlocksNum(), 6u);
     const auto& disk_pool = cache->groupSets().front()->diskPool();
-    EXPECT_EQ(disk_pool->evictionBlockBytes(), disk_pool->strideBytes());
+    EXPECT_EQ(cache->groupSets().front()->evictionBlockBytes(), disk_pool->strideBytes());
 }
 
 TEST_F(BlockTreeCacheFactoryTest, HostDiskWatermarkChargesPPGroupWithoutLocalStorage) {
@@ -740,14 +740,16 @@ TEST_F(BlockTreeCacheFactoryTest, HostDiskWatermarkChargesPPGroupWithoutLocalSto
     options.disk_cache_buffered_io = true;
     options.disk_cache_paths = disk_dir.path;
     options.enable_crc = false;
-    options.disk_cache_evict_max_pending_bytes = 512;
-    options.memory_cache_max_descriptors_per_transfer_batch = 8;
+    options.host_cache_evict_max_pending_bytes              = 512;
+    options.device_cache_evict_max_pending_bytes            = 384;
+    options.memory_cache_max_descriptors_per_transfer_batch = 3;
+    options.block_tree_last_tier_evict_strategy             = "watermark";
     auto layout = planBlockTreeCacheLayout(config, options);
     ASSERT_NE(layout, nullptr);
     layout->block_nums.emplace();
     layout->block_nums->host = {{CacheGroupType::FULL, 8}, {CacheGroupType::SWA, 8}};
     layout->block_nums->disk = layout->block_nums->host;
-    layout->disk_eviction_block_bytes = {{CacheGroupType::FULL, 128}, {CacheGroupType::SWA, 256}};
+    layout->eviction_block_bytes = {{CacheGroupType::FULL, 128}, {CacheGroupType::SWA, 256}};
     ParallelismConfig pp;
     pp.pp_size = 3;
     pp.world_size = 3;
@@ -761,11 +763,25 @@ TEST_F(BlockTreeCacheFactoryTest, HostDiskWatermarkChargesPPGroupWithoutLocalSto
 
     std::lock_guard<std::mutex> lock(cache->mutex_);
     auto& evictor = cache->evictor_;
-    EXPECT_EQ(evictor.watermarkLogicalBatchLimit(swa, Tier::HOST, Tier::DISK), 2u);
-    auto& pending = evictor.heaps_[swa.groupSetId()].watermark_rounds[static_cast<size_t>(Tier::HOST)].pending_count;
-    pending = 1;
-    EXPECT_EQ(evictor.watermarkLogicalBatchLimit(full, Tier::HOST, Tier::DISK), 2u);
-    pending = 0;
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::DISK)->evictionBatchSize(full, 1), 1u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::DISK)->evictionBatchSize(full, 10), 3u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::HOST)->evictionBatchSize(full, 10), 3u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::HOST)->evictionBatchSize(swa, 10), 2u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::DEVICE)->evictionBatchSize(swa, 10), 1u);
+    auto& host_strategy = *evictor.watermarkStrategy(Tier::HOST);
+    host_strategy.updatePending(swa, true);
+    EXPECT_EQ(host_strategy.watermark_rounds_[full.groupSetId()].pending_count, 0u);
+    EXPECT_EQ(host_strategy.watermark_rounds_[swa.groupSetId()].pending_count, 1u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::HOST)->evictionBatchSize(full, 10), 2u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::DEVICE)->evictionBatchSize(full, 10), 3u);
+    auto& device_strategy = *evictor.watermarkStrategy(Tier::DEVICE);
+    device_strategy.updatePending(swa, true);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::DEVICE)->evictionBatchSize(full, 10), 1u);
+    EXPECT_EQ(evictor.watermarkStrategy(Tier::HOST)->evictionBatchSize(full, 10), 2u);
+    host_strategy.updatePending(swa, false);
+    EXPECT_EQ(host_strategy.watermark_rounds_[swa.groupSetId()].pending_count, 0u);
+    EXPECT_EQ(device_strategy.watermark_rounds_[swa.groupSetId()].pending_count, 1u);
+    device_strategy.updatePending(swa, false);
 }
 
 TEST_F(BlockTreeCacheFactoryTest, NegotiatedHybridCountsRemainAuthoritativeWithNonDefaultHostRatio) {
@@ -1236,8 +1252,8 @@ TEST_F(BlockTreeCacheFactoryTest, PerRankBlockTransferEnginePreservesNonContiguo
     kv_cache_config.memory_cache_size_mb = 1;
     auto cache                           = createBlockTreeCache(config, kv_cache_config, allocator);
     ASSERT_NE(cache, nullptr);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.low_ratio, 0.90);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.high_ratio, 0.94);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.low_ratio, 0.90);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.high_ratio, 0.94);
 
     const auto target_groups = allocator->cacheGroups();
     ASSERT_EQ(target_groups.size(), 2u);
@@ -1546,7 +1562,7 @@ TEST_F(BlockTreeCacheFactoryTest, PartialPPGroupTransfersOnlyItsLocalMember) {
         auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*full, 1);
         ASSERT_EQ(blocks.size(), 1u);
         ASSERT_EQ(blocks.front().size(), 2u);
-        const auto host = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
+        const auto host = block_tree_cache_test::allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::EVICT);
         ASSERT_NE(host, NULL_BLOCK_IDX);
         auto* addr = full->devicePools()[1]->convertIndexToAddr(0, blocks.front()[1]).kv_addr;
         writeDevicePattern(addr, full->payloadBytes(), 0x35);
@@ -1824,8 +1840,8 @@ TEST_F(BlockTreeCacheFactoryTest, IndependentPoolsWatermarkTracksEachGroupSet) {
         ASSERT_EQ(descriptor.source_blocks.size(), 1u);
     }
 
-    block_tree_cache_test::BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::DEVICE);
-    block_tree_cache_test::BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
+    block_tree_cache_test::BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::DEVICE);
+    block_tree_cache_test::BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
 }
 
@@ -1864,7 +1880,7 @@ TEST_F(BlockTreeCacheFactoryTest, FailedWatermarkPlanStopsThisPassAndRecomputesO
     EXPECT_EQ(scripted_copy->submittedDescriptorCount(), 1u);
     EXPECT_EQ(backing->freeBlocksNum(), 7u);
 
-    block_tree_cache_test::BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
+    block_tree_cache_test::BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/100, Tier::HOST);
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
 }
 
@@ -2021,7 +2037,8 @@ TEST_F(BlockTreeCacheFactoryTest, ReinsertRefillsOnlyEmptyIdleGroupSetResource) 
     clear_group_set_a(refill_a->front());
     ASSERT_TRUE(node->group_set_resources[0].is_empty());
 
-    const BlockIdxType host_a = group_set_a->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_a =
+        block_tree_cache_test::allocateBlockForTest(*group_set_a, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_a, NULL_BLOCK_IDX);
     node->group_set_resources[0].host_block = host_a;
     const auto host_replacement             = allocator->cacheGroups()[0]->blockPool()->malloc(1);
@@ -2224,49 +2241,40 @@ TEST_F(BlockTreeCacheFactoryTest, DiskIOQueueOverflowRejectsEngineConstruction) 
     expectFactoryRejects(config, allocator, runtime);
 }
 
-TEST_F(BlockTreeCacheFactoryTest, DiskEvictionTimeoutOverridesAndInheritsLoadTimeout) {
-    const auto config = makeSingleConfig();
-    struct TimeoutCase {
-        int64_t load;
-        int64_t evict;
-        int     expected_evict;
-    };
-    const TimeoutCase cases[]{{30000, -1, 30000}, {4321, -1, 4321}, {200, 45000, 45000}};
-    for (const auto& expected : cases) {
-        SCOPED_TRACE("load=" + std::to_string(expected.load) + " evict=" + std::to_string(expected.evict));
-        auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
-        block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_disk_timeouts");
-        KVCacheConfig                            runtime;
-        runtime.enable_memory_cache         = true;
-        runtime.memory_cache_size_mb        = 1;
-        runtime.enable_disk_cache           = true;
-        runtime.disk_cache_size_mb          = 1;
-        runtime.disk_cache_paths            = disk_dir.path;
-        runtime.disk_cache_sync_timeout_ms  = expected.load;
-        runtime.disk_cache_evict_timeout_ms = expected.evict;
-        auto cache                          = createBlockTreeCache(config, runtime, allocator);
-        ASSERT_NE(cache, nullptr);
-        EXPECT_EQ(cache->config().disk_cache_sync_timeout_ms, expected.load);
-        EXPECT_EQ(cache->config().disk_cache_evict_timeout_ms, expected.expected_evict);
-        EXPECT_EQ(cache->config().host_cache_sync_timeout_ms, 10000);
-    }
+TEST_F(BlockTreeCacheFactoryTest, DiskTransferTimeoutsAreIndependent) {
+    const auto                               config    = makeSingleConfig();
+    auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
+    block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_disk_timeouts");
+    KVCacheConfig                            runtime;
+    runtime.enable_memory_cache       = true;
+    runtime.memory_cache_size_mb      = 1;
+    runtime.enable_disk_cache         = true;
+    runtime.disk_cache_size_mb        = 1;
+    runtime.disk_cache_paths          = disk_dir.path;
+    runtime.disk_to_device_timeout_ms = 200;
+    runtime.host_to_disk_timeout_ms   = 45000;
+    auto cache                        = createBlockTreeCache(config, runtime, allocator);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->config().disk_to_device_timeout_ms, 200);
+    EXPECT_EQ(cache->config().host_to_disk_timeout_ms, 45000);
+    EXPECT_EQ(cache->config().device_host_timeout_ms, 10000);
 }
 
 TEST_F(BlockTreeCacheFactoryTest, InvalidDiskTimeoutsAreRejected) {
     const auto    config = makeSingleConfig();
     for (const bool load : {true, false}) {
-        for (const int64_t invalid : {int64_t{0}, int64_t{-2}, int64_t{std::numeric_limits<int>::max()} + 1}) {
+        for (const int64_t invalid : {int64_t{0}, int64_t{-1}, int64_t{std::numeric_limits<int>::max()} + 1}) {
             SCOPED_TRACE("load=" + std::to_string(load) + " timeout=" + std::to_string(invalid));
             auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
             block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_invalid_disk_timeouts");
             KVCacheConfig                            runtime;
             runtime.enable_memory_cache  = true;
             runtime.memory_cache_size_mb = 1;
-            runtime.enable_disk_cache  = true;
-            runtime.disk_cache_size_mb = 1;
-            runtime.disk_cache_paths   = disk_dir.path;
-            auto& timeout = load ? runtime.disk_cache_sync_timeout_ms : runtime.disk_cache_evict_timeout_ms;
-            timeout       = invalid;
+            runtime.enable_disk_cache    = true;
+            runtime.disk_cache_size_mb   = 1;
+            runtime.disk_cache_paths     = disk_dir.path;
+            auto& timeout                = load ? runtime.disk_to_device_timeout_ms : runtime.host_to_disk_timeout_ms;
+            timeout                      = invalid;
             expectFactoryRejects(config, allocator, runtime);
         }
     }
@@ -2276,27 +2284,167 @@ TEST_F(BlockTreeCacheFactoryTest, DisabledDiskCacheKeepsHostTimeouts) {
     const auto    config    = makeSingleConfig();
     auto          allocator = initAllocator<CoordinatorCacheManager>(config);
     KVCacheConfig runtime;
-    runtime.memory_cache_sync_timeout_ms = 1234;
-    runtime.disk_cache_sync_timeout_ms   = 0;
-    runtime.disk_cache_evict_timeout_ms  = 0;
-    auto cache                           = createBlockTreeCache(config, runtime, allocator);
+    runtime.device_host_timeout_ms    = 1234;
+    runtime.disk_to_device_timeout_ms = 0;
+    runtime.host_to_disk_timeout_ms   = 0;
+    auto cache                        = createBlockTreeCache(config, runtime, allocator);
     ASSERT_NE(cache, nullptr);
-    EXPECT_EQ(cache->config().disk_cache_sync_timeout_ms, 1234);
-    EXPECT_EQ(cache->config().disk_cache_evict_timeout_ms, 1234);
+    EXPECT_EQ(cache->config().disk_to_device_timeout_ms, 1234);
+    EXPECT_EQ(cache->config().host_to_disk_timeout_ms, 1234);
 }
 
-TEST_F(BlockTreeCacheFactoryTest, RejectsDiskCacheForReusableLinearGroupSet) {
-    const auto    config    = makeHybridConfig();
-    auto          allocator = initAllocator<CoordinatorCacheManager>(config);
-    KVCacheConfig kv_cache_config;
-    kv_cache_config.enable_memory_cache  = true;
-    kv_cache_config.memory_cache_size_mb = 1;
-    kv_cache_config.enable_disk_cache  = true;
-    kv_cache_config.disk_cache_size_mb = 1;
-    kv_cache_config.disk_cache_paths   = "/unused/rejected-before-disk-init";
+class LinearDiskCacheFactoryTest: public BlockTreeCacheFactoryTest, public ::testing::WithParamInterface<bool> {
+protected:
+    void verifyDiskRoundTrip(
+        bool with_swa, uint32_t full_head_dim, size_t full_stride_kib, std::optional<int64_t> linear_blocks);
+};
 
-    expectFactoryRejects(config, allocator, kv_cache_config);
+void LinearDiskCacheFactoryTest::verifyDiskRoundTrip(
+    bool with_swa, uint32_t full_head_dim, size_t full_stride_kib, std::optional<int64_t> linear_blocks) {
+    const bool crc_enabled = GetParam();
+    if (crc_enabled && !CrcCopyWorkspace::available())
+        GTEST_SKIP() << "CRC requires CUDA13";
+
+    CacheConfig config;
+    config.dtype                   = DataType::TYPE_FP16;
+    config.layer_num               = with_swa ? 4 : 3;
+    config.seq_size_per_block      = 4;
+    config.reuse_cache_tail_blocks = 2;
+    const auto linear = test::makeResolvedLinearSpec(config.dtype, 1, 1, 32, 32, 2, 4);
+    const auto full   = test::makeResolvedMhaSpec(config.dtype, 1, full_head_dim, 4);
+    if (with_swa) {
+        const auto swa                 = test::makeResolvedMhaSpec(config.dtype, 1, 8, 4);
+        auto       swa_policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        swa_policy.enable_prefix_reuse = true;
+        swa_policy.sliding_window_size = 8;
+        test::configureIndexedTestGroups(config,
+                                         {linear, full, swa},
+                                         {{0, 1}, {2}, {3}},
+                                         {CacheGroupType::LINEAR, CacheGroupType::FULL, CacheGroupType::SWA},
+                                         {defaultCacheGroupPolicy(CacheGroupType::LINEAR),
+                                          defaultCacheGroupPolicy(CacheGroupType::FULL),
+                                          swa_policy});
+    } else {
+        test::configureIndexedTestGroups(
+            config, {linear, full}, {{0, 1}, {2}}, {CacheGroupType::LINEAR, CacheGroupType::FULL});
+    }
+    config.finalizeBlockNums(8, RuntimeConfig{});
+
+    auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
+    block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_linear_disk");
+    KVCacheConfig                            options;
+    options.enable_memory_cache                             = true;
+    options.memory_cache_size_mb                            = 1;
+    options.enable_disk_cache                               = true;
+    options.disk_cache_size_mb                              = 1;
+    options.disk_cache_paths                                = disk_dir.path;
+    options.disk_cache_buffered_io                          = true;
+    options.enable_crc                                      = crc_enabled;
+    options.block_tree_transfer_worker_count                = 1;
+    options.disk_cache_staging_block_count                  = 16;
+    options.memory_cache_max_descriptors_per_transfer_batch = 1;
+
+    options.disk_cache_linear_staging_block_count = linear_blocks;
+    if (with_swa) {
+        options.disk_cache_full_staging_block_count = 5;
+        options.disk_cache_swa_staging_block_count  = 9;
+    }
+
+    const auto cache = createBlockTreeCache(config, options, allocator);
+    ASSERT_NE(cache, nullptr);
+    ASSERT_EQ(cache->groupSets().size(), with_swa ? 3u : 2u);
+    const auto& loops = cache->transfer_dispatcher_->per_rank_engine_->load_loops_;
+    ASSERT_EQ(loops.size(), 1u);
+    const auto& pools = loops.front()->staging_.pools;
+    ASSERT_EQ(pools.size(), cache->groupSets().size());
+    ASSERT_NE(pools.at(CacheGroupType::FULL), nullptr);
+    ASSERT_NE(pools.at(CacheGroupType::LINEAR), nullptr);
+    EXPECT_EQ(pools.at(CacheGroupType::FULL)->strideBytes(), full_stride_kib * 1024);
+    EXPECT_EQ(pools.at(CacheGroupType::LINEAR)->strideBytes(), 8u * 1024);
+    EXPECT_EQ(pools.at(CacheGroupType::FULL)->capacity(), with_swa ? 5u : 16u);
+    EXPECT_EQ(pools.at(CacheGroupType::LINEAR)->capacity(), static_cast<size_t>(linear_blocks.value_or(16)));
+    if (with_swa) {
+        ASSERT_NE(pools.at(CacheGroupType::SWA), nullptr);
+        EXPECT_EQ(pools.at(CacheGroupType::SWA)->strideBytes(), 4u * 1024);
+        EXPECT_EQ(pools.at(CacheGroupType::SWA)->capacity(), 9u);
+    } else {
+        EXPECT_EQ(pools.count(CacheGroupType::SWA), 0u);
+    }
+    const auto& group = cache->groupSets().front();
+    ASSERT_EQ(group->groupType(), CacheGroupType::LINEAR);
+    const auto& tag        = group->groupTags().front();
+    const auto& spec       = config.group(tag).spec;
+    const auto  ssm_bytes  = static_cast<int64_t>(spec->k_block_size_bytes());
+    const auto  conv_bytes = static_cast<int64_t>(spec->v_block_size_bytes());
+    ASSERT_GT(ssm_bytes, 0);
+    ASSERT_GT(conv_bytes, 0);
+
+    const auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
+    ASSERT_EQ(blocks.size(), 1u);
+    ASSERT_EQ(blocks.front().size(), 1u);
+    const auto host = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
+    const auto disk = block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT);
+    ASSERT_NE(host, NULL_BLOCK_IDX);
+    ASSERT_NE(disk, NULL_BLOCK_IDX);
+
+    const auto device_state = [&](int layer) {
+        auto* data = allocator->convertIndexToAddr(layer, tag, blocks.front().front()).kv_addr;
+        return torch::from_blob(data, {ssm_bytes + conv_bytes}, torch::TensorOptions(torch::kUInt8).device(torch::kCUDA));
+    };
+    const auto expected_state = [&](int layer) {
+        return (torch::arange(ssm_bytes + conv_bytes, torch::kInt32) + (1 + layer * 16)).to(torch::kUInt8);
+    };
+    const auto& layers = config.layerIdsForGroup(tag);
+    ASSERT_FALSE(layers.empty());
+    for (int layer : layers)
+        device_state(layer).copy_(expected_state(layer));
+    runtimeSyncAndCheck();
+
+    const auto transfer = [&](TransferDescriptor descriptor) {
+        return cache->executeTransfer(block_transfer_engine_test::makeTransferTask({std::move(descriptor)}));
+    };
+    const auto id = group->groupSetId();
+    const auto write_host = transfer(TransferDescriptor::deviceToHost(id, blocks.front(), host));
+    ASSERT_TRUE(write_host.ok()) << write_host.status.ToString();
+    const auto write_disk = transfer(TransferDescriptor::hostToDisk(id, host, disk));
+    ASSERT_TRUE(write_disk.ok()) << write_disk.status.ToString();
+    std::memset(group->hostPool()->blockBuffer(host).addr, 0, group->storageBytes());
+    for (int layer : layers)
+        device_state(layer).zero_();
+    runtimeSyncAndCheck();
+
+    const auto occupied_full_pool = pools.at(CacheGroupType::FULL)->tryMallocBatch(pools.at(CacheGroupType::FULL)->capacity());
+    ASSERT_TRUE(occupied_full_pool.has_value());
+    const auto occupied_swa_pool = with_swa ? pools.at(CacheGroupType::SWA)->tryMallocBatch(pools.at(CacheGroupType::SWA)->capacity()) : std::nullopt;
+    ASSERT_EQ(occupied_swa_pool.has_value(), with_swa);
+    const auto read_disk = transfer(TransferDescriptor::diskToDevice(id, disk, blocks.front()));
+    ASSERT_TRUE(read_disk.ok()) << read_disk.status.ToString();
+    for (int layer : layers) {
+        SCOPED_TRACE(layer);
+        const auto restored = device_state(layer).cpu();
+        const auto expected = expected_state(layer);
+        EXPECT_TRUE(restored.narrow(0, 0, ssm_bytes).equal(expected.narrow(0, 0, ssm_bytes))) << "ssm_state";
+        EXPECT_TRUE(restored.narrow(0, ssm_bytes, conv_bytes).equal(expected.narrow(0, ssm_bytes, conv_bytes)))
+            << "conv_state";
+    }
+    group->unreferenceBlocks(Tier::DISK, {disk}, BlockTreeRefType::EVICT);
+    group->unreferenceBlocks(Tier::HOST, {host}, BlockTreeRefType::EVICT);
+    block_tree_cache_test::unreferenceDeviceBlocksForTest(*group, blocks);
 }
+
+TEST_P(LinearDiskCacheFactoryTest, DiskRoundTripUsesIndependentPoolCounts) {
+    verifyDiskRoundTrip(true, 896, 16, 13);
+}
+
+TEST_P(LinearDiskCacheFactoryTest, DiskRoundTripUsesLargerFullStrideWithoutSwa) {
+    verifyDiskRoundTrip(false, 896, 16, std::nullopt);
+}
+
+TEST_P(LinearDiskCacheFactoryTest, DiskRoundTripUsesLargerLinearStrideWithoutSwa) {
+    verifyDiskRoundTrip(false, 128, 4, 7);
+}
+
+INSTANTIATE_TEST_SUITE_P(Crc, LinearDiskCacheFactoryTest, ::testing::Bool());
 
 TEST_F(BlockTreeCacheFactoryTest, DiskCacheAllowsDisabledLinearReuse) {
     const auto                               config    = makeHybridConfig(/*disable_linear_reuse=*/true);
@@ -2400,6 +2548,25 @@ TEST_F(BlockTreeCacheFactoryTest, DiskStagingBlockCountPropagatesAndValidates) {
         EXPECT_EQ(cache->config().device_disk_staging_block_count, 2u);
     }
 
+    {
+        auto allocator = initAllocator<CoordinatorCacheManager>(config);
+        block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_per_type_blocks");
+        auto options = makeDiskKvCacheConfig(disk_dir.path);
+        options.disk_cache_staging_block_count = 8;
+        options.disk_cache_full_staging_block_count = 0;
+        expectFactoryRejects(config, allocator, options);
+        options.disk_cache_full_staging_block_count = 3;
+        options.disk_cache_swa_staging_block_count = 1;
+        auto cache = createBlockTreeCache(config, options, allocator);
+        ASSERT_NE(cache, nullptr);
+        const auto& loops = cache->transfer_dispatcher_->per_rank_engine_->load_loops_;
+        ASSERT_EQ(loops.size(), 2u);
+        EXPECT_EQ(loops[0]->staging_.pools.at(CacheGroupType::FULL)->capacity(), 2u);
+        EXPECT_EQ(loops[1]->staging_.pools.at(CacheGroupType::FULL)->capacity(), 1u);
+        EXPECT_EQ(loops[0]->staging_.pools.count(CacheGroupType::SWA), 0u);
+        EXPECT_EQ(loops[0]->staging_.pools.count(CacheGroupType::LINEAR), 0u);
+    }
+
     for (const int64_t bad_block_count : {int64_t{0}, int64_t{-1}, int64_t{1}, int64_t{3}}) {
         auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
         block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_staging_bad_blocks");
@@ -2428,9 +2595,9 @@ TEST_F(BlockTreeCacheFactoryTest, DiskStagingBlockCountPropagatesAndValidates) {
         ASSERT_NE(cache, nullptr);
         const auto& loops = cache->transfer_dispatcher_->per_rank_engine_->load_loops_;
         ASSERT_EQ(loops.size(), 3u);
-        EXPECT_EQ(loops[0]->staging_.pools[1]->capacity(), 2u);
-        EXPECT_EQ(loops[1]->staging_.pools[1]->capacity(), 1u);
-        EXPECT_EQ(loops[2]->staging_.pools[1]->capacity(), 1u);
+        EXPECT_EQ(loops[0]->staging_.pools.at(CacheGroupType::FULL)->capacity(), 2u);
+        EXPECT_EQ(loops[1]->staging_.pools.at(CacheGroupType::FULL)->capacity(), 1u);
+        EXPECT_EQ(loops[2]->staging_.pools.at(CacheGroupType::FULL)->capacity(), 1u);
     }
 
     if (CrcCopyWorkspace::available()) {
@@ -2474,6 +2641,22 @@ TEST_F(BlockTreeCacheFactoryTest, TransferBatchLimitPropagatesAndValidates) {
     }
 }
 
+TEST_F(BlockTreeCacheFactoryTest, LocalCrcWorkspaceCapsEvictionAndTransferBatches) {
+    const auto    config    = makeSingleConfig();
+    auto          allocator = initAllocator<CoordinatorCacheManager>(config);
+    KVCacheConfig options;
+    options.enable_memory_cache                             = true;
+    options.memory_cache_size_mb                            = 1;
+    options.memory_cache_max_descriptors_per_transfer_batch = 7;
+    auto layout                                             = planBlockTreeCacheLayout(config, options);
+    ASSERT_NE(layout, nullptr);
+    layout->crc_workspaces.batch_size = 3;
+    auto cache = createBlockTreeCache(config, options, allocator, {}, nullptr, nullptr, nullptr, layout);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->evictor_.watermarkStrategy(Tier::DEVICE)->limits_.max_descriptors_per_batch, 3u);
+    EXPECT_EQ(cache->transfer_dispatcher_->per_rank_engine_->batchLimit(), 3u);
+}
+
 TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidates) {
     const auto config = makeSingleConfig();
     {
@@ -2483,7 +2666,7 @@ TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidat
         kv_cache_config.block_tree_transfer_worker_count   = 7;
         kv_cache_config.block_tree_business_queue_max_size = 211;
         kv_cache_config.block_tree_transfer_queue_max_size = 307;
-        kv_cache_config.disk_cache_evict_max_pending_bytes = 80 * 1024 * 1024;
+        kv_cache_config.host_cache_evict_max_pending_bytes = 80 * 1024 * 1024;
         auto cache                                         = createBlockTreeCache(config, kv_cache_config, allocator);
         ASSERT_NE(cache, nullptr);
         EXPECT_EQ(cache->config().task_pool_size, 6);
@@ -2491,7 +2674,7 @@ TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidat
         EXPECT_EQ(cache->transfer_dispatcher_->per_rank_engine_->crcSlotCount(), 8u);
         EXPECT_EQ(cache->config().business_queue_max_size, 211u);
         EXPECT_EQ(cache->config().transfer_queue_max_size, 307u);
-        EXPECT_EQ(cache->config().disk_cache_evict_max_pending_bytes, 80u * 1024 * 1024);
+        EXPECT_EQ(cache->config().host_evict_max_pending_bytes, 80u * 1024 * 1024);
     }
     {
         auto          allocator = initAllocator<CoordinatorCacheManager>(config);
@@ -2503,7 +2686,14 @@ TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidat
         EXPECT_EQ(cache->config().transfer_worker_count, 2u);
         EXPECT_EQ(cache->config().business_queue_max_size, 0u);
         EXPECT_EQ(cache->config().transfer_queue_max_size, 10000u);
-        EXPECT_EQ(cache->config().disk_cache_evict_max_pending_bytes, 100u * 1024 * 1024);
+        EXPECT_EQ(cache->config().host_evict_max_pending_bytes, 100u * 1024 * 1024);
+    }
+    {
+        KVCacheConfig options;
+        options.host_cache_evict_max_pending_bytes = 0;
+        auto cache = createBlockTreeCache(config, options, initAllocator<CoordinatorCacheManager>(config));
+        ASSERT_NE(cache, nullptr);
+        EXPECT_EQ(cache->config().host_evict_max_pending_bytes, 0u);
     }
     for (const auto& invalid_field : {std::string("worker"),
                                       std::string("task_pool_zero"),
@@ -2511,7 +2701,7 @@ TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidat
                                       std::string("worker_queue"),
                                       std::string("total_slots"),
                                       std::string("business"),
-                                      std::string("h2disk_zero"),
+                                      std::string("device_budget_negative"),
                                       std::string("h2disk_negative"),
                                       std::string("transfer")}) {
         auto          allocator = initAllocator<CoordinatorCacheManager>(config);
@@ -2529,10 +2719,10 @@ TEST_F(BlockTreeCacheFactoryTest, TransferQueueConfigurationPropagatesAndValidat
             kv_cache_config.block_tree_transfer_worker_count = std::numeric_limits<int64_t>::max();
         } else if (invalid_field == "business") {
             kv_cache_config.block_tree_business_queue_max_size = -1;
-        } else if (invalid_field == "h2disk_zero") {
-            kv_cache_config.disk_cache_evict_max_pending_bytes = 0;
+        } else if (invalid_field == "device_budget_negative") {
+            kv_cache_config.device_cache_evict_max_pending_bytes = -1;
         } else if (invalid_field == "h2disk_negative") {
-            kv_cache_config.disk_cache_evict_max_pending_bytes = -1;
+            kv_cache_config.host_cache_evict_max_pending_bytes = -1;
         } else {
             kv_cache_config.block_tree_transfer_queue_max_size = -1;
         }
@@ -2591,12 +2781,12 @@ TEST_F(BlockTreeCacheFactoryTest, UnifiedCreatorPreservesRuntimeTierConfiguratio
     EXPECT_EQ(cache->config().transfer_worker_count, 3u);
     EXPECT_EQ(cache->config().business_queue_max_size, 29u);
     EXPECT_EQ(cache->config().transfer_queue_max_size, 31u);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_device.low_ratio, 0.61);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_device.high_ratio, 0.71);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.low_ratio, 0.62);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.high_ratio, 0.72);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_disk.low_ratio, 0.63);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_disk.high_ratio, 0.73);
+    EXPECT_DOUBLE_EQ(cache->config().device_watermark.low_ratio, 0.61);
+    EXPECT_DOUBLE_EQ(cache->config().device_watermark.high_ratio, 0.71);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.low_ratio, 0.62);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.high_ratio, 0.72);
+    EXPECT_DOUBLE_EQ(cache->config().disk_watermark.low_ratio, 0.63);
+    EXPECT_DOUBLE_EQ(cache->config().disk_watermark.high_ratio, 0.73);
     EXPECT_EQ(config.group("default").block_num, 8u);
 }
 
@@ -2619,21 +2809,44 @@ TEST_F(BlockTreeCacheFactoryTest, TierWatermarksPropagateAndInvalidCombinationsA
 
     auto cache = createBlockTreeCache(config, kv_cache_config, allocator);
     ASSERT_NE(cache, nullptr);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_device.low_ratio, 0.61);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_device.high_ratio, 0.71);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.low_ratio, 0.62);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_host.high_ratio, 0.72);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_disk.low_ratio, 0.63);
-    EXPECT_DOUBLE_EQ(cache->config().watermark_disk.high_ratio, 0.73);
+    EXPECT_DOUBLE_EQ(cache->config().device_watermark.low_ratio, 0.61);
+    EXPECT_DOUBLE_EQ(cache->config().device_watermark.high_ratio, 0.71);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.low_ratio, 0.62);
+    EXPECT_DOUBLE_EQ(cache->config().host_watermark.high_ratio, 0.72);
+    EXPECT_DOUBLE_EQ(cache->config().disk_watermark.low_ratio, 0.63);
+    EXPECT_DOUBLE_EQ(cache->config().disk_watermark.high_ratio, 0.73);
+
+    cache.reset();
+
+    auto watermark_config                                = kv_cache_config;
+    watermark_config.block_tree_last_tier_evict_strategy = "watermark";
+    auto watermark_cache =
+        createBlockTreeCache(config, watermark_config, initAllocator<CoordinatorCacheManager>(config));
+    ASSERT_NE(watermark_cache, nullptr);
+    EXPECT_TRUE(watermark_cache->config().usesWatermark(Tier::DISK));
+    watermark_cache.reset();
+    watermark_config.block_tree_disk_evict_low_watermark_ratio = -1.0;
+    EXPECT_EQ(createBlockTreeCache(config, watermark_config, initAllocator<CoordinatorCacheManager>(config)), nullptr);
+    watermark_config.block_tree_last_tier_evict_strategy       = "invalid";
+    watermark_config.block_tree_disk_evict_low_watermark_ratio = 0.6;
+    EXPECT_EQ(createBlockTreeCache(config, watermark_config, initAllocator<CoordinatorCacheManager>(config)), nullptr);
+
+    auto on_demand_config                                      = kv_cache_config;
+    on_demand_config.block_tree_disk_evict_low_watermark_ratio = -1.0;
+    EXPECT_NE(createBlockTreeCache(config, on_demand_config, initAllocator<CoordinatorCacheManager>(config)), nullptr);
+    on_demand_config.enable_disk_cache                           = false;
+    on_demand_config.block_tree_memory_evict_low_watermark_ratio = -1.0;
+    EXPECT_NE(createBlockTreeCache(config, on_demand_config, initAllocator<CoordinatorCacheManager>(config)), nullptr);
+    on_demand_config.enable_memory_cache                         = false;
+    on_demand_config.block_tree_device_evict_low_watermark_ratio = -1.0;
+    EXPECT_NE(createBlockTreeCache(config, on_demand_config, initAllocator<CoordinatorCacheManager>(config)), nullptr);
 
     using Field = double KVCacheConfig::*;
     for (const auto& [low, high] :
          {std::pair<Field, Field>{&KVCacheConfig::block_tree_device_evict_low_watermark_ratio,
                                   &KVCacheConfig::block_tree_device_evict_high_watermark_ratio},
           std::pair<Field, Field>{&KVCacheConfig::block_tree_memory_evict_low_watermark_ratio,
-                                  &KVCacheConfig::block_tree_memory_evict_high_watermark_ratio},
-          std::pair<Field, Field>{&KVCacheConfig::block_tree_disk_evict_low_watermark_ratio,
-                                  &KVCacheConfig::block_tree_disk_evict_high_watermark_ratio}}) {
+                                  &KVCacheConfig::block_tree_memory_evict_high_watermark_ratio}}) {
         auto invalid_allocator = initAllocator<CoordinatorCacheManager>(config);
         auto invalid_config    = kv_cache_config;
         invalid_config.*low    = 0.0;
@@ -2647,7 +2860,7 @@ TEST_F(BlockTreeCacheFactoryTest, TierWatermarksPropagateAndInvalidCombinationsA
                                                 std::pair<double, double>{0.1, 1.1},
                                                 std::pair<double, double>{0.0, 0.8}}) {
         auto          invalid_allocator = initAllocator<CoordinatorCacheManager>(config);
-        KVCacheConfig invalid_config;
+        auto          invalid_config                                = kv_cache_config;
         invalid_config.block_tree_device_evict_low_watermark_ratio  = low_ratio;
         invalid_config.block_tree_device_evict_high_watermark_ratio = high_ratio;
         expectFactoryRejects(config, invalid_allocator, invalid_config);
@@ -3036,8 +3249,8 @@ TEST_F(BlockTreeCacheFactoryTest, LowerTiersRoundTripWithoutCrc) {
     expectCrcServiceCreated(cache, false);
     auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
     ASSERT_EQ(blocks.size(), 1u);
-    const auto host = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
-    const auto disk = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT);
+    const auto host = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
+    const auto disk = block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT);
     ASSERT_NE(host, NULL_BLOCK_IDX);
     ASSERT_NE(disk, NULL_BLOCK_IDX);
 
@@ -3160,18 +3373,16 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             ASSERT_EQ(engine->evict_loops_.size(), cache->config().transfer_worker_count);
             for (const auto& owner : engine->load_loops_) {
                 ASSERT_NE(owner, nullptr);
-                for (const auto& pool : owner->staging_.pools) {
-                    ASSERT_NE(pool, nullptr);
-                    EXPECT_EQ(pool->stride_bytes_, staging_stride);
-                    staging_bytes += pool->block_count_ * pool->stride_bytes_;
-                    if (!host_on)
-                        std::memset(pool->backing_.data(), 0xa5, pool->block_count_ * pool->stride_bytes_);
-                }
+                const auto& pool = owner->staging_.pools.at(CacheGroupType::FULL);
+                ASSERT_NE(pool, nullptr);
+                EXPECT_EQ(owner->staging_.pools.count(CacheGroupType::SWA), 0u);
+                EXPECT_EQ(owner->staging_.pools.count(CacheGroupType::LINEAR), 0u);
+                EXPECT_EQ(pool->stride_bytes_, staging_stride);
+                staging_bytes += pool->block_count_ * pool->stride_bytes_;
             }
-            EXPECT_EQ(staging_bytes, 2 * cache->config().device_disk_staging_block_count * staging_stride);
+            EXPECT_EQ(staging_bytes, cache->config().device_disk_staging_block_count * staging_stride);
             for (const auto& owner : engine->evict_loops_) {
-                for (const auto& pool : owner->staging_.pools)
-                    EXPECT_EQ(pool, nullptr);
+                EXPECT_TRUE(owner->staging_.pools.empty());
             }
         }
 
@@ -3183,7 +3394,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
         for (const auto& blocks : device_blocks) {
             ASSERT_EQ(blocks.size(), 1u);
             if (host_on) {
-                host_blocks.push_back(group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT));
+                host_blocks.push_back(
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT));
                 ASSERT_NE(host_blocks.back(), NULL_BLOCK_IDX);
                 const auto buffer = group->hostPool()->blockBuffer(host_blocks.back());
                 EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer.addr) % (direct_io ? 4096u : 16u), 0u);
@@ -3192,7 +3404,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
                 loads.push_back(TransferDescriptor::hostToDevice(0, host_blocks.back(), blocks));
             }
             if (disk_on) {
-                disk_blocks.push_back(group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT));
+                disk_blocks.push_back(
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT));
                 ASSERT_NE(disk_blocks.back(), NULL_BLOCK_IDX);
                 if (host_on) {
                     disk_stores.push_back(TransferDescriptor::hostToDisk(0, host_blocks.back(), disk_blocks.back()));
@@ -3284,10 +3497,13 @@ void verifyLocalTierIntegrityProtection() {
         const auto device_blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
         ASSERT_EQ(device_blocks.size(), 1u);
         ASSERT_EQ(device_blocks.front().size(), 1u);
-        const BlockIdxType lower_block = group->allocateSingleBlock(tier, BlockTreeRefType::EVICT);
+        const BlockIdxType lower_block =
+            block_tree_cache_test::allocateBlockForTest(*group, tier, BlockTreeRefType::EVICT);
         ASSERT_NE(lower_block, NULL_BLOCK_IDX);
         const BlockIdxType host_block =
-            tier == Tier::HOST ? lower_block : group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
+            tier == Tier::HOST ?
+                lower_block :
+                block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
         ASSERT_NE(host_block, NULL_BLOCK_IDX);
         const auto   device_block = device_blocks.front().front();
         const auto   target_group = allocator->cacheGroups().front();
@@ -3416,6 +3632,32 @@ TEST_F(BlockTreeCacheFactoryTest, TransferMemoryBudgetMatchesActualCrcServices) 
     }
 }
 
+TEST_F(BlockTreeCacheFactoryTest, CrcBatchFitsOneSlotAtExactBudget) {
+    if (!CrcCopyWorkspace::available())
+        GTEST_SKIP() << "CRC requires CUDA13";
+    const auto    config = makeSingleConfig();
+    KVCacheConfig options;
+    options.enable_memory_cache                             = true;
+    options.memory_cache_size_mb                            = 1;
+    options.memory_cache_max_descriptors_per_transfer_batch = 32;
+    auto layout                                             = planBlockTreeCacheLayout(config, options);
+    ASSERT_NE(layout, nullptr);
+    layout->crc_workspaces.batch_size     = 8;
+    layout->crc_workspaces.slots_per_loop = 1;
+    auto allocator                        = initAllocator<CoordinatorCacheManager>(config);
+    auto cache = createBlockTreeCache(config, options, allocator, {}, nullptr, nullptr, nullptr, layout);
+    ASSERT_NE(cache, nullptr);
+    const auto budget = crcDeviceBytes(cache);
+    ASSERT_GT(budget, 0u);
+    const auto exact = planBlockTreeCrcWorkspaces(config, options, budget);
+    EXPECT_EQ(exact.device_bytes, budget);
+    EXPECT_EQ(exact.batch_size, 8u);
+    EXPECT_EQ(exact.slots_per_loop, 1u);
+    const auto smaller = planBlockTreeCrcWorkspaces(config, options, budget - 1);
+    EXPECT_LT(smaller.batch_size, 8u);
+    EXPECT_LT(smaller.device_bytes, budget);
+}
+
 TEST_F(BlockTreeCacheFactoryTest, AutomaticKvBudgetSubtractsCrcAlongsideRuntimeReservation) {
     if (!CrcCopyWorkspace::available())
         GTEST_SKIP() << "CRC requires CUDA13";
@@ -3425,6 +3667,7 @@ TEST_F(BlockTreeCacheFactoryTest, AutomaticKvBudgetSubtractsCrcAlongsideRuntimeR
     KVCacheConfig options;
     options.enable_memory_cache    = true;
     options.memory_cache_size_mb   = 1;
+    options.memory_cache_max_descriptors_per_transfer_batch = 1;
     const auto       crc_bytes     = blockTreeTransferDeviceMemory(config, options);
     const auto       runtime_bytes = MemoryEvaluationHelper::getDefaultRuntimeMemorySize(runtime, {}, model);
     constexpr size_t kv_bytes      = 128u << 20;

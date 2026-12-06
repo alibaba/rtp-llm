@@ -70,6 +70,8 @@ public:
     std::optional<BlockIdxType> malloc();
     std::optional<BlockIdList>  malloc(size_t n);
 
+    std::optional<BlockIdList> reserveTreeBlocks(size_t count, BlockTreeRefType ref_type);
+
     void     incTreeRef(BlockIdxType block, BlockTreeRefType ref_type);
     void     incTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type);
     void     decTreeRef(BlockIdxType block, BlockTreeRefType ref_type);

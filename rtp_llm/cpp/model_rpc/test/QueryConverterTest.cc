@@ -167,6 +167,41 @@ TEST_F(QueryConverterTest, PrefillOnlyFlagRejectsNonZeroMaxNewTokens) {
     }
 }
 
+TEST_F(QueryConverterTest, CaptureHiddenStatesPreservesGenerationAndResponseSettings) {
+    EXPECT_EQ(GenerateConfigPB::kPrefillOnlyFieldNumber, 76);
+    EXPECT_EQ(GenerateConfigPB::kFrontendMetricStreamingFieldNumber, 77);
+    EXPECT_EQ(GenerateConfigPB::kLogitsIndexFieldNumber, 78);
+    EXPECT_EQ(GenerateConfigPB::kCaptureHiddenStatesFieldNumber, 82);
+    EXPECT_FALSE(GenerateConfig().capture_hidden_states);
+    const GenerateConfigPB default_config;
+    EXPECT_FALSE(QueryConverter::transGenerateConfig(&default_config)->capture_hidden_states);
+    for (const int max_new_tokens : {0, 7}) {
+        for (const bool enabled : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "max_new_tokens=" << max_new_tokens << " enabled=" << enabled);
+            GenerateConfigPB config_pb;
+            // Exactly one varint on the wire: field 82 (capture) or 77 (frontend metrics), set to true.
+            ASSERT_TRUE(config_pb.ParseFromString(enabled ? "\x90\x05\x01" : "\xe8\x04\x01"));
+            config_pb.mutable_logits_index()->set_value(0);
+            config_pb.set_max_new_tokens(max_new_tokens);
+            config_pb.set_prefill_only(max_new_tokens == 0);
+            config_pb.set_reuse_cache(false);
+            config_pb.set_is_streaming(true);
+
+            const auto config = QueryConverter::transGenerateConfig(&config_pb);
+
+            EXPECT_EQ(config->logits_index, std::optional<int32_t>(0));
+            EXPECT_EQ(config->capture_hidden_states, enabled);
+            EXPECT_EQ(config->frontend_metric_streaming, !enabled);
+            EXPECT_FALSE(config->reuse_cache);
+            EXPECT_EQ(config->max_new_tokens, max_new_tokens);
+            EXPECT_EQ(config->isPrefillOnly(), max_new_tokens == 0);
+            EXPECT_TRUE(config->is_streaming);
+            EXPECT_FALSE(config->return_hidden_states);
+            EXPECT_FALSE(config->return_all_hidden_states);
+        }
+    }
+}
+
 TEST_F(QueryConverterTest, PositiveMaxNewTokensRemainsNormalGeneration) {
     GenerateInputPB input;
     input.add_token_ids(0);
@@ -336,6 +371,24 @@ TEST_F(QueryConverterTest, EnableDiskCacheIsPreservedWhenExplicitlyEnabled) {
     auto generate_input = QueryConverter::transQuery(&input);
 
     ASSERT_TRUE(generate_input->generate_config->enable_disk_cache);
+}
+
+TEST_F(QueryConverterTest, RequestLevelP2PWritebackPreservesPresenceAndLegacyDefault) {
+    EXPECT_FALSE(GenerateConfig().enable_p2p_writeback.has_value());
+
+    for (const int wire_value : {-1, 0, 1}) {
+        SCOPED_TRACE(wire_value);
+        GenerateConfigPB config;
+        if (wire_value >= 0) {
+            config.mutable_enable_p2p_writeback()->set_value(wire_value == 1);
+        }
+
+        const auto converted = QueryConverter::transGenerateConfig(&config);
+        EXPECT_EQ(converted->enable_p2p_writeback.has_value(), wire_value >= 0);
+        if (wire_value >= 0) {
+            EXPECT_EQ(converted->enable_p2p_writeback.value(), wire_value == 1);
+        }
+    }
 }
 
 TEST_F(QueryConverterTest, EnableMemoryCacheIsPreservedFromProto) {
@@ -509,6 +562,8 @@ TEST_F(QueryConverterTest, testTransOutput) {
     res.aux_info.iter_count                             = 9;
     res.aux_info.input_len                              = 8;
     res.aux_info.output_len                             = 7;
+    res.aux_info.xgrammar_update_timeout                = true;
+    res.aux_info.speculative_verified_draft_tokens      = 11;
     res.aux_info.speculative_draft_rounds               = 4;
     res.aux_info.speculative_accepted_tokens_per_pos    = {3, 2, 1};
     res.aux_info.generation_prefill_cuda_graph_status   = "replayed";
@@ -526,6 +581,8 @@ TEST_F(QueryConverterTest, testTransOutput) {
     outputs.frontend_speculative_verify_rounds          = 3;
     outputs.frontend_speculative_accepted_token_num     = 9;
     outputs.frontend_speculative_proposed_draft_tokens  = 12;
+    res.aux_info.reuse_len = 4;
+    res.aux_info.writeback_first_use_len = 2;
     for (int i = 0; i < 6; ++i) {
         hidden_states_data[i] = i;
     }
@@ -540,7 +597,12 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.cost_time_us(), 1000);
     EXPECT_EQ(aux_info_pb.iter_count(), 9);
     EXPECT_EQ(aux_info_pb.input_len(), 8);
+    EXPECT_EQ(aux_info_pb.total_reuse_len(), 4);
+    EXPECT_EQ(aux_info_pb.writeback_first_use_len(), 2);
     EXPECT_EQ(aux_info_pb.output_len(), 7);
+    EXPECT_TRUE(aux_info_pb.xgrammar_update_timeout());
+    ASSERT_TRUE(aux_info_pb.has_speculative_verified_draft_tokens());
+    EXPECT_EQ(aux_info_pb.speculative_verified_draft_tokens(), 11);
     EXPECT_EQ(aux_info_pb.speculative_draft_rounds(), 4);
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos_size(), 3);
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos(0), 3);
@@ -880,6 +942,8 @@ TEST_F(QueryConverterTest, CompactTerminalMatchesLegacyProtocolIncludingAuxAndSc
             a.decode_remote_reuse_len  = 19;
             a.decode_memory_reuse_len  = 20;
             a.multimodal_lengths       = {{1, 21}};
+            a.xgrammar_update_timeout           = true;
+            a.speculative_verified_draft_tokens = 22;
             GenerateOutputs direct, legacy;
             direct.request_id = legacy.request_id = 789;
             direct.batched_output                 = compact;
@@ -896,6 +960,12 @@ TEST_F(QueryConverterTest, CompactTerminalMatchesLegacyProtocolIncludingAuxAndSc
                 QueryConverter::transResponse(&actual, &direct, dump_aux, "aux-string", 9999);
                 QueryConverter::transResponse(&expected, &legacy, dump_aux, "aux-string", 9999);
                 EXPECT_EQ(actual.SerializeAsString(), expected.SerializeAsString());
+                if (dump_aux) {
+                    const auto& info = actual.flatten_output().aux_info(0);
+                    EXPECT_TRUE(info.xgrammar_update_timeout());
+                    ASSERT_TRUE(info.has_speculative_verified_draft_tokens());
+                    EXPECT_EQ(info.speculative_verified_draft_tokens(), 22);
+                }
             }
             compact->cum_log_probs = torch::Tensor();
             for (auto& row : legacy.generate_outputs)
