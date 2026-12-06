@@ -264,7 +264,12 @@ public:
     }
     bool getCacheHitBlockCounts(size_t nodeIndex,
                                 std::vector<int64_t> &matchedBlockCounts) const;
+    bool getCacheHitBlockCounts(
+        size_t nodeIndex, std::vector<int64_t> &matchedBlockCounts,
+        const std::vector<NaviSchedPreparedCacheRequest> *preparedRequests) const;
     void prepareCacheMatchPrefixes();
+    void prepareCacheMatchPrefixes(
+        std::vector<NaviSchedPreparedCacheRequest> *preparedRequests);
     bool isCollectingReplay() const;
     void setSchedulerInfo(autil::legacy::json::JsonMap schedulerInfo);
     bool setScheduleLoss(double loss);

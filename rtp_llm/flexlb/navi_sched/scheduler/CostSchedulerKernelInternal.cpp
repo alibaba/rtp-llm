@@ -813,9 +813,11 @@ std::unique_ptr<float[]> CostSchedulerKernelInternal::prepare(
         return nullptr;
     }
     const auto matrixSize = requestCount * nodeCount;
-    context.prepareCacheMatchPrefixes();
+    std::vector<NaviSchedPreparedCacheRequest> preparedRequests;
+    context.prepareCacheMatchPrefixes(&preparedRequests);
     std::unique_ptr<float[]> costs(new float[matrixSize * 2]);
-    if (!fillCostsForNodeRange(context, requestTokenCounts, 0, nodeCount, costs.get())) {
+    if (!fillCostsForNodeRange(context, requestTokenCounts, 0, nodeCount, costs.get(),
+                               nullptr, preparedRequests.empty() ? nullptr : &preparedRequests)) {
         return nullptr;
     }
     if (replayInfo) {
@@ -829,10 +831,20 @@ bool CostSchedulerKernelInternal::fillCostsForNodeRange(
     const NaviSchedScheduleContext &context, const int64_t *requestTokenCounts,
     size_t nodeBegin, size_t nodeEnd, float *costs, PreparationTiming *timing)
 {
+    return fillCostsForNodeRange(context, requestTokenCounts, nodeBegin, nodeEnd,
+                                costs, timing, nullptr);
+}
+
+bool CostSchedulerKernelInternal::fillCostsForNodeRange(
+    const NaviSchedScheduleContext &context, const int64_t *requestTokenCounts,
+    size_t nodeBegin, size_t nodeEnd, float *costs, PreparationTiming *timing,
+    const std::vector<NaviSchedPreparedCacheRequest> *preparedRequests)
+{
     if (timing) {
         *timing = {};
     }
     auto requestCount = context.requestCount();
+    if (preparedRequests && preparedRequests->size() != requestCount) return false;
     if (!requestTokenCounts || !costs || nodeBegin > nodeEnd ||
         nodeEnd > context.nodeCount()) {
         return false;
@@ -856,15 +868,17 @@ bool CostSchedulerKernelInternal::fillCostsForNodeRange(
             continue;
         }
         const auto matchBeginUs = timing ? autil::TimeUtility::monotonicTimeUs() : 0;
-        if (!context.getCacheHitBlockCounts(nodeIndex, cacheHitBlockCounts)) {
+        if (!context.getCacheHitBlockCounts(nodeIndex, cacheHitBlockCounts, preparedRequests)) {
             return false;
         }
         const auto matchEndUs = timing ? autil::TimeUtility::monotonicTimeUs() : 0;
         const auto &latencyParameters = node.getLatencyParameters();
         for (size_t requestIndex = 0; requestIndex < requestCount; ++requestIndex) {
-            const auto &request = context.getRequest(requestIndex).request;
+            const auto blockSize = preparedRequests
+                ? (*preparedRequests)[requestIndex].blockSize()
+                : context.getRequest(requestIndex).request.blockSize;
             auto cacheHitBlockCount = cacheHitBlockCounts[requestIndex];
-            auto cacheHitTokenCount = cacheHitBlockCount * request.blockSize;
+            auto cacheHitTokenCount = cacheHitBlockCount * blockSize;
             const auto requestCosts = NonLinearPrefillModelR::calculateRequestLinearCosts(
                 latencyParameters, requestTokenCounts[requestIndex], cacheHitTokenCount);
             costRow[requestIndex] = static_cast<float>(requestCosts.first);

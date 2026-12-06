@@ -23,6 +23,8 @@ class MasterPendingCacheR : public navi::Resource {
 public:
     using PhysicalBlockSet = absl::flat_hash_set<uint64_t>;
 
+    using PreparedRequest = NaviSchedPreparedCacheRequest;
+
     struct Stats {
         size_t batchCount = 0;
         size_t uniqueBlockCount = 0;
@@ -161,10 +163,30 @@ public:
         const size_t *matchableBlockCounts = nullptr, size_t alignmentBlocks = 1,
         bool includePending = true, BatchMatchTiming *timing = nullptr,
         const std::vector<size_t> *commonPrefixes = nullptr) const;
+    uint64_t getPreparedMatchedBlockCounts(
+        uint64_t agentIdHash, const std::vector<PreparedRequest> &requests,
+        int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+        const PhysicalBlockSet &fullReadyBlockHashes,
+        const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
+        int64_t *matchedBlockCounts, int64_t fullAttentionQueryDropBlockCount = 0,
+        NaviSchedCacheKeyType cacheKeyType = NaviSchedCacheKeyType::BLOCK_POOL,
+        int64_t *fullMatchedBlockCounts = nullptr,
+        int64_t *effectiveFullMatchedBlockCounts = nullptr,
+        const int64_t *startBlocks = nullptr,
+        const size_t *matchableBlockCounts = nullptr, size_t alignmentBlocks = 1,
+        bool includePending = true, BatchMatchTiming *timing = nullptr,
+        const std::vector<size_t> *commonPrefixes = nullptr) const;
     Stats getStats(uint64_t agentIdHash, NaviSchedCacheKeyType cacheKeyType =
                                              NaviSchedCacheKeyType::BLOCK_POOL) const;
     uint64_t getMatchedBlockCounts(
         uint64_t agentIdHash, const std::vector<NaviSchedScheduleItem> &requests,
+        int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+        const PhysicalBlockSet &fullReadyBlockHashes,
+        const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
+        int64_t *matchedBlockCounts, BatchMatchTiming *timing,
+        const std::vector<size_t> *commonPrefixes = nullptr) const;
+    uint64_t getPreparedMatchedBlockCounts(
+        uint64_t agentIdHash, const std::vector<PreparedRequest> &requests,
         int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
         const PhysicalBlockSet &fullReadyBlockHashes,
         const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
@@ -196,6 +218,21 @@ private:
                               NaviSchedCacheKeyType cacheKeyType = NaviSchedCacheKeyType::BLOCK_POOL) const;
     NodeCachePtr getOrCreateNodeCache(uint64_t agentIdHash,
                                       NaviSchedCacheKeyType cacheKeyType);
+    template <bool Prepared>
+    uint64_t getMatchedBlockCountsImpl(
+        uint64_t agentIdHash, const std::vector<NaviSchedScheduleItem> *requests,
+        const std::vector<PreparedRequest> *preparedRequests,
+        int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+        const PhysicalBlockSet &fullReadyBlockHashes,
+        const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
+        int64_t *matchedBlockCounts, int64_t fullAttentionQueryDropBlockCount,
+        NaviSchedCacheKeyType cacheKeyType,
+        int64_t *fullMatchedBlockCounts,
+        int64_t *effectiveFullMatchedBlockCounts,
+        const int64_t *startBlocks,
+        const size_t *matchableBlockCounts, size_t alignmentBlocks,
+        bool includePending, BatchMatchTiming *timing,
+        const std::vector<size_t> *commonPrefixes) const;
     static Stats getStatsLocked(const NodeCache &cache);
     static bool validateAgentStateLocked(const NodeCache &cache,
                                          const AgentPendingCacheToMasterData &update);
@@ -208,7 +245,8 @@ private:
         int64_t fullAttentionQueryDropBlockCount = 0, size_t startBlock = 0,
         size_t alignmentBlocks = 1, int64_t *fullMatchedBlockCount = nullptr,
         int64_t *effectiveFullMatchedBlockCount = nullptr,
-        size_t initialMatchedBlockCount = 0);
+        size_t initialMatchedBlockCount = 0,
+        size_t knownHashCount = std::numeric_limits<size_t>::max());
     static int64_t getPendingSourceBatchIdLocked(const NodeCache &cache,
                                                  uint64_t blockHash, bool tailReady);
 

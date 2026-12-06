@@ -285,6 +285,10 @@ public:
                                       const int64_t *requestTokenCounts, size_t nodeBegin,
                                       size_t nodeEnd, float *costs,
                                       PreparationTiming *timing = nullptr);
+    static bool fillCostsForNodeRange(
+        const NaviSchedScheduleContext &context, const int64_t *requestTokenCounts,
+        size_t nodeBegin, size_t nodeEnd, float *costs, PreparationTiming *timing,
+        const std::vector<NaviSchedPreparedCacheRequest> *preparedRequests);
     static bool optimize(const NaviSchedScheduleContext &context, const float *costs,
                          const int64_t *requestTokenCounts, int64_t totalTokenCount,
                          double lambda, double alpha, double alphaDecay, double minAlpha,

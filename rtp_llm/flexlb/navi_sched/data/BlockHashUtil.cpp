@@ -27,13 +27,7 @@ size_t BlockHashUtil::getMatchableBlockCount(
     int64_t tokenCount, int64_t blockSize,
     const NaviSchedBlockHashesConstPtr &hashes)
 {
-    const auto hashCount = size(hashes);
-    if (tokenCount <= 0 || blockSize <= 0 || tokenCount % blockSize != 0 ||
-        hashCount != static_cast<size_t>(tokenCount / blockSize) ||
-        hashCount == 0) {
-        return hashCount;
-    }
-    return hashCount - 1;
+    return getMatchableBlockCountForHashCount(tokenCount, blockSize, size(hashes));
 }
 
 void BlockHashUtil::write(autil::DataBuffer &dataBuffer,

@@ -237,6 +237,21 @@ struct NaviSchedScheduleItem {
     void deserialize(autil::DataBuffer &dataBuffer);
 };
 
+// Immutable request metadata shared by all node matches in one schedule.
+// Owning the hashes keeps the prepared view valid independently of callers.
+class NaviSchedPreparedCacheRequest {
+public:
+    explicit NaviSchedPreparedCacheRequest(const NaviSchedScheduleItem &item);
+    int64_t blockSize() const { return _blockSize; }
+private:
+    friend class MasterPendingCacheR;
+    int64_t _blockSize;
+    NaviSchedBlockHashesConstPtr _hashes;
+    size_t _hashCount;
+    size_t _matchableBlockCount;
+};
+
+
 struct NaviSchedReplayNodeMatch {
     int64_t matchedBlockCount = 0;
 

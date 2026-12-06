@@ -365,7 +365,7 @@ bool CostSchedulerGraphState::init(
         return false;
     }
     _weightCount = _requestCount * _nodeCount;
-    _context->prepareCacheMatchPrefixes();
+    _context->prepareCacheMatchPrefixes(&_preparedCacheRequests);
     _requestTokenCounts.reset(new int64_t[_requestCount]);
     _inverseRequestTokenCounts.reset(new double[_requestCount]);
     _totalTokenCount = CostSchedulerKernelInternal::fillRequestTokenCounts(
@@ -496,7 +496,8 @@ bool CostSchedulerGraphState::prepareWorker(size_t workerIndex)
     ScheduleCacheMatchTimingScope timingScope(_tracePerformance ? &worker.cacheMatchTiming : nullptr);
     if (!CostSchedulerKernelInternal::fillCostsForNodeRange(
             *_context, _requestTokenCounts.get(), nodes.first, nodes.second, _costs.get(),
-            &worker.preparationTiming)) {
+            &worker.preparationTiming,
+            _preparedCacheRequests.empty() ? nullptr : &_preparedCacheRequests)) {
         fail();
         return false;
     }

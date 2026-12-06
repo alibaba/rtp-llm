@@ -510,6 +510,16 @@ int64_t MasterPendingCacheR::getPendingSourceBatchIdLocked(const NodeCache &cach
     return sourceBatchId;
 }
 
+NaviSchedPreparedCacheRequest::NaviSchedPreparedCacheRequest(
+    const NaviSchedScheduleItem &item)
+    : _blockSize(item.request.blockSize)
+    , _hashes(item.request.blockHashes)
+    , _hashCount(BlockHashUtil::size(_hashes))
+    , _matchableBlockCount(BlockHashUtil::getMatchableBlockCountForHashCount(
+          item.request.promptTokenCount, _blockSize, _hashCount))
+{
+}
+
 uint64_t MasterPendingCacheR::getMatchedBlockCounts(
     uint64_t agentIdHash, const std::vector<NaviSchedScheduleItem> &requests,
     int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
@@ -521,11 +531,50 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
     const size_t *matchableBlockCounts, size_t alignmentBlocks, bool includePending, BatchMatchTiming *timing,
     const std::vector<size_t> *commonPrefixes) const
 {
+    return getMatchedBlockCountsImpl<false>(agentIdHash, &requests, nullptr, effectiveBlockSize, cachedBlockHashes,
+        fullReadyBlockHashes, tailReadyBlockHashes, hybridTailRequired,
+        matchedBlockCounts, fullAttentionQueryDropBlockCount, cacheKeyType,
+        fullMatchedBlockCounts, effectiveFullMatchedBlockCounts, startBlocks,
+        matchableBlockCounts, alignmentBlocks, includePending, timing, commonPrefixes);
+}
+
+uint64_t MasterPendingCacheR::getPreparedMatchedBlockCounts(
+    uint64_t agentIdHash, const std::vector<PreparedRequest> &requests,
+    int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+    const PhysicalBlockSet &fullReadyBlockHashes,
+    const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
+    int64_t *matchedBlockCounts, int64_t fullAttentionQueryDropBlockCount,
+    NaviSchedCacheKeyType cacheKeyType, int64_t *fullMatchedBlockCounts,
+    int64_t *effectiveFullMatchedBlockCounts, const int64_t *startBlocks,
+    const size_t *matchableBlockCounts, size_t alignmentBlocks, bool includePending, BatchMatchTiming *timing,
+    const std::vector<size_t> *commonPrefixes) const
+{
+    return getMatchedBlockCountsImpl<true>(agentIdHash, nullptr, &requests, effectiveBlockSize, cachedBlockHashes,
+        fullReadyBlockHashes, tailReadyBlockHashes, hybridTailRequired,
+        matchedBlockCounts, fullAttentionQueryDropBlockCount, cacheKeyType,
+        fullMatchedBlockCounts, effectiveFullMatchedBlockCounts, startBlocks,
+        matchableBlockCounts, alignmentBlocks, includePending, timing, commonPrefixes);
+}
+
+template <bool Prepared>
+uint64_t MasterPendingCacheR::getMatchedBlockCountsImpl(
+    uint64_t agentIdHash, const std::vector<NaviSchedScheduleItem> *requests,
+    const std::vector<PreparedRequest> *preparedRequests,
+    int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+    const PhysicalBlockSet &fullReadyBlockHashes,
+    const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
+    int64_t *matchedBlockCounts, int64_t fullAttentionQueryDropBlockCount,
+    NaviSchedCacheKeyType cacheKeyType, int64_t *fullMatchedBlockCounts,
+    int64_t *effectiveFullMatchedBlockCounts, const int64_t *startBlocks,
+    const size_t *matchableBlockCounts, size_t alignmentBlocks, bool includePending, BatchMatchTiming *timing,
+    const std::vector<size_t> *commonPrefixes) const
+{
+    const auto requestCount = Prepared ? preparedRequests->size() : requests->size();
     if (timing) {
         *timing = {};
     }
     if (!matchedBlockCounts) {
-        return requests.size();
+        return requestCount;
     }
     const auto lookupBeginUs = timing ? autil::TimeUtility::monotonicTimeUs() : 0;
     auto cache = includePending ? getNodeCache(agentIdHash, cacheKeyType) : nullptr;
@@ -539,8 +588,10 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
         const NaviSchedBlockHashes *previousHashes = nullptr;
         size_t previousFullMatchCount = 0;
         size_t previousStartBlock = 0;
-        for (size_t requestIndex = 0; requestIndex < requests.size(); ++requestIndex) {
-            const auto &request = requests[requestIndex].request;
+        for (size_t requestIndex = 0; requestIndex < requestCount; ++requestIndex) {
+            const auto requestBlockSize = Prepared
+                ? (*preparedRequests)[requestIndex]._blockSize
+                : (*requests)[requestIndex].request.blockSize;
             matchedBlockCounts[requestIndex] = 0;
             if (fullMatchedBlockCounts) {
                 fullMatchedBlockCounts[requestIndex] = 0;
@@ -548,7 +599,7 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
             if (effectiveFullMatchedBlockCounts) {
                 effectiveFullMatchedBlockCounts[requestIndex] = 0;
             }
-            if (effectiveBlockSize <= 0 || request.blockSize != effectiveBlockSize) {
+            if (effectiveBlockSize <= 0 || requestBlockSize != effectiveBlockSize) {
                 matchedBlockCounts[requestIndex] = 0;
                 ++mismatchCount;
                 previousHashes = nullptr;
@@ -562,15 +613,24 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
                 continue;
             }
             static const NaviSchedBlockHashes empty;
-            const auto &blockHashes = request.blockHashes ? *request.blockHashes : empty;
-            const auto matchableBlockCount = matchableBlockCounts ? matchableBlockCounts[requestIndex] : BlockHashUtil::getMatchableBlockCount(
-                request.promptTokenCount, request.blockSize, request.blockHashes);
+            const auto *hashes = Prepared
+                ? (*preparedRequests)[requestIndex]._hashes.get()
+                : (*requests)[requestIndex].request.blockHashes.get();
+            const auto &blockHashes = hashes ? *hashes : empty;
+            const auto hashCount = Prepared
+                ? (*preparedRequests)[requestIndex]._hashCount : blockHashes.size();
+            const auto matchableBlockCount = matchableBlockCounts
+                ? matchableBlockCounts[requestIndex]
+                : Prepared ? (*preparedRequests)[requestIndex]._matchableBlockCount
+                : BlockHashUtil::getMatchableBlockCountForHashCount(
+                      (*requests)[requestIndex].request.promptTokenCount,
+                      requestBlockSize, hashCount);
             size_t initialMatchCount = 0;
             if (previousHashes && previousStartBlock == static_cast<size_t>(startBlock)) {
-                const auto limit = std::min(blockHashes.size(), matchableBlockCount);
+                const auto limit = std::min(hashCount, matchableBlockCount);
                 const auto suffixLimit = limit > previousStartBlock ? limit - previousStartBlock : 0;
                 const auto sharedLimit = std::min(previousFullMatchCount, suffixLimit);
-                if (commonPrefixes && commonPrefixes->size() == requests.size()) {
+                if (commonPrefixes && commonPrefixes->size() == requestCount) {
                     const auto shared = (*commonPrefixes)[requestIndex];
                     initialMatchCount = std::min(sharedLimit, shared > previousStartBlock ? shared - previousStartBlock : 0);
                 } else if (previousHashes == &blockHashes) {
@@ -591,12 +651,12 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
                 0, fullAttentionQueryDropBlockCount, static_cast<size_t>(startBlock),
                 alignmentBlocks, &rawFullMatchCount,
                 effectiveFullMatchedBlockCounts ? effectiveFullMatchedBlockCounts + requestIndex : nullptr,
-                initialMatchCount);
+                initialMatchCount, hashCount);
             previousFullMatchCount = static_cast<size_t>(rawFullMatchCount);
             if (fullMatchedBlockCounts) fullMatchedBlockCounts[requestIndex] = rawFullMatchCount;
             if (timing) {
                 timing->reusedFullPrefixBlockCount += initialMatchCount;
-                const auto limit = std::min(blockHashes.size(), matchableBlockCount);
+                const auto limit = std::min(hashCount, matchableBlockCount);
                 const auto suffixLimit = limit > static_cast<size_t>(startBlock) ? limit - startBlock : 0;
                 timing->fullPrefixProbeCount += previousFullMatchCount - initialMatchCount +
                     (previousFullMatchCount < suffixLimit ? 1 : 0);
@@ -648,6 +708,18 @@ uint64_t MasterPendingCacheR::getMatchedBlockCounts(
         0, NaviSchedCacheKeyType::BLOCK_POOL, nullptr, nullptr, nullptr, nullptr, 1, true,
         timing, commonPrefixes);
 }
+uint64_t MasterPendingCacheR::getPreparedMatchedBlockCounts(
+    uint64_t agentIdHash, const std::vector<PreparedRequest> &requests,
+    int64_t effectiveBlockSize, const PhysicalBlockSet &cachedBlockHashes,
+    const PhysicalBlockSet &fullReadyBlockHashes, const PhysicalBlockSet &tailReadyBlockHashes,
+    bool hybridTailRequired, int64_t *matchedBlockCounts, BatchMatchTiming *timing,
+    const std::vector<size_t> *commonPrefixes) const
+{
+    return getPreparedMatchedBlockCounts(agentIdHash, requests, effectiveBlockSize, cachedBlockHashes,
+        fullReadyBlockHashes, tailReadyBlockHashes, hybridTailRequired, matchedBlockCounts,
+        0, NaviSchedCacheKeyType::BLOCK_POOL, nullptr, nullptr, nullptr, nullptr, 1, true,
+        timing, commonPrefixes);
+}
 
 int64_t MasterPendingCacheR::getMatchedBlockCountLocked(
     const NodeCache *cache, const NaviSchedBlockHashes &blockHashes,
@@ -656,7 +728,8 @@ int64_t MasterPendingCacheR::getMatchedBlockCountLocked(
     const PhysicalBlockSet &tailReadyBlockHashes, bool hybridTailRequired,
     size_t matchableBlockCount, int64_t excludedScheduleBatchId,
     int64_t fullAttentionQueryDropBlockCount, size_t startBlock, size_t alignmentBlocks,
-    int64_t *fullMatchedBlockCount, int64_t *effectiveFullMatchedBlockCount, size_t initialMatchedBlockCount)
+    int64_t *fullMatchedBlockCount, int64_t *effectiveFullMatchedBlockCount,
+    size_t initialMatchedBlockCount, size_t knownHashCount)
 {
     auto pendingFullContains = [cache, excludedScheduleBatchId](uint64_t blockHash) {
         if (!cache) {
@@ -686,7 +759,9 @@ int64_t MasterPendingCacheR::getMatchedBlockCountLocked(
     };
     const auto &prefixHashes =
         hybridTailRequired ? fullReadyBlockHashes : cachedBlockHashes;
-    const auto limit = std::min(blockHashes.size(), matchableBlockCount);
+    const auto hashCount = knownHashCount == std::numeric_limits<size_t>::max()
+        ? blockHashes.size() : knownHashCount;
+    const auto limit = std::min(hashCount, matchableBlockCount);
     int64_t matchedBlockCount = static_cast<int64_t>(std::min(
         initialMatchedBlockCount, limit > startBlock ? limit - startBlock : 0));
     for (size_t blockIndex = startBlock + static_cast<size_t>(matchedBlockCount); blockIndex < limit; ++blockIndex) {

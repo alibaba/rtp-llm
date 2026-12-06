@@ -750,8 +750,29 @@ int64_t NaviSchedScheduleContext::getCacheHitBlockCount(size_t requestIndex,
 
 void NaviSchedScheduleContext::prepareCacheMatchPrefixes()
 {
+    prepareCacheMatchPrefixes(nullptr);
+}
+
+void NaviSchedScheduleContext::prepareCacheMatchPrefixes(
+    std::vector<NaviSchedPreparedCacheRequest> *preparedRequests)
+{
+    if (preparedRequests) {
+        preparedRequests->clear();
+        bool ordinary = false;
+        for (size_t i = 0; i < nodeCount(); ++i) {
+            if (!NonLinearPrefillModelR::usesGeometryForVersion(
+                    getNode(i).getLatencyBinaryVersion())) {
+                ordinary = true;
+                break;
+            }
+        }
+        if (ordinary) preparedRequests->reserve(requestCount());
+        else preparedRequests = nullptr;
+    }
     _cacheMatchCommonPrefixes.assign(requestCount(), 0);
-    for (size_t index = 1; index < requestCount(); ++index) {
+    for (size_t index = 0; index < requestCount(); ++index) {
+        if (preparedRequests) preparedRequests->emplace_back(getRequest(index));
+        if (index == 0) continue;
         const auto &previous = getRequest(index - 1).request.blockHashes;
         const auto &current = getRequest(index).request.blockHashes;
         if (!previous || !current) {
@@ -772,6 +793,14 @@ void NaviSchedScheduleContext::prepareCacheMatchPrefixes()
 bool NaviSchedScheduleContext::getCacheHitBlockCounts(
     size_t nodeIndex, std::vector<int64_t> &matchedBlockCounts) const
 {
+    return getCacheHitBlockCounts(nodeIndex, matchedBlockCounts, nullptr);
+}
+
+bool NaviSchedScheduleContext::getCacheHitBlockCounts(
+    size_t nodeIndex, std::vector<int64_t> &matchedBlockCounts,
+    const std::vector<NaviSchedPreparedCacheRequest> *preparedRequests) const
+{
+    if (preparedRequests && preparedRequests->size() != requestCount()) return false;
     if (nodeIndex >= nodeCount()) {
         return false;
     }
@@ -801,13 +830,16 @@ bool NaviSchedScheduleContext::getCacheHitBlockCounts(
         }
         return true;
     }
-    if (!_scheduleViewActive || _scheduleViewUsesAllRequests) {
+    const auto &requests = (!_scheduleViewActive || _scheduleViewUsesAllRequests)
+        ? _requests : _scheduleViewRequests;
+    if (preparedRequests) {
+        _scheduleNodes[storageNodeIndex]._node->getPreparedMatchedBlockCounts(
+            requests, *preparedRequests, matchedBlockCounts.data(),
+            _cacheMatchCommonPrefixes);
+    } else {
         _scheduleNodes[storageNodeIndex]._node->getMatchedBlockCounts(
-            _requests, matchedBlockCounts.data(), _cacheMatchCommonPrefixes);
-        return true;
+            requests, matchedBlockCounts.data(), _cacheMatchCommonPrefixes);
     }
-    _scheduleNodes[storageNodeIndex]._node->getMatchedBlockCounts(
-        _scheduleViewRequests, matchedBlockCounts.data(), _cacheMatchCommonPrefixes);
     return true;
 }
 

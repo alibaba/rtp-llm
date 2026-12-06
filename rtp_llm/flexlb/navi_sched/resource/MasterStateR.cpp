@@ -1541,6 +1541,15 @@ void MasterStateR::NodeState::getMatchedBlockCounts(
                     &commonPrefixes);
 }
 
+void MasterStateR::NodeState::getPreparedMatchedBlockCounts(
+    const std::vector<NaviSchedScheduleItem> &requests,
+    const std::vector<NaviSchedPreparedCacheRequest> &preparedRequests,
+    int64_t *matchedBlockCounts, const std::vector<size_t> &commonPrefixes) const
+{
+    matchCacheBatch(requests, matchedBlockCounts, nullptr, nullptr, nullptr, nullptr,
+                    &commonPrefixes, 0, &preparedRequests);
+}
+
 bool MasterStateR::NodeState::tryMatchAssignedCacheBatch(
     const std::vector<NaviSchedScheduleItem> &requests, int64_t blockSize,
     int64_t *counts) const
@@ -1602,8 +1611,10 @@ bool MasterStateR::NodeState::matchCacheBatch(
     const std::vector<NaviSchedScheduleItem> &requests, int64_t *matchedBlockCounts,
     int64_t *sharedPrefixBoundaries, int64_t *externalSuffixBlockCounts,
     TPUPrefillCacheObservation *observation, int64_t *fullPrefixBlockCounts,
-    const std::vector<size_t> *commonPrefixes, int64_t requiredBlockSize) const
+    const std::vector<size_t> *commonPrefixes, int64_t requiredBlockSize,
+    const std::vector<NaviSchedPreparedCacheRequest> *preparedRequests) const
 {
+    if (preparedRequests && preparedRequests->size() != requests.size()) return false;
     const auto beginUs = autil::TimeUtility::monotonicTimeUs();
     int64_t cacheAcquiredUs = beginUs;
     size_t physicalBlocks = 0;
@@ -1677,7 +1688,18 @@ bool MasterStateR::NodeState::matchCacheBatch(
         }
     }
     const auto count = requests.size();
-    const auto mismatchCount = _pendingCacheR->getMatchedBlockCounts(
+    uint64_t mismatchCount = 0;
+    if (preparedRequests) {
+        mismatchCount = _pendingCacheR->getPreparedMatchedBlockCounts(
+        _info.agentIdHash, *preparedRequests, ready ? _cachePolicy.blockSize : -1,
+        _cachedBlockHashes, _fullReadyBlockHashes, _tailReadyBlockHashes,
+        _hybridTailRequired, matchedBlockCounts,
+        ready ? _cachePolicy.fullAttentionQueryDropTokens / _cachePolicy.blockSize : 0,
+        NaviSchedCacheKeyType::BLOCK_POOL, fullPrefixBlockCounts,
+        _hybridTailRequired ? sharedPrefixBoundaries : nullptr,
+        nullptr, nullptr, 1, true, &timing, commonPrefixes);
+    } else {
+        mismatchCount = _pendingCacheR->getMatchedBlockCounts(
         _info.agentIdHash, requests, ready ? _cachePolicy.blockSize : -1,
         _cachedBlockHashes, _fullReadyBlockHashes, _tailReadyBlockHashes,
         _hybridTailRequired, matchedBlockCounts,
@@ -1685,6 +1707,7 @@ bool MasterStateR::NodeState::matchCacheBatch(
         NaviSchedCacheKeyType::BLOCK_POOL, fullPrefixBlockCounts,
         _hybridTailRequired ? sharedPrefixBoundaries : nullptr,
         nullptr, nullptr, 1, true, &timing, commonPrefixes);
+    }
     if (mismatchCount > 0) {
         if (sharedPrefixBoundaries) {
             return false;

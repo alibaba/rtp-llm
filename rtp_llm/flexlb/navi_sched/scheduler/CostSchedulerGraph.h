@@ -132,6 +132,7 @@ private:
     int64_t                                                  _gradientReadyUs   = 0;
     int64_t                                                  _projectionReadyUs = 0;
     size_t                                                   _bestRejectedRequests = std::numeric_limits<size_t>::max();
+    std::vector<NaviSchedPreparedCacheRequest> _preparedCacheRequests;
 };
 
 NAVI_TYPEDEF_PTR(CostSchedulerGraphState);

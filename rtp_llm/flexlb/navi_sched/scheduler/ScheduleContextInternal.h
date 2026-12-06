@@ -140,6 +140,13 @@ public:
     {
         getMatchedBlockCounts(requests, matchedBlockCounts, nullptr);
     }
+    virtual void getPreparedMatchedBlockCounts(
+        const std::vector<NaviSchedScheduleItem> &requests,
+        const std::vector<NaviSchedPreparedCacheRequest> &,
+        int64_t *matchedBlockCounts, const std::vector<size_t> &commonPrefixes) const
+    {
+        getMatchedBlockCounts(requests, matchedBlockCounts, commonPrefixes);
+    }
 };
 
 using NaviSchedNodeConstPtr = std::shared_ptr<const NaviSchedNode>;
