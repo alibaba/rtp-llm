@@ -30,7 +30,7 @@ void MasterScheduleResultState::partition(size_t workerCount)
     c._dispatchHandles.assign(c.requestCount(), MasterDispatchHandle());
     c._responseDeliveryFailedIndexes.clear();
     _nodeRequests.assign(c.nodeCount(), {});
-    workers.clear();
+
     for (size_t index = 0; index < c.requestCount(); ++index) {
         const auto node = c._selectedNodeIndexes[index];
         if (node < _nodeRequests.size()) {
@@ -40,6 +40,16 @@ void MasterScheduleResultState::partition(size_t workerCount)
     const auto activeNodes = std::count_if(
         _nodeRequests.begin(), _nodeRequests.end(), [](const auto &v) { return !v.empty(); });
     workers.resize(std::max<size_t>(1, std::min<size_t>(workerCount, activeNodes)));
+    // Preparation and admission repartition the same round. Retain each
+    // worker's buffers instead of allocating them again at the barrier.
+    for (auto &worker : workers) {
+        worker.nodes.clear();
+        worker.requests.clear();
+        worker.failures.clear();
+        worker.prepareUs = worker.prepareCpuUs = worker.reserveUs = 0;
+        worker.cleanupUs = worker.reserveBeginUs = worker.cleanupBeginUs = 0;
+        worker.success = true;
+    }
     auto lightestWorker = [&]() -> Worker & {
         return *std::min_element(workers.begin(), workers.end(),
             [](const auto &a, const auto &b) { return a.requests.size() < b.requests.size(); });
