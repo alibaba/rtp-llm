@@ -50,10 +50,6 @@ public interface RequestPreemption extends AutoCloseable {
             RequestContext.SelectionAttempt selection,
             Runnable action,
             BooleanSupplier resultReady) {
-        public Work(RequestContext.SelectionAttempt selection, Runnable action) {
-            this(selection, action, () -> true);
-        }
-
         public boolean isResultReady() {
             return resultReady.getAsBoolean();
         }

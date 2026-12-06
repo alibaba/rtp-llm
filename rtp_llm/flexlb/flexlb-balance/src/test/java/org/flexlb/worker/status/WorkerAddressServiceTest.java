@@ -8,6 +8,7 @@ import org.flexlb.config.service.WorkerDiscoveryEndpoint;
 import org.flexlb.util.discovery.DiscoveredHost;
 import org.flexlb.util.discovery.ServiceDiscovery;
 import org.flexlb.util.network.BackendServiceProtocolEnum;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;

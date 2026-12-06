@@ -8,6 +8,7 @@ import org.flexlb.balance.request.Request;
 import org.flexlb.balance.request.Response;
 import org.flexlb.balance.schedule.RequestContext;
 import org.flexlb.balance.schedule.RequestPhase;
+import org.flexlb.balance.schedule.RequestTelemetry;
 import org.flexlb.worker.status.ServerStatus;
 
 import java.util.List;
@@ -58,7 +59,7 @@ public class PvLogData {
     private Long arrivalMs;
 
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
-    private List<RequestContext.CacheMatchSelection> cacheMatchSelections;
+    private List<RequestTelemetry.CacheMatchSelection> cacheMatchSelections;
 
     public PvLogData(
             RequestContext ctx,
@@ -73,7 +74,7 @@ public class PvLogData {
         populateCommonFields(ctx);
         this.success = success;
         this.error = success ? null : error;
-        this.schedulingDiagnostics = success ? null : ctx.getSchedulingDiagnostics();
+        this.schedulingDiagnostics = success ? null : ctx.telemetry().schedulingDiagnostics();
         this.code = code;
         this.admissionRejectReason = admissionRejectReason;
         this.scheduleOrigin = scheduleOrigin;
@@ -82,14 +83,14 @@ public class PvLogData {
                 ctx.getSchedulingMetadata() == null
                         ? null
                         : ctx.getSchedulingMetadata().expiresAtMs();
-        this.latencyMs = Math.max(0, completedAtMs - ctx.getTiming().startedAtMs());
+        this.latencyMs = Math.max(0, completedAtMs - ctx.telemetry().timing().startedAtMs());
         this.requestState = requestState;
         this.realMasterHost = realMasterHost;
     }
 
     private void populateCommonFields(RequestContext ctx) {
         this.phase = ctx.getPhase();
-        RequestContext.RoutingTelemetry telemetry = ctx.getRoutingTelemetry();
+        RequestTelemetry.RoutingTelemetry routingTelemetry = ctx.telemetry().routingTelemetry();
         Request request = ctx.getRequest();
         if (request != null) {
             this.requestId = request.getRequestId();
@@ -105,12 +106,13 @@ public class PvLogData {
             projected.setWorkerSummary(source.getWorkerSummary());
             this.response = projected;
         }
-        this.enqueueTime = ctx.getTiming().registeredAtMs();
-        this.startTime = ctx.getTiming().startedAtMs();
-        this.totalUs = ctx.getTiming().totalElapsedUs();
-        this.arrivalMs = ctx.getTiming().arrivalDelayMs();
+        var timing = ctx.telemetry().timing();
+        this.enqueueTime = timing.registeredAtMs();
+        this.startTime = timing.startedAtMs();
+        this.totalUs = timing.totalElapsedUs();
+        this.arrivalMs = timing.arrivalDelayMs();
         this.cacheMatchSelections =
-                telemetry.cacheSelections().entrySet().stream()
+                routingTelemetry.cacheSelections().entrySet().stream()
                         .sorted(Map.Entry.comparingByKey())
                         .map(Map.Entry::getValue)
                         .toList();

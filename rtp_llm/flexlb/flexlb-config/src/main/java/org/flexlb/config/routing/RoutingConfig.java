@@ -68,12 +68,18 @@ public final class RoutingConfig {
     }
 
     /**
-     * Bounds outstanding Prefill registrations per worker.
+     * Bounds outstanding Prefill registrations and optional pending compute tokens per worker.
      */
     @Getter
     @Setter
     public static final class PrefillAdmissionConfig {
         private int maxInflightRequests = 128;
+
+        /**
+         * Optional hard ceiling on pending compute tokens per Prefill worker; null disables the
+         * token cap.
+         */
+        private Long maxPendingComputeTokens;
     }
 
     /**
@@ -128,19 +134,25 @@ public final class RoutingConfig {
     }
 
     /**
-     * Limits Decode KV usage percentage and optional concurrent engine requests.
+     * Limits Decode KV usage percentage and optional concurrent engine request and running-stream
+     * counts.
      */
     @Getter
     @Setter
     public static final class DecodeAvailabilityConfig {
         /**
-         * Maximum Decode KV usage percentage, in [1, 100].
+         * Maximum Decode KV usage percentage, in [1, 100], or -1 to disable KV admission limits.
          */
         private long maxKvUsagePercent = 90;
 
         /**
-         * Master-side cap for all Engine-facing Decode ownership.
+         * Master-side cap for total concurrent Decode requests, or -1 / null to disable.
          */
         private Long maxEngineRequests;
+
+        /**
+         * Master-side cap for concurrent running Decode streams, or -1 / null to disable.
+         */
+        private Long maxRunningStreamSize;
     }
 }

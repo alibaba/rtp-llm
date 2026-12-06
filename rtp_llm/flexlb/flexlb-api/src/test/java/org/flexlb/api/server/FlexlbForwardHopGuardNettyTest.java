@@ -18,9 +18,9 @@ import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.CancelReason;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestState;
 import org.flexlb.config.ConfigService;
 import org.flexlb.master.MasterStatusService;
@@ -108,7 +108,7 @@ class FlexlbForwardHopGuardNettyTest {
             assertNull(master.lastRequestHeaders.get().get(CUSTOM_HEADER));
 
             var requests = ArgumentCaptor.forClass(RequestContext.class);
-            verify(master.requestScheduler, times(3)).submit(requests.capture());
+            verify(master.requestScheduler, times(3)).register(requests.capture(), any(), any());
             assertEquals(
                     List.of(90, 70, 50),
                     requests.getAllValues().stream().map(RequestContext::getPriority).toList());
@@ -139,7 +139,7 @@ class FlexlbForwardHopGuardNettyTest {
             assertTrue(
                     responses.stream()
                             .allMatch(FlexlbScheduleProtocol.FlexlbScheduleResponsePB::getSuccess));
-            verify(node.requestScheduler, times(8)).submit(any());
+            verify(node.requestScheduler, times(8)).register(any(), any(), any());
             node.awaitExecutorIdle();
         }
     }
@@ -168,8 +168,8 @@ class FlexlbForwardHopGuardNettyTest {
             assertEquals(1, second.inboundCalls.get(), "only one forwarded RPC is allowed");
             assertEquals(0, first.rejections.get());
             assertEquals(0, second.rejections.get());
-            verify(first.requestScheduler, times(1)).submit(any());
-            verify(second.requestScheduler, never()).submit(any());
+            verify(first.requestScheduler, times(1)).register(any(), any(), any());
+            verify(second.requestScheduler, never()).register(any(), any(), any());
             first.awaitExecutorIdle();
             second.awaitExecutorIdle();
         }
@@ -188,8 +188,8 @@ class FlexlbForwardHopGuardNettyTest {
             }
             assertEquals(1, first.inboundCalls.get());
             assertEquals(0, closing.inboundCalls.get());
-            verify(first.requestScheduler, times(1)).submit(any());
-            verify(closing.requestScheduler, never()).submit(any());
+            verify(first.requestScheduler, times(1)).register(any(), any(), any());
+            verify(closing.requestScheduler, never()).register(any(), any(), any());
         }
     }
 
@@ -204,8 +204,8 @@ class FlexlbForwardHopGuardNettyTest {
                 var response = client.stub.schedule(request(74_001L));
                 assertTrue(response.getSuccess());
             }
-            verify(first.requestScheduler, times(1)).submit(any());
-            verify(dead.requestScheduler, never()).submit(any());
+            verify(first.requestScheduler, times(1)).register(any(), any(), any());
+            verify(dead.requestScheduler, never()).register(any(), any(), any());
         }
     }
 
@@ -218,7 +218,7 @@ class FlexlbForwardHopGuardNettyTest {
             sender.masterAddress.set(master.httpAddress());
             when(master.consistency.isMaster()).thenReturn(true);
             var admitted = new java.util.concurrent.CountDownLatch(1);
-            when(master.requestScheduler.submit(any()))
+            when(master.requestScheduler.register(any(), any(), any()))
                     .thenAnswer(
                             invocation -> {
                                 admitted.countDown();
@@ -234,8 +234,8 @@ class FlexlbForwardHopGuardNettyTest {
             assertEquals(
                     StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED.getErrorCode(),
                     response.getCode());
-            verify(master.requestScheduler, times(1)).submit(any());
-            verify(sender.requestScheduler, never()).submit(any());
+            verify(master.requestScheduler, times(1)).register(any(), any(), any());
+            verify(sender.requestScheduler, never()).register(any(), any(), any());
         }
     }
 
@@ -290,7 +290,7 @@ class FlexlbForwardHopGuardNettyTest {
                         response.getCode());
                 assertEquals(1, scheduleCalls.get());
                 assertEquals(0, cancelCalls.get());
-                verify(sender.requestScheduler, never()).submit(any());
+                verify(sender.requestScheduler, never()).register(any(), any(), any());
             } finally {
                 master.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
             }
@@ -305,14 +305,14 @@ class FlexlbForwardHopGuardNettyTest {
                 Client client = Client.connect(sender.grpcPort())) {
             sender.masterAddress.set(master.httpAddress());
             when(master.consistency.isMaster()).thenReturn(true);
-            when(master.requestScheduler.submit(any()))
+            when(master.requestScheduler.register(any(), any(), any()))
                     .thenReturn(
                             CompletableFuture.completedFuture(
                                     Response.error(StrategyErrorType.RESOURCE_EXHAUSTED)));
             var response = client.stub.schedule(request(76_001L));
             assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
-            verify(master.requestScheduler, times(1)).submit(any());
-            verify(sender.requestScheduler, never()).submit(any());
+            verify(master.requestScheduler, times(1)).register(any(), any(), any());
+            verify(sender.requestScheduler, never()).register(any(), any(), any());
         }
     }
 
@@ -484,8 +484,8 @@ class FlexlbForwardHopGuardNettyTest {
         private final AtomicInteger rejections = new AtomicInteger();
         private final AtomicReference<Metadata> lastRequestHeaders = new AtomicReference<>();
         private final MasterStatusService consistency;
-        private final AbstractRequestScheduler requestScheduler;
-        private final AbstractRequestScheduler requestState = mock(AbstractRequestScheduler.class);
+        private final RequestLifecycle requestScheduler;
+        private final RequestLifecycle requestState = mock(RequestLifecycle.class);
         private final FlexlbGrpcForwarder forwarder;
         private final EventLoopGroup channelEventLoop;
         private final ExecutorService channelExecutor;
@@ -503,11 +503,11 @@ class FlexlbForwardHopGuardNettyTest {
             ConfigService configService = mock(ConfigService.class);
             when(configService.loadBalanceConfig())
                     .thenReturn(org.flexlb.mock.TestFlexlbConfigs.create());
-            requestScheduler = mock(AbstractRequestScheduler.class);
+            requestScheduler = mock(RequestLifecycle.class);
             Response local = new Response();
             local.setSuccess(true);
             local.setCode(200);
-            when(requestScheduler.submit(any()))
+            when(requestScheduler.register(any(), any(), any()))
                     .thenReturn(CompletableFuture.completedFuture(local));
             ApiMetricsReporter healthReporter = mock(ApiMetricsReporter.class);
 

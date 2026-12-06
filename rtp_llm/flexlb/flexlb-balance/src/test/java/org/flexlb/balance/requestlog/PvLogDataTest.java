@@ -143,7 +143,7 @@ class PvLogDataTest {
 
         RequestContext context = new RequestContext(new org.flexlb.config.FlexlbConfig());
         context.setRequest(request);
-        context.setRequestMessageBytes(1234L);
+        context.telemetry().setRequestMessageBytes(1234L);
 
         PvLogData data = pv(context);
 

@@ -81,18 +81,14 @@ class DirectAdmissionContractTest {
                                     30_000L),
                             SelectionTestSupport.metadata(
                                     fixture.decode, Fixture.metadata(fixture.decode, 109L), -1L));
+            var attempt = fixture.requests.tryBeginSelection(context);
+            assertNotNull(attempt);
             var route = SchedulerTestServices.registerSelection(context, roles).value();
-            fixture.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+            fixture.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
             EndpointTestSupport.closeAndWait(fixture.prefill);
-            try {
-                assertEquals(
-                        SelectionResult.Status.CLOSED,
-                        fixture.scheduler.publishSelectedRoute(route).status());
-            } finally {
-                var failure = AbstractRequestScheduler.finishUnpublishedRoute(route, null);
-                org.flexlb.util.Failures.rethrow(failure, "rollback failed");
-            }
-            assertNull(AbstractRequestScheduler.finishUnpublishedRoute(route, null));
+            assertEquals(
+                    RequestLifecycle.RouteCommitResult.Status.CLOSED,
+                    fixture.requests.commitRoute(attempt, route).status());
             fixture.assertNoPrefillOwnership();
             assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 109L));
             assertEquals(0, fixture.decode.selectionSnapshot().usage().occupiedRequests());
@@ -115,8 +111,8 @@ class DirectAdmissionContractTest {
             assertEquals(SelectionResult.Status.SUCCESS, result.status());
             assertTrue(future.get(2, TimeUnit.SECONDS).isSuccess());
 
-            assertSame(result.value(), context.snapshot().route());
-            assertNotNull(context.snapshot().committedRoute());
+            assertSame(result.value(), context.committedRoute());
+            assertNotNull(context.committedRoute());
         }
     }
 
@@ -139,17 +135,17 @@ class DirectAdmissionContractTest {
                                                 throw failure;
                                             })));
             assertNull(context.currentSelectionAttempt());
-            assertNull(context.snapshot().route());
+            assertNull(context.committedRoute());
             assertFalse(future.isDone());
             var retry =
                     SchedulerTestSupport.selectAndPublish(
                             fixture.scheduler, context, SelectionResult::retry);
             assertEquals(SelectionResult.Status.RETRY, retry.status());
             assertNull(context.currentSelectionAttempt());
-            fixture.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+            fixture.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
             assertFalse(future.get(2, TimeUnit.SECONDS).isSuccess());
             SchedulerTestSupport.awaitRequestWork(fixture.runtime);
-            assertEquals(0, fixture.requests.repository.liveRequestCount());
+            assertEquals(0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
         }
     }
 
@@ -171,7 +167,7 @@ class DirectAdmissionContractTest {
                                 assertNotNull(
                                         EndpointTestSupport.decodeRegistration(
                                                 fixture.decode, 9112L));
-                                fixture.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+                                fixture.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
                                 return selected;
                             });
             assertEquals(SelectionResult.Status.CLOSED, result.status());
@@ -180,7 +176,7 @@ class DirectAdmissionContractTest {
             assertNull(context.currentSelectionAttempt());
             assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 9112L));
             fixture.assertNoPrefillOwnership();
-            assertEquals(0, fixture.requests.repository.liveRequestCount());
+            assertEquals(0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
         }
     }
 
@@ -214,7 +210,7 @@ class DirectAdmissionContractTest {
             assertTrue(message.contains("Selected Prefill registration was not valid for commit"));
             assertFalse(message.contains("capacity exhausted"));
             assertFalse(message.contains("priority attribution"));
-            assertNull(context.snapshot().route());
+            assertNull(context.committedRoute());
             assertNull(context.currentSelectionAttempt());
             assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 9100L));
 
@@ -226,16 +222,16 @@ class DirectAdmissionContractTest {
                             fixture.prefill));
 
             assertFalse(future.isDone(), "the scheduler still owns the blocked/rejected decision");
-            fixture.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+            fixture.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
             assertFalse(future.get(2, TimeUnit.SECONDS).isSuccess());
             SchedulerTestSupport.awaitRequestWork(fixture.runtime);
             fixture.assertNoPrefillOwnership();
-            assertEquals(0, fixture.requests.repository.liveRequestCount());
+            assertEquals(0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
         }
     }
 
     @Test
-    void failedUnpublishedRollbackRemainsReachableUntilResourcesAreReleased() throws Exception {
+    void failedUnpublishedRollbackPropagatesFailureAndEndsRequest() throws Exception {
         var fixture = new Fixture();
         var failure = new IllegalStateException("temporary cleanup failure");
         Throwable testFailure = null;
@@ -262,9 +258,11 @@ class DirectAdmissionContractTest {
                                             fixture.scheduler, operation, () -> route)));
             assertFalse(future.get(2, TimeUnit.SECONDS).isSuccess());
             SchedulerTestSupport.awaitRequestWork(fixture.runtime);
-            assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 9099L));
+            assertNull(context.currentSelectionAttempt());
             fixture.assertNoPrefillOwnership();
-            assertEquals(0, fixture.requests.repository.liveRequestCount());
+            assertEquals(0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
+            fixture.decode.rollbackSelection(decodeRegistration);
+            assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 9099L));
         } catch (Throwable problem) {
             testFailure = problem;
             throw problem;
@@ -298,7 +296,7 @@ class DirectAdmissionContractTest {
                                 return call.callRealMethod();
                             })
                     .when(fixture.requests)
-                    .currentSelectionAttempt(any());
+                    .commitRoute(any(), any());
             try {
                 var context = fixture.context(9016L);
                 var response =
@@ -323,7 +321,7 @@ class DirectAdmissionContractTest {
                         48L,
                         EndpointTestSupport.expectedReservedKv(fixture.decode.resourceSnapshot()));
                 verify(fixture.decode).rollbackSelection(any());
-                verify(fixture.requests, times(2)).currentSelectionAttempt(any());
+                verify(fixture.requests, times(2)).commitRoute(any(), any());
             } finally {
                 org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(first);
                 org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(replacement);
@@ -340,7 +338,7 @@ class DirectAdmissionContractTest {
             var replacement = new AtomicReference<PrefillEndpoint>();
             doAnswer(
                             call -> {
-                                var route = call.getArgument(0, RequestRoute.class);
+                                var route = call.getArgument(1, RequestRoute.class);
                                 assertNotNull(route.decodeRegistration());
 
                                 // Selection and Decode preparation completed, but Prefill admission
@@ -360,7 +358,7 @@ class DirectAdmissionContractTest {
                                 return call.callRealMethod();
                             })
                     .when(fixture.requests)
-                    .currentSelectionAttempt(any());
+                    .commitRoute(any(), any());
 
             var context = fixture.context(9011L);
             var response =
@@ -377,14 +375,14 @@ class DirectAdmissionContractTest {
                         org.flexlb.worker.endpoint.StrategyErrorType.forRole(RoleType.PREFILL)
                                 .getErrorCode(),
                         response.getCode());
-                assertNull(context.snapshot().committedRoute());
+                assertNull(context.committedRoute());
                 assertNull(EndpointTestSupport.decodeRegistration(fixture.decode, 9011L));
 
                 assertEquals(
                         0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
             } else {
-                assertNotNull(context.snapshot().committedRoute());
-                assertSame(replacement.get(), context.snapshot().route().prefillEndpoint());
+                assertNotNull(context.committedRoute());
+                assertSame(replacement.get(), context.committedRoute().prefillEndpoint());
                 assertEquals(1, replacement.get().stats().locallyOwnedRequests());
             }
             assertEquals(
@@ -394,7 +392,7 @@ class DirectAdmissionContractTest {
                     replacementAlsoRetires ? 0L : 48L,
                     EndpointTestSupport.expectedReservedKv(fixture.decode.resourceSnapshot()));
             verify(fixture.decode, times(replacementAlsoRetires ? 2 : 1)).rollbackSelection(any());
-            verify(fixture.requests, times(2)).currentSelectionAttempt(any());
+            verify(fixture.requests, times(2)).commitRoute(any(), any());
             verify(fixture.prefillStrategy, times(2))
                     .chooseBest(
                             any(),
@@ -410,12 +408,11 @@ class DirectAdmissionContractTest {
             boolean queued, boolean afterBinding) throws Exception {
         try (Fixture fixture = new Fixture(16, 1, queued)) {
             var worker = Fixture.worker(RoleType.DECODE, "127.0.0.4");
-            var replacement = EndpointTestSupport.decode(worker);
+            var replacement = EndpointTestSupport.decode(worker, fixture.config);
             try {
                 fixture.applyWorkerStatus(replacement, Map.of(), Map.of());
                 org.mockito.stubbing.Answer<Object> retireDuringAdmission =
                         call -> {
-                            Object bound = afterBinding ? call.callRealMethod() : null;
                             org.flexlb.worker.endpoint.EndpointTestSupport.closeAndWait(
                                     fixture.decode);
                             org.mockito.Mockito.doAnswer(
@@ -451,12 +448,12 @@ class DirectAdmissionContractTest {
                                             org.mockito.ArgumentMatchers.eq(
                                                     org.flexlb.config.service.RoleType.DECODE),
                                             org.mockito.ArgumentMatchers.any());
-                            return afterBinding ? bound : call.callRealMethod();
+                            return call.callRealMethod();
                         };
                 if (afterBinding)
                     doAnswer(retireDuringAdmission)
                             .when(fixture.requests)
-                            .currentSelectionAttempt(any());
+                            .commitRoute(any(), any());
                 else
                     doAnswer(retireDuringAdmission)
                             .when(fixture.decode)
@@ -465,8 +462,7 @@ class DirectAdmissionContractTest {
                                     any(),
                                     org.mockito.ArgumentMatchers.anyLong(),
                                     org.mockito.ArgumentMatchers.anyLong(),
-                                    org.mockito.ArgumentMatchers.anyInt(),
-                                    any());
+                                    org.mockito.ArgumentMatchers.anyInt());
 
                 var context = fixture.context(9015L);
                 var response =
@@ -476,7 +472,7 @@ class DirectAdmissionContractTest {
                 SchedulerTestSupport.awaitRequestWork(fixture.runtime);
 
                 assertTrue(response.isSuccess());
-                assertSame(replacement, context.snapshot().route().decodeEndpoint());
+                assertSame(replacement, context.committedRoute().decodeEndpoint());
                 assertEquals(0, fixture.decode.selectionSnapshot().usage().occupiedRequests());
 
                 assertEquals(1, replacement.selectionSnapshot().usage().occupiedRequests());
@@ -487,14 +483,29 @@ class DirectAdmissionContractTest {
                         1L,
                         org.flexlb.worker.endpoint.EndpointTestSupport.occupiedRequestCount(
                                 fixture.prefill));
-                verify(fixture.prefillStrategy, times(2))
-                        .chooseBest(
-                                any(),
-                                org.mockito.ArgumentMatchers.any(),
-                                org.mockito.ArgumentMatchers.anyList(),
-                                org.mockito.ArgumentMatchers.any());
+                if (queued) {
+                    assertEquals(
+                            afterBinding ? 2 : 1,
+                            context.telemetry()
+                                    .routingTelemetry()
+                                    .routingAttempts()
+                                    .getOrDefault(RoleType.PREFILL, 0));
+                    assertEquals(
+                            2,
+                            context.telemetry()
+                                    .routingTelemetry()
+                                    .routingAttempts()
+                                    .getOrDefault(RoleType.DECODE, 0));
+                } else {
+                    verify(fixture.prefillStrategy, times(2))
+                            .chooseBest(
+                                    any(),
+                                    org.mockito.ArgumentMatchers.any(),
+                                    org.mockito.ArgumentMatchers.anyList(),
+                                    org.mockito.ArgumentMatchers.any());
+                }
             } finally {
-                org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(replacement);
+                org.flexlb.worker.endpoint.EndpointTestSupport.closeAndWait(replacement);
             }
         }
     }
@@ -512,11 +523,11 @@ class DirectAdmissionContractTest {
                                 return call.callRealMethod();
                             })
                     .when(fixture.requests)
-                    .currentSelectionAttempt(any());
+                    .commitRoute(any(), any());
             doAnswer(
                             call -> {
                                 if (admissions.getAndIncrement() == 1) {
-                                    assertNull(context.snapshot().route());
+                                    assertNull(context.committedRoute());
                                     assertEquals(
                                             0,
                                             fixture.decode
@@ -528,7 +539,7 @@ class DirectAdmissionContractTest {
                                 return call.callRealMethod();
                             })
                     .when(fixture.requests)
-                    .tryBeginRouteSelection(context);
+                    .tryBeginSelection(context);
 
             var response =
                     SchedulerTestServices.entry(fixture.scheduler)
@@ -539,7 +550,7 @@ class DirectAdmissionContractTest {
             assertFalse(response.isSuccess());
             assertEquals(StrategyErrorType.REQUEST_CANCELLED.getErrorCode(), response.getCode());
             assertEquals(2, admissions.get());
-            assertNull(context.snapshot().committedRoute());
+            assertNull(context.committedRoute());
             fixture.assertNoPrefillOwnership();
 
             assertEquals(0, SchedulerTestSupport.repository(fixture.requests).liveRequestCount());
@@ -560,7 +571,7 @@ class DirectAdmissionContractTest {
             var replacement = new AtomicReference<PrefillEndpoint>();
             doAnswer(
                             call -> {
-                                var route = call.getArgument(0, RequestRoute.class);
+                                var route = call.getArgument(1, RequestRoute.class);
                                 if (attempts.getAndIncrement() == 0) {
                                     assertSame(fixture.prefill, route.prefillEndpoint());
                                     assertNotNull(route.decodeRegistration());
@@ -627,7 +638,7 @@ class DirectAdmissionContractTest {
                                 return call.callRealMethod();
                             })
                     .when(fixture.requests)
-                    .currentSelectionAttempt(any());
+                    .commitRoute(any(), any());
 
             var context = fixture.context(9012L);
             var response =
@@ -638,8 +649,8 @@ class DirectAdmissionContractTest {
 
             assertTrue(response.isSuccess());
             assertEquals(2, attempts.get());
-            assertSame(replacement.get(), context.snapshot().route().prefillEndpoint());
-            assertNotNull(context.snapshot().committedRoute());
+            assertSame(replacement.get(), context.committedRoute().prefillEndpoint());
+            assertNotNull(context.committedRoute());
             fixture.assertNoPrefillOwnership();
             assertEquals(1, replacement.get().stats().locallyOwnedRequests());
             assertEquals(1, fixture.decode.selectionSnapshot().usage().occupiedRequests());
@@ -686,20 +697,19 @@ class DirectAdmissionContractTest {
     void completeSubmissionRejectsAnotherAdmissionBeforeResourcePreparation() throws Exception {
         try (Fixture fixture = new Fixture()) {
             var context = fixture.context(9001L);
-            var future =
-                    new ResponseCompletionExecutor.RequestFuture((kind, result, failure) -> false);
+            var future = RequestProtocolTestSupport.newTestFuture();
             assertEquals(
                     RequestRepository.RegistrationResult.REGISTERED,
-                    fixture.requests.repository.register(
-                            context,
-                            fixture.requests,
-                            future,
-                            60_000L,
-                            fixture.requests.schedulingTimeoutError()));
+                    SchedulerTestSupport.repository(fixture.requests)
+                            .register(
+                                    context,
+                                    fixture.requests,
+                                    future,
+                                    60_000L,
+                                    StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
             var admission = SchedulerTestSupport.claim(fixture.requests, "9001", future);
             var foreign = new SelectionAttempt(context, Long.MAX_VALUE);
             var route = mock(RequestRoute.class);
-            when(route.ctx()).thenReturn(context);
             try {
                 assertThrows(
                         IllegalStateException.class,
@@ -712,7 +722,8 @@ class DirectAdmissionContractTest {
                 assertEquals(
                         1,
                         org.flexlb.balance.schedule.SchedulerTestServices
-                                .pendingDeliveryRequestCount(fixture.requests.repository));
+                                .pendingDeliveryRequestCount(
+                                        SchedulerTestSupport.repository(fixture.requests)));
 
                 assertEquals(
                         0L,
@@ -721,10 +732,7 @@ class DirectAdmissionContractTest {
 
                 assertEquals(0, fixture.decode.selectionSnapshot().usage().occupiedRequests());
             } finally {
-                admission
-                        .requestContext()
-                        .getRequestScheduler()
-                        .finishSelectionWithoutCommit(admission, null);
+                fixture.requests.endSelection(admission);
                 fixture.requests.cancel("9001", CancelReason.CLIENT_CANCELLED);
             }
         }
@@ -742,7 +750,7 @@ class DirectAdmissionContractTest {
                                             .submit(context)
                                             .get(2, TimeUnit.SECONDS));
             assertTrue(response.isSuccess());
-            assertNotNull(context.snapshot().route().prefillRegistration());
+            assertNotNull(context.committedRoute().prefillRegistration());
             assertEquals(1, fixture.prefill.stats().locallyOwnedRequests());
             assertEquals(1, fixture.decode.selectionSnapshot().usage().occupiedRequests());
             fixture.assertNoWaitingQueue();
@@ -891,8 +899,7 @@ class DirectAdmissionContractTest {
                             any(),
                             org.mockito.ArgumentMatchers.anyLong(),
                             org.mockito.ArgumentMatchers.anyLong(),
-                            org.mockito.ArgumentMatchers.anyInt(),
-                            any());
+                            org.mockito.ArgumentMatchers.anyInt());
 
             Response response =
                     SchedulerTestServices.entry(fixture.scheduler)
@@ -951,14 +958,15 @@ class DirectAdmissionContractTest {
                             assertThrows(
                                     IllegalStateException.class,
                                     () ->
-                                            fixture.scheduler.publishSelectedRoute(
-                                                    admission.value()));
+                                            fixture.requests.commitRoute(
+                                                    mutation, admission.value()));
                     org.junit.jupiter.api.Assertions.assertSame(primary, thrown);
-                    assertEquals(0, thrown.getSuppressed().length);
+                    assertEquals(1, thrown.getSuppressed().length);
+                    org.junit.jupiter.api.Assertions.assertSame(cleanup, thrown.getSuppressed()[0]);
                     org.junit.jupiter.api.Assertions.assertSame(
-                            cleanup,
-                            AbstractRequestScheduler.finishUnpublishedRoute(
-                                    admission.value(), null));
+                            cleanup, SchedulerTestSupport.failure(fixture.requests));
+                    org.springframework.test.util.ReflectionTestUtils.setField(
+                            fixture.requests, "processingFailure", null);
                     verify(fixture.decode).rollbackSelection(any());
                 }
             } finally {
@@ -984,7 +992,7 @@ class DirectAdmissionContractTest {
             doAnswer(
                             call -> {
                                 var result = call.callRealMethod();
-                                fixture.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+                                fixture.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
                                 assertNotNull(context.currentSelectionAttempt());
                                 assertEquals(
                                         1,
@@ -998,7 +1006,11 @@ class DirectAdmissionContractTest {
                             })
                     .when(prefill)
                     .confirmSelection(any(), any(), org.mockito.ArgumentMatchers.anyLong());
-            assertFalse(fixture.scheduler.submit(context).get(2, TimeUnit.SECONDS).isSuccess());
+            assertFalse(
+                    SchedulerTestServices.entry(fixture.scheduler)
+                            .submit(context)
+                            .get(2, TimeUnit.SECONDS)
+                            .isSuccess());
             assertTrue(confirmed.get());
             SchedulerTestSupport.awaitRequestWork(fixture.runtime);
             assertEquals(0, fixture.decode.selectionSnapshot().usage().occupiedRequests());
@@ -1059,14 +1071,14 @@ class DirectAdmissionContractTest {
     private static final class Fixture implements AutoCloseable {
         final CapacityNotifier placement = new CapacityNotifier();
         private final FlexlbConfig config = SchedulingTestConfig.newConfig();
-        private final AbstractRequestScheduler requests;
+        private final RequestLifecycle requests;
         private final EndpointRegistry endpoints;
         private final EngineRequestCanceller queuedDelivery;
         private final PrefillEndpoint prefill;
         private final DecodeEndpoint decode;
         private final CostBasedPrefillStrategy prefillStrategy;
         private final DecodeStrategy decodeStrategy;
-        private final AbstractRequestScheduler scheduler;
+        private final RequestScheduler scheduler;
         private final RequestRouteSelector router;
         private final SchedulerTestServices runtime;
 
@@ -1124,12 +1136,7 @@ class DirectAdmissionContractTest {
                                             org.flexlb.cache.match.CacheAwareService.class),
                                     org.mockito.Mockito.mock(
                                             org.flexlb.cache.metrics.CacheMetricsReporter.class)));
-            decodeStrategy =
-                    org.mockito.Mockito.spy(
-                            new DecodeStrategy(
-                                    service,
-                                    SchedulingTestConfig.capacity(service.loadBalanceConfig()),
-                                    endpoints));
+            decodeStrategy = org.mockito.Mockito.spy(new DecodeStrategy(service, endpoints));
             var model = mock(ModelMetaConfig.class);
             when(model.requiredRoles())
                     .thenReturn(
@@ -1147,7 +1154,7 @@ class DirectAdmissionContractTest {
                                     endpoints),
                             org.mockito.Mockito.mock(EncoderStrategy.class),
                             model);
-            requests =
+            scheduler =
                     SchedulerTestSupport.create(
                             runtime,
                             service,
@@ -1156,9 +1163,7 @@ class DirectAdmissionContractTest {
                             router,
                             org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
                             placement);
-            scheduler =
-                    (AbstractRequestScheduler)
-                            org.flexlb.balance.schedule.SchedulerTestServices.scheduler(requests);
+            requests = org.flexlb.balance.schedule.SchedulerTestServices.lifecycle(scheduler);
             WorkerStatus worker = worker(RoleType.PREFILL, "127.0.0.1");
             worker.lock.lock();
             try {
@@ -1177,7 +1182,7 @@ class DirectAdmissionContractTest {
             } finally {
                 worker.lock.unlock();
             }
-            decode = spy(EndpointTestSupport.decode(worker(RoleType.DECODE, "127.0.0.2")));
+            decode = spy(EndpointTestSupport.decode(worker(RoleType.DECODE, "127.0.0.2"), config));
             applyWorkerStatus(decode, Map.of(), Map.of());
             bindPrefill(prefill);
             org.mockito.Mockito.doAnswer(
@@ -1342,7 +1347,7 @@ class DirectAdmissionContractTest {
             assertNotNull(requestContext);
             synchronized (requestContext) {
                 assertNull(
-                        requestContext.snapshot().route(),
+                        requestContext.committedRoute(),
                         "this Engine observation must precede item binding");
             }
         }

@@ -55,7 +55,7 @@ class RequestResourceAccountingTest {
 
     @Test
     @org.junit.jupiter.api.Timeout(20)
-    void deadlineCancelsWhileDirectVirtualThreadsAreAtCapacity() throws Exception {
+    void deadlineCancelsWhileDirectWorkersAreAtCapacity() throws Exception {
         try (Fixture f = new Fixture()) {
             f.decodeStatus(Map.of("101", task(ID)), Map.of(), TOTAL_KV - HARD_KV);
             int slots = Math.clamp(Runtime.getRuntime().availableProcessors(), 2, 8);
@@ -64,7 +64,7 @@ class RequestResourceAccountingTest {
             var threads = new java.util.concurrent.ConcurrentLinkedQueue<Thread>();
             var router =
                     (org.flexlb.balance.strategy.RequestRouteSelector)
-                            DeliveryTestSupport.getField(f.requests, "router");
+                            DeliveryTestSupport.getField(f.scheduler, "router");
             when(router.selectAndRegister(any(), any()))
                     .thenAnswer(
                             call -> {
@@ -78,40 +78,51 @@ class RequestResourceAccountingTest {
                             });
             try {
                 for (int i = 0; i < slots; i++) {
-                    f.requests.submit(
-                            RequestProtocolTestSupport.context(f.item.ctx().getConfig(), 9900L + i),
-                            () -> {});
+                    SchedulerTestServices.entry(f.requests)
+                            .submit(
+                                    RequestProtocolTestSupport.context(
+                                            f.context.getConfig(), 9900L + i),
+                                    () -> {});
                 }
                 assertTrue(started.await(5, TimeUnit.SECONDS));
 
-                var waiting = RequestProtocolTestSupport.context(f.item.ctx().getConfig(), 9990L);
-                var cancelled = RequestProtocolTestSupport.context(f.item.ctx().getConfig(), 9991L);
-                f.requests.submit(waiting, () -> {});
-                var cancelledResponse = f.requests.submit(cancelled, () -> {});
+                var waiting = RequestProtocolTestSupport.context(f.context.getConfig(), 9990L);
+                var cancelled = RequestProtocolTestSupport.context(f.context.getConfig(), 9991L);
+                SchedulerTestServices.entry(f.requests).submit(waiting, () -> {});
+                var cancelledResponse =
+                        SchedulerTestServices.entry(f.requests).submit(cancelled, () -> {});
                 f.requests.cancel(cancelled, CancelReason.CLIENT_CANCELLED);
                 assertFalse(cancelledResponse.get(5, TimeUnit.SECONDS).isSuccess());
 
-                var token = f.item.ctx().snapshot().deadlines().inactivity();
+                var token = f.context.deadlines().inactivity();
                 assertNotNull(token);
                 f.requests.onDeadline(token, System.currentTimeMillis() + TTL + 1000);
                 assertTrue(
                         f.cancelSent.await(5, TimeUnit.SECONDS),
                         "Engine cancellation must start while all DIRECT selections are blocked");
-                var pending = (Collection<?>) DeliveryTestSupport.getField(f.requests, "pending");
+                var pending = (Collection<?>) DeliveryTestSupport.getField(f.scheduler, "pending");
                 synchronized (pending) {
                     assertEquals(List.of(waiting), List.copyOf(pending));
                 }
                 assertEquals(slots, threads.size());
-                assertTrue(threads.stream().allMatch(Thread::isVirtual));
+                assertTrue(
+                        threads.stream()
+                                .allMatch(
+                                        t ->
+                                                !t.isVirtual()
+                                                        && t.isDaemon()
+                                                        && t.getName()
+                                                                .startsWith("flexlb-direct-")));
             } finally {
                 release.countDown();
                 f.cleanup.complete(EngineGrpcClient.CancelReply.REQUEST_CLEANED);
             }
             SchedulerTestSupport.awaitRequestWork(f.runtime);
             f.runtime.dispatcher.awaitStops();
-            f.requests.awaitRequestWork();
+            SchedulerTestSupport.awaitRequestWork(f.runtime);
             assertEquals(slots + 1, threads.size());
-            assertEquals(RequestContext.Phase.CLOSED, f.item.ctx().snapshot().phase());
+            assertTrue(java.util.Set.copyOf(threads).size() <= slots);
+            assertEquals(RequestContext.Phase.CLOSED, f.context.phase());
         }
     }
 
@@ -130,34 +141,34 @@ class RequestResourceAccountingTest {
                                 if (first.getAndSet(false)) {
                                     org.junit.jupiter.api.Assertions.assertThrows(
                                             IllegalStateException.class,
-                                            f.requests::awaitRequestWork);
+                                            () -> f.tracker.awaitWork());
                                     entered.countDown();
                                     RequestProtocolTestSupport.await(release);
                                 }
                                 return call.callRealMethod();
                             })
                     .when(timer)
-                    .update(org.mockito.ArgumentMatchers.eq(f.item.ctx()), any());
+                    .update(org.mockito.ArgumentMatchers.eq(f.context), any());
             SchedulerTestServices.setDependency(f.runtime, "timer", timer);
             var cancel =
                     CompletableFuture.runAsync(
                             () ->
                                     f.requests.cancel(
                                             String.valueOf(ID), CancelReason.CLIENT_CANCELLED));
-            var waiter = new Thread(f.requests::awaitRequestWork);
+            var waiter = new Thread(() -> f.tracker.awaitWork());
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 waiter.start();
                 RequestProtocolTestSupport.awaitCondition(
                         () -> waiter.getState() == Thread.State.WAITING);
-                f.requests.onEngineCancelReply(
-                        f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+                f.tracker.onEngineCancelReply(
+                        f.context, f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
                 assertTrue(waiter.isAlive());
                 release.countDown();
                 cancel.get(5, TimeUnit.SECONDS);
                 waiter.join(5_000);
                 assertFalse(waiter.isAlive());
-                assertEquals(RequestContext.Phase.CLOSED, f.item.ctx().snapshot().phase());
+                assertEquals(RequestContext.Phase.CLOSED, f.context.phase());
                 assertFalse(f.decode.resourceSnapshot().requests().containsKey(String.valueOf(ID)));
                 f.decodeStatus(Map.of(), Map.of(), TOTAL_KV);
                 f.assertEmpty();
@@ -179,10 +190,10 @@ class RequestResourceAccountingTest {
             assertNotNull(f.requests.cancel(String.valueOf(ID), CancelReason.CLIENT_CANCELLED));
             assertFalse(f.cleanup.isDone());
             assertTrue(f.cancelSent.await(5, TimeUnit.SECONDS));
-            assertEquals(RequestContext.Phase.ENDING, f.item.ctx().snapshot().phase());
+            assertEquals(RequestContext.Phase.ENDING, f.context.phase());
             assertEquals(1, f.decode.selectionSnapshot().usage().occupiedRequests());
             f.proveCleanup();
-            assertEquals(RequestContext.Phase.CLOSED, f.item.ctx().snapshot().phase());
+            assertEquals(RequestContext.Phase.CLOSED, f.context.phase());
             assertFalse(f.decode.resourceSnapshot().requests().containsKey(String.valueOf(ID)));
             f.decodeStatus(Map.of(), Map.of(), TOTAL_KV);
             f.assertEmpty();
@@ -198,12 +209,17 @@ class RequestResourceAccountingTest {
             assertTrue(f.cancelSent.await(5, TimeUnit.SECONDS));
             f.decodeStatus(Map.of(), Map.of("101", task(ID)), TOTAL_KV);
             assertEquals(1, f.prefill.stats().locallyOwnedRequests());
-            f.requests.onEngineCancelReply(f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+            f.tracker.onEngineCancelReply(
+                    f.context, f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
             f.assertEmpty();
-            var archived = f.requests.repository.getRequestState(String.valueOf(ID));
-            assertFalse(f.requests.isCurrentRequest(f.item.ctx()));
+            var archived =
+                    SchedulerTestSupport.repository(f.requests).getRequestState(String.valueOf(ID));
+            assertFalse(SchedulerTestSupport.repository(f.requests).isCurrent(f.context));
             f.proveCleanup();
-            assertSame(archived, f.requests.repository.getRequestState(String.valueOf(ID)));
+            assertSame(
+                    archived,
+                    SchedulerTestSupport.repository(f.requests)
+                            .getRequestState(String.valueOf(ID)));
             f.assertCapacityReusable();
         }
     }
@@ -214,25 +230,24 @@ class RequestResourceAccountingTest {
             throws Exception {
         try (Fixture f = new Fixture()) {
             f.decodeStatus(Map.of("101", task(ID)), Map.of(), TOTAL_KV - HARD_KV);
-            assertTrue(
-                    f.item.ctx()
-                            .requestCancel(
-                                    CancelReason.CLIENT_CANCELLED,
-                                    false,
-                                    System.currentTimeMillis(),
-                                    org.flexlb.worker.endpoint.StrategyErrorType.REQUEST_CANCELLED,
-                                    null,
-                                    null));
+            synchronized (f.context) {
+                assertTrue(
+                        f.context
+                                .activeExecution()
+                                .recordCancel(
+                                        CancelReason.CLIENT_CANCELLED, System.currentTimeMillis()));
+            }
             var replyFailure = new IllegalStateException("reply handling failed");
             var reportedFailure = new CompletableFuture<Throwable>();
             var replies = new java.util.concurrent.atomic.AtomicInteger();
             var stopped =
                     f.runtime.dispatcher.cancelRequest(
+                            f.context,
                             f.item,
                             (route, reply) -> {
                                 assertSame(f.item, route);
                                 if (replies.incrementAndGet() == 1) throw replyFailure;
-                                f.requests.onEngineCancelReply(route, reply);
+                                f.tracker.onEngineCancelReply(f.context, route, reply);
                             },
                             reportedFailure::complete);
             assertTrue(f.cancelSent.await(5, TimeUnit.SECONDS));
@@ -248,24 +263,27 @@ class RequestResourceAccountingTest {
 
     @Test
     void partialCleanupFailureStillReleasesDecodeAndPreservesProgressOnRetry() throws Exception {
-        try (Fixture f = new Fixture(true)) {
+        try (Fixture f = new Fixture()) {
             var releaseFailure = new IllegalStateException("Prefill release failed");
             org.mockito.Mockito.doThrow(releaseFailure)
                     .when(f.prefill)
                     .releaseRequest(f.routeReservation);
-            f.requests.cancel(String.valueOf(ID), CancelReason.CLIENT_CANCELLED);
-            f.item.ctx()
-                    .finishSelectionWithoutCommit(f.admission, null, System.currentTimeMillis());
+            synchronized (f.context) {
+                var execution = f.context.activeExecution();
+                assertTrue(
+                        execution.recordCancel(
+                                CancelReason.CLIENT_CANCELLED, System.currentTimeMillis()));
+                assertTrue(execution.markRemoteCleaned(System.currentTimeMillis()));
+            }
 
             var firstFailure =
                     org.junit.jupiter.api.Assertions.assertThrows(
                             IllegalStateException.class,
                             () ->
                                     org.springframework.test.util.ReflectionTestUtils.invokeMethod(
-                                            f.requests, "cleanupRequest", f.item.ctx()));
+                                            f.tracker, "reconcileEndingExecution", f.context));
             assertSame(releaseFailure, firstFailure);
-            assertFalse(f.item.ctx().snapshot().prefillCleanupCompleted());
-            assertTrue(f.item.ctx().snapshot().decodeCleanupCompleted());
+            assertEquals(RequestContext.Phase.ENDING, f.context.phase());
             assertFalse(f.decode.resourceSnapshot().requests().containsKey(String.valueOf(ID)));
             assertEquals(0L, f.decode.selectionSnapshot().usage().hardReservedKvTokens());
             assertEquals(0L, f.decode.selectionSnapshot().usage().occupiedRequests());
@@ -275,12 +293,13 @@ class RequestResourceAccountingTest {
                     .when(f.prefill)
                     .releaseRequest(f.routeReservation);
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(
-                    f.requests, "cleanupRequest", f.item.ctx());
-            assertTrue(f.item.ctx().snapshot().prefillCleanupCompleted());
-            assertTrue(f.item.ctx().snapshot().decodeCleanupCompleted());
+                    f.tracker, "reconcileEndingExecution", f.context);
+            assertEquals(RequestContext.Phase.CLOSED, f.context.phase());
             assertEquals(0, f.prefill.stats().locallyOwnedRequests());
             assertEquals(
                     releasedVersion, f.decode.resourceSnapshot().selection().admissionVersion());
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    f.tracker, "processingFailure", null);
         }
     }
 
@@ -291,24 +310,24 @@ class RequestResourceAccountingTest {
             f.assertReserved();
             switch (end) {
                 case CANCEL -> f.requests.cancel(String.valueOf(ID), CancelReason.CLIENT_CANCELLED);
-                case FUTURE_CANCEL -> assertTrue(f.item.ctx().getFuture().cancel(false));
+                case FUTURE_CANCEL -> assertTrue(f.context.getFuture().cancel(false));
                 case EXPIRE -> f.expire();
                 case SHUTDOWN -> {
                     f.requests.cancel(String.valueOf(ID), CancelReason.SHUTDOWN);
-                    f.admission
-                            .requestContext()
-                            .getRequestScheduler()
-                            .finishSelectionWithoutCommit(f.admission, null);
+                    assertEquals(
+                            RequestLifecycle.RouteCommitResult.Status.CLOSED,
+                            f.requests.commitRoute(f.admission, f.item).status());
                     assertTrue(
                             RequestProtocolTestSupport.closeRegistrationAndAwaitScheduling(
                                     f.requests));
                     f.requests.closeRemainingRequestsOnShutdown();
                 }
             }
-            f.admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(f.admission, null);
+            if (end != LocalEnd.SHUTDOWN) {
+                assertEquals(
+                        RequestLifecycle.RouteCommitResult.Status.CLOSED,
+                        f.requests.commitRoute(f.admission, f.item).status());
+            }
             f.assertEmpty();
             f.assertCapacityReusable();
         }
@@ -324,12 +343,11 @@ class RequestResourceAccountingTest {
             } else {
                 f.expire();
             }
-            assertFalse(f.item.ctx().getFuture().isDone());
+            assertFalse(f.context.getFuture().isDone());
             f.assertReserved();
-            f.admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(f.admission, null);
+            assertEquals(
+                    RequestLifecycle.RouteCommitResult.Status.CLOSED,
+                    f.requests.commitRoute(f.admission, f.item).status());
             f.assertEmpty();
             f.assertCapacityReusable();
         }
@@ -344,12 +362,13 @@ class RequestResourceAccountingTest {
             SchedulerTestSupport.awaitRequestWork(
                     org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.requests));
             assertEquals(1, SchedulerTestSupport.repository(f.requests).liveRequestCount());
-            assertEquals(RequestContext.Phase.ENDING, f.item.ctx().snapshot().phase());
+            assertEquals(RequestContext.Phase.ENDING, f.context.phase());
             assertEquals(1, f.prefill.stats().locallyOwnedRequests());
             assertEquals(0L, f.decode.selectionSnapshot().usage().hardReservedKvTokens());
             assertEquals(1, f.decode.selectionSnapshot().usage().occupiedRequests());
             f.decodeStatus(Map.of(), Map.of("101", task(ID)), TOTAL_KV);
-            f.requests.onEngineCancelReply(f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+            f.tracker.onEngineCancelReply(
+                    f.context, f.item, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
             f.assertEmpty();
             f.assertCapacityReusable();
         }
@@ -410,17 +429,20 @@ class RequestResourceAccountingTest {
      * Assembles exact P/D registrations and handoff permits to compare accounting before and after lifecycle events.
      */
     private static final class Fixture implements AutoCloseable {
-        final AbstractRequestScheduler requests;
+        final RequestScheduler scheduler;
+        final RequestLifecycle requests;
+        final RouteExecutionTracker tracker;
         final SchedulerTestServices runtime;
         final PrefillEndpoint prefill;
         final DecodeEndpoint decode;
+        final RequestContext context;
         final RequestRoute item;
         final DecodeEndpoint.RequestRegistration reservation;
         final PrefillEndpoint.RequestRegistration routeReservation;
         final boolean prefillHandoff;
         final SelectionAttempt admission;
         final DecodeResources.AdmissionCapacity capacity =
-                new DecodeResources.AdmissionCapacity(1, 90);
+                new DecodeResources.AdmissionCapacity(1, 90, 0);
 
         long version = 1;
 
@@ -444,6 +466,8 @@ class RequestResourceAccountingTest {
             requests =
                     SchedulerTestSupport.create(
                             service, reporter, requestReporter, mock(TheoryCacheHitReporter.class));
+            scheduler = SchedulerTestServices.scheduler(requests);
+            tracker = SchedulerTestServices.executionTracker(requests);
             var channel = mock(EngineGrpcClient.class);
             when(channel.cancelAsync(any(), anyInt(), any(), anyLong()))
                     .thenAnswer(
@@ -492,8 +516,8 @@ class RequestResourceAccountingTest {
             }
             decode =
                     EndpointTestSupport.decode(
-                            createDiscovered(
-                                    RoleType.DECODE, "g", "127.0.0.2", 8080, 8081, "test"));
+                            createDiscovered(RoleType.DECODE, "g", "127.0.0.2", 8080, 8081, "test"),
+                            capacity);
             decodeStatus(Map.of(), Map.of(), TOTAL_KV);
             {
                 var selectedEndpoint = decode;
@@ -504,12 +528,11 @@ class RequestResourceAccountingTest {
                                         decode.selectionSnapshot(),
                                         HARD_KV,
                                         EXPECTED_KV,
-                                        50,
-                                        capacity)
+                                        50)
                                 .value();
             }
             assertNotNull(reservation);
-            var context = RequestProtocolTestSupport.context(config, ID);
+            context = RequestProtocolTestSupport.context(config, ID);
             var future = RequestProtocolTestSupport.submitForManualPlacement(requests, context);
             context.setFuture(future);
             item =
@@ -523,20 +546,19 @@ class RequestResourceAccountingTest {
             admission = SchedulerTestSupport.claim(requests, String.valueOf(ID), future);
             assertNotNull(admission);
             routeReservation = item.prefillRegistration();
-            context.registerSelectedRoute(admission, item);
             assertEquals(
                     CommitStatus.COMMITTED,
                     decode.confirmSelection(
-                            reservation, event -> requests.onWorkerRequestEvent(item, event)));
+                            reservation,
+                            event -> tracker.onWorkerRequestEvent(context, item, event)));
             prefillHandoff =
                     !keepAdmissionOpen
                             && prefill.confirmSelection(
                                             item.prefillRegistration(),
                                             event ->
-                                                    item.ctx()
-                                                            .getRequestScheduler()
-                                                            .onWorkerRequestEvent(item, event),
-                                            item.ctx().getPlacementSequence())
+                                                    tracker.onWorkerRequestEvent(
+                                                            context, item, event),
+                                            context.getPlacementSequence())
                                     == CommitStatus.COMMITTED;
             if (!keepAdmissionOpen) {
                 assertTrue(prefillHandoff);
@@ -546,20 +568,14 @@ class RequestResourceAccountingTest {
                                 requests,
                                 item,
                                 RequestProtocolTestSupport.publication(() -> true)));
-                admission
-                        .requestContext()
-                        .getRequestScheduler()
-                        .finishSelectionWithoutCommit(admission, null);
+                requests.endSelection(admission);
             }
         }
 
         @Override
         public void close() {
             try {
-                admission
-                        .requestContext()
-                        .getRequestScheduler()
-                        .finishSelectionWithoutCommit(admission, null);
+                requests.endSelection(admission);
 
                 prefill.rollbackSelection(routeReservation);
                 SchedulerTestSupport.shutdown(runtime);
@@ -598,14 +614,13 @@ class RequestResourceAccountingTest {
                                         decode.selectionSnapshot(),
                                         HARD_KV,
                                         EXPECTED_KV,
-                                        50,
-                                        capacity)
+                                        50)
                                 .value();
                 assertNotNull(next);
                 decode.releaseRequest(next);
             }
             // A second exact request must be able to use the sole Prefill slot too.
-            var nextContext = RequestProtocolTestSupport.context(item.ctx().getConfig(), 999L);
+            var nextContext = RequestProtocolTestSupport.context(context.getConfig(), 999L);
             nextContext.setFuture(new CompletableFuture<>());
             var next =
                     RequestExecutionTestSupport.registerPrefillRoute(
@@ -690,22 +705,20 @@ class RequestResourceAccountingTest {
         }
 
         void proveCleanup() throws Exception {
-            requests.awaitRequestWork();
+            SchedulerTestSupport.awaitRequestWork(runtime);
             cleanup.complete(EngineGrpcClient.CancelReply.REQUEST_CLEANED);
             runtime.dispatcher.awaitStops();
-            requests.awaitRequestWork();
-            SchedulerTestSupport.awaitRequestWork(
-                    org.flexlb.balance.schedule.SchedulerTestSupport.runtime(requests));
+            SchedulerTestSupport.awaitRequestWork(runtime);
         }
 
         void expire() {
-            if (item.ctx().snapshot().committedRoute() == null) {
-                requests.onDeadline(item.ctx().snapshot().deadlines().request(), Long.MAX_VALUE);
+            if (context.committedRoute() == null) {
+                requests.onDeadline(context.deadlines().request(), Long.MAX_VALUE);
                 return;
             }
             RequestProtocolTestSupport.expireInactiveRequest(
                     requests,
-                    requests.repository.findActive(String.valueOf(ID)),
+                    SchedulerTestSupport.repository(requests).findActive(String.valueOf(ID)),
                     System.currentTimeMillis() + TTL + 1);
         }
 

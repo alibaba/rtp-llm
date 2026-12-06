@@ -1,8 +1,8 @@
 package org.flexlb.worker.endpoint;
 
 import org.flexlb.balance.request.Request;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRoute;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.status.WorkerStatus;
@@ -14,7 +14,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -26,7 +25,8 @@ import static org.mockito.Mockito.when;
  * Checks Encoder admission and load accounting across release and cleanup, including stale route identities.
  */
 class EncoderEndpointTest {
-    private final AbstractRequestScheduler lifecycle = mock(AbstractRequestScheduler.class);
+    private final RequestLifecycle lifecycle = mock(RequestLifecycle.class);
+    private final WorkerEventSink eventSink = mock(WorkerEventSink.class);
     private final CapacityNotifier availability = mock(CapacityNotifier.class);
 
     @Test
@@ -50,6 +50,45 @@ class EncoderEndpointTest {
         assertFalse(endpoint.releaseRequest(first.value()));
         assertEquals(20L, endpoint.selectionSnapshot().uncachedTokens());
         assertTrue(endpoint.releaseRequest(replacement.value()));
+    }
+
+    @Test
+    void unchangedHeartbeatReturnsNoStatusChangeWithoutNotifyingCapacity() {
+        var endpoint = endpoint();
+        var task1 = new org.flexlb.worker.status.TaskInfo();
+        task1.setRequestId("ext-1");
+        task1.setInputLength(100L);
+        task1.setPhase(org.flexlb.worker.status.TaskPhase.RUNNING);
+        var report1 = new org.flexlb.worker.status.WorkerStatusResponse();
+        report1.setAlive(true);
+        report1.setRunningQueryLen(1);
+        report1.setRunningTaskInfo(java.util.Map.of("ext-1", task1));
+        EndpointTestSupport.applyStatus(endpoint, report1).run();
+        verify(availability, times(0)).notifyChanged(endpoint);
+
+        var identical = new org.flexlb.worker.status.WorkerStatusResponse();
+        identical.setAlive(true);
+        identical.setRunningQueryLen(1);
+        identical.setRunningTaskInfo(java.util.Map.of("ext-1", task1));
+        EndpointTestSupport.applyStatus(endpoint, identical).run();
+        verify(availability, times(0)).notifyChanged(endpoint);
+
+        var tokenChangeOnly = new org.flexlb.worker.status.TaskInfo();
+        tokenChangeOnly.setRequestId("ext-1");
+        tokenChangeOnly.setInputLength(250L);
+        tokenChangeOnly.setPhase(org.flexlb.worker.status.TaskPhase.RUNNING);
+        var reportTokenOnly = new org.flexlb.worker.status.WorkerStatusResponse();
+        reportTokenOnly.setAlive(true);
+        reportTokenOnly.setRunningQueryLen(1);
+        reportTokenOnly.setRunningTaskInfo(java.util.Map.of("ext-1", tokenChangeOnly));
+        EndpointTestSupport.applyStatus(endpoint, reportTokenOnly).run();
+        verify(availability, times(0)).notifyChanged(endpoint);
+
+        var released = new org.flexlb.worker.status.WorkerStatusResponse();
+        released.setAlive(true);
+        released.setRunningQueryLen(0);
+        EndpointTestSupport.applyStatus(endpoint, released).run();
+        verify(availability, times(1)).notifyChanged(endpoint);
     }
 
     @Test
@@ -111,7 +150,7 @@ class EncoderEndpointTest {
     void activeAndFinishedEventsKeepTheirOrderAndPublishOutsideLocks() {
         var endpoint = endpoint();
         var route = route("request", 20);
-        assertTrue(EndpointTestSupport.commitEncoder(endpoint, route, 10, 20L));
+        assertTrue(EndpointTestSupport.commitEncoder(endpoint, route, 10, 20L, eventSink));
         var task = new org.flexlb.worker.status.TaskInfo();
         task.setRequestId("request");
         task.setPhase(org.flexlb.worker.status.TaskPhase.RUNNING);
@@ -119,18 +158,17 @@ class EncoderEndpointTest {
         response.setRunningTaskInfo(java.util.Map.of("request", task));
         response.setFinishedTaskInfo(java.util.Map.of("request", task));
         var events = new java.util.ArrayList<org.flexlb.worker.endpoint.RequestEventType>();
-        var context = route.ctx();
         doAnswer(
                         call -> {
                             assertFalse(endpoint.stateLock().isHeldByCurrentThread());
                             assertFalse(endpoint.getStatus().lock.isHeldByCurrentThread());
                             org.flexlb.worker.endpoint.WorkerRequestEvent event =
-                                    call.getArgument(1);
+                                    call.getArgument(0);
                             events.add(event.type());
                             return null;
                         })
-                .when(lifecycle)
-                .onWorkerRequestEvent(eq(route), any());
+                .when(eventSink)
+                .onWorkerRequestEvent(any());
 
         var publish = EndpointTestSupport.applyStatus(endpoint, response);
         assertTrue(events.isEmpty());
@@ -200,8 +238,9 @@ class EncoderEndpointTest {
                 .when(task)
                 .inputLength();
         var pending = route("pending", 20);
-        var request = spy(pending.ctx().getRequest());
-        when(pending.ctx().getRequest()).thenReturn(request);
+        var pendingContext = org.flexlb.balance.schedule.SchedulerTestSupport.contextOf(pending);
+        var request = spy(pendingContext.getRequest());
+        when(pendingContext.getRequest()).thenReturn(request);
         doAnswer(
                         call -> {
                             assertFalse(endpoint.stateLock().isHeldByCurrentThread());
@@ -230,24 +269,26 @@ class EncoderEndpointTest {
                             assertFalse(endpoint.stateLock().isHeldByCurrentThread());
                             assertFalse(endpoint.getStatus().lock.isHeldByCurrentThread());
                             org.flexlb.worker.endpoint.WorkerRequestEvent evidence =
-                                    call.getArgument(1);
+                                    call.getArgument(0);
                             org.junit.jupiter.api.Assertions.assertSame(
                                     endpoint, evidence.endpoint());
                             return null;
                         })
-                .when(lifecycle)
-                .onWorkerRequestEvent(any(), any());
+                .when(eventSink)
+                .onWorkerRequestEvent(any());
         runWithStateLock(
                 endpoint.stateLock(),
                 () -> {
-                    assertTrue(EndpointTestSupport.commitEncoder(endpoint, route, 2, 10L));
+                    assertTrue(
+                            EndpointTestSupport.commitEncoder(endpoint, route, 2, 10L, eventSink));
                     org.flexlb.worker.endpoint.EndpointTestSupport.closeAndWait(endpoint);
                     assertFalse(
-                            EndpointTestSupport.commitEncoder(endpoint, route("late", 10), 2, 10L));
+                            EndpointTestSupport.commitEncoder(
+                                    endpoint, route("late", 10), 2, 10L, eventSink));
                 });
         EndpointTestSupport.awaitClosed(endpoint, 2000L);
         assertEquals(0, endpoint.selectionSnapshot().requestCount());
-        verify(lifecycle).onWorkerRequestEvent(eq(route), any());
+        verify(eventSink).onWorkerRequestEvent(any());
     }
 
     @Test
@@ -256,17 +297,22 @@ class EncoderEndpointTest {
         {
             var selectedEndpoint = endpoint;
 
-            assertTrue(EndpointTestSupport.commitEncoder(endpoint, route("request-1", 10), 2, 10L));
-            assertTrue(EndpointTestSupport.commitEncoder(endpoint, route("request-2", 20), 2, 20L));
+            assertTrue(
+                    EndpointTestSupport.commitEncoder(
+                            endpoint, route("request-1", 10), 2, 10L, eventSink));
+            assertTrue(
+                    EndpointTestSupport.commitEncoder(
+                            endpoint, route("request-2", 20), 2, 20L, eventSink));
             assertFalse(
-                    EndpointTestSupport.commitEncoder(endpoint, route("request-1", 10), 2, 10L));
+                    EndpointTestSupport.commitEncoder(
+                            endpoint, route("request-1", 10), 2, 10L, eventSink));
         }
         assertEquals(2, endpoint.selectionSnapshot().requestCount());
         org.flexlb.worker.endpoint.EndpointTestSupport.closeAndWait(endpoint);
         EndpointTestSupport.awaitClosed(endpoint, 2000L);
         assertEquals(0, endpoint.selectionSnapshot().requestCount());
         verify(availability).notifyChanged(endpoint);
-        verify(lifecycle, times(2)).onWorkerRequestEvent(any(), any());
+        verify(eventSink, times(2)).onWorkerRequestEvent(any());
     }
 
     @Test
@@ -298,9 +344,8 @@ class EncoderEndpointTest {
         var context = mock(RequestContext.class);
 
         when(route.requestId()).thenReturn(String.valueOf(id));
-        when(route.ctx()).thenReturn(context);
-
-        when(context.getRequestScheduler()).thenReturn(lifecycle);
+        org.flexlb.balance.schedule.SchedulerTestSupport.associateRoute(route, context);
+        org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(context, lifecycle);
         when(context.getRequest())
                 .thenReturn(Request.builder().requestId(String.valueOf(id)).seqLen(tokens).build());
         return route;

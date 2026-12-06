@@ -68,7 +68,7 @@ class RequestRouteSelectorTest {
     private VitStrategy vitStrategy;
     private ConfigService configService;
     private ModelMetaConfig modelMeta;
-    private AbstractRequestScheduler requests;
+    private RequestLifecycle requests;
 
     @org.junit.jupiter.api.BeforeEach
     void setUp() {
@@ -91,12 +91,7 @@ class RequestRouteSelectorTest {
                                         org.flexlb.cache.match.CacheAwareService.class),
                                 org.mockito.Mockito.mock(
                                         org.flexlb.cache.metrics.CacheMetricsReporter.class)));
-        decodeStrategy =
-                org.mockito.Mockito.spy(
-                        new DecodeStrategy(
-                                configService,
-                                SchedulingTestConfig.capacity(configService.loadBalanceConfig()),
-                                endpoints));
+        decodeStrategy = org.mockito.Mockito.spy(new DecodeStrategy(configService, endpoints));
         vitStrategy =
                 org.mockito.Mockito.spy(
                         new VitStrategy(
@@ -110,63 +105,49 @@ class RequestRouteSelectorTest {
                                 mock(org.flexlb.balance.metrics.DeliveryMetricsReporter.class),
                                 mock(org.flexlb.balance.metrics.RequestSchedulerReporter.class),
                                 mock(org.flexlb.balance.requestlog.TheoryCacheHitReporter.class)));
+        var lifecycle =
+                org.mockito.Mockito.spy(
+                        runtime.newLifecycle(
+                                config,
+                                SchedulingTestConfig.capacity(config),
+                                org.mockito.Mockito.mock(
+                                        org.flexlb.balance.requestlog.TheoryCacheHitReporter
+                                                .class)));
+        SchedulerTestServices.bind(lifecycle, runtime);
         var algorithm =
                 org.mockito.Mockito.mock(
                         DirectRequestScheduler.class,
                         org.mockito.Mockito.withSettings()
-                                .useConstructor(
-                                        SchedulerTestServices.constructorArguments(
-                                                mock(RequestRouteSelector.class),
-                                                runtime.newLifecycle(
-                                                        config,
-                                                        SchedulingTestConfig.capacity(config),
-                                                        org.mockito.Mockito.mock(
-                                                                org.flexlb.balance.requestlog
-                                                                        .TheoryCacheHitReporter
-                                                                        .class))))
-                                .defaultAnswer(
-                                        invocation -> {
-                                            if (AbstractRequestScheduler.class.isAssignableFrom(
-                                                    invocation.getMethod().getDeclaringClass())) {
-                                                return invocation.callRealMethod();
-                                            }
-                                            return org.mockito.Answers.RETURNS_DEFAULTS.answer(
-                                                    invocation);
-                                        }));
-        requests = algorithm;
+                                .useConstructor(mock(RequestRouteSelector.class), lifecycle)
+                                .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        SchedulerTestServices.bind(algorithm, lifecycle, runtime);
+        org.springframework.test.util.ReflectionTestUtils.setField(runtime, "scheduler", null);
+        runtime.registerScheduler(algorithm);
+        requests = lifecycle;
         org.mockito.Mockito.doAnswer(
                         call ->
                                 RequestProtocolTestSupport.admissionHandle(
                                         call.getArgument(0, RequestContext.class)))
                 .when(requests)
-                .tryBeginRouteSelection(any(RequestContext.class));
+                .tryBeginSelection(any(RequestContext.class));
         org.mockito.Mockito.doAnswer(
                         call -> {
                             var context = call.getArgument(0, RequestContext.class);
-                            var future =
-                                    new ResponseCompletionExecutor.RequestFuture(
-                                            (kind, response, failure) -> false);
+                            var future = RequestProtocolTestSupport.newTestFuture();
                             assertEquals(
                                     RequestRepository.RegistrationResult.REGISTERED,
-                                    requests.repository.register(
-                                            context,
-                                            requests,
-                                            future,
-                                            60_000L,
-                                            StrategyErrorType.QUEUE_TIMEOUT));
-                            requests.scheduleRequest(context);
+                                    SchedulerTestSupport.repository(requests)
+                                            .register(
+                                                    context,
+                                                    requests,
+                                                    future,
+                                                    60_000L,
+                                                    StrategyErrorType
+                                                            .SCHEDULING_DEADLINE_EXCEEDED));
                             return future;
                         })
                 .when(requests)
-                .submit(any(), any(Runnable.class));
-        org.mockito.Mockito.doAnswer(
-                        call -> {
-                            var route = call.getArgument(0, RequestRoute.class);
-                            var handle = RequestProtocolTestSupport.admissionHandle(route.ctx());
-                            return handle;
-                        })
-                .when(requests)
-                .currentSelectionAttempt(any());
+                .register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -219,8 +200,7 @@ class RequestRouteSelectorTest {
                                 org.mockito.ArgumentMatchers.any(),
                                 eq(32L),
                                 eq(48L),
-                                eq(50),
-                                any()))
+                                eq(50)))
                 .thenReturn(
                         new WorkerEndpoint.Registration<>(
                                 WorkerEndpoint.RegistrationStatus.REGISTERED, reservation));
@@ -277,8 +257,7 @@ class RequestRouteSelectorTest {
                                 org.mockito.ArgumentMatchers.any(),
                                 eq(32L),
                                 eq(48L),
-                                eq(50),
-                                any()))
+                                eq(50)))
                 .thenReturn(
                         new WorkerEndpoint.Registration<>(
                                 WorkerEndpoint.RegistrationStatus.REGISTERED, reservation));
@@ -350,8 +329,7 @@ class RequestRouteSelectorTest {
                                     org.mockito.ArgumentMatchers.any(),
                                     eq(32L),
                                     eq(48L),
-                                    eq(50),
-                                    any()))
+                                    eq(50)))
                     .thenReturn(
                             new WorkerEndpoint.Registration<>(
                                     WorkerEndpoint.RegistrationStatus.REGISTERED, reservation));
@@ -365,15 +343,18 @@ class RequestRouteSelectorTest {
                             .get(2L, TimeUnit.SECONDS)
                             .isSuccess());
             assertTrue(context.getFuture().get(2L, TimeUnit.SECONDS).isSuccess());
-            RequestContext requestContext = requests.repository.findActive("9");
+            RequestContext requestContext =
+                    SchedulerTestSupport.repository(requests).findActive("9");
             synchronized (requestContext) {
                 assertEquals(
                         DecodeResources.RegistrationState.CONFIRMED,
                         ((DecodeEndpoint) decode.endpoint).registrationState(reservation));
-                assertTrue(requestContext.snapshot().phase() == RequestContext.Phase.OPEN);
+                assertTrue(requestContext.phase() == RequestContext.Phase.OPEN);
                 assertEquals(
                         RequestState.State.ACKNOWLEDGED,
-                        requests.repository.getRequestState(requestContext.getRequestId()).state());
+                        SchedulerTestSupport.repository(requests)
+                                .getRequestState(requestContext.getRequestId())
+                                .state());
             }
             RequestProtocolTestSupport.expireInactiveRequest(
                     requests,
@@ -386,9 +367,11 @@ class RequestRouteSelectorTest {
                     SchedulerTestSupport.repository(requests).getRequestState("9").state());
             assertEquals(1, SchedulerTestSupport.repository(requests).liveRequestCount());
             verify((DecodeEndpoint) decode.endpoint, never()).releaseRequest(reservation);
-            requests.onEngineCancelReply(
-                    requestContext.snapshot().committedRoute(),
-                    org.flexlb.worker.rpc.EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+            SchedulerTestServices.executionTracker(requests)
+                    .onEngineCancelReply(
+                            requestContext,
+                            requestContext.committedRoute(),
+                            org.flexlb.worker.rpc.EngineGrpcClient.CancelReply.REQUEST_CLEANED);
             SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(requests));
             assertEquals(0, SchedulerTestSupport.repository(requests).liveRequestCount());
             verify((DecodeEndpoint) decode.endpoint).releaseRequest(reservation);
@@ -550,8 +533,7 @@ class RequestRouteSelectorTest {
                         org.mockito.ArgumentMatchers.any(),
                         anyLong(),
                         anyLong(),
-                        anyInt(),
-                        any()))
+                        anyInt()))
                 .thenReturn(
                         new WorkerEndpoint.Registration<>(
                                 WorkerEndpoint.RegistrationStatus.REGISTERED, reservation));
@@ -581,7 +563,7 @@ class RequestRouteSelectorTest {
                     .when(decodeStrategy)
                     .chooseBest(any(), any());
             var foreign = new DecodeEndpoint.RequestRegistration(1L, "foreign-request");
-            when(endpoint.tryRegisterSelection(any(), any(), anyLong(), anyLong(), anyInt(), any()))
+            when(endpoint.tryRegisterSelection(any(), any(), anyLong(), anyLong(), anyInt()))
                     .thenReturn(
                             new WorkerEndpoint.Registration<>(
                                     WorkerEndpoint.RegistrationStatus.REGISTERED, foreign));
@@ -593,7 +575,7 @@ class RequestRouteSelectorTest {
             assertEquals("selected Worker belongs to another request", actual.getMessage());
             assertEquals(
                     cleanupFails ? List.of(cleanup) : List.of(), List.of(actual.getSuppressed()));
-            verify(requests, never()).currentSelectionAttempt(any());
+            verify(requests, never()).commitRoute(any(), any());
             verify(endpoint).rollbackSelection(foreign);
             verify((PrefillEndpoint) prefill.endpoint())
                     .rollbackSelection(any(PrefillEndpoint.RequestRegistration.class));
@@ -681,7 +663,7 @@ class RequestRouteSelectorTest {
         var context = context(109L);
         assertThrows(
                 IllegalArgumentException.class, () -> router().selectAndRegister(context, null));
-        assertNull(context.snapshot().route());
+        assertNull(context.committedRoute());
     }
 
     @ParameterizedTest
@@ -735,8 +717,8 @@ class RequestRouteSelectorTest {
         var attempt = RequestProtocolTestSupport.beginAdmission(requests, context);
         var router = router();
         var result =
-                requests.executeRouteSelection(
-                        attempt, () -> router.selectAndRegister(context, null));
+                SchedulerTestSupport.selectAndPublish(
+                        requests, attempt, () -> router.selectAndRegister(context, null));
         assertEquals(SelectionResult.Status.RETRY, result.status());
         if (!role.supportsPrefill()) assertNull(result.blocker());
         org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(
@@ -748,12 +730,7 @@ class RequestRouteSelectorTest {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.DECODE));
         var context = context(110L);
         selection(RoleType.DECODE, 110L, "d", 8002, "g1");
-        decodeStrategy =
-                org.mockito.Mockito.spy(
-                        new DecodeStrategy(
-                                configService,
-                                SchedulingTestConfig.capacity(configService.loadBalanceConfig()),
-                                endpoints));
+        decodeStrategy = org.mockito.Mockito.spy(new DecodeStrategy(configService, endpoints));
         doAnswer(
                         call -> {
                             java.util.List<DecodeEndpoint.SelectionSnapshot> candidates =
@@ -781,12 +758,7 @@ class RequestRouteSelectorTest {
         var fixture = selection(RoleType.DECODE, 112L, "d", 8002, "g1");
         var view = ((DecodeEndpoint) fixture.endpoint()).selectionSnapshot();
         var calls = new java.util.concurrent.atomic.AtomicInteger();
-        decodeStrategy =
-                org.mockito.Mockito.spy(
-                        new DecodeStrategy(
-                                configService,
-                                SchedulingTestConfig.capacity(configService.loadBalanceConfig()),
-                                endpoints));
+        decodeStrategy = org.mockito.Mockito.spy(new DecodeStrategy(configService, endpoints));
         doAnswer(
                         call -> {
                             calls.incrementAndGet();
@@ -868,9 +840,9 @@ class RequestRouteSelectorTest {
                         before.address(),
                         before.generationId(),
                         before.topology(),
-                        before.workerStatus(),
                         before.admissionVersion(),
-                        new DecodeResources.CapacityUsage(0, 1, 1, 0, 0));
+                        new DecodeResources.CapacityUsage(0, 0, 1, 1, 0, 0),
+                        before.admissionCapacity());
         doAnswer(
                         call -> {
                             var capturedViews =
@@ -972,7 +944,7 @@ class RequestRouteSelectorTest {
 
         assertTrue(admitted.value().successResponse().isSuccess());
         assertEquals(List.of(prefill.status), admitted.value().successResponse().getServerStatus());
-        assertNull(context.snapshot().route());
+        assertNull(context.committedRoute());
         assertEquals(attempt, context.currentSelectionAttempt());
 
         org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(
@@ -1003,9 +975,10 @@ class RequestRouteSelectorTest {
         assertEquals(SelectionResult.Status.SUCCESS, result.status());
         {
             var route = result;
-            assertSame(inputs, route.value().ctx().getRequest());
-            assertEquals(32L, route.value().ctx().getRequest().getSeqLen());
-            assertEquals(50, route.value().priority());
+            assertSame(inputs, context.getRequest());
+            assertEquals(32L, context.getRequest().getSeqLen());
+            assertEquals(inputs.getRequestId(), route.value().requestId());
+            assertEquals(50, context.getPriority());
         }
         verify(prefillStrategy)
                 .chooseBest(
@@ -1220,7 +1193,20 @@ class RequestRouteSelectorTest {
         var prefill = selection(RoleType.PREFILL, 63L, "p", 8001, "g1");
         var snapshot =
                 new PrefillEndpoint.SelectionSnapshot(
-                        prefill.endpoint().getStatus().getGenerationId(), 0, 0, 0L, 128);
+                        prefill.endpoint().getStatus().getGenerationId(),
+                        0L,
+                        0L,
+                        0L,
+                        128,
+                        true,
+                        0L,
+                        0L,
+                        null,
+                        0L,
+                        0L,
+                        0L,
+                        0L,
+                        0L);
         when(((PrefillEndpoint) prefill.endpoint()).selectionSnapshot()).thenReturn(snapshot);
         prefillStrategy =
                 new CostBasedPrefillStrategy(
@@ -1276,14 +1262,6 @@ class RequestRouteSelectorTest {
         var lifecycle = SchedulerTestSupport.spyLifecycle(scheduler);
         org.springframework.test.util.ReflectionTestUtils.setField(
                 context, "requestScheduler", lifecycle);
-        org.mockito.Mockito.doAnswer(
-                        call -> {
-                            var route = call.getArgument(0, RequestRoute.class);
-                            var handle = RequestProtocolTestSupport.admissionHandle(route.ctx());
-                            return handle;
-                        })
-                .when(lifecycle)
-                .currentSelectionAttempt(any());
         return scheduler;
     }
 
@@ -1293,8 +1271,7 @@ class RequestRouteSelectorTest {
                 .thenReturn(DecodeResources.RegistrationState.UNCONFIRMED);
     }
 
-    private AbstractRequestScheduler scheduler(
-            RequestRouteSelector router, RequestContext context) {
+    private RequestScheduler scheduler(RequestRouteSelector router, RequestContext context) {
 
         when(configService.loadBalanceConfig()).thenReturn(context.getConfig());
         return RequestProtocolTestSupport.injectPlacementDependencies(
@@ -1473,16 +1450,16 @@ class RequestRouteSelectorTest {
                             org.mockito.ArgumentMatchers.any()))
                     .thenReturn(List.of(prefill));
         } else if (endpoint instanceof DecodeEndpoint decode) {
+            var capacity = new DecodeResources.AdmissionCapacity(0, 100, 0);
             var view =
                     new DecodeEndpoint.SelectionSnapshot(
                             address,
                             worker.getGenerationId(),
                             worker.topologySnapshot(),
-                            new org.flexlb.worker.status.WorkerStatus.CommittedWorkerStatus(
-                                    worker.committedEngineObservation(),
-                                    worker.appliedStatusCursor()),
                             0L,
-                            new DecodeResources.CapacityUsage(0L, 1000000L, 1000000L, 0L, 0L));
+                            new DecodeResources.CapacityUsage(0L, 0L, 1000000L, 1000000L, 0L, 0L),
+                            capacity);
+            when(decode.admissionCapacity()).thenReturn(capacity);
             when(decode.selectionSnapshot()).thenReturn(view);
             when(endpoints.getEndpoint(org.flexlb.config.service.RoleType.DECODE, view.address()))
                     .thenReturn(selectedEndpoint);
@@ -1563,7 +1540,9 @@ class RequestRouteSelectorTest {
                                 selected.endpoint(), selected.status()));
             }
         }
-        var route = new RequestRoute(context, roles);
+        var route =
+                new RequestRoute(
+                        context.getRequestId(), context.getConfig().getRequestLifecycle(), roles);
         return route;
     }
 
@@ -1578,8 +1557,7 @@ class RequestRouteSelectorTest {
                         endpoint.selectionSnapshot(),
                         request.getHardKvTokens(),
                         request.getExpectedKvTokens(),
-                        context.getPriority(),
-                        capacity);
+                        context.getPriority());
         assertEquals(WorkerEndpoint.RegistrationStatus.REGISTERED, acquired.status());
         return acquired.value();
     }

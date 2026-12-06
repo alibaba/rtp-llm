@@ -9,7 +9,6 @@ import org.flexlb.util.discovery.DiscoverySettings;
 import org.flexlb.util.discovery.ServiceDiscovery;
 import org.flexlb.util.discovery.ServiceDiscoveryType;
 import org.flexlb.util.discovery.ServiceHostListener;
-import org.flexlb.worker.status.WorkerHost;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -72,9 +71,7 @@ public class EngineAddressResolver {
             ServiceHostListener addressListener =
                     hosts ->
                             updateEndpointHosts(
-                                    endpoint,
-                                    org.flexlb.worker.status.WorkerAddressService.expandWorkerHosts(
-                                            hosts, endpoint));
+                                    endpoint, WorkerHost.expandWorkerHosts(hosts, endpoint));
             serviceDiscovery.listen(endpoint, addressListener);
         }
     }
@@ -120,9 +117,7 @@ public class EngineAddressResolver {
         for (WorkerDiscoveryEndpoint endpoint : serviceEndpoints) {
             List<WorkerHost> hosts;
             try {
-                hosts =
-                        org.flexlb.worker.status.WorkerAddressService.expandWorkerHosts(
-                                serviceDiscovery.getHosts(endpoint), endpoint);
+                hosts = WorkerHost.expandWorkerHosts(serviceDiscovery.getHosts(endpoint), endpoint);
             } catch (Exception e) {
                 throw new IllegalStateException(
                         "Failed to fetch initial engine hosts for endpoint: "
@@ -143,8 +138,7 @@ public class EngineAddressResolver {
         for (WorkerDiscoveryEndpoint endpoint : serviceEndpoints) {
             try {
                 List<WorkerHost> hosts =
-                        org.flexlb.worker.status.WorkerAddressService.expandWorkerHosts(
-                                serviceDiscovery.getHosts(endpoint), endpoint);
+                        WorkerHost.expandWorkerHosts(serviceDiscovery.getHosts(endpoint), endpoint);
                 Logger.info(
                         "Fetched {} hosts for address: {}",
                         hosts != null ? hosts.size() : 0,

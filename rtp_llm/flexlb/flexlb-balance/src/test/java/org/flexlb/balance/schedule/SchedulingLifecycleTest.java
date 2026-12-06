@@ -12,7 +12,7 @@ class SchedulingLifecycleTest {
     void schedulerDoesNotExposeGlobalShutdown() {
         assertThrows(
                 NoSuchMethodException.class,
-                () -> AbstractRequestScheduler.class.getMethod("shutdown", long.class));
+                () -> RequestLifecycle.class.getMethod("shutdown", long.class));
     }
 
     @Test
@@ -21,48 +21,44 @@ class SchedulingLifecycleTest {
         var tasks = org.mockito.Mockito.mock(java.util.concurrent.ExecutorService.class);
         var timer = org.mockito.Mockito.mock(ExpirationTimer.class);
         var dispatcher = org.mockito.Mockito.mock(EngineRequestCanceller.class);
-        var responses = org.mockito.Mockito.mock(ResponseCompletionExecutor.class);
+        var responses = org.mockito.Mockito.mock(ResponseDispatcher.class);
         var endpoints = org.mockito.Mockito.mock(org.flexlb.worker.endpoint.EndpointRegistry.class);
-        var scheduler =
+        var tracker = org.mockito.Mockito.mock(RouteExecutionTracker.class);
+        var lifecycle =
                 org.mockito.Mockito.spy(
-                        new SchedulerTestServices.PassiveScheduler(
+                        new RequestLifecycle(
                                 requests,
-                                tasks,
                                 timer,
-                                dispatcher,
                                 responses,
-                                org.mockito.Mockito.mock(
-                                        org.flexlb.balance.metrics.DeliveryMetricsReporter.class),
+                                tracker,
                                 org.mockito.Mockito.mock(
                                         org.flexlb.balance.requestlog.TheoryCacheHitReporter
                                                 .class)));
-        var other = org.mockito.Mockito.mock(AbstractRequestScheduler.class);
+        var other = org.mockito.Mockito.mock(RequestLifecycle.class);
         var ownRequest = org.mockito.Mockito.mock(RequestContext.class);
         var otherRequest = org.mockito.Mockito.mock(RequestContext.class);
-        org.mockito.Mockito.when(ownRequest.getRequestScheduler()).thenReturn(scheduler);
-        org.mockito.Mockito.when(otherRequest.getRequestScheduler()).thenReturn(other);
-        org.mockito.Mockito.when(requests.snapshotActive(org.mockito.ArgumentMatchers.any()))
+        org.mockito.Mockito.when(
+                        requests.snapshotActiveForOwner(
+                                org.mockito.ArgumentMatchers.same(lifecycle),
+                                org.mockito.ArgumentMatchers.any()))
                 .thenAnswer(
                         call -> {
                             java.util.function.Predicate<RequestContext> filter =
-                                    call.getArgument(0);
-                            return java.util.List.of(ownRequest, otherRequest).stream()
-                                    .filter(filter)
-                                    .toList();
+                                    call.getArgument(1);
+                            return java.util.List.of(ownRequest).stream().filter(filter).toList();
                         });
         org.mockito.Mockito.doReturn(null)
-                .when(scheduler)
+                .when(lifecycle)
                 .cancel(ownRequest, CancelReason.SHUTDOWN);
 
-        scheduler.stopAndCancelRequests();
+        lifecycle.cancelActiveRequestsOnShutdown();
 
-        org.mockito.Mockito.verify(scheduler).close();
-        org.mockito.Mockito.verify(scheduler).cancel(ownRequest, CancelReason.SHUTDOWN);
-        org.mockito.Mockito.verify(scheduler, org.mockito.Mockito.never())
+        org.mockito.Mockito.verify(lifecycle).cancel(ownRequest, CancelReason.SHUTDOWN);
+        org.mockito.Mockito.verify(lifecycle, org.mockito.Mockito.never())
                 .cancel(otherRequest, CancelReason.SHUTDOWN);
         org.mockito.Mockito.verify(requests, org.mockito.Mockito.never()).stopAccepting();
         org.mockito.Mockito.verify(requests, org.mockito.Mockito.never()).closeRegistration();
         org.mockito.Mockito.verifyNoInteractions(
-                other, tasks, timer, dispatcher, responses, endpoints);
+                other, tasks, timer, dispatcher, responses, endpoints, tracker);
     }
 }

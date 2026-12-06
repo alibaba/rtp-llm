@@ -127,7 +127,7 @@ class DecodePreemptionPlannerTest {
         assertEquals(cost, proposal.diagnosticCost());
         DecodeResources.Capacity release = DecodeResources.Capacity.NONE;
         for (DecodeRequestView requestToPreempt : proposal.requestsToPreempt()) {
-            release = release.plus(requestToPreempt.placementRelease());
+            release = release.plus(requestToPreempt.releasedCapacity());
         }
         assertEquals(kvFirst ? 4_100L : 2_200L, proposal.freedKvTokens());
         assertTrue(
@@ -155,6 +155,7 @@ class DecodePreemptionPlannerTest {
         var usage =
                 new DecodeResources.CapacityUsage(
                         engineLoad,
+                        engineLoad,
                         realKvTotal,
                         realKvAvailable,
                         0L,
@@ -167,14 +168,15 @@ class DecodePreemptionPlannerTest {
                         8080,
                         8081,
                         "test");
+        var capacity = new DecodeResources.AdmissionCapacity(concurrencyLimit, 100L, 0L);
         var routing =
                 new DecodeEndpoint.SelectionSnapshot(
                         "decode-a",
                         status.getGenerationId(),
                         status.topologySnapshot(),
-                        status.committedWorkerStatus(),
                         0L,
-                        usage);
+                        usage,
+                        capacity);
         var requests =
                 accepted.stream()
                         .collect(
@@ -182,8 +184,7 @@ class DecodePreemptionPlannerTest {
                                         DecodeRequestView::requestId,
                                         java.util.function.Function.identity()));
         return new EndpointFixture(
-                new DecodeResources.AdmissionCapacity(concurrencyLimit, 100L),
-                new DecodeResources.ResourceSnapshot(routing, requests));
+                capacity, new DecodeResources.ResourceSnapshot(routing, requests));
     }
 
     private static DecodePreemptionPlan plan(

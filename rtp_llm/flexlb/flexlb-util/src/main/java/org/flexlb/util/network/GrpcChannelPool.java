@@ -19,9 +19,8 @@ import java.util.function.Function;
 /**
  * Thread-safe keyed cache for reusable gRPC channels.
  *
- * <p>Lookups reuse or create a keyed channel. Replacement and discovery cleanup retire the exact
- * old channels; shutdown closes all retained channels and waits according to the supplied
- * deadline.
+ * <p>Lookups reuse or create a keyed channel. Discovery cleanup retires stale channels; shutdown
+ * closes all retained channels and waits according to the supplied deadline.
  */
 @Slf4j
 public class GrpcChannelPool<K> {
@@ -30,27 +29,6 @@ public class GrpcChannelPool<K> {
 
     public GrpcChannelPool(Function<K, ManagedChannel> channelFactory) {
         this.channelFactory = Objects.requireNonNull(channelFactory, "channelFactory");
-    }
-
-    public PooledChannel replace(K key, PooledChannel old) {
-        PooledChannel replacement = create(key);
-        boolean replaced;
-        if (old == null) {
-            PooledChannel existing = channels.putIfAbsent(key, replacement);
-            replaced = existing == null;
-        } else {
-            replaced = channels.replace(key, old, replacement);
-        }
-
-        if (replaced) {
-            if (old != null) {
-                old.shutdown();
-            }
-            return replacement;
-        }
-
-        replacement.shutdown();
-        return getOrCreate(key);
     }
 
     public PooledChannel getOrCreate(K key) {

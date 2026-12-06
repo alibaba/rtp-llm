@@ -6,8 +6,8 @@ import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
@@ -33,12 +33,12 @@ import static org.mockito.Mockito.when;
  */
 class FlexlbScheduleEngineIndexTest {
 
-    private AbstractRequestScheduler routeService;
+    private RequestLifecycle routeService;
     private FlexlbServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        routeService = mock(AbstractRequestScheduler.class);
+        routeService = mock(RequestLifecycle.class);
         MasterStatusService consistencyService = mock(MasterStatusService.class);
         when(consistencyService.isNeedConsistency()).thenReturn(false);
 
@@ -62,7 +62,7 @@ class FlexlbScheduleEngineIndexTest {
 
     @Test
     void scheduleIncludesEngineIndexForMultiEngineWorker() {
-        when(routeService.submit(any(RequestContext.class)))
+        when(routeService.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response(serverStatus(1, 2))));
 
         FlexlbScheduleProtocol.FlexlbScheduleResponsePB response = schedule();
@@ -79,7 +79,7 @@ class FlexlbScheduleEngineIndexTest {
 
     @Test
     void scheduleIncludesZeroEngineIndexForMultiEngineWorker() throws Exception {
-        when(routeService.submit(any(RequestContext.class)))
+        when(routeService.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response(serverStatus(0, 2))));
 
         var result =
@@ -92,7 +92,7 @@ class FlexlbScheduleEngineIndexTest {
 
     @Test
     void scheduleOmitsEngineIndexForSingleEngineWorker() {
-        when(routeService.submit(any(RequestContext.class)))
+        when(routeService.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response(serverStatus(0, 1))));
 
         FlexlbScheduleProtocol.FlexlbScheduleResponsePB response = schedule();

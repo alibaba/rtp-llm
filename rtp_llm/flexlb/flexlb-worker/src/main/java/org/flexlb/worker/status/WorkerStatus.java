@@ -5,6 +5,7 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.WorkerIdentity;
 import org.flexlb.worker.cache.CacheStatus;
 import org.flexlb.worker.cache.KvCacheGroupMode;
+import org.flexlb.worker.rpc.WorkerHost;
 
 import java.util.Map;
 import java.util.Objects;
@@ -325,15 +326,6 @@ public class WorkerStatus {
         return topology.get().site();
     }
 
-    /**
-     * Compatibility-only mirror of WorkerStatusPB.available_concurrency.
-     * LocalRpcServer currently leaves that protobuf field unset, so this value
-     * must not participate in routing, admission control, or batch sizing.
-     */
-    public Long getAvailableConcurrency() {
-        return committedStatus.get().fields().availableConcurrency();
-    }
-
     public CacheStatus getCacheStatus() {
         return cacheIndexSnapshot.get().cacheStatus();
     }
@@ -357,38 +349,12 @@ public class WorkerStatus {
         return previousUs <= 0L ? 0L : Math.max(0L, nowUs - previousUs);
     }
 
-    public double getStepLatencyMs() {
-        return committedStatus.get().fields().stepLatencyMs();
-    }
-
-    public long getIterateCount() {
-        return committedStatus.get().fields().iterateCount();
-    }
-
-    public long getDpSize() {
-        return committedStatus.get().fields().dpSize();
-    }
-
     public long getTpSize() {
         return committedStatus.get().fields().tpSize();
     }
 
     public long getDpRank() {
         return committedStatus.get().fields().dpRank();
-    }
-
-    /**
-     * Model-level maximum sequence length reported by the Engine.
-     */
-    public long getMaxSeqLen() {
-        return committedStatus.get().fields().maxSeqLen();
-    }
-
-    /**
-     * Strict aggregate context-token limit for an Engine batch/group.
-     */
-    public long getMaxBatchTokensSize() {
-        return committedStatus.get().fields().maxBatchTokensSize();
     }
 
     public PollHealth pollHealth() {
@@ -474,10 +440,6 @@ public class WorkerStatus {
 
     public String getDeploymentName() {
         return topology.get().deploymentName();
-    }
-
-    public int getBlockHashLookaheadTokens() {
-        return committedStatus.get().fields().blockHashLookaheadTokens();
     }
 
     public int getCacheMatchRollbackBlocks() {

@@ -38,7 +38,7 @@ import static org.mockito.Mockito.when;
  */
 class RequestAdmissionResourceLeakTest {
     private FlexlbConfig config;
-    private AbstractRequestScheduler lifecycle;
+    private RequestLifecycle lifecycle;
 
     @BeforeEach
     void setUp() {
@@ -82,7 +82,7 @@ class RequestAdmissionResourceLeakTest {
             assertNull(activeRoute(1L));
             assertTrue(
                     org.flexlb.balance.schedule.SchedulerTestSupport.isAdmissionOpen(
-                            lifecycle, registered.item().ctx()));
+                            lifecycle, registered.context()));
             verify(registered.item().decodeEndpoint()).rollbackSelection(decodeRegistration);
         }
     }
@@ -109,7 +109,7 @@ class RequestAdmissionResourceLeakTest {
             assertNull(activeRoute(2L));
             assertTrue(
                     org.flexlb.balance.schedule.SchedulerTestSupport.isAdmissionOpen(
-                            lifecycle, registered.item().ctx()));
+                            lifecycle, registered.context()));
         }
     }
 
@@ -119,7 +119,7 @@ class RequestAdmissionResourceLeakTest {
         var decodeRegistration = registered.item().decodeRegistration();
         RequestProtocolTestSupport.beginRouteResult(lifecycle, registered);
         WorkerEventTestSupport.record(
-                registered.item().ctx(),
+                registered.context(),
                 new WorkerEventTestSupport.RequestEvent(
                         registered.item(),
                         null,
@@ -152,22 +152,19 @@ class RequestAdmissionResourceLeakTest {
                 SchedulerTestSupport.claim(lifecycle, "4", registered.future());
         assertNotNull(admission);
         try {
-            registered.item().ctx().registerSelectedRoute(admission, registered.item());
             assertEquals(
                     RequestState.State.CANCEL_REQUESTED,
                     lifecycle.cancel("4", CancelReason.CLIENT_CANCELLED).state());
-            verify(registered.item().decodeEndpoint(), never()).releaseUnconfirmedRequest(any());
+            verify(registered.item().decodeEndpoint(), never()).rollbackSelection(any());
         } finally {
-            admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(admission, null);
+            assertEquals(
+                    RequestLifecycle.RouteCommitResult.Status.CLOSED,
+                    lifecycle.commitRoute(admission, registered.item()).status());
         }
         registered.future().join();
         SchedulerTestSupport.awaitRequestWork(
                 org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
-        verify(registered.item().decodeEndpoint(), times(1))
-                .releaseUnconfirmedRequest(decodeRegistration);
+        verify(registered.item().decodeEndpoint(), times(1)).rollbackSelection(decodeRegistration);
     }
 
     @Test
@@ -178,7 +175,7 @@ class RequestAdmissionResourceLeakTest {
                 var decodeRegistration = registered.item().decodeRegistration();
                 RequestProtocolTestSupport.beginRouteResult(lifecycle, registered);
                 WorkerEventTestSupport.record(
-                        registered.item().ctx(),
+                        registered.context(),
                         new WorkerEventTestSupport.RequestEvent(
                                 registered.item(),
                                 null,
@@ -223,7 +220,7 @@ class RequestAdmissionResourceLeakTest {
         var decodeRegistration = registered.item().decodeRegistration();
         RequestProtocolTestSupport.beginRouteResult(lifecycle, registered);
         WorkerEventTestSupport.record(
-                registered.item().ctx(),
+                registered.context(),
                 new WorkerEventTestSupport.RequestEvent(
                         registered.item(),
                         null,
@@ -252,7 +249,7 @@ class RequestAdmissionResourceLeakTest {
             throws Exception {
         Registered registered = registerItem(71L);
         var decodeRegistration = registered.item().decodeRegistration();
-        var context = registered.item().ctx();
+        var context = registered.context();
         SelectionAttempt admission =
                 SchedulerTestSupport.claim(lifecycle, "71", registered.future());
         assertNotNull(admission);
@@ -264,8 +261,7 @@ class RequestAdmissionResourceLeakTest {
                                         Thread.holdsLock(context));
                                 if (dispatchExpired) {
                                     lifecycle.onDeadline(
-                                            context.snapshot().deadlines().request(),
-                                            Long.MAX_VALUE);
+                                            context.deadlines().request(), Long.MAX_VALUE);
                                 } else {
                                     lifecycle.cancel("71", reason);
                                 }
@@ -295,10 +291,7 @@ class RequestAdmissionResourceLeakTest {
                                 lifecycle, registered.item(), publication));
             }
         } finally {
-            admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(admission, null);
+            lifecycle.endSelection(admission);
         }
         var response = registered.future().get(5, TimeUnit.SECONDS);
         org.junit.jupiter.api.Assertions.assertFalse(response.isSuccess());
@@ -309,10 +302,10 @@ class RequestAdmissionResourceLeakTest {
                 response.getCode());
         SchedulerTestSupport.awaitRequestWork(
                 org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
-        assertEquals(0, lifecycle.repository.liveRequestCount());
+        assertEquals(0, SchedulerTestSupport.repository(lifecycle).liveRequestCount());
         org.junit.jupiter.api.Assertions.assertFalse(
                 org.flexlb.balance.schedule.SchedulerTestSupport.isAdmissionOpen(
-                        lifecycle, registered.item().ctx()));
+                        lifecycle, registered.context()));
         verify(registered.item().decodeEndpoint()).rollbackSelection(decodeRegistration);
         lifecycle.cancel("71", CancelReason.SHUTDOWN);
         assertSame(response, registered.future().join());
@@ -341,9 +334,10 @@ class RequestAdmissionResourceLeakTest {
     }
 
     private RequestRoute activeRoute(long requestId) {
-        RequestContext requestContext = lifecycle.repository.findActive(String.valueOf(requestId));
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive(String.valueOf(requestId));
         synchronized (requestContext) {
-            return requestContext.snapshot().route();
+            return requestContext.committedRoute();
         }
     }
 

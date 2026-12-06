@@ -1,387 +1,551 @@
 package org.flexlb.balance.schedule;
 
+import org.flexlb.balance.metrics.DeliveryMetricsReporter;
+import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.RequestContext.SelectionAttempt;
-import org.flexlb.balance.schedule.SchedulerTestSupport.Stage;
+import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
+import org.flexlb.config.ConfigService;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
-import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
 import org.flexlb.worker.endpoint.RequestEventType;
+import org.flexlb.worker.endpoint.StrategyErrorType;
+import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.flexlb.worker.rpc.EngineGrpcClient;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.api.Timeout;
 
-import static org.flexlb.balance.schedule.RequestContext.EndCause;
-import static org.flexlb.balance.schedule.RequestContext.Phase;
-import static org.flexlb.balance.schedule.RequestContext.RequestEndEvent;
-import static org.flexlb.balance.schedule.SchedulerTestSupport.stage;
-import static org.flexlb.balance.schedule.WorkerEventTestSupport.RequestEvent;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Checks that terminal evidence retains its cause and exact resource ownership until all required effects settle.
+ * Verifies scheduling timeout diagnostics retention and committed route cleanup/archiving.
  */
+@Timeout(15)
 class RequestTerminalSettlementTest {
-    private static final DecodeEndpoint.RequestRegistration RESERVATION =
-            new DecodeEndpoint.RequestRegistration(1L, String.valueOf(2L));
-
     @Test
     void nextPlacementAttemptCannotReuseEarlierCapacityAsItsTimeoutCause() {
-        var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 4203L);
-        var publisher = mock(ResponseCompletionExecutor.class);
-        when(publisher.register()).thenReturn(true);
-        var owner =
-                RequestProtocolTestSupport.initialize(
-                        publisher, context, mock(ExpirationTimer.class));
-        var first = RequestProtocolTestSupport.beginAdmission(owner, context);
-        assertNotNull(first);
-        context.recordRoutingDiagnostics(
-                first, java.util.Map.of("cause", "D1 capacity exhausted", "capturedAtMs", 10L));
-        assertEquals("D1 capacity exhausted", context.getSchedulingDiagnostics().get("cause"));
-        first.requestContext().getRequestScheduler().finishSelectionWithoutCommit(first, null);
-        var current = RequestProtocolTestSupport.beginAdmission(owner, context);
-        assertNotNull(current);
+        var config = SchedulingTestConfig.newConfig();
+        var service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        var lifecycle =
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        mock(TheoryCacheHitReporter.class));
+        var runtime = SchedulerTestSupport.runtime(lifecycle);
         try {
-            assertNull(context.getSchedulingDiagnostics());
-            context.recordRoutingDiagnostics(first, java.util.Map.of("cause", "late D1 result"));
-            assertNull(context.getSchedulingDiagnostics());
+            var context = RequestProtocolTestSupport.context(config, 4203L);
+            RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+            var first = RequestProtocolTestSupport.beginAdmission(lifecycle, context);
+            assertNotNull(first);
             context.recordRoutingDiagnostics(
-                    current, java.util.Map.of("cause", "current observation"));
-            context.recordRoutingDiagnostics(current, null);
-            assertNull(context.getSchedulingDiagnostics());
-            owner.cancel(context, CancelReason.DEADLINE_EXCEEDED);
-            var timeout = context.getSchedulingDiagnostics();
-            assertEquals("PLACEMENT", timeout.get("stage"));
-            assertFalse(timeout.containsKey("lastPlacementObservation"));
-            assertFalse(timeout.containsKey("queueObservation"));
-            assertTrue(String.valueOf(timeout.get("cause")).contains("request deadline exceeded"));
-            assertFalse(String.valueOf(timeout.get("cause")).contains("D1"));
-            context.recordRoutingDiagnostics(
-                    current, java.util.Map.of("cause", "late current result"));
-            assertEquals(timeout, context.getSchedulingDiagnostics());
+                    first, Map.of("cause", "D1 capacity exhausted", "capturedAtMs", 10L));
+            assertEquals(
+                    "D1 capacity exhausted",
+                    context.telemetry().schedulingDiagnostics().get("cause"));
+            lifecycle.endSelection(first);
+
+            var current = RequestProtocolTestSupport.beginAdmission(lifecycle, context);
+            assertNotNull(current);
+            try {
+                assertNull(context.telemetry().schedulingDiagnostics());
+                context.recordRoutingDiagnostics(first, Map.of("cause", "late D1 result"));
+                assertNull(context.telemetry().schedulingDiagnostics());
+                context.recordRoutingDiagnostics(current, Map.of("cause", "current observation"));
+                context.recordRoutingDiagnostics(current, null);
+                assertNull(context.telemetry().schedulingDiagnostics());
+
+                lifecycle.cancel(context, CancelReason.DEADLINE_EXCEEDED);
+                var timeout = context.telemetry().schedulingDiagnostics();
+                assertEquals("PLACEMENT", timeout.get("stage"));
+                assertFalse(timeout.containsKey("lastPlacementObservation"));
+                assertTrue(
+                        String.valueOf(timeout.get("cause")).contains("request deadline exceeded"));
+                assertFalse(String.valueOf(timeout.get("cause")).contains("D1"));
+
+                context.recordRoutingDiagnostics(current, Map.of("cause", "late current result"));
+                assertEquals(timeout, context.telemetry().schedulingDiagnostics());
+            } finally {
+                lifecycle.endSelection(current);
+            }
         } finally {
-            current.requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(current, null);
-            publisher.close();
+            SchedulerTestSupport.shutdown(runtime);
         }
     }
 
     @Test
     void latePlacementDiagnosticsCannotOverwriteFrozenTimeoutEvidence() {
-        var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 42L);
-        AbstractRequestScheduler requestOwner =
-                RequestProtocolTestSupport.initialize(
-                        mock(ResponseCompletionExecutor.class),
-                        context,
-                        mock(ExpirationTimer.class));
-        var admission = RequestProtocolTestSupport.beginAdmission(requestOwner, context);
-        assertNotNull(admission);
-        admission
-                .requestContext()
-                .recordRoutingDiagnostics(
-                        admission, java.util.Map.of("cause", "earlier placement"));
-        assertEquals("earlier placement", context.getSchedulingDiagnostics().get("cause"));
-        requestOwner.cancel(context, CancelReason.DEADLINE_EXCEEDED);
-        var timeoutEvidence = context.getSchedulingDiagnostics();
-        assertEquals("PLACEMENT", timeoutEvidence.get("stage"));
-        assertEquals(
-                "earlier placement",
-                ((java.util.Map<?, ?>) timeoutEvidence.get("lastPlacementObservation"))
-                        .get("cause"));
-        assertTrue(
-                String.valueOf(timeoutEvidence.get("cause")).contains("request deadline exceeded"));
-        assertTrue(String.valueOf(timeoutEvidence.get("cause")).contains("earlier placement"));
-        assertThrows(
-                UnsupportedOperationException.class,
-                () -> timeoutEvidence.put("cause", "overwritten"));
-        admission
-                .requestContext()
-                .recordRoutingDiagnostics(admission, java.util.Map.of("cause", "late placement"));
-        assertEquals(timeoutEvidence, context.getSchedulingDiagnostics());
-        assertFalse(
-                context.getFuture().isDone(),
-                "cancellation must still wait for the active admission");
+        var config = SchedulingTestConfig.newConfig();
+        var service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        var lifecycle =
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        mock(TheoryCacheHitReporter.class));
+        var runtime = SchedulerTestSupport.runtime(lifecycle);
+        try {
+            var context = RequestProtocolTestSupport.context(config, 42L);
+            RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+            var admission = RequestProtocolTestSupport.beginAdmission(lifecycle, context);
+            assertNotNull(admission);
+            context.recordRoutingDiagnostics(admission, Map.of("cause", "earlier placement"));
+            lifecycle.cancel(context, CancelReason.DEADLINE_EXCEEDED);
+            var timeoutEvidence = context.telemetry().schedulingDiagnostics();
+            assertEquals("PLACEMENT", timeoutEvidence.get("stage"));
+            assertEquals(
+                    "earlier placement",
+                    ((Map<?, ?>) timeoutEvidence.get("lastPlacementObservation")).get("cause"));
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> timeoutEvidence.put("cause", "overwritten"));
+            context.recordRoutingDiagnostics(admission, Map.of("cause", "late placement"));
+            assertEquals(timeoutEvidence, context.telemetry().schedulingDiagnostics());
+            lifecycle.endSelection(admission);
+        } finally {
+            SchedulerTestSupport.shutdown(runtime);
+        }
     }
 
     @Test
-    void oldDecodeRetirementCannotRemoveANewSchedulingGeneration() {
-        var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 4202L);
-        AbstractRequestScheduler requestOwner =
-                RequestProtocolTestSupport.initialize(
-                        mock(ResponseCompletionExecutor.class),
-                        context,
-                        mock(ExpirationTimer.class));
-        RequestProtocolTestSupport.decodeRetired(
-                requestOwner,
-                context,
-                RequestProtocolTestSupport.decodeEndpoint(),
-                new DecodeEndpoint.RequestRegistration(1L, String.valueOf(4202L)));
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(requestOwner));
-        assertTrue((context.snapshot().phase() == Phase.OPEN));
-        assertFalse(context.getFuture().isDone());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void decodeRetirementRejectsAnotherSourceOrReservation(boolean wrongSource) {
-        Fixture f = fixture(true, true);
-        var source =
-                wrongSource
-                        ? RequestProtocolTestSupport.decodeEndpoint()
-                        : f.item().decodeEndpoint();
-        var reservation =
-                wrongSource
-                        ? RESERVATION
-                        : new DecodeEndpoint.RequestRegistration(
-                                RESERVATION.endpointGenerationId(),
-                                String.valueOf(RESERVATION.requestId()));
-
-        RequestProtocolTestSupport.decodeRetired(
-                f.scheduler(), f.requestContext(), source, reservation);
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()));
-
-        assertTrue((f.requestContext().snapshot().phase() == Phase.OPEN));
-        assertTrue(f.requestContext().getFuture().isDone());
-        assertSame(f.item(), f.requestContext().snapshot().route());
-        verify(f.item().prefillEndpoint(), never()).releaseRequest(any());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void decodeEndDuringAdmissionPreservesTheEarlierCancellationCause(boolean cleanup) {
-        Fixture f = fixture(false);
-        f.scheduler().cancel(f.requestContext(), CancelReason.CLIENT_CANCELLED);
-        if (cleanup) {
-            RequestProtocolTestSupport.decodeRetired(
-                    f.scheduler(), f.requestContext(), f.item().decodeEndpoint(), RESERVATION);
-            SchedulerTestSupport.awaitRequestWork(
-                    org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()));
-        } else {
-            RequestProtocolTestSupport.applyDecodeStatus(
-                    f.scheduler(),
-                    f.requestContext(),
-                    f.item().decodeEndpoint(),
-                    DecodeResources.DecodeRequestStatus.terminal(RESERVATION, null, 0L));
+    void lastWorkerReportArchivesRepositoryAndForgetsCancellationTask() throws Exception {
+        var config = SchedulingTestConfig.newConfig();
+        var service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        var lifecycle =
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        mock(TheoryCacheHitReporter.class));
+        var runtime = SchedulerTestSupport.runtime(lifecycle);
+        var original = runtime.dispatcher;
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9398L);
+            var future = RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+            var endpoint = mock(PrefillEndpoint.class);
+            var route =
+                    SchedulingTestConfig.createRoute(
+                            context,
+                            new Response(),
+                            null,
+                            null,
+                            endpoint,
+                            null,
+                            null,
+                            System.currentTimeMillis());
+            RequestProtocolTestSupport.bind(
+                    lifecycle, new RequestProtocolTestSupport.Registered(route, future));
+            var cancellations = mock(EngineRequestCanceller.class);
+            SchedulerTestServices.setDependency(runtime, "dispatcher", cancellations);
+            WorkerEventTestSupport.publish(
+                    lifecycle,
+                    context,
+                    new WorkerEventTestSupport.RequestEvent(
+                            route,
+                            null,
+                            RoleType.PDFUSION,
+                            endpoint,
+                            RequestEventType.COMPLETED,
+                            0L,
+                            "finished",
+                            System.currentTimeMillis()));
+            RequestProtocolTestSupport.awaitCondition(
+                    () -> runtime.requests().findArchived("9398", RequestPhase.GENERATION) != null);
+            assertEquals(RequestContext.Phase.CLOSED, context.phase());
+            verify(cancellations).remove(route);
+        } finally {
+            SchedulerTestServices.setDependency(runtime, "dispatcher", original);
+            SchedulerTestSupport.shutdown(runtime);
         }
-        assertFalse((stage(f.requestContext()) == Stage.FINISHED));
-        assertFalse(f.requestContext().getFuture().isDone());
-        f.admission()
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(f.admission(), null);
-        assertEquals(
-                RequestState.State.CANCELLED,
-                RequestState.from(f.requestContext().snapshot()).state());
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()));
-        assertTrue((stage(f.requestContext()) == Stage.FINISHED));
-        assertFalse(
-                RequestProtocolTestSupport.awaitResult(f.requestContext().getFuture()).isSuccess());
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 2, 3, 4, 5})
-    void transientTerminalTimerFailureRetriesAfterActualResourceSettlement(int failures) {
-        Fixture f = fixture(true, true);
-        var prefillRegistration = f.item().prefillRegistration();
-        var context = f.requestContext();
-        WorkerEventTestSupport.record(
-                context,
-                new WorkerEventTestSupport.RequestEvent(
-                        f.item(),
-                        null,
-                        null,
-                        null,
-                        org.flexlb.worker.endpoint.RequestEventType.REMOTE_CLEANED,
-                        0L,
-                        null,
-                        System.currentTimeMillis()));
-        var timer =
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()).deadlines();
-        org.mockito.Mockito.clearInvocations(timer);
-        var expected = new IllegalStateException("timer update failed");
-        var attempts = new java.util.concurrent.atomic.AtomicInteger();
-        var installedRevision =
-                new java.util.concurrent.atomic.AtomicLong(
-                        context.snapshot().deadlines().revision());
-        when(timer.needsUpdate(any(), any()))
-                .thenAnswer(
-                        call -> {
-                            RequestContext owner = call.getArgument(0);
-                            ExpirationTimer.Plan plan = call.getArgument(1);
-                            return f.scheduler().repository.isCurrent(owner)
-                                    && plan.revision() > installedRevision.get();
-                        });
-        doAnswer(
-                        call -> {
-                            if (attempts.incrementAndGet() <= failures) {
-                                throw expected;
-                            }
-                            ExpirationTimer.Plan plan = call.getArgument(1);
-                            installedRevision.accumulateAndGet(plan.revision(), Math::max);
-                            return null;
-                        })
-                .when(timer)
-                .update(any(), any());
-        assertSame(
-                expected,
+    @Test
+    void externalCancelBeforeCommitCompletesWhileSelectionFinishes() {
+        var config = SchedulingTestConfig.newConfig();
+        var service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        var lifecycle =
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        mock(TheoryCacheHitReporter.class));
+        var runtime = SchedulerTestSupport.runtime(lifecycle);
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9401L);
+            var future = RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+            var attempt = RequestProtocolTestSupport.beginAdmission(lifecycle, context);
+            assertNotNull(attempt);
+
+            assertTrue(future.cancel(false));
+            assertTrue(future.isCancelled());
+            assertEquals(RequestState.State.CANCEL_REQUESTED, context.toRequestState().state());
+            assertFalse(context.canPublishRoute(attempt));
+            assertNull(runtime.requests().findArchived("9401", RequestPhase.GENERATION));
+
+            lifecycle.endSelection(attempt);
+            var terminal = runtime.requests().findArchived("9401", RequestPhase.GENERATION);
+            assertNotNull(terminal);
+            assertEquals(RequestState.State.CANCELLED, terminal.state());
+            assertEquals(RequestContext.Phase.CLOSED, context.phase());
+        } finally {
+            SchedulerTestSupport.shutdown(runtime);
+        }
+    }
+
+    @Test
+    void externalFutureOperationUnderContextLockLeavesRequestUnchanged() {
+        var config = SchedulingTestConfig.newConfig();
+        var service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        var lifecycle =
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        mock(TheoryCacheHitReporter.class));
+        var runtime = SchedulerTestSupport.runtime(lifecycle);
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9402L);
+            var future = RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+            synchronized (context) {
+                assertThrows(IllegalStateException.class, () -> future.cancel(false));
                 assertThrows(
                         IllegalStateException.class,
-                        () ->
-                                f.scheduler()
-                                        .closeRequest(
-                                                context,
-                                                new RequestEndEvent(
-                                                        f.item(),
-                                                        EndCause.ROUTE_PUBLICATION_FAILED,
-                                                        org.flexlb.worker.endpoint.StrategyErrorType
-                                                                .DISPATCH_FAILED,
-                                                        "original terminal failure"))));
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()));
-        var original = context.snapshot().endState();
-        assertEquals("original terminal failure", context.snapshot().endDetail());
-        assertTrue(RequestProtocolTestSupport.awaitResult(context.getFuture()).isSuccess());
-        if (failures >= 3) {
-            assertEquals(3, attempts.get(), "one finish wake-up performs at most three attempts");
-            assertEquals(Phase.ENDING, context.snapshot().phase());
-            assertFalse(context.snapshot().notificationsDone());
-            assertNotNull(
-                    context.snapshot().deadlines().inactivity(),
-                    "real pending notification keeps its existing watch");
-            assertSame(context, f.scheduler().repository.findActive(RESERVATION.requestId()));
-            assertNull(
-                    f.scheduler()
-                            .repository
-                            .findTerminal(RESERVATION.requestId(), RequestPhase.GENERATION));
-            verify(f.item().prefillEndpoint(), times(1)).releaseRequest(prefillRegistration);
-            verify(f.item().decodeEndpoint(), times(1)).releaseRequest(RESERVATION);
-            if (failures > 3) {
-                assertSame(
-                        expected,
-                        assertThrows(
-                                IllegalStateException.class,
-                                () -> f.scheduler().closeRequest(context, null)));
-            } else {
-                f.scheduler().closeRequest(context, null);
+                        () -> future.complete(Response.error(StrategyErrorType.DISPATCH_FAILED)));
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> future.completeExceptionally(new IllegalStateException("boom")));
             }
-            SchedulerTestSupport.awaitRequestWork(
-                    org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.scheduler()));
+            assertFalse(future.isDone());
+            assertEquals(RequestState.State.QUEUED, context.toRequestState().state());
+            assertNull(runtime.requests().findArchived("9402", RequestPhase.GENERATION));
+        } finally {
+            SchedulerTestSupport.shutdown(runtime);
         }
-        assertEquals(
-                Phase.CLOSED,
-                context.snapshot().phase(),
-                "recovering notifications finish their existing owner");
-        assertSame(
-                original,
-                context.snapshot().endState(),
-                "retries preserve the frozen outcome and first cause");
-        assertTrue(context.snapshot().notificationsDone());
-        assertNull(context.snapshot().deadlines().inactivity());
-        verify(f.item().prefillEndpoint(), times(1)).releaseRequest(prefillRegistration);
-        verify(f.item().decodeEndpoint(), times(1)).releaseRequest(RESERVATION);
-        verify(timer, times(failures + 1)).update(any(), any());
     }
 
-    private static RequestEvent prefillFailure(Fixture fixture, RoleType role, long observedAtMs) {
-        return new RequestEvent(
-                fixture.item(),
-                RESERVATION,
-                role,
-                null,
-                RequestEventType.FAILED,
-                9L,
-                null,
-                observedAtMs);
-    }
-
-    private static boolean contextFinished(RequestContext context) {
-        return context.snapshot().phase() == Phase.CLOSED;
-    }
-
-    private static Fixture fixture(boolean finishAdmission) {
-        return fixture(finishAdmission, false);
-    }
-
-    private static Fixture fixture(boolean finishAdmission, boolean queueScheduling) {
+    @Test
+    void responseDispatchFailureAfterCommitTriggersRemoteCancelAndCleanup() {
         var config = SchedulingTestConfig.newConfig();
-        config.getRequestLifecycle().setInactivityTimeoutMs(60_000L);
-        RequestContext context =
-                RequestProtocolTestSupport.context(config, Long.parseLong(RESERVATION.requestId()));
-        var publisher = mock(ResponseCompletionExecutor.class);
-        var timer = mock(ExpirationTimer.class);
-        AbstractRequestScheduler requestOwner =
-                RequestProtocolTestSupport.initialize(publisher, context, timer);
-        when(SchedulerTestSupport.engineClient(requestOwner)
-                        .cancelAsync(any(), anyInt(), any(), anyLong()))
-                .thenReturn(
-                        java.util.concurrent.CompletableFuture.completedFuture(
-                                EngineGrpcClient.CancelReply.REQUEST_CLEANED));
-        when(publisher.register()).thenReturn(true);
-        doAnswer(
-                        call -> {
-                            call.<Runnable>getArgument(1).run();
-                            return null;
-                        })
-                .when(publisher)
-                .submit(any(), any());
-        when(publisher.invoke(any()))
+        var requests = new RequestRepository();
+        var timer = new ExpirationTimer(requests, (task, delayMs) -> new CompletableFuture<>());
+        var canceller = mock(EngineRequestCanceller.class);
+        var replyHandlerRef =
+                new AtomicReference<BiConsumer<RequestRoute, EngineGrpcClient.CancelReply>>();
+        when(canceller.cancelRequest(any(), any(), any(), any()))
                 .thenAnswer(
-                        call ->
-                                call.<java.util.function.BooleanSupplier>getArgument(0)
-                                        .getAsBoolean());
-        var prefillServer = new org.flexlb.worker.status.ServerStatus();
-        prefillServer.setServerIp("127.0.0.1");
-        prefillServer.setGrpcPort(8090);
-        RequestRoute item =
-                org.flexlb.balance.schedule.SchedulingTestConfig.createRoute(
-                        context,
-                        new Response(),
-                        prefillServer,
-                        null,
-                        mock(PrefillEndpoint.class),
-                        RequestProtocolTestSupport.decodeEndpoint(),
-                        RESERVATION,
-                        System.currentTimeMillis());
-        SelectionAttempt admission =
-                RequestProtocolTestSupport.beginAdmission(requestOwner, context);
-        assertNotNull(admission);
-        if (finishAdmission) {
-            assertEquals(
-                    org.flexlb.balance.strategy.SelectionResult.Status.SUCCESS,
-                    RequestProtocolTestSupport.commitRoute(
-                            requestOwner,
-                            item,
-                            RequestProtocolTestSupport.publication(() -> true)));
-        } else {
-            context.registerSelectedRoute(admission, item);
+                        inv -> {
+                            replyHandlerRef.set(inv.getArgument(2));
+                            return CompletableFuture.completedFuture(null);
+                        });
+        var responses = new ResponseDispatcher(1);
+        var tracker =
+                new RouteExecutionTracker(
+                        requests,
+                        timer,
+                        canceller,
+                        java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        var lifecycle =
+                new RequestLifecycle(
+                        requests, timer, responses, tracker, mock(TheoryCacheHitReporter.class));
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9403L);
+            var future =
+                    lifecycle.register(
+                            context, StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED, () -> {});
+            var attempt = lifecycle.tryBeginSelection(context);
+            assertNotNull(attempt);
+
+            var endpoint = mock(PrefillEndpoint.class);
+            when(endpoint.acceptsNewRequests()).thenReturn(true);
+            var route =
+                    SchedulingTestConfig.createRoute(
+                            context,
+                            new Response(),
+                            null,
+                            null,
+                            endpoint,
+                            null,
+                            null,
+                            System.currentTimeMillis());
+            var prefillReg = route.prefillRegistration();
+            when(endpoint.confirmSelection(same(prefillReg), any(), anyLong()))
+                    .thenReturn(WorkerEndpoint.CommitStatus.COMMITTED);
+
+            responses.close();
+            var result = lifecycle.commitRoute(attempt, route);
+            assertEquals(RequestLifecycle.RouteCommitResult.Status.COMMITTED, result.status());
+            var completionFailure = assertThrows(CompletionException.class, future::join);
+            assertInstanceOf(RejectedExecutionException.class, completionFailure.getCause());
+            verify(canceller).cancelRequest(same(context), same(route), any(), any());
+            assertNotNull(replyHandlerRef.get());
+
+            replyHandlerRef.get().accept(route, EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+            verify(endpoint).releaseRequest(prefillReg);
+            verify(canceller).remove(route);
+            var terminal = requests.findArchived("9403", RequestPhase.GENERATION);
+            assertNotNull(terminal);
+            assertEquals(RequestState.State.FAILED, terminal.state());
+            assertEquals(RequestContext.Phase.CLOSED, context.phase());
+        } finally {
+            timer.close();
         }
-        return new Fixture(requestOwner, context, item, admission);
     }
 
-    private record Fixture(
-            AbstractRequestScheduler scheduler,
-            RequestContext requestContext,
-            RequestRoute item,
-            SelectionAttempt admission) {}
+    @Test
+    void settleExecutionUpdatesExpirationTimerOutsideContextLock() {
+        var config = SchedulingTestConfig.newConfig();
+        var requests = new RequestRepository();
+        var observedLockHeld = new AtomicBoolean();
+        var scheduleCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var contextRef = new AtomicReference<RequestContext>();
+        var timer =
+                new ExpirationTimer(
+                        requests,
+                        (task, delayMs) -> {
+                            var ctx = contextRef.get();
+                            if (ctx != null && Thread.holdsLock(ctx)) {
+                                observedLockHeld.set(true);
+                            }
+                            scheduleCalls.incrementAndGet();
+                            return new CompletableFuture<>();
+                        });
+        var canceller = mock(EngineRequestCanceller.class);
+        var responses = new ResponseDispatcher(1);
+        var tracker =
+                new RouteExecutionTracker(
+                        requests,
+                        timer,
+                        canceller,
+                        java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        var lifecycle =
+                new RequestLifecycle(
+                        requests, timer, responses, tracker, mock(TheoryCacheHitReporter.class));
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9404L);
+            contextRef.set(context);
+            lifecycle.register(context, StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED, () -> {});
+            var attempt = lifecycle.tryBeginSelection(context);
+            assertNotNull(attempt);
+            var endpoint = mock(PrefillEndpoint.class);
+            var route =
+                    SchedulingTestConfig.createRoute(
+                            context,
+                            new Response(),
+                            null,
+                            null,
+                            endpoint,
+                            null,
+                            null,
+                            System.currentTimeMillis());
+            assertTrue(
+                    context.tryCommitRoute(
+                            attempt,
+                            route,
+                            System.currentTimeMillis(),
+                            0L,
+                            StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
+
+            int before = scheduleCalls.get();
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    tracker, "reconcileEndingExecution", context);
+            assertTrue(scheduleCalls.get() > before);
+            assertFalse(
+                    observedLockHeld.get(),
+                    "ExpirationTimer.update must never run while holding the RequestContext lock");
+        } finally {
+            timer.close();
+            responses.close();
+        }
+    }
+
+    @Test
+    void earlyWorkerCompletedEventBeforeTryCommitRouteIsNotDropped() throws Exception {
+        var config = SchedulingTestConfig.newConfig();
+        var requests = new RequestRepository();
+        var timer = new ExpirationTimer(requests, (task, delayMs) -> new CompletableFuture<>());
+        var canceller = mock(EngineRequestCanceller.class);
+        var responses = new ResponseDispatcher(1);
+        var work = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var tracker = new RouteExecutionTracker(requests, timer, canceller, work);
+        var lifecycle =
+                new RequestLifecycle(
+                        requests, timer, responses, tracker, mock(TheoryCacheHitReporter.class));
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9405L);
+            var future =
+                    lifecycle.register(
+                            context, StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED, () -> {});
+            var attempt = lifecycle.tryBeginSelection(context);
+            assertNotNull(attempt);
+
+            var endpoint = mock(PrefillEndpoint.class);
+            when(endpoint.acceptsNewRequests()).thenReturn(true);
+            var route =
+                    SchedulingTestConfig.createRoute(
+                            context,
+                            new Response(),
+                            null,
+                            null,
+                            endpoint,
+                            null,
+                            null,
+                            System.currentTimeMillis());
+            var prefillReg = route.prefillRegistration();
+            // Simulate Worker reporting COMPLETED right as confirmSelection binds the event sink,
+            // BEFORE commitRoute enters synchronized(ctx) and calls tryCommitRoute.
+            when(endpoint.confirmSelection(same(prefillReg), any(), anyLong()))
+                    .thenAnswer(
+                            inv -> {
+                                var sink =
+                                        (org.flexlb.worker.endpoint.WorkerEventSink)
+                                                inv.getArgument(1);
+                                sink.onWorkerRequestEvent(
+                                        new org.flexlb.worker.endpoint.WorkerRequestEvent(
+                                                prefillReg,
+                                                RoleType.PDFUSION,
+                                                endpoint,
+                                                RequestEventType.COMPLETED,
+                                                0L,
+                                                "early-done",
+                                                System.currentTimeMillis()));
+                                return WorkerEndpoint.CommitStatus.COMMITTED;
+                            });
+
+            var result = lifecycle.commitRoute(attempt, route);
+            assertEquals(RequestLifecycle.RouteCommitResult.Status.COMMITTED, result.status());
+            assertTrue(future.get(2, java.util.concurrent.TimeUnit.SECONDS).isSuccess());
+            var terminal = requests.findArchived("9405", RequestPhase.GENERATION);
+            assertNotNull(
+                    terminal,
+                    "early COMPLETED event arriving between confirmSelection and tryCommitRoute"
+                            + " must archive the request instead of being dropped");
+            assertEquals(RequestState.State.COMPLETED, terminal.state());
+            assertEquals(RequestContext.Phase.CLOSED, context.phase());
+        } finally {
+            timer.close();
+            responses.close();
+            work.close();
+        }
+    }
+
+    @Test
+    void postCommitCancelAndWorkerCompletedRetainsCancelledAndArchivesAfterBothRolesRelease()
+            throws Exception {
+        var config = SchedulingTestConfig.newConfig();
+        var requests = new RequestRepository();
+        var timer = new ExpirationTimer(requests, (task, delayMs) -> new CompletableFuture<>());
+        var canceller = mock(EngineRequestCanceller.class);
+        var responses = new ResponseDispatcher(1);
+        var work = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var tracker = new RouteExecutionTracker(requests, timer, canceller, work);
+        var lifecycle =
+                new RequestLifecycle(
+                        requests, timer, responses, tracker, mock(TheoryCacheHitReporter.class));
+        try {
+            var context = RequestProtocolTestSupport.context(config, 9406L);
+            var future =
+                    lifecycle.register(
+                            context, StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED, () -> {});
+            var attempt = lifecycle.tryBeginSelection(context);
+            assertNotNull(attempt);
+
+            var prefill = mock(PrefillEndpoint.class);
+            var decode = mock(DecodeEndpoint.class);
+            when(prefill.acceptsNewRequests()).thenReturn(true);
+            when(decode.acceptsNewRequests()).thenReturn(true);
+            when(decode.registrationState(any()))
+                    .thenReturn(
+                            org.flexlb.worker.endpoint.DecodeResources.RegistrationState
+                                    .UNCONFIRMED);
+            when(prefill.releaseRequest(any())).thenReturn(true);
+            when(decode.releaseRequest(any())).thenReturn(true);
+            var decodeReg = new DecodeEndpoint.RequestRegistration(2L, "9406");
+            var route =
+                    SchedulingTestConfig.createRoute(
+                            context,
+                            new Response(),
+                            null,
+                            null,
+                            prefill,
+                            decode,
+                            decodeReg,
+                            System.currentTimeMillis());
+            when(prefill.confirmSelection(any(), any(), anyLong()))
+                    .thenReturn(WorkerEndpoint.CommitStatus.COMMITTED);
+            when(decode.confirmSelection(any(), any()))
+                    .thenReturn(WorkerEndpoint.CommitStatus.COMMITTED);
+
+            var result = lifecycle.commitRoute(attempt, route);
+            assertEquals(RequestLifecycle.RouteCommitResult.Status.COMMITTED, result.status());
+            assertTrue(future.get(2, java.util.concurrent.TimeUnit.SECONDS).isSuccess());
+
+            // Client cancels after commit; Decode then reports COMPLETED before Prefill releases.
+            var cancelState = lifecycle.cancel(context, CancelReason.CLIENT_CANCELLED);
+            assertEquals(RequestState.State.CANCELLED, cancelState.state());
+            tracker.onWorkerRequestEvent(
+                    context,
+                    route,
+                    new org.flexlb.worker.endpoint.WorkerRequestEvent(
+                            decodeReg,
+                            RoleType.DECODE,
+                            decode,
+                            RequestEventType.COMPLETED,
+                            0L,
+                            "done",
+                            System.currentTimeMillis()));
+            assertEquals(
+                    RequestState.State.CANCELLED,
+                    context.toRequestState().state(),
+                    "late COMPLETED must not overwrite CANCELLED end state");
+            assertNull(
+                    requests.findArchived("9406", RequestPhase.GENERATION),
+                    "request must not archive before Prefill also releases");
+
+            // Once Prefill releases, request archives as CANCELLED and releases both endpoints.
+            tracker.onWorkerRequestEvent(
+                    context,
+                    route,
+                    new org.flexlb.worker.endpoint.WorkerRequestEvent(
+                            route.prefillRegistration(),
+                            RoleType.PREFILL,
+                            prefill,
+                            RequestEventType.COMPLETED,
+                            0L,
+                            "prefill-done",
+                            System.currentTimeMillis()));
+            var terminal = requests.findArchived("9406", RequestPhase.GENERATION);
+            assertNotNull(terminal);
+            assertEquals(RequestState.State.CANCELLED, terminal.state());
+            assertEquals(RequestContext.Phase.CLOSED, context.phase());
+        } finally {
+            timer.close();
+            responses.close();
+            work.close();
+        }
+    }
 }

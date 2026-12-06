@@ -10,7 +10,6 @@ import org.flexlb.config.service.ModelMetaConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.util.metrics.NoOpFlexMonitor;
 import org.flexlb.worker.cache.WorkerCacheUpdateResult;
-import org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.status.ServiceMetricsReporter;
 import org.flexlb.worker.status.WorkerStatus;
@@ -158,7 +157,7 @@ class SelectionPerformanceTest {
         return new RequestRouteSelector(
                 registry,
                 new CostBasedPrefillStrategy(service, registry, cache, metrics),
-                new DecodeStrategy(service, new AdmissionCapacity(1000, 100), registry),
+                new DecodeStrategy(service, registry),
                 new VitStrategy(
                         org.mockito.Mockito.mock(org.flexlb.cache.VitWorkerCacheManager.class),
                         registry),

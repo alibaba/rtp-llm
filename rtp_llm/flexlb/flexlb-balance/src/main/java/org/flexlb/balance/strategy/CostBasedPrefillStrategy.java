@@ -12,6 +12,7 @@ import org.flexlb.worker.endpoint.PrefillEndpoint;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 import static com.google.common.math.LongMath.saturatedAdd;
 
@@ -21,6 +22,7 @@ import static com.google.common.math.LongMath.saturatedAdd;
 public class CostBasedPrefillStrategy extends PrefillSelectionStrategy {
     private final PrefillTimePredictor predictor;
     private final AtomicLong nextWorker = new AtomicLong();
+
     private final boolean cacheFirst;
     private final double minimumHitPercent;
 
@@ -40,6 +42,25 @@ public class CostBasedPrefillStrategy extends PrefillSelectionStrategy {
     @Override
     public java.util.Optional<Selection> chooseBest(
             Request request, String group, List<PrefillEndpoint> inputs, CacheMatchResult matches) {
+        return chooseBest(request, group, inputs, matches, null);
+    }
+
+    @Override
+    protected java.util.Optional<Selection> chooseBestForAssignment(
+            Request request,
+            String group,
+            List<PrefillEndpoint> inputs,
+            CacheMatchResult matches,
+            Predicate<String> skipGroup) {
+        return chooseBest(request, group, inputs, matches, skipGroup);
+    }
+
+    private java.util.Optional<Selection> chooseBest(
+            Request request,
+            String group,
+            List<PrefillEndpoint> inputs,
+            CacheMatchResult matches,
+            Predicate<String> skipGroup) {
         int groupSize = inputs.size();
         if (group != null) {
             groupSize = 0;
@@ -63,16 +84,20 @@ public class CostBasedPrefillStrategy extends PrefillSelectionStrategy {
         boolean noCacheMatches = matches == null || matches.hostMatches().isEmpty();
         for (int index = 0; index < inputs.size(); index++) {
             var input = inputs.get((offset + index) % inputs.size());
-            if (group != null && !group.equals(input.getStatus().getGroup())) continue;
+            String workerGroup = input.getStatus().getGroup();
+            if (group != null && !group.equals(workerGroup)) continue;
+            if (group == null && skipGroup != null && skipGroup.test(workerGroup)) continue;
             var snapshot = input.selectionSnapshot();
-            if (snapshot.admissionBlocked()) continue;
+            if (!snapshot.acceptingRequests() || snapshot.admissionBlocked()) continue;
             var estimate = estimate(request, input, matches);
             long inputTokens = estimate.inputTokens();
             long routingHit = estimate.routingHitTokens();
             long cacheHit = estimate.hitTokens();
             long computeTokens = estimate.computeTokens();
             maximumRoutingHit = Math.max(maximumRoutingHit, routingHit);
-            long work = saturatedAdd(snapshot.computeTokens(), computeTokens);
+            long existingWork =
+                    saturatedAdd(snapshot.computeTokens(), input.plannedComputeTokens());
+            long work = saturatedAdd(existingWork, computeTokens);
             double cost = predictor.score(work);
             long cacheRank =
                     cacheFirst
@@ -89,8 +114,7 @@ public class CostBasedPrefillStrategy extends PrefillSelectionStrategy {
                 bestCost = cost;
             }
             // With no cache hits, idle work reaches the lowest possible default score.
-            if (noCacheMatches && predictor.usesDefaultFormula() && snapshot.computeTokens() == 0L)
-                break;
+            if (noCacheMatches && predictor.usesDefaultFormula() && existingWork == 0L) break;
         }
         if (best == null) return java.util.Optional.empty();
         var snapshot = best.snapshot();

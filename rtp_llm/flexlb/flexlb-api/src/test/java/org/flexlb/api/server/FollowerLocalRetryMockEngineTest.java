@@ -10,7 +10,7 @@ import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.master.MasterStatusService;
 import org.flexlb.mock.FlexLBMockTestBase;
 import org.junit.jupiter.api.Timeout;
@@ -35,7 +35,7 @@ class FollowerLocalRetryMockEngineTest extends FlexLBMockTestBase {
     @ValueSource(strings = {"NOT_MASTER", "SHUTDOWN", "DEAD_BEFORE_CONNECT", "UNRESOLVABLE_HOST"})
     @Timeout(value = 20, unit = TimeUnit.SECONDS)
     void followerRecoveryReturnsOneRouteWithoutBatchSubmission(String failure) throws Exception {
-        AbstractRequestScheduler remoteRoutes = mock(AbstractRequestScheduler.class);
+        RequestLifecycle remoteRoutes = mock(RequestLifecycle.class);
         try (Node oldMaster = new Node("10.0.0.1", remoteRoutes);
                 Node follower = new Node("10.0.0.2", scheduler);
                 var deadAddress = java.nio.channels.SocketChannel.open()) {
@@ -95,7 +95,7 @@ class FollowerLocalRetryMockEngineTest extends FlexLBMockTestBase {
                 assertTrue(response.getServerStatusCount() > 0);
                 assertEquals(0, mockPrefillWorker.getEnqueueCount());
                 assertEquals(0, mockDecodeWorker.getEnqueueCount());
-                verify(remoteRoutes, never()).submit(any());
+                verify(remoteRoutes, never()).register(any(), any(), any());
             } finally {
                 frontend.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
             }
@@ -112,7 +112,7 @@ class FollowerLocalRetryMockEngineTest extends FlexLBMockTestBase {
         final FlexlbServiceImpl service;
         final Server server;
 
-        Node(String identity, AbstractRequestScheduler routes) throws Exception {
+        Node(String identity, RequestLifecycle routes) throws Exception {
             when(leadership.isNeedConsistency()).thenReturn(true);
             when(leadership.isMaster()).thenReturn(false);
             when(leadership.getLocalHostIp()).thenReturn(identity);

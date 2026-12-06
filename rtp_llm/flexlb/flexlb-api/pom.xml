@@ -176,7 +176,7 @@
                             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
                             --add-opens java.base/java.nio=ALL-UNNAMED
                             --add-opens java.base/sun.nio.ch=ALL-UNNAMED
-                            --add-opens java.instrument/sun.instrument=ALL-UNNAMED -Xms8g -Xmx8g</argLine>
+                            --add-opens java.instrument/sun.instrument=ALL-UNNAMED -Xms8g -Xmx8g -XX:ActiveProcessorCount=16 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2</argLine>
               <reportsDirectory
               >${project.build.directory}/surefire-reports/route-performance</reportsDirectory>
             </configuration>

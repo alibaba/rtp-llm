@@ -66,7 +66,7 @@ class RequestOrchestratorsTest {
         var failure =
                 assertThrows(
                         IllegalStateException.class, () -> SchedulerTestSupport.shutdown(runtime));
-        assertEquals("unsettled requests at shutdown: 1", failure.getMessage());
+        assertEquals("remaining active requests at shutdown: 1", failure.getMessage());
     }
 
     @Test
@@ -227,7 +227,7 @@ class RequestOrchestratorsTest {
         when(service.loadBalanceConfig()).thenReturn(SchedulingTestConfig.newConfig());
         var first = new IllegalStateException("records");
         var second = new IllegalStateException("orphans");
-        doThrow(first).when(requests).expireTerminalRecords(anyLong());
+        doThrow(first).when(requests).expireArchivedRecords(anyLong());
         var endpoints = mock(EndpointRegistry.class);
         doThrow(second)
                 .when(endpoints)
@@ -250,7 +250,7 @@ class RequestOrchestratorsTest {
                             throw failure;
                         })
                 .when(requests)
-                .expireTerminalRecords(anyLong());
+                .expireArchivedRecords(anyLong());
         var runtime = maintenanceRuntime(requests, mock(EndpointRegistry.class), service);
         var reported =
                 assertThrows(IllegalStateException.class, () -> runtime.maintainExpiration());
@@ -284,7 +284,7 @@ class RequestOrchestratorsTest {
 
         var order = inOrder(service, requests, endpoints);
         order.verify(requests).isClosed();
-        order.verify(requests).expireTerminalRecords(-9_000L);
+        order.verify(requests).expireArchivedRecords(-9_000L);
         order.verify(endpoints)
                 .evictExpiredOrphans(
                         org.mockito.ArgumentMatchers.eq(10_000L),
@@ -310,13 +310,13 @@ class RequestOrchestratorsTest {
                                 org.mockito.Mockito.mock(EngineGrpcClient.class),
                                 () -> Long.MIN_VALUE));
         runtime.maintainExpiration();
-        org.mockito.Mockito.verify(requests).expireTerminalRecords(Long.MIN_VALUE);
+        org.mockito.Mockito.verify(requests).expireArchivedRecords(Long.MIN_VALUE);
         org.mockito.Mockito.clearInvocations(requests, service, endpoints);
         when(requests.isClosed()).thenReturn(true);
         runtime.maintainExpiration();
         org.mockito.Mockito.verifyNoInteractions(service, endpoints);
         org.mockito.Mockito.verify(requests, org.mockito.Mockito.never())
-                .expireTerminalRecords(anyLong());
+                .expireArchivedRecords(anyLong());
     }
 
     private static SchedulerTestServices runtime(

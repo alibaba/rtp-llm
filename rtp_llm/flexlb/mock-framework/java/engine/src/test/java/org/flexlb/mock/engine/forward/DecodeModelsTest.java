@@ -11,7 +11,7 @@ class DecodeModelsTest {
     @Test void gaussianOutputUsesRelativeSpreadAndStableRequestSeeds() throws Exception {
         var compute = ComputeModel.fromJson(new ObjectMapper().readTree("""
             {"forward":{"expression":"1"},"output":{"mean_tokens":1000,"stddev_percent":10,"seed":42}}
-            """));
+            """), java.util.Map.of());
         double sum = 0, squares = 0;
         for (int i = 0; i < 10000; i++) {
             String key = "r" + i;

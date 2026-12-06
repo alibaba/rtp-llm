@@ -113,7 +113,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -149,7 +149,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -168,7 +168,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -213,9 +213,9 @@ class EngineAddressResolverTest {
         resolver.subscribe(cacheListener);
         resolver.subscribe(grpcListener);
 
-        ArgumentCaptor<List<org.flexlb.worker.status.WorkerHost>> grpcHosts =
+        ArgumentCaptor<List<org.flexlb.worker.rpc.WorkerHost>> grpcHosts =
                 ArgumentCaptor.forClass(List.class);
-        ArgumentCaptor<List<org.flexlb.worker.status.WorkerHost>> cacheHosts =
+        ArgumentCaptor<List<org.flexlb.worker.rpc.WorkerHost>> cacheHosts =
                 ArgumentCaptor.forClass(List.class);
         verify(grpcListener).onAddressUpdate(grpcHosts.capture());
         verify(cacheListener).onAddressUpdate(cacheHosts.capture());
@@ -265,7 +265,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -284,7 +284,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -300,7 +300,7 @@ class EngineAddressResolverTest {
                                         hosts.size() == 2
                                                 && hosts.stream()
                                                         .map(
-                                                                org.flexlb.worker.status.WorkerHost
+                                                                org.flexlb.worker.rpc.WorkerHost
                                                                         ::getIpPort)
                                                         .toList()
                                                         .containsAll(
@@ -362,11 +362,8 @@ class EngineAddressResolverTest {
     }
 
     private void assertWorkerHost(
-            org.flexlb.worker.status.WorkerHost host,
-            String ip,
-            int grpcPort,
-            int workerStatusPort) {
-        assertInstanceOf(org.flexlb.worker.status.WorkerHost.class, host);
+            org.flexlb.worker.rpc.WorkerHost host, String ip, int grpcPort, int workerStatusPort) {
+        assertInstanceOf(org.flexlb.worker.rpc.WorkerHost.class, host);
         assertEquals(ip, host.getIp());
         assertEquals(grpcPort, host.getGrpcPort());
         assertEquals(workerStatusPort, host.getWorkerStatusPort());

@@ -12,8 +12,8 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.config.service.ServiceRoute;
 import org.flexlb.config.service.WorkerDiscoveryEndpoint;
 import org.flexlb.worker.cache.CacheStatus;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 

@@ -1,5 +1,7 @@
 package org.flexlb.balance.schedule;
 
+import org.flexlb.worker.endpoint.StrategyErrorType;
+
 /**
  * Defines replaceable scheduling decisions and triggers.
  */
@@ -16,6 +18,19 @@ public interface RequestScheduler extends AutoCloseable {
     void scheduleRequest(RequestContext request);
 
     /**
+     * Remove this exact request from any scheduler-owned waiting queues. Implementations that hold
+     * pending requests subscribe via {@link RequestLifecycle#addPendingEndListener}.
+     */
+    default void removeRequest(RequestContext request) {}
+
+    /**
+     * Error code reported when a scheduling deadline expires before route commit.
+     */
+    default StrategyErrorType schedulingTimeoutError() {
+        return StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED;
+    }
+
+    /**
      * Number of queued requests not yet handed to delivery; immediate schedulers report zero.
      */
     default int queuedRequestCount() {
@@ -28,6 +43,11 @@ public interface RequestScheduler extends AutoCloseable {
     default int blockedRequestCount() {
         return 0;
     }
+
+    /**
+     * Rejects shutdown calls from threads executing scheduler-owned work before draining starts.
+     */
+    default void checkShutdownThread() {}
 
     /**
      * Stop producing scheduling work and cancel owned timers; do not close shared facilities.

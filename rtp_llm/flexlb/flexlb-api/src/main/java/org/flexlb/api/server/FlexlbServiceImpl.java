@@ -11,13 +11,13 @@ import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Request;
-import org.flexlb.balance.request.RequestRoutingService;
 import org.flexlb.balance.request.Response;
 import org.flexlb.balance.requestlog.PvLogData;
 import org.flexlb.balance.schedule.CancelReason;
 import org.flexlb.balance.schedule.RequestContext;
 import org.flexlb.balance.schedule.RequestPhase;
 import org.flexlb.balance.schedule.RequestRepository;
+import org.flexlb.balance.schedule.RequestRoutingService;
 import org.flexlb.balance.schedule.RequestState;
 import org.flexlb.balance.schedule.SchedulingMetadata;
 import org.flexlb.balance.trace.FlexlbTrace;
@@ -127,8 +127,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             context = buildContext(request);
             serviceMetricsReporter.reportArriveDelayTime(
                     context.getRequest().getRequestTimeMs(),
-                    context.getTiming().grpcReceivedAtMs(),
-                    context.getTiming().startedAtMs());
+                    context.telemetry().timing().grpcReceivedAtMs(),
+                    context.telemetry().timing().startedAtMs());
             boolean shouldForward = masterStatusView.shouldForwardToMaster();
             if (!shouldForward) {
                 ScheduleOrigin origin =
@@ -230,6 +230,18 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         FlexlbScheduleProtocol.FlexlbCancelResponsePB localResponse;
         try {
             localResponse = cancelLocally(request);
+        } catch (InvalidScheduleRequestException invalid) {
+            try {
+                failCancel(
+                        Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()),
+                        responseObserver);
+            } catch (Exception completionError) {
+                Logger.warn(
+                        "FlexlbService.cancel error completion failed, request_id={}",
+                        ScheduleRequestId.parse(request),
+                        completionError);
+            }
+            return;
         } catch (Exception error) {
             Logger.error(
                     "FlexlbService.cancel error, request_id={}",
@@ -473,7 +485,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                                     originalMaster,
                                     FlexlbScheduleProtocol.CancelReasonPB
                                             .CANCEL_REASON_CLIENT_CANCELLED,
-                                    context.getTraceContext()));
+                                    context.telemetry().traceContext()));
         }
         var response = forwardResult.response();
         ScheduleOrigin origin = ScheduleOrigin.FORWARDED_TO_MASTER;
@@ -647,12 +659,11 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void cancelUndeliveredRoute(RequestContext exact) {
-        if (exact == null || exact.getRequestScheduler() == null) {
+        if (exact == null) {
             return;
         }
         try {
-            exact.getRequestScheduler()
-                    .cancel(exact, org.flexlb.balance.schedule.CancelReason.CLIENT_CANCELLED);
+            requestEntry.cancel(exact, org.flexlb.balance.schedule.CancelReason.CLIENT_CANCELLED);
         } catch (Exception error) {
             Logger.warn(
                     "FlexlbService.schedule cancellation failed, request_id={}",
@@ -712,7 +723,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                 serverLatencyRecorder.recordCompletion(ctx, System.nanoTime());
             } finally {
                 if (ctx != null) {
-                    ctx.finishRequestTiming();
+                    ctx.telemetry().finishRequestTiming();
                     logPvRecord(ctx, response, origin);
                 }
             }
@@ -723,13 +734,13 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                         response.getSuccess(),
                         ctx.getRequest().getSeqLen(),
                         ctx.getRequest().getCacheKeyBlockSize(),
-                        ctx.getRequestMessageBytes());
+                        ctx.telemetry().requestMessageBytes());
             }
             var outcome = ctx.getResponse();
             if (outcome != null) {
                 serviceMetricsReporter.reportBalancingService(
                         outcome.getCode(),
-                        System.currentTimeMillis() - ctx.getTiming().startedAtMs());
+                        System.currentTimeMillis() - ctx.telemetry().timing().startedAtMs());
                 if (outcome.getServerStatus() != null) {
                     for (var server : outcome.getServerStatus()) {
                         if (server != null && server.getRole() != null) {
@@ -759,7 +770,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             // Forwarded responses need not populate ctx.response. The wire
             // response is the result actually delivered to this caller.
             io.opentelemetry.context.Context traceContext =
-                    ctx == null ? entryTraceContext() : ctx.getTraceContext();
+                    ctx == null ? entryTraceContext() : ctx.telemetry().traceContext();
             FlexlbTrace.setScheduleAttribute(
                     traceContext, FlexlbTrace.SCHEDULE_CODE, (long) response.getCode());
             if (response.getSuccess()) {
@@ -787,8 +798,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                 FlexlbTrace.setScheduleDuration(
                         traceContext,
                         FlexlbTrace.ROUTE_SUBMIT_MS,
-                        ctx.getTiming().startedNanos(),
-                        ctx.getTiming().routeCommitStartedNanos());
+                        ctx.telemetry().timing().startedNanos(),
+                        ctx.telemetry().timing().routeCommitStartedNanos());
             }
         } catch (Throwable ignored) {
             // Telemetry must not suppress response publication or cancellation reconciliation.
@@ -856,7 +867,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             RequestContext ctx, FlexlbScheduleProtocol.FlexlbScheduleResponsePB response) {
         try {
             long now = System.currentTimeMillis();
-            long latencyMs = now - ctx.getTiming().startedAtMs();
+            long latencyMs = now - ctx.telemetry().timing().startedAtMs();
             boolean success = response.getSuccess();
             String result = success ? "success" : "error_" + response.getCode();
             requestSchedulerReporter.reportScheduleLatency(ctx.getPriority(), result, latencyMs);
@@ -888,8 +899,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                 ctx.getRequest().getSeqLen(),
                 ctx.getRequest().getMaxNewTokens(),
                 ctx.getRequestExpiresAtMs(),
-                ctx.getPreemptionStatistics().cost(),
-                ctx.getPreemptionStatistics().requestCount(),
+                ctx.telemetry().preemptionStatistics().cost(),
+                ctx.telemetry().preemptionStatistics().requestCount(),
                 selectedPrefill,
                 selectedDecode,
                 success ? "" : response.getErrorMessage(),
@@ -1157,16 +1168,19 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         return switch (phase) {
             case REQUEST_PHASE_ENCODER -> RequestPhase.ENCODER;
             case REQUEST_PHASE_GENERATION, REQUEST_PHASE_UNSPECIFIED -> RequestPhase.GENERATION;
-            default -> throw new IllegalArgumentException("Unsupported request phase: " + phase);
+            default ->
+                    throw new InvalidScheduleRequestException(
+                            "Unsupported request phase: " + phase);
         };
     }
 
     private RequestContext buildContext(FlexlbScheduleProtocol.FlexlbScheduleRequestPB pb) {
         RequestContext ctx = new RequestContext(config);
-        ctx.setRequestMessageBytes(GrpcServerTimingInterceptor.getRequestMessageBytes());
-        ctx.recordRequestArrival(pb.getRequestTimeMs());
-        ctx.setTraceContext(entryTraceContext());
-        Span span = Span.fromContext(ctx.getTraceContext());
+        ctx.telemetry()
+                .setRequestMessageBytes(GrpcServerTimingInterceptor.getRequestMessageBytes());
+        ctx.telemetry().recordRequestArrival(pb.getRequestTimeMs());
+        ctx.telemetry().setTraceContext(entryTraceContext());
+        Span span = Span.fromContext(ctx.telemetry().traceContext());
         FlexlbTrace.setRequestAttributes(span, ScheduleRequestId.parse(pb));
         FlexlbTrace.setAttribute(span, FlexlbTrace.SCHEDULE_PRIORITY, (long) pb.getPriority());
 
@@ -1228,7 +1242,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         // admission through delivery acknowledgement. DIRECT never queues and
         // therefore has no scheduling timeout. The scheduler separately installs
         // inactivity tracking from requestLifecycle.request.timeoutMs in both modes.
-        long requestExpiresAtMs = config.resolveExpiresAtMs(ctx.getTiming().startedAtMs());
+        long requestExpiresAtMs = config.resolveExpiresAtMs(ctx.telemetry().timing().startedAtMs());
         int defaultPriority = config.defaultPriority();
         SchedulingMetadata schedulingMetadata =
                 SchedulingMetadata.of(
@@ -1246,9 +1260,10 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         // Capture gRPC server entry time from interceptor context for delay metric splitting
         Long grpcEntryTime = GrpcServerTimingInterceptor.get();
         Long grpcEntryNanos = GrpcServerTimingInterceptor.getNanos();
-        ctx.recordGrpcArrival(
-                grpcEntryTime == null ? 0L : grpcEntryTime,
-                grpcEntryNanos == null ? 0L : grpcEntryNanos);
+        ctx.telemetry()
+                .recordGrpcArrival(
+                        grpcEntryTime == null ? 0L : grpcEntryTime,
+                        grpcEntryNanos == null ? 0L : grpcEntryNanos);
 
         return ctx;
     }

@@ -3,11 +3,13 @@ package org.flexlb.api;
 import lombok.extern.slf4j.Slf4j;
 import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.server.FlexlbGrpcServer;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.ExpirationTimer;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRepository;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor;
+import org.flexlb.balance.schedule.RequestScheduler;
+import org.flexlb.balance.schedule.ResponseDispatcher;
+import org.flexlb.balance.schedule.RouteExecutionTracker;
 import org.flexlb.master.MasterStatusService;
 import org.flexlb.util.ApplicationWarmupState;
 import org.flexlb.util.Failures;
@@ -37,12 +39,14 @@ import java.util.concurrent.TimeUnit;
 public class ApplicationLifecycle implements ApplicationContextAware {
     private static final long DEFAULT_WARM_UP_WAIT_MS = 3_000L;
 
-    private final AbstractRequestScheduler scheduling;
+    private final RequestScheduler scheduler;
+    private final RequestLifecycle lifecycle;
+    private final RouteExecutionTracker executions;
     private final RequestRepository requests;
     private final ExecutorService requestWork;
     private final ExpirationTimer deadlines;
     private final EngineRequestCanceller engineRequestCanceller;
-    private final ResponseCompletionExecutor responses;
+    private final ResponseDispatcher responses;
     private final EndpointRegistry endpoints;
     private final MasterStatusService consistency;
     private final FlexlbGrpcServer grpcServer;
@@ -64,12 +68,14 @@ public class ApplicationLifecycle implements ApplicationContextAware {
             ApiMetricsReporter reporter,
             Environment environment,
             ApplicationWarmupState warmupState,
-            AbstractRequestScheduler scheduling,
+            RequestScheduler scheduler,
+            RequestLifecycle lifecycle,
+            RouteExecutionTracker executions,
             RequestRepository requests,
             @Qualifier("requestWorkExecutor") ExecutorService requestWork,
             ExpirationTimer deadlines,
             EngineRequestCanceller engineRequestCanceller,
-            ResponseCompletionExecutor responses,
+            ResponseDispatcher responses,
             EndpointRegistry endpoints) {
         this(
                 consistency,
@@ -77,7 +83,9 @@ public class ApplicationLifecycle implements ApplicationContextAware {
                 reporter,
                 environment,
                 warmupState,
-                scheduling,
+                scheduler,
+                lifecycle,
+                executions,
                 requests,
                 requestWork,
                 deadlines,
@@ -93,15 +101,19 @@ public class ApplicationLifecycle implements ApplicationContextAware {
             ApiMetricsReporter reporter,
             Environment environment,
             ApplicationWarmupState warmupState,
-            AbstractRequestScheduler scheduling,
+            RequestScheduler scheduler,
+            RequestLifecycle lifecycle,
+            RouteExecutionTracker executions,
             RequestRepository requests,
             ExecutorService requestWork,
             ExpirationTimer deadlines,
             EngineRequestCanceller engineRequestCanceller,
-            ResponseCompletionExecutor responses,
+            ResponseDispatcher responses,
             EndpointRegistry endpoints,
             long warmUpWaitMs) {
-        this.scheduling = java.util.Objects.requireNonNull(scheduling);
+        this.scheduler = java.util.Objects.requireNonNull(scheduler);
+        this.lifecycle = java.util.Objects.requireNonNull(lifecycle);
+        this.executions = java.util.Objects.requireNonNull(executions);
         this.requests = requests;
         this.requestWork = requestWork;
         this.deadlines = deadlines;
@@ -167,7 +179,8 @@ public class ApplicationLifecycle implements ApplicationContextAware {
     }
 
     public boolean offline() {
-        scheduling.checkShutdownThread();
+        scheduler.checkShutdownThread();
+        lifecycle.checkShutdownThread();
         return closeApplication();
     }
 
@@ -217,25 +230,26 @@ public class ApplicationLifecycle implements ApplicationContextAware {
         requests.stopAccepting();
         Throwable failure = Failures.run(null, () -> requests.awaitResponses(deadlineNanos));
         requests.closeRegistration();
-        failure = Failures.run(failure, scheduling::stopAndCancelRequests);
+        failure = Failures.run(failure, scheduler::close);
+        failure = Failures.run(failure, lifecycle::cancelActiveRequestsOnShutdown);
         failure = Failures.run(failure, engineRequestCanceller::awaitStops);
-        failure = Failures.run(failure, scheduling::awaitRequestWork);
+        failure = Failures.run(failure, executions::awaitWork);
         failure = Failures.run(failure, endpoints::close);
         failure = Failures.run(failure, engineRequestCanceller::awaitStops);
         failure = Failures.run(failure, deadlines::close);
-        failure = Failures.run(failure, scheduling::awaitRequestWork);
-        failure = Failures.run(failure, scheduling::closeRemainingRequestsOnShutdown);
-        failure = Failures.run(failure, scheduling::awaitRequestWork);
+        failure = Failures.run(failure, executions::awaitWork);
+        failure = Failures.run(failure, lifecycle::closeRemainingRequestsOnShutdown);
+        failure = Failures.run(failure, executions::awaitWork);
         failure = Failures.run(failure, engineRequestCanceller::awaitStops);
         failure = Failures.run(failure, requestWork::close);
         failure = Failures.run(failure, responses::close);
-        failure = Failures.run(failure, scheduling::throwIfRequestFailed);
+        failure = Failures.run(failure, lifecycle::throwIfRequestFailed);
         if (requests.liveRequestCount() != 0)
             failure =
                     Failures.append(
                             failure,
                             new IllegalStateException(
-                                    "unsettled requests at shutdown: "
+                                    "remaining active requests at shutdown: "
                                             + requests.liveRequestCount()));
         Failures.rethrow(failure, "application scheduling shutdown failed");
     }

@@ -79,7 +79,7 @@ public final class ExpirationTimer implements AutoCloseable {
      */
     void update(RequestContext context, Plan plan) {
         Objects.requireNonNull(plan);
-        if (context.snapshot().requestId() == null || !needsUpdate(context, plan)) {
+        if (!context.isRegistered() || !needsUpdate(context, plan)) {
             return;
         }
         List<Handle> start = new ArrayList<>(3);
@@ -123,7 +123,7 @@ public final class ExpirationTimer implements AutoCloseable {
     }
 
     /**
-     * Archive drops infrastructure ownership after the terminal record's atomic directory commit.
+     * Cancels and drops timer handles once the request's archived state is committed.
      */
     void remove(RequestContext context) {
         Slot removed = slots.get(context);
@@ -237,7 +237,7 @@ public final class ExpirationTimer implements AutoCloseable {
         return interrupted;
     }
 
-    public enum Kind {
+    enum Kind {
         REQUEST,
         VISIBILITY,
         INACTIVITY
@@ -246,8 +246,8 @@ public final class ExpirationTimer implements AutoCloseable {
     /**
      * Identifies one request deadline by kind, version and absolute firing time.
      */
-    public record Token(RequestContext owner, Kind kind, long version, long atMs) {
-        public Token {
+    record Token(RequestContext owner, Kind kind, long version, long atMs) {
+        Token {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(kind);
             if (version <= 0L || atMs <= 0L) {
@@ -259,7 +259,7 @@ public final class ExpirationTimer implements AutoCloseable {
     /**
      * Retains exact unchanged deadline tokens while revising deadlines that need rescheduling.
      */
-    public record Plan(long revision, Token request, Token visibility, Token inactivity) {
+    record Plan(long revision, Token request, Token visibility, Token inactivity) {
         /**
          * Keep unchanged tokens exact, and keep the earlier activity recheck already scheduled.
          */
@@ -353,8 +353,9 @@ public final class ExpirationTimer implements AutoCloseable {
                 registrations++;
             }
             try {
-                if (requests.isCurrent(token.owner())) {
-                    token.owner().getRequestScheduler().onDeadline(token, clock.getAsLong());
+                var owner = requests.ownerOf(token.owner());
+                if (owner != null) {
+                    owner.onDeadline(token, clock.getAsLong());
                 }
             } finally {
                 endRegistration();

@@ -29,16 +29,14 @@ class EngineRequestCancellerTest {
         var context = mock(RequestContext.class, RETURNS_DEEP_STUBS);
         var route = mock(RequestRoute.class, RETURNS_DEEP_STUBS);
         var cleaned = new AtomicBoolean();
-        when(route.ctx()).thenReturn(context);
         when(route.prefillEndpoint().getIp()).thenReturn("127.0.0.1");
         when(route.prefillEndpoint().getGrpcPort()).thenReturn(9080);
         when(route.decodeEndpoint().getIp()).thenReturn("127.0.0.1");
         when(route.decodeEndpoint().getGrpcPort()).thenReturn(9090);
         when(context.getRequestId()).thenReturn("41");
-        when(context.snapshot().committedRoute()).thenReturn(route);
-        when(context.snapshot().cancellationReason()).thenReturn(CancelReason.CLIENT_CANCELLED);
-        when(context.snapshot().prefillWorkerReleaseConfirmed()).thenAnswer(call -> cleaned.get());
-        when(context.snapshot().decodeWorkerReleaseConfirmed()).thenAnswer(call -> cleaned.get());
+        when(context.committedRoute()).thenReturn(route);
+        when(context.cancellationReason()).thenReturn(CancelReason.CLIENT_CANCELLED);
+        when(context.isRemoteReleased(route)).thenAnswer(call -> cleaned.get());
         var client = mock(EngineGrpcClient.class);
         var calls = new AtomicInteger();
         when(client.cancelAsync(any(), anyInt(), any(), anyLong()))
@@ -62,6 +60,7 @@ class EngineRequestCancellerTest {
         try {
             cancellation
                     .cancelRequest(
+                            context,
                             route,
                             (exact, reply) -> {
                                 assertSame(route, exact);
@@ -72,7 +71,7 @@ class EngineRequestCancellerTest {
                     .get(6, TimeUnit.SECONDS);
             assertEquals(8, calls.get());
             assertFalse(cleaned.get());
-            assertSame(route, context.snapshot().committedRoute());
+            assertSame(route, context.committedRoute());
             RequestProtocolTestSupport.awaitCondition(
                     () -> {
                         cancellation.retryUnresolvedStops();

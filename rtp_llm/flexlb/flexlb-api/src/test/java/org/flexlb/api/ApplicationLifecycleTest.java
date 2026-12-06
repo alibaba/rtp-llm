@@ -2,8 +2,10 @@ package org.flexlb.api;
 
 import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.server.FlexlbGrpcServer;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRepository;
+import org.flexlb.balance.schedule.RequestScheduler;
+import org.flexlb.balance.schedule.RouteExecutionTracker;
 import org.flexlb.master.MasterStatusService;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.junit.jupiter.api.Test;
@@ -59,12 +61,14 @@ class ApplicationLifecycleTest {
                         mock(ApiMetricsReporter.class),
                         context.getEnvironment(),
                         new org.flexlb.util.ApplicationWarmupState(),
-                        mock(AbstractRequestScheduler.class),
+                        mock(RequestScheduler.class),
+                        mock(RequestLifecycle.class),
+                        mock(RouteExecutionTracker.class),
                         mock(org.flexlb.balance.schedule.RequestRepository.class),
                         mock(java.util.concurrent.ExecutorService.class),
                         mock(org.flexlb.balance.schedule.ExpirationTimer.class),
                         mock(org.flexlb.balance.schedule.EngineRequestCanceller.class),
-                        mock(org.flexlb.balance.schedule.ResponseCompletionExecutor.class),
+                        mock(org.flexlb.balance.schedule.ResponseDispatcher.class),
                         mock(org.flexlb.worker.endpoint.EndpointRegistry.class),
                         0L);
         context.registerBean(ApplicationLifecycle.class, () -> lifecycle);
@@ -97,12 +101,14 @@ class ApplicationLifecycleTest {
                             mock(ApiMetricsReporter.class),
                             context.getEnvironment(),
                             new org.flexlb.util.ApplicationWarmupState(),
-                            mock(AbstractRequestScheduler.class),
+                            mock(RequestScheduler.class),
+                            mock(RequestLifecycle.class),
+                            mock(RouteExecutionTracker.class),
                             mock(org.flexlb.balance.schedule.RequestRepository.class),
                             mock(java.util.concurrent.ExecutorService.class),
                             mock(org.flexlb.balance.schedule.ExpirationTimer.class),
                             mock(org.flexlb.balance.schedule.EngineRequestCanceller.class),
-                            mock(org.flexlb.balance.schedule.ResponseCompletionExecutor.class),
+                            mock(org.flexlb.balance.schedule.ResponseDispatcher.class),
                             mock(org.flexlb.worker.endpoint.EndpointRegistry.class),
                             0L);
             context.registerBean(ApplicationLifecycle.class, () -> lifecycle);
@@ -145,12 +151,15 @@ class ApplicationLifecycleTest {
                     org.flexlb.balance.schedule.EngineRequestCanceller.class,
                     () -> mock(org.flexlb.balance.schedule.EngineRequestCanceller.class));
             context.registerBean(
-                    org.flexlb.balance.schedule.ResponseCompletionExecutor.class,
-                    () -> mock(org.flexlb.balance.schedule.ResponseCompletionExecutor.class));
+                    org.flexlb.balance.schedule.ResponseDispatcher.class,
+                    () -> mock(org.flexlb.balance.schedule.ResponseDispatcher.class));
             context.registerBean(EndpointRegistry.class, () -> endpoints);
             context.register(ApplicationLifecycle.class);
+            context.getBeanFactory().registerSingleton("scheduler", mock(RequestScheduler.class));
             context.getBeanFactory()
-                    .registerSingleton("scheduler", mock(AbstractRequestScheduler.class));
+                    .registerSingleton("requestLifecycle", mock(RequestLifecycle.class));
+            context.getBeanFactory()
+                    .registerSingleton("routeExecutionTracker", mock(RouteExecutionTracker.class));
             context.refresh();
             var lifecycle = context.getBean(ApplicationLifecycle.class);
             lifecycle.evictExpiredEndpointOrphans();
@@ -174,12 +183,14 @@ class ApplicationLifecycleTest {
                         reporter,
                         environment,
                         new org.flexlb.util.ApplicationWarmupState(),
-                        mock(AbstractRequestScheduler.class),
+                        mock(RequestScheduler.class),
+                        mock(RequestLifecycle.class),
+                        mock(RouteExecutionTracker.class),
                         mock(org.flexlb.balance.schedule.RequestRepository.class),
                         mock(java.util.concurrent.ExecutorService.class),
                         mock(org.flexlb.balance.schedule.ExpirationTimer.class),
                         mock(org.flexlb.balance.schedule.EngineRequestCanceller.class),
-                        mock(org.flexlb.balance.schedule.ResponseCompletionExecutor.class),
+                        mock(org.flexlb.balance.schedule.ResponseDispatcher.class),
                         mock(org.flexlb.worker.endpoint.EndpointRegistry.class),
                         0L);
         lifecycle.online();

@@ -2,8 +2,8 @@ package org.flexlb.cache.match;
 
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.service.RoleType;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.Collection;

@@ -1,6 +1,8 @@
-# FlexLB 当前核心类图
+# FlexLB 核心类图快照（2026-11-05）
 
-2026-11-05 按工作区源码核对。本文描述当前职责和主要依赖，不是固定提交快照。历史改造记录位于 [scheduler-design](scheduler-design/README.md)，本轮目标与验收约束见[目标类图](scheduler-design/proposed-component-classes.html)，当前仍在改造中，本文不表示目标已经全部完成；历史稿中的类名不能作为当前实现依据。
+[打开最新交互类图](module-design-review.html)，可查看请求状态、两级队列与 Decode 优先级的实际关系。
+
+以下记录保留 2026-11-05 工作区的职责与主要依赖。改造记录见 [scheduler-design](scheduler-design/README.md)，当时的目标与验收约束见[目标类图](scheduler-design/proposed-component-classes.html)。
 
 ## 调度、队列和策略
 

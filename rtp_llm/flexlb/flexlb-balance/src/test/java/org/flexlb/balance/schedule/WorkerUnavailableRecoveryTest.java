@@ -94,15 +94,19 @@ class WorkerUnavailableRecoveryTest {
                                 .when(f.cache)
                                 .trackRoutingPrediction(
                                         any(), any(), any(), any(), anyLong(), anyLong(), any());
-                case "BEFORE_PUBLICATION" ->
-                        doAnswer(
-                                        call -> {
-                                            var result = call.callRealMethod();
-                                            loseA.run();
-                                            return result;
-                                        })
-                                .when(f.router)
-                                .selectAndRegister(any(), any());
+                case "BEFORE_PUBLICATION" -> {
+                    org.mockito.stubbing.Answer<?> injectLoss =
+                            call -> {
+                                var result = call.callRealMethod();
+                                loseA.run();
+                                return result;
+                            };
+                    doAnswer(injectLoss).when(f.router).selectAndRegister(any(), any());
+                    doAnswer(injectLoss)
+                            .when(f.router)
+                            .selectAndRegister(
+                                    any(), any(), any(PrefillSelectionStrategy.Assignment.class));
+                }
                 case "AFTER_CONFIRMATION", "AFTER_CONFIRMATION_CLOSE" ->
                         doAnswer(
                                         call -> {
@@ -118,8 +122,13 @@ class WorkerUnavailableRecoveryTest {
             }
             f.submitAndAssertB();
             assertTrue(injected.get(), "fault injection must be reached");
-            if (stage.equals("BEFORE_REGISTRATION"))
-                verify(f.router).selectAndRegister(any(), any());
+            if (stage.equals("BEFORE_REGISTRATION")) {
+                if ("DIRECT".equals(mode)) verify(f.router).selectAndRegister(any(), any());
+                else
+                    verify(f.router, org.mockito.Mockito.times(2))
+                            .selectAndRegister(
+                                    any(), any(), any(PrefillSelectionStrategy.Assignment.class));
+            }
         }
     }
 
@@ -174,16 +183,20 @@ class WorkerUnavailableRecoveryTest {
                                         })
                                 .when(f.decode)
                                 .tryRegisterSelection(
-                                        anyString(), any(), anyLong(), anyLong(), anyInt(), any());
-                case "BEFORE_PUBLICATION" ->
-                        doAnswer(
-                                        call -> {
-                                            var result = call.callRealMethod();
-                                            loseA.run();
-                                            return result;
-                                        })
-                                .when(f.router)
-                                .selectAndRegister(any(), any());
+                                        anyString(), any(), anyLong(), anyLong(), anyInt());
+                case "BEFORE_PUBLICATION" -> {
+                    org.mockito.stubbing.Answer<?> injectLoss =
+                            call -> {
+                                var result = call.callRealMethod();
+                                loseA.run();
+                                return result;
+                            };
+                    doAnswer(injectLoss).when(f.router).selectAndRegister(any(), any());
+                    doAnswer(injectLoss)
+                            .when(f.router)
+                            .selectAndRegister(
+                                    any(), any(), any(PrefillSelectionStrategy.Assignment.class));
+                }
                 case "AFTER_CONFIRMATION", "AFTER_CONFIRMATION_CLOSE" ->
                         doAnswer(
                                         call -> {
@@ -197,10 +210,13 @@ class WorkerUnavailableRecoveryTest {
                                 .confirmSelection(any(), any());
                 default -> throw new AssertionError(stage);
             }
-            var response = f.scheduler.submit(f.request).get(1, TimeUnit.SECONDS);
+            var response =
+                    SchedulerTestServices.entry(f.lifecycle)
+                            .submit(f.request)
+                            .get(1, TimeUnit.SECONDS);
             assertTrue(injected.get(), "fault injection must be reached");
             assertTrue(response.isSuccess(), "must reselect Decode B: " + response);
-            assertSame(f.decodeB, f.request.snapshot().route().decodeEndpoint());
+            assertSame(f.decodeB, f.request.committedRoute().decodeEndpoint());
             assertEquals(0, f.decode.selectionSnapshot().usage().occupiedRequests());
             assertEquals(2, f.decodeB.selectionSnapshot().usage().occupiedRequests());
             assertEquals(1, f.a.selectionSnapshot().outstandingRequests());
@@ -211,36 +227,38 @@ class WorkerUnavailableRecoveryTest {
     @MethodSource("waitingCases")
     void unavailableDecodeWhileWaitingMustRecover(String strategy, String mode) throws Exception {
         try (var f = new Fixture(strategy, mode)) {
-            var capacity = SchedulingTestConfig.capacity(f.config);
             var first =
                     f.decode
                             .tryRegisterSelection(
-                                    "occupied-a1", f.decode.selectionSnapshot(), 1, 1, 50, capacity)
+                                    "occupied-a1", f.decode.selectionSnapshot(), 1, 1, 50)
                             .value();
             var second =
                     f.decode
                             .tryRegisterSelection(
-                                    "occupied-a2", f.decode.selectionSnapshot(), 1, 1, 50, capacity)
+                                    "occupied-a2", f.decode.selectionSnapshot(), 1, 1, 50)
                             .value();
             var occupiedB =
                     f.decodeB
                             .tryRegisterSelection(
-                                    "occupied-b", f.decodeB.selectionSnapshot(), 1, 1, 50, capacity)
+                                    "occupied-b", f.decodeB.selectionSnapshot(), 1, 1, 50)
                             .value();
             assertNotNull(first);
             assertNotNull(second);
             assertNotNull(occupiedB);
             var blocked = new CountDownLatch(1);
-            doAnswer(
-                            call -> {
-                                var result = (SelectionResult<?, ?>) call.callRealMethod();
-                                if (result.status() == SelectionResult.Status.BLOCKED)
-                                    blocked.countDown();
-                                return result;
-                            })
+            org.mockito.stubbing.Answer<?> observeBlocked =
+                    call -> {
+                        var result = (SelectionResult<?, ?>) call.callRealMethod();
+                        if (result.status() == SelectionResult.Status.BLOCKED) blocked.countDown();
+                        return result;
+                    };
+            doAnswer(observeBlocked).when(f.router).selectAndRegister(any(), any());
+            doAnswer(observeBlocked).when(f.router).choosePrefill(any(), any());
+            doAnswer(observeBlocked)
                     .when(f.router)
-                    .selectAndRegister(any(), any());
-            var future = f.scheduler.submit(f.request);
+                    .selectAndRegister(
+                            any(), any(), any(PrefillSelectionStrategy.Assignment.class));
+            var future = SchedulerTestServices.entry(f.lifecycle).submit(f.request);
             assertTrue(blocked.await(1, TimeUnit.SECONDS));
             RequestProtocolTestSupport.awaitCondition(
                     () -> f.request.currentSelectionAttempt() == null);
@@ -252,7 +270,7 @@ class WorkerUnavailableRecoveryTest {
             f.decode.getStatus().markRemovedFromDiscovery();
             assertTrue(f.decodeB.rollbackSelection(occupiedB));
             assertTrue(future.get(1, TimeUnit.SECONDS).isSuccess());
-            assertSame(f.decodeB, f.request.snapshot().route().decodeEndpoint());
+            assertSame(f.decodeB, f.request.committedRoute().decodeEndpoint());
             assertTrue(f.decode.rollbackSelection(first));
             assertTrue(f.decode.rollbackSelection(second));
             assertEquals(0, f.decode.selectionSnapshot().usage().occupiedRequests());
@@ -311,7 +329,8 @@ class WorkerUnavailableRecoveryTest {
         final DecodeEndpoint decode;
         final DecodeEndpoint decodeB;
         final RequestRouteSelector router;
-        final AbstractRequestScheduler scheduler;
+        final RequestScheduler scheduler;
+        final RequestLifecycle lifecycle;
         final RequestContext request;
 
         Fixture(String strategy, String mode) {
@@ -340,11 +359,13 @@ class WorkerUnavailableRecoveryTest {
                     spy(
                             EndpointTestSupport.decode(
                                     EndpointTestSupport.workerStatus(
-                                            RoleType.DECODE, "127.0.0.3", 8080, 8081)));
+                                            RoleType.DECODE, "127.0.0.3", 8080, 8081),
+                                    config));
             decodeB =
                     EndpointTestSupport.decode(
                             EndpointTestSupport.workerStatus(
-                                    RoleType.DECODE, "127.0.0.4", 8080, 8081));
+                                    RoleType.DECODE, "127.0.0.4", 8080, 8081),
+                            config);
             var status = new WorkerStatusResponse();
             status.setAlive(true);
             status.setTotalKvCacheTokens(100000L);
@@ -353,12 +374,7 @@ class WorkerUnavailableRecoveryTest {
             EndpointTestSupport.applyStatus(decodeB, status).run();
             assertNotNull(
                     decodeB.tryRegisterSelection(
-                                    "background",
-                                    decodeB.selectionSnapshot(),
-                                    1,
-                                    1,
-                                    10,
-                                    SchedulingTestConfig.capacity(config))
+                                    "background", decodeB.selectionSnapshot(), 1, 1, 10)
                             .value());
             when(registry.<PrefillEndpoint>endpoints(RoleType.PREFILL, null))
                     .thenReturn(List.of(a, b));
@@ -385,10 +401,7 @@ class WorkerUnavailableRecoveryTest {
                             new RequestRouteSelector(
                                     registry,
                                     policy,
-                                    new DecodeStrategy(
-                                            service,
-                                            SchedulingTestConfig.capacity(config),
-                                            registry),
+                                    new DecodeStrategy(service, registry),
                                     mock(VitStrategy.class),
                                     mock(EncoderStrategy.class),
                                     model));
@@ -401,6 +414,7 @@ class WorkerUnavailableRecoveryTest {
                             router,
                             RequestPreemptionTestSupport.mock(),
                             new CapacityNotifier());
+            lifecycle = SchedulerTestServices.lifecycle(scheduler);
             request = new RequestContext(config);
             request.setRequest(
                     Request.builder()
@@ -414,7 +428,7 @@ class WorkerUnavailableRecoveryTest {
 
         @Override
         public void close() {
-            scheduler.cancel(request.getRequestId(), CancelReason.CLIENT_CANCELLED);
+            lifecycle.cancel(request.getRequestId(), CancelReason.CLIENT_CANCELLED);
             EndpointTestSupport.closeAndWait(a);
             EndpointTestSupport.closeAndWait(b);
             EndpointTestSupport.closeAndWait(decode);
@@ -423,7 +437,10 @@ class WorkerUnavailableRecoveryTest {
         }
 
         void submitAndAssertB() throws Exception {
-            assertB(scheduler.submit(request).get(1, TimeUnit.SECONDS));
+            assertB(
+                    SchedulerTestServices.entry(lifecycle)
+                            .submit(request)
+                            .get(1, TimeUnit.SECONDS));
             assertEquals(
                     0,
                     a.selectionSnapshot().outstandingRequests(),
@@ -434,29 +451,20 @@ class WorkerUnavailableRecoveryTest {
             assertTrue(
                     response.isSuccess(),
                     "must recover instead of returning an error: " + response);
-            assertSame(b, request.snapshot().route().prefillEndpoint());
+            assertSame(b, request.committedRoute().prefillEndpoint());
             assertEquals(1, b.selectionSnapshot().outstandingRequests());
             assertEquals(1, decode.selectionSnapshot().usage().occupiedRequests());
         }
 
         CompletableFuture<Response> submitAndWaitForCapacity() throws InterruptedException {
-            var blocked = new CountDownLatch(1);
-            doAnswer(
-                            call -> {
-                                var result = (SelectionResult<?, ?>) call.callRealMethod();
-                                if (result.status() == SelectionResult.Status.BLOCKED)
-                                    blocked.countDown();
-                                return result;
-                            })
-                    .when(router)
-                    .selectAndRegister(any(), any());
-            var response = scheduler.submit(request);
-            assertTrue(
-                    blocked.await(1, TimeUnit.SECONDS),
-                    "request must actually encounter full capacity");
-            // Selection finishes only after the scheduler has recorded the blocked result.
+            var response = SchedulerTestServices.entry(lifecycle).submit(request);
             RequestProtocolTestSupport.awaitCondition(
-                    () -> request.currentSelectionAttempt() == null);
+                    () ->
+                            scheduler.blockedRequestCount() > 0
+                                    && request.currentSelectionAttempt() == null);
+            assertTrue(
+                    scheduler.blockedRequestCount() > 0,
+                    "request must actually encounter full capacity");
             assertFalse(response.isDone(), "capacity waiting must not publish an error");
             return response;
         }

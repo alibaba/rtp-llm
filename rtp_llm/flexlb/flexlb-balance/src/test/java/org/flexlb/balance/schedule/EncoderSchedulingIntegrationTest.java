@@ -57,7 +57,7 @@ class EncoderSchedulingIntegrationTest {
     private final List<EncoderEndpoint> workers = new CopyOnWriteArrayList<>();
     private final CapacityNotifier availability = new CapacityNotifier();
 
-    private AbstractRequestScheduler lifecycle;
+    private RequestLifecycle lifecycle;
     private RequestRepository requests;
     private FlexlbConfig config;
 
@@ -103,7 +103,9 @@ class EncoderSchedulingIntegrationTest {
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             try {
                 var context = context("9900", 100, 0L);
-                var submitted = executor.submit(() -> lifecycle.submit(context));
+                var submitted =
+                        executor.submit(
+                                () -> SchedulerTestServices.entry(lifecycle).submit(context));
                 assertTrue(entered.await(2, TimeUnit.SECONDS));
                 assertEquals(1L, endpoint.selectionSnapshot().requestCount());
                 executor.submit(
@@ -113,7 +115,7 @@ class EncoderSchedulingIntegrationTest {
                                                 CancelReason.CLIENT_CANCELLED,
                                                 RequestPhase.ENCODER))
                         .get(2, TimeUnit.SECONDS);
-                assertNotNull(context.snapshot().cancellationReason());
+                assertNotNull(context.cancellationReason());
                 assertNotNull(context.currentSelectionAttempt());
                 assertEquals(1L, endpoint.selectionSnapshot().requestCount());
                 resume.countDown();
@@ -122,7 +124,7 @@ class EncoderSchedulingIntegrationTest {
                         submitted.get(2, TimeUnit.SECONDS).get(2, TimeUnit.SECONDS).getCode());
                 SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(lifecycle));
                 assertEquals(0L, endpoint.selectionSnapshot().requestCount());
-                assertNull(context.snapshot().committedRoute());
+                assertNull(context.committedRoute());
                 assertNull(requests.findActive("9900", RequestPhase.ENCODER));
             } finally {
                 resume.countDown();
@@ -200,7 +202,7 @@ class EncoderSchedulingIntegrationTest {
                                 return call.callRealMethod();
                             })
                     .when(lifecycle)
-                    .currentSelectionAttempt(any());
+                    .commitRoute(any(), any());
         } else {
             org.mockito.Mockito.doAnswer(
                             call -> {
@@ -210,7 +212,7 @@ class EncoderSchedulingIntegrationTest {
                     .when(endpoints)
                     .getEndpoint(RoleType.ENCODER, first.ipPort());
         }
-        lifecycle.start();
+        SchedulerTestServices.scheduler(lifecycle).start();
         assertEquals("replacement", selected(submit(9001, 100, 0L)));
         assertEquals(0L, first.selectionSnapshot().requestCount());
         assertEquals(1L, replacement.get().selectionSnapshot().requestCount());
@@ -247,15 +249,21 @@ class EncoderSchedulingIntegrationTest {
     void committedEncoderCancellationDoesNotStartPrefillCancelRpc() throws Exception {
         worker("encoder", 8001, true, "group", Map.of(), 0, 0);
         var context = context("encoder-cancel", 100, 0L);
-        assertTrue(lifecycle.submit(context).get(2, TimeUnit.SECONDS).isSuccess());
+        assertTrue(
+                SchedulerTestServices.entry(lifecycle)
+                        .submit(context)
+                        .get(2, TimeUnit.SECONDS)
+                        .isSuccess());
         var cancellations = mock(EngineRequestCanceller.class);
         org.springframework.test.util.ReflectionTestUtils.setField(
-                lifecycle, "engineRequestCanceller", cancellations);
+                SchedulerTestServices.executionTracker(lifecycle),
+                "engineRequestCanceller",
+                cancellations);
         lifecycle.cancel(context, CancelReason.CLIENT_CANCELLED);
         RequestProtocolTestSupport.awaitCondition(
-                () -> context.snapshot().phase() == RequestContext.Phase.CLOSED);
+                () -> context.phase() == RequestContext.Phase.CLOSED);
         org.mockito.Mockito.verify(cancellations, org.mockito.Mockito.never())
-                .cancelRequest(any(), any(), any());
+                .cancelRequest(any(), any(), any(), any());
     }
 
     @Test
@@ -295,10 +303,11 @@ class EncoderSchedulingIntegrationTest {
         var request = context("implicit-encoder", 100, 0L);
         request.setRequestedRoles(List.of());
 
-        var response = lifecycle.submit(request).get(2, TimeUnit.SECONDS);
+        var response =
+                SchedulerTestServices.entry(lifecycle).submit(request).get(2, TimeUnit.SECONDS);
 
         assertTrue(response.isSuccess(), response.getErrorMessage());
-        var route = request.snapshot().committedRoute();
+        var route = request.committedRoute();
         assertEquals(1, route.roles().size());
         assertNotNull(route.encoderEndpoint());
         assertNull(route.prefillEndpoint());
@@ -313,21 +322,23 @@ class EncoderSchedulingIntegrationTest {
         var encoder = worker("encoder", 8001, true, "group", Map.of(), 0, 0);
         assertEquals("encoder", selected(submit(101, 100, 0L)));
         var cancelled = context("102", 100, 0L);
-        var cancelledResponse = lifecycle.submit(cancelled);
+        var cancelledResponse = SchedulerTestServices.entry(lifecycle).submit(cancelled);
         var next = submit(103, 100, 0L);
         assertFalse(cancelledResponse.isDone());
         assertFalse(next.isDone());
-        RequestProtocolTestSupport.awaitGlobalCapacityWaiters(lifecycle, 2);
+        RequestProtocolTestSupport.awaitGlobalCapacityWaiters(
+                SchedulerTestServices.scheduler(lifecycle), 2);
 
         lifecycle.cancel("102", CancelReason.CLIENT_CANCELLED, RequestPhase.ENCODER);
         assertEquals(
                 StrategyErrorType.REQUEST_CANCELLED.getErrorCode(),
                 cancelledResponse.get(2, TimeUnit.SECONDS).getCode());
         SchedulerTestSupport.awaitRequestWork(SchedulerTestServices.forOwner(lifecycle));
-        assertNull(cancelled.snapshot().committedRoute());
+        assertNull(cancelled.committedRoute());
         assertNull(requests.findActive("102", RequestPhase.ENCODER));
         assertEquals(1, encoder.selectionSnapshot().requestCount());
-        RequestProtocolTestSupport.awaitGlobalCapacityWaiters(lifecycle, 1);
+        RequestProtocolTestSupport.awaitGlobalCapacityWaiters(
+                SchedulerTestServices.scheduler(lifecycle), 1);
 
         publish(encoder, Map.of(), Map.of("101", task("101", 100)), 0, 0);
         assertEquals("encoder", selected(next));
@@ -360,7 +371,8 @@ class EncoderSchedulingIntegrationTest {
         var context = context("7", 100, 0L);
         context.setSchedulingMetadata(
                 SchedulingMetadata.of(50, null, System.currentTimeMillis() + 300, 50));
-        var response = lifecycle.submit(context).get(2, TimeUnit.SECONDS);
+        var response =
+                SchedulerTestServices.entry(lifecycle).submit(context).get(2, TimeUnit.SECONDS);
         assertEquals(StrategyErrorType.QUEUE_TIMEOUT.getErrorCode(), response.getCode());
         publish(worker, Map.of(), Map.of(), 0, 0);
         assertEquals("busy", selected(submit(8, 100, 0L)));
@@ -370,7 +382,10 @@ class EncoderSchedulingIntegrationTest {
     @Test
     void rejectedEncoderDoesNotLeaveQueueMembership() throws Exception {
         configure(true, 1, List.of(RoleType.PREFILL));
-        var response = lifecycle.submit(context("rejected", 100, 0L)).get(2, TimeUnit.SECONDS);
+        var response =
+                SchedulerTestServices.entry(lifecycle)
+                        .submit(context("rejected", 100, 0L))
+                        .get(2, TimeUnit.SECONDS);
         assertEquals(StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getCode());
         assertNull(requests.findActive("rejected", RequestPhase.ENCODER));
     }
@@ -447,7 +462,7 @@ class EncoderSchedulingIntegrationTest {
         configure(true, 1, List.of(RoleType.ENCODER));
         worker("busy", 8001, true, "group", Map.of(), 1, 0);
         var context = context("shared-id", 100, 0L);
-        var pending = lifecycle.submit(context);
+        var pending = SchedulerTestServices.entry(lifecycle).submit(context);
         assertNull(
                 lifecycle.cancel(
                         "shared-id", CancelReason.CLIENT_CANCELLED, RequestPhase.GENERATION));
@@ -490,7 +505,7 @@ class EncoderSchedulingIntegrationTest {
                         new EncoderStrategy(configService, endpoints),
                         model);
         lifecycle =
-                SchedulerTestSupport.create(
+                SchedulerTestSupport.createLifecycle(
                         configService,
                         mock(DeliveryMetricsReporter.class),
                         mock(RequestSchedulerReporter.class),
@@ -503,7 +518,8 @@ class EncoderSchedulingIntegrationTest {
     }
 
     private CompletableFuture<Response> submit(long id, long tokens, Long hit) {
-        return lifecycle.submit(context(Long.toString(id), tokens, hit));
+        return SchedulerTestServices.entry(lifecycle)
+                .submit(context(Long.toString(id), tokens, hit));
     }
 
     private RequestContext context(String id, long tokens, Long hit) {

@@ -5,6 +5,8 @@ import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -17,43 +19,46 @@ import static org.mockito.Mockito.when;
  */
 class RoutingCleanupTest {
     @Test
-    void selectionCompletionFailureIsReturnedToTheCaller() {
+    void selectionCompletionFailureIsPropagatedToTheCaller() {
         var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 3L);
         var handle = RequestProtocolTestSupport.admissionHandle(context);
+        var route = mock(RequestRoute.class);
+        when(route.requestId()).thenReturn(context.getRequestId());
         var failure = new IllegalStateException("completion failed");
-        doThrow(failure)
-                .when(RequestProtocolTestSupport.placementScheduler(handle))
-                .finishSelectionWithoutCommit(any(), any());
+        var owner = RequestProtocolTestSupport.placementLifecycle(handle);
+        owner.cancel(context, CancelReason.CLIENT_CANCELLED);
+        doThrow(failure).when(owner).endSelection(any(), any());
 
-        org.junit.jupiter.api.Assertions.assertSame(
-                failure, AbstractRequestScheduler.finishUnpublishedRoute(null, handle));
+        assertSame(
+                failure,
+                assertThrows(IllegalStateException.class, () -> owner.commitRoute(handle, route)));
     }
 
     @Test
     void cleanupFailureFinishesAdmissionAsFailed() {
         var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 2L);
         var route = mock(RequestRoute.class);
+        when(route.requestId()).thenReturn(context.getRequestId());
         var endpoint = mock(DecodeEndpoint.class);
         var reservation = new DecodeEndpoint.RequestRegistration(1L, String.valueOf(2L));
         var failure = new IllegalStateException("cleanup failed");
         var handle = RequestProtocolTestSupport.admissionHandle(context);
+        var owner = RequestProtocolTestSupport.placementLifecycle(handle);
         when(route.prefillEndpoint()).thenReturn(mock(PrefillEndpoint.class));
         when(route.decodeEndpoint()).thenReturn(endpoint);
-        when(route.ctx()).thenReturn(context);
-        {
-            when(route.decodeRegistration()).thenReturn(reservation);
-            when(endpoint.registrationState(reservation))
-                    .thenReturn(DecodeResources.RegistrationState.UNCONFIRMED);
-            doThrow(failure).when(endpoint).rollbackSelection(reservation);
-        }
+        when(route.decodeRegistration()).thenReturn(reservation);
+        when(endpoint.registrationState(reservation))
+                .thenReturn(DecodeResources.RegistrationState.UNCONFIRMED);
+        owner.cancel(context, CancelReason.CLIENT_CANCELLED);
+        doThrow(failure).when(endpoint).rollbackSelection(reservation);
 
-        org.junit.jupiter.api.Assertions.assertSame(
-                failure, AbstractRequestScheduler.finishUnpublishedRoute(route, handle));
+        assertSame(
+                failure,
+                assertThrows(IllegalStateException.class, () -> owner.commitRoute(handle, route)));
 
-        verify(RequestProtocolTestSupport.placementScheduler(handle))
-                .finishSelectionWithoutCommit(org.mockito.ArgumentMatchers.same(handle), any());
-        verify(RequestProtocolTestSupport.placementScheduler(handle), never())
-                .finishSelectionWithoutCommit(
+        verify(owner).endSelection(org.mockito.ArgumentMatchers.same(handle), any());
+        verify(owner, never())
+                .endSelection(
                         org.mockito.ArgumentMatchers.same(handle),
                         org.mockito.ArgumentMatchers.isNull());
     }

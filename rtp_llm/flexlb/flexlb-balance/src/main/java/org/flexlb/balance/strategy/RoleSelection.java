@@ -5,6 +5,7 @@ import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.EncoderEndpoint;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
+import org.flexlb.worker.endpoint.SelectionRollback;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.flexlb.worker.status.DebugInfo;
 import org.flexlb.worker.status.ServerStatus;
@@ -109,6 +110,10 @@ public final class RoleSelection {
 
     public WorkerEndpoint.RequestRegistration registration() {
         return registration;
+    }
+
+    public void rollback() {
+        if (registration != null) ((SelectionRollback) endpoint).rollbackSelection(registration);
     }
 
     public long computeTokens() {

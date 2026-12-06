@@ -3,7 +3,6 @@ package org.flexlb.balance.schedule;
 import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.Registration;
 import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.ConfigTestSupport;
@@ -20,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -50,15 +48,20 @@ class SchedulerTestServicesTest {
                         SchedulerTestSupport.dispatcher(),
                         service,
                         mock(EngineGrpcClient.class));
-        var scheduler = mock(AbstractRequestScheduler.class);
         var pending = RequestProtocolTestSupport.context(config, 88001L);
         var owner =
-                runtime.newLifecycle(
-                        config,
-                        SchedulingTestConfig.capacity(config),
-                        mock(TheoryCacheHitReporter.class));
-        scheduler = spy(owner);
-        scheduler.submit(pending, () -> {});
+                spy(
+                        runtime.newLifecycle(
+                                config,
+                                SchedulingTestConfig.capacity(config),
+                                mock(TheoryCacheHitReporter.class)));
+        var scheduler =
+                spy(
+                        new SchedulerTestServices.PassiveScheduler(
+                                org.flexlb.worker.endpoint.StrategyErrorType.QUEUE_TIMEOUT));
+        SchedulerTestServices.bind(owner, runtime);
+        SchedulerTestServices.bind(scheduler, owner, runtime);
+        SchedulerTestServices.submit(owner, scheduler, pending, () -> {});
         runtime.registerScheduler(scheduler);
 
         ShutdownResult result = runtime.shutdown(ShutdownMode.DRAIN, Duration.ZERO);
@@ -157,8 +160,7 @@ class SchedulerTestServicesTest {
                                     cancelled.completeExceptionally(failure);
                                 }
                             });
-            var closer =
-                    new Thread(() -> SchedulerTestSupport.responseCompletions(f.runtime).close());
+            var closer = new Thread(() -> f.runtime.responseDispatcher().close());
             try {
                 source.start();
                 assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
@@ -209,9 +211,8 @@ class SchedulerTestServicesTest {
                             50, null, Long.MAX_VALUE, 50));
             var rejected =
                     SchedulerTestServices.entry(
-                                    (AbstractRequestScheduler)
-                                            org.flexlb.balance.schedule.SchedulerTestServices
-                                                    .scheduler(scheduler))
+                                    org.flexlb.balance.schedule.SchedulerTestServices.scheduler(
+                                            scheduler))
                             .submit(wrongMode)
                             .join();
             assertFalse(rejected.isSuccess());
@@ -222,7 +223,7 @@ class SchedulerTestServicesTest {
             assertSame(f.config, new RequestContext(f.config).getConfig());
             assertThrows(
                     IllegalStateException.class,
-                    () -> f.runtime.registerScheduler(mock(AbstractRequestScheduler.class)));
+                    () -> f.runtime.registerScheduler(mock(RequestScheduler.class)));
         }
     }
 
@@ -237,7 +238,7 @@ class SchedulerTestServicesTest {
                     SchedulerTestSupport.initializedScheduler(f.runtime));
             assertThrows(
                     IllegalStateException.class,
-                    () -> f.runtime.registerScheduler(mock(AbstractRequestScheduler.class)));
+                    () -> f.runtime.registerScheduler(mock(RequestScheduler.class)));
         }
     }
 
@@ -247,7 +248,7 @@ class SchedulerTestServicesTest {
         f.close();
         assertThrows(
                 IllegalStateException.class,
-                () -> f.runtime.registerScheduler(mock(AbstractRequestScheduler.class)));
+                () -> f.runtime.registerScheduler(mock(RequestScheduler.class)));
     }
 
     @Test
@@ -269,7 +270,7 @@ class SchedulerTestServicesTest {
             var rejectedResult =
                     RequestProtocolTestSupport.submitForManualPlacement(scheduler, rejected);
             assertFalse(rejectedResult.join().isSuccess());
-            assertNull(rejected.getRequestScheduler());
+            assertFalse(rejected.isRegistered());
 
             var continued = new java.util.concurrent.CompletableFuture<Void>();
             f.runtime.tasks().execute(() -> continued.complete(null));
@@ -328,15 +329,15 @@ class SchedulerTestServicesTest {
             var installed =
                     SchedulerTestSupport.lifecycle(
                             SchedulerTestSupport.initializedScheduler(f.runtime));
-            var other =
+            var otherLifecycle =
                     spy(
-                            SchedulerTestServices.direct(
-                                    mock(RequestRouteSelector.class),
-                                    f.runtime.newLifecycle(
-                                            f.config,
-                                            SchedulingTestConfig.capacity(f.config),
-                                            mock(TheoryCacheHitReporter.class))));
-            var lifecycle = SchedulerTestSupport.spyLifecycle(other);
+                            f.runtime.newLifecycle(
+                                    f.config,
+                                    SchedulingTestConfig.capacity(f.config),
+                                    mock(TheoryCacheHitReporter.class)));
+            var other =
+                    SchedulerTestServices.direct(mock(RequestRouteSelector.class), otherLifecycle);
+            var lifecycle = otherLifecycle;
             var otherContext = RequestProtocolTestSupport.context(f.config, 9105L);
             var otherResult =
                     RequestProtocolTestSupport.submitForManualPlacement(other, otherContext);
@@ -378,15 +379,15 @@ class SchedulerTestServicesTest {
                                 service,
                                 mock(EngineGrpcClient.class)));
         try {
-            var owner =
+            var ownerLifecycle =
                     spy(
-                            SchedulerTestServices.direct(
-                                    mock(RequestRouteSelector.class),
-                                    runtime.newLifecycle(
-                                            config,
-                                            SchedulingTestConfig.capacity(config),
-                                            mock(TheoryCacheHitReporter.class))));
-            var lifecycle = SchedulerTestSupport.spyLifecycle(owner);
+                            runtime.newLifecycle(
+                                    config,
+                                    SchedulingTestConfig.capacity(config),
+                                    mock(TheoryCacheHitReporter.class)));
+            var owner =
+                    SchedulerTestServices.direct(mock(RequestRouteSelector.class), ownerLifecycle);
+            var lifecycle = ownerLifecycle;
             var context = RequestProtocolTestSupport.context(config, 9107L);
             var result = RequestProtocolTestSupport.submitForManualPlacement(owner, context);
             var expected =
@@ -438,16 +439,9 @@ class SchedulerTestServicesTest {
             try {
                 synchronized (f.runtime) {
                     if (responseCallback) {
-                        var response =
-                                new ResponseCompletionExecutor.RequestFuture(
-                                        (kind, value, failure) -> false);
+                        var response = RequestProtocolTestSupport.newTestFuture();
                         response.thenRun(reenterShutdown);
-                        new Registration(
-                                        f.runtime.responseCompletions(),
-                                        context,
-                                        response,
-                                        RequestContext.ResponseKind.ACK)
-                                .submit(() -> response.completeOwned(null));
+                        f.runtime.responseDispatcher().dispatchResponse(response, null);
                     } else {
                         f.runtime.tasks().execute(reenterShutdown);
                     }
@@ -492,11 +486,20 @@ class SchedulerTestServicesTest {
                             service,
                             mock(EngineGrpcClient.class));
             if (!startScheduling) {
-                runtime.registerScheduler(
+                var lifecycle =
                         runtime.newLifecycle(
                                 config,
                                 SchedulingTestConfig.capacity(config),
-                                mock(org.flexlb.balance.requestlog.TheoryCacheHitReporter.class)));
+                                mock(org.flexlb.balance.requestlog.TheoryCacheHitReporter.class));
+                var passive =
+                        new SchedulerTestServices.PassiveScheduler(
+                                config.isQueue()
+                                        ? org.flexlb.worker.endpoint.StrategyErrorType.QUEUE_TIMEOUT
+                                        : org.flexlb.worker.endpoint.StrategyErrorType
+                                                .SCHEDULING_DEADLINE_EXCEEDED);
+                SchedulerTestServices.bind(lifecycle, runtime);
+                SchedulerTestServices.bind(passive, lifecycle, runtime);
+                runtime.registerScheduler(passive);
                 return;
             }
             SchedulerTestSupport.create(

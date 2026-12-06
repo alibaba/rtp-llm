@@ -11,7 +11,6 @@ import org.flexlb.util.network.GrpcChannelFactory;
 import org.flexlb.util.network.GrpcTarget;
 import org.flexlb.worker.rpc.protocol.EngineRpcService;
 import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
-import org.flexlb.worker.status.WorkerHost;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -53,7 +52,7 @@ class EngineGrpcClientTest {
                 ArgumentCaptor.forClass(EngineAddressResolver.Listener.class);
         verify(addressResolver).subscribe(listener.capture());
 
-        WorkerHost host = new WorkerHost("10.0.0.1", 8080, 8081, 8085, 18002, "", "", "");
+        WorkerHost host = new WorkerHost("10.0.0.1", 8080, 8081, 8085, 18002, "", "", "", 0, 1);
         listener.getValue().onAddressUpdate(List.of(host));
         listener.getValue().onAddressUpdate(List.of(host));
 
@@ -86,7 +85,9 @@ class EngineGrpcClientTest {
 
         listener.getValue()
                 .onAddressUpdate(
-                        List.of(new WorkerHost("10.0.0.1", 8080, 8081, 8085, 18002, "", "", "")));
+                        List.of(
+                                new WorkerHost(
+                                        "10.0.0.1", 8080, 8081, 8085, 18002, "", "", "", 0, 1)));
 
         verify(channelFactory, times(1)).create(new GrpcTarget("10.0.0.1", 8081));
         verify(channelFactory, times(2)).create(new GrpcTarget("10.0.0.1", 18002));
@@ -167,7 +168,16 @@ class EngineGrpcClientTest {
                     .onAddressUpdate(
                             List.of(
                                     new WorkerHost(
-                                            "10.0.0.1", 8080, 8081, 8085, 18002, "", "", "")));
+                                            "10.0.0.1",
+                                            8080,
+                                            8081,
+                                            8085,
+                                            18002,
+                                            "",
+                                            "",
+                                            "",
+                                            0,
+                                            1)));
 
             assertTrue(
                     client.getWorkerStatusAsync(

@@ -6,6 +6,7 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.cache.DynamicCacheIntervalService;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.flexlb.worker.rpc.WorkerStatusRpcClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -427,7 +428,8 @@ class EngineSyncRunnerTest {
         var hungPoll = oldStatus.tryBeginStatusPoll(0L);
         assertNotNull(hungPoll);
         WorkerHost replacement =
-                new WorkerHost("127.0.0.1", 61000, 61001, 61005, "site-b", newGroup);
+                new WorkerHost(
+                        "127.0.0.1", 61000, 61001, 61005, 61001, "site-b", newGroup, "", 0, 1);
         when(workerAddressService.getEngineWorkerList(modelName, RoleType.PREFILL))
                 .thenReturn(List.of(replacement));
 
@@ -497,6 +499,6 @@ class EngineSyncRunnerTest {
     }
 
     private static WorkerHost host(String ip, int port) {
-        return new WorkerHost(ip, port, port + 1, port + 5, "", "");
+        return new WorkerHost(ip, port, port + 1, port + 5, port + 1, "", "", "", 0, 1);
     }
 }

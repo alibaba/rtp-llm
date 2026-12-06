@@ -15,15 +15,17 @@ import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.StrategyErrorType;
-import org.flexlb.worker.endpoint.WorkerAdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
 
@@ -41,21 +43,15 @@ public class DecodeStrategy
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     private final EndpointRegistry endpoints;
-    private final AdmissionCapacity admissionCapacity;
 
     private final boolean direct;
 
     private final EndpointRoundRobin rotation = new EndpointRoundRobin();
     private final DecodeCostFormula costFormula;
 
-    private final long maxRequests;
-
-    public DecodeStrategy(
-            ConfigService config, AdmissionCapacity capacity, EndpointRegistry endpoints) {
+    public DecodeStrategy(ConfigService config, EndpointRegistry endpoints) {
         this.endpoints = Objects.requireNonNull(endpoints);
-        this.admissionCapacity = capacity;
         this.direct = config.loadBalanceConfig().isDirect();
-        maxRequests = capacity.maxEngineRequests();
         costFormula =
                 config.loadBalanceConfig()
                         .getRouter()
@@ -63,19 +59,6 @@ public class DecodeStrategy
                         .getDecode()
                         .getCostEstimator()
                         .compiledFormula();
-    }
-
-    public WorkerAdmissionCapacity requestCapacity(DecodeEndpoint endpoint) {
-        var snapshot = endpoint.selectionSnapshot();
-        long slots =
-                maxRequests == 0L
-                        ? Integer.MAX_VALUE
-                        : Math.max(0L, maxRequests - snapshot.usage().occupiedRequests());
-        return new WorkerAdmissionCapacity(
-                CapacityKey.exact(RoleType.DECODE, snapshot.topology().group(), snapshot.address()),
-                snapshot.generationId(),
-                snapshot.admissionVersion(),
-                endpoint.acceptsNewRequests() ? slots : 0L);
     }
 
     public Optional<DecodeEndpoint.SelectionSnapshot> chooseBest(
@@ -88,17 +71,21 @@ public class DecodeStrategy
         try {
             double minimum = Double.POSITIVE_INFINITY;
             int winners = 0;
+            var evaluator = costFormula.evaluator();
             for (int i = 0; i < candidates.size(); i++) {
                 var candidate = candidates.get(i);
                 scratch.addresses[i] = candidate.address();
+                var capacity = candidate.admissionCapacity();
+                long runningSize =
+                        capacity.hasRunningStreamLimit()
+                                ? candidate.usage().occupiedRunningRequests()
+                                : candidate.usage().occupiedRequests();
                 double score =
-                        costFormula
-                                .evaluator()
-                                .evaluate(
-                                        candidate.usage().occupiedRequests(),
-                                        maxRequests,
-                                        candidate.realKvUsed(),
-                                        candidate.totalKv());
+                        evaluator.evaluate(
+                                runningSize,
+                                capacity.effectiveMaxRunningSize(),
+                                candidate.realKvUsed(),
+                                candidate.totalKv());
                 if (!Double.isFinite(score)) continue;
                 if (score < minimum) {
                     minimum = score;
@@ -137,11 +124,7 @@ public class DecodeStrategy
                             endpoints.<DecodeEndpoint>endpoints(RoleType.DECODE, null)),
                     candidates -> chooseDecode(context, group, candidates, inputs));
         } finally {
-            int captured = inputs.decode.size();
-            inputs.decode.clear();
-            inputs.eligible.clear();
-            inputs.inUse = false;
-            if (inputs == cached && captured > 4096) DECODE_INPUTS.remove();
+            inputs.reset(inputs == cached);
         }
     }
 
@@ -163,66 +146,209 @@ public class DecodeStrategy
         return decodeCapacityBlocked(selected.snapshot());
     }
 
+    /**
+     * Read-only Stage-1 availability scan for Decode workers. Short-circuits in O(1) on the first
+     * available worker when {@code group} is pinned, collects admissible groups without formula
+     * scoring when unpinned, and returns a {@code REJECTED} or {@code BLOCKED} failure when no
+     * Decode worker can admit the request.
+     */
+    SelectionResult<Set<String>, CapacityKey> checkAvailableGroups(
+            RequestContext context, String group) {
+        var workers = endpoints.<DecodeEndpoint>endpoints(RoleType.DECODE, null);
+        var request = context.getRequest();
+        int priority = context.getPriority();
+        long nowMs = System.currentTimeMillis();
+        boolean sawAny = false;
+        boolean multiGroup = false;
+        String singleGroup = null;
+        boolean singleAvailable = false;
+        Set<String> availableGroups = null;
+        int possible = 0;
+        long maximumBudget = 0L;
+        for (var endpoint : workers) {
+            if (!endpoint.acceptsNewRequests()) continue;
+            var candidate = endpoint.selectionSnapshot();
+            String workerGroup = candidate.topology().group();
+            if (group != null) {
+                if (!group.equals(workerGroup)) continue;
+                sawAny = true;
+            } else if (!sawAny) {
+                sawAny = true;
+                singleGroup = workerGroup;
+            } else if (!multiGroup) {
+                if (workerGroup == singleGroup || Objects.equals(singleGroup, workerGroup)) {
+                    if (singleAvailable) continue;
+                } else {
+                    multiGroup = true;
+                    if (singleAvailable) {
+                        availableGroups = new HashSet<>();
+                        availableGroups.add(singleGroup);
+                    }
+                }
+            } else if (availableGroups != null && availableGroups.contains(workerGroup)) {
+                continue;
+            }
+            var capacity = candidate.admissionCapacity();
+            if (capacity.hasKvLimit() && candidate.totalKv() > 0L) {
+                long budget = capacity.kvBudget(candidate.totalKv());
+                maximumBudget = Math.max(maximumBudget, budget);
+                if (request.getExpectedKvTokens() > budget) continue;
+            }
+            possible++;
+            if (endpoint.allowsPriority(priority, nowMs)
+                    && fits(request, candidate.usage(), capacity)) {
+                if (group != null) return SelectionResult.success(Collections.singleton(group));
+                if (!multiGroup) {
+                    singleAvailable = true;
+                } else {
+                    if (availableGroups == null) availableGroups = new HashSet<>();
+                    availableGroups.add(workerGroup);
+                }
+            }
+        }
+        if (!sawAny) {
+            return SelectionResult.blocked(
+                    new CapacityKey(RoleType.DECODE, group, null),
+                    Response.error(StrategyErrorType.NO_DECODE_WORKER),
+                    null);
+        }
+        if (multiGroup && availableGroups != null && !availableGroups.isEmpty()) {
+            return SelectionResult.success(availableGroups);
+        }
+        if (!multiGroup && singleAvailable) {
+            return SelectionResult.success(Collections.singleton(singleGroup));
+        }
+        if (possible == 0) return kvBudgetRejected(request, maximumBudget);
+        return selectBlockedDecodeTarget(
+                context, group != null ? group : (multiGroup ? null : singleGroup), workers);
+    }
+
+    boolean hasOtherAvailableGroup(RequestContext context, String excludedGroup) {
+        var request = context.getRequest();
+        int priority = context.getPriority();
+        long nowMs = System.currentTimeMillis();
+        for (var endpoint : endpoints.<DecodeEndpoint>endpoints(RoleType.DECODE, null)) {
+            if (!endpoint.acceptsNewRequests() || !endpoint.allowsPriority(priority, nowMs)) {
+                continue;
+            }
+            var snapshot = endpoint.selectionSnapshot();
+            if (!Objects.equals(excludedGroup, snapshot.topology().group())
+                    && fits(request, snapshot.usage(), snapshot.admissionCapacity())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private SelectionResult<Selection, CapacityKey> chooseDecode(
             RequestContext context,
             String group,
             List<DecodeEndpoint> workers,
             DecodeInputs inputs) {
-        var candidates = inputs.decode;
-        var eligible = inputs.eligible;
-        candidates.clear();
-        eligible.clear();
+        inputs.clearLists();
         var request = context.getRequest();
+        int priority = context.getPriority();
+        long nowMs = System.currentTimeMillis();
         int possible = 0;
         long maximumBudget = 0L;
         for (var endpoint : workers) {
             if (!endpoint.acceptsNewRequests()) continue;
             var candidate = endpoint.selectionSnapshot();
             if (group != null && !group.equals(candidate.topology().group())) continue;
-            candidates.add(candidate);
-            long budget = admissionCapacity.kvBudget(candidate.totalKv());
-            maximumBudget = Math.max(maximumBudget, budget);
-            if (candidate.totalKv() > 0L && request.getExpectedKvTokens() > budget) continue;
+            inputs.decode.add(candidate);
+            inputs.decodeEndpoints.add(endpoint);
+            var capacity = candidate.admissionCapacity();
+            if (capacity.hasKvLimit() && candidate.totalKv() > 0L) {
+                long budget = capacity.kvBudget(candidate.totalKv());
+                maximumBudget = Math.max(maximumBudget, budget);
+                if (request.getExpectedKvTokens() > budget) continue;
+            }
             possible++;
-            if (admissionCapacity
-                    .evaluate(
-                            candidate.usage(),
-                            request.getHardKvTokens(),
-                            request.getExpectedKvTokens(),
-                            DecodeResources.Capacity.NONE)
-                    .isZero()) eligible.add(candidate);
+            if (!endpoint.allowsPriority(priority, nowMs)
+                    || !fits(request, candidate.usage(), capacity)) {
+                continue;
+            }
+            inputs.eligible.add(candidate);
+            inputs.eligibleEndpoints.add(endpoint);
         }
-        if (possible == 0 && !candidates.isEmpty())
-            return SelectionResult.rejected(
-                    Response.error(
-                            StrategyErrorType.RESOURCE_EXHAUSTED,
-                            org.flexlb.worker.endpoint.AdmissionRejectReason.RESOURCE_EXHAUSTED,
-                            "Decode prompt plus output demand="
-                                    + request.getExpectedKvTokens()
-                                    + " exceeds every worker KV admission budget; maximum="
-                                    + maximumBudget));
+        return finishChooseDecode(context, group, workers, inputs, possible, maximumBudget);
+    }
+
+    private static boolean fits(
+            Request request, DecodeResources.CapacityUsage usage, AdmissionCapacity capacity) {
+        return capacity.evaluate(
+                        usage,
+                        request.getHardKvTokens(),
+                        request.getExpectedKvTokens(),
+                        DecodeResources.Capacity.NONE)
+                .isZero();
+    }
+
+    private SelectionResult<Selection, CapacityKey> finishChooseDecode(
+            RequestContext context,
+            String group,
+            List<DecodeEndpoint> workers,
+            DecodeInputs inputs,
+            int possible,
+            long maximumBudget) {
+        var candidates = inputs.decode;
+        var eligible = inputs.eligible;
+        var eligibleEndpoints = inputs.eligibleEndpoints;
+        var request = context.getRequest();
+        if (possible == 0 && !candidates.isEmpty()) {
+            return kvBudgetRejected(request, maximumBudget);
+        }
         boolean capacityFull = eligible.isEmpty() && possible > 0;
         if (capacityFull) {
             if (direct) return decodeCapacityFailure(context, group, candidates).asFailure();
-            for (var candidate : candidates)
+            for (int i = 0; i < candidates.size(); i++) {
+                var candidate = candidates.get(i);
                 if (candidate != null
-                        && (candidate.totalKv() == 0L
+                        && (!candidate.admissionCapacity().hasKvLimit()
+                                || candidate.totalKv() == 0L
                                 || request.getExpectedKvTokens()
-                                        <= admissionCapacity.kvBudget(candidate.totalKv())))
+                                        <= candidate
+                                                .admissionCapacity()
+                                                .kvBudget(candidate.totalKv()))) {
                     eligible.add(candidate);
+                    eligibleEndpoints.add(inputs.decodeEndpoints.get(i));
+                }
+            }
         }
         var selected = chooseBest(group, java.util.Collections.unmodifiableList(eligible));
-        if (selected.isEmpty())
+        if (selected.isEmpty()) {
             return SelectionResult.blocked(
                     new CapacityKey(RoleType.DECODE, group, null),
                     Response.error(StrategyErrorType.NO_DECODE_WORKER),
                     null);
-        if (capacityFull) return decodeCapacityBlocked(selected.get()).asFailure();
+        }
+        if (capacityFull) {
+            return decodeCapacityBlocked(selected.get()).asFailure();
+        }
         var snapshot = selected.get();
-        for (var endpoint : workers)
-            if (endpoint.ipPort().equals(snapshot.address()))
-                return SelectionResult.success(new Selection(endpoint, snapshot));
+        for (int i = 0; i < eligible.size(); i++) {
+            if (eligible.get(i) == snapshot) {
+                return SelectionResult.success(new Selection(eligibleEndpoints.get(i), snapshot));
+            }
+        }
+        for (var worker : workers) {
+            if (worker.ipPort().equals(snapshot.address())) {
+                return SelectionResult.success(new Selection(worker, snapshot));
+            }
+        }
         throw new IllegalStateException("selected Decode worker is not a candidate");
+    }
+
+    private static <T> SelectionResult<T, CapacityKey> kvBudgetRejected(
+            Request request, long maximumBudget) {
+        return SelectionResult.rejected(
+                Response.error(
+                        StrategyErrorType.RESOURCE_EXHAUSTED,
+                        AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                        "Decode prompt plus output demand="
+                                + request.getExpectedKvTokens()
+                                + " exceeds every worker KV admission budget; maximum="
+                                + maximumBudget));
     }
 
     private SelectionResult<DecodeEndpoint.SelectionSnapshot, CapacityKey> decodeCapacityFailure(
@@ -244,8 +370,7 @@ public class DecodeStrategy
                         endpoint.evaluateSelection(
                                 context.getRequest().getHardKvTokens(),
                                 context.getRequest().getExpectedKvTokens(),
-                                context.getPriority(),
-                                admissionCapacity);
+                                context.getPriority());
                 snapshot = evaluation.snapshot();
                 deficit = evaluation.deficit();
                 reason =
@@ -267,11 +392,13 @@ public class DecodeStrategy
                 if (deficit.isZero()) {
                     snapshot = candidate;
                     deficit =
-                            admissionCapacity.evaluate(
-                                    candidate.usage(),
-                                    context.getRequest().getHardKvTokens(),
-                                    context.getRequest().getExpectedKvTokens(),
-                                    DecodeResources.Capacity.NONE);
+                            candidate
+                                    .admissionCapacity()
+                                    .evaluate(
+                                            candidate.usage(),
+                                            context.getRequest().getHardKvTokens(),
+                                            context.getRequest().getExpectedKvTokens(),
+                                            DecodeResources.Capacity.NONE);
                     reason =
                             Response.buildErrorResponse(
                                     StrategyErrorType.NO_DECODE_WORKER,
@@ -281,11 +408,12 @@ public class DecodeStrategy
             if (firstRejection == null) {
                 if (deficit == null)
                     deficit =
-                            admissionCapacity.evaluate(
-                                    snapshot.usage(),
-                                    context.getRequest().getHardKvTokens(),
-                                    context.getRequest().getExpectedKvTokens(),
-                                    DecodeResources.Capacity.NONE);
+                            snapshot.admissionCapacity()
+                                    .evaluate(
+                                            snapshot.usage(),
+                                            context.getRequest().getHardKvTokens(),
+                                            context.getRequest().getExpectedKvTokens(),
+                                            DecodeResources.Capacity.NONE);
                 firstRejection =
                         Map.of(
                                 "endpoint",
@@ -346,6 +474,31 @@ public class DecodeStrategy
                         System.currentTimeMillis()));
     }
 
+    private SelectionResult<Set<String>, CapacityKey> selectBlockedDecodeTarget(
+            RequestContext context, String group, List<DecodeEndpoint> workers) {
+        var request = context.getRequest();
+        var eligible = new ArrayList<DecodeEndpoint.SelectionSnapshot>(workers.size());
+        for (var endpoint : workers) {
+            if (!endpoint.acceptsNewRequests()) continue;
+            var candidate = endpoint.selectionSnapshot();
+            if (group != null && !group.equals(candidate.topology().group())) continue;
+            if (!candidate.admissionCapacity().hasKvLimit()
+                    || candidate.totalKv() == 0L
+                    || request.getExpectedKvTokens()
+                            <= candidate.admissionCapacity().kvBudget(candidate.totalKv())) {
+                eligible.add(candidate);
+            }
+        }
+        return chooseBest(group, Collections.unmodifiableList(eligible))
+                .map(selected -> decodeCapacityBlocked(selected).<Set<String>>asFailure())
+                .orElseGet(
+                        () ->
+                                SelectionResult.blocked(
+                                        new CapacityKey(RoleType.DECODE, group, null),
+                                        Response.error(StrategyErrorType.NO_DECODE_WORKER),
+                                        null));
+    }
+
     private WorkerEndpoint.Registration<RoleSelection> registerDecode(
             Request request,
             SchedulingMetadata metadata,
@@ -360,8 +513,7 @@ public class DecodeStrategy
                         selected,
                         request.getHardKvTokens(),
                         request.getExpectedKvTokens(),
-                        metadata.priority(),
-                        admissionCapacity);
+                        metadata.priority());
         if (accepted.status() != WorkerEndpoint.RegistrationStatus.REGISTERED)
             return WorkerEndpoint.Registration.rejected(accepted.status());
         try {
@@ -402,8 +554,25 @@ public class DecodeStrategy
      * after selection.
      */
     private static final class DecodeInputs {
-        final ArrayList<DecodeEndpoint.SelectionSnapshot> decode = new ArrayList<>();
-        final ArrayList<DecodeEndpoint.SelectionSnapshot> eligible = new ArrayList<>();
-        boolean inUse;
+        private final ArrayList<DecodeEndpoint.SelectionSnapshot> decode = new ArrayList<>();
+        private final ArrayList<DecodeEndpoint> decodeEndpoints = new ArrayList<>();
+        private final ArrayList<DecodeEndpoint.SelectionSnapshot> eligible = new ArrayList<>();
+        private final ArrayList<DecodeEndpoint> eligibleEndpoints = new ArrayList<>();
+
+        private boolean inUse;
+
+        private void reset(boolean cached) {
+            int captured = decode.size();
+            clearLists();
+            inUse = false;
+            if (cached && captured > MAX_CACHED_WORKERS) DECODE_INPUTS.remove();
+        }
+
+        private void clearLists() {
+            decode.clear();
+            decodeEndpoints.clear();
+            eligible.clear();
+            eligibleEndpoints.clear();
+        }
     }
 }

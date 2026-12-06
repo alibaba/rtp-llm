@@ -92,7 +92,7 @@ class WorkerStatusSyncTest extends FlexLBMockTestBase {
         assertNotNull(ws, "PrefillEndpoint should have a WorkerStatus");
         assertEquals(
                 10L,
-                ws.getAvailableConcurrency(),
+                ws.committedEngineObservation().availableConcurrency(),
                 "WorkerStatus should reflect concurrency=10 after sync");
         assertTrue(
                 ws.isActiveGeneration(),
@@ -121,7 +121,7 @@ class WorkerStatusSyncTest extends FlexLBMockTestBase {
         WorkerStatus ws2 = getPrefillEndpoint().getStatus();
         assertEquals(
                 0L,
-                ws2.getAvailableConcurrency(),
+                ws2.committedEngineObservation().availableConcurrency(),
                 "WorkerStatus should reflect concurrency=0 after sync — "
                         + "master should perceive worker is full");
 

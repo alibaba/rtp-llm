@@ -201,12 +201,12 @@ class DecodeEndpointTest {
         assertTrue(once.get());
         assertEquals(0, beforeAdmission.requests().size());
         var afterAdmission = endpoint.resourceSnapshot();
-        assertEquals(1, afterAdmission.requests().get("late").placementRelease().requests());
-        assertEquals(100L, afterAdmission.requests().get("late").placementRelease().hardKvTokens());
+        assertEquals(1, afterAdmission.requests().get("late").releasedCapacity().requests());
+        assertEquals(100L, afterAdmission.requests().get("late").releasedCapacity().hardKvTokens());
         assertEquals(0, beforeAdmission.requests().size());
         assertEquals(
-                afterAdmission.requests().get("late").placementRelease(),
-                endpoint.resourceSnapshot().requests().get("late").placementRelease());
+                afterAdmission.requests().get("late").releasedCapacity(),
+                endpoint.resourceSnapshot().requests().get("late").releasedCapacity());
     }
 
     @ParameterizedTest
@@ -215,11 +215,9 @@ class DecodeEndpointTest {
         var sink = EndpointTestSupport.noopEventSink();
         endpoint = EndpointTestSupport.decode(status);
         var reservation = reserve(100L, 500L, 500L);
-        var route = org.mockito.Mockito.mock(org.flexlb.balance.schedule.RequestRoute.class);
         assertEquals(
                 WorkerEndpoint.CommitStatus.COMMITTED,
-                endpoint.confirmSelection(
-                        reservation, event -> sink.onWorkerRequestEvent(route, event)));
+                endpoint.confirmSelection(reservation, sink));
         TaskInfo active = task(100L);
         active.setPhase(phase);
         WorkerStatusResponse response = new WorkerStatusResponse();
@@ -230,7 +228,6 @@ class DecodeEndpointTest {
         EndpointTestSupport.applyStatus(endpoint, response).run();
         verify(sink)
                 .onWorkerRequestEvent(
-                        org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.argThat(
                                 e ->
                                         e.endpoint() == endpoint
@@ -258,7 +255,6 @@ class DecodeEndpointTest {
         EndpointTestSupport.applyStatus(endpoint, response).run();
         verify(sink, times(2))
                 .onWorkerRequestEvent(
-                        org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.argThat(
                                 e ->
                                         e.endpoint() == endpoint
@@ -275,7 +271,6 @@ class DecodeEndpointTest {
         EndpointTestSupport.applyStatus(endpoint, finished).run();
         verify(sink)
                 .onWorkerRequestEvent(
-                        org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.argThat(
                                 e ->
                                         e.endpoint() == endpoint
@@ -496,13 +491,7 @@ class DecodeEndpointTest {
     void duplicateSelectionDoesNotDoubleCountQueuedWork() {
         reserve(1L, 100, 100);
         var duplicate =
-                endpoint.tryRegisterSelection(
-                        "1",
-                        endpoint.selectionSnapshot(),
-                        100L,
-                        100L,
-                        50,
-                        new DecodeResources.AdmissionCapacity(0L, 100L));
+                endpoint.tryRegisterSelection("1", endpoint.selectionSnapshot(), 100L, 100L, 50);
         assertEquals(WorkerEndpoint.RegistrationStatus.ALREADY_REGISTERED, duplicate.status());
         assertEquals(
                 1,
@@ -518,9 +507,177 @@ class DecodeEndpointTest {
 
     // ==================== P1-6: evictExpiredRequests counter (PR-C) ====================
 
-    /**
-     * Expiration removes the queued phase and all incremental counters together.
-     */
+    @Test
+    void unchangedHeartbeatDebouncesNotificationsAndPreservesSnapshotCache() {
+        var notifier = new CapacityNotifier();
+        var notifications = new java.util.concurrent.atomic.AtomicInteger();
+        notifier.addListener(ep -> notifications.incrementAndGet());
+        var configured =
+                new DecodeEndpoint(
+                        status, new DecodeResources.AdmissionCapacity(2L, 100L, 0L), notifier);
+        var response = new WorkerStatusResponse();
+        response.setAlive(true);
+        response.setTotalKvCacheTokens(1_000L);
+        response.setAvailableKvCacheTokens(1_000L);
+        EndpointTestSupport.applyStatus(configured, response).run();
+        assertEquals(1, notifications.get());
+        var firstSnap = configured.selectionSnapshot();
+
+        var identical = new WorkerStatusResponse();
+        identical.setAlive(true);
+        identical.setTotalKvCacheTokens(1_000L);
+        identical.setAvailableKvCacheTokens(1_000L);
+        EndpointTestSupport.applyStatus(configured, identical).run();
+        assertEquals(1, notifications.get(), "unchanged heartbeat must not notify capacity");
+        org.junit.jupiter.api.Assertions.assertSame(
+                firstSnap,
+                configured.selectionSnapshot(),
+                "unchanged heartbeat must not invalidate selectionSnapshotCache");
+
+        var reg =
+                configured.tryRegisterSelection(
+                        "req-rb", configured.selectionSnapshot(), 200L, 200L, 50);
+        assertEquals(WorkerEndpoint.RegistrationStatus.REGISTERED, reg.status());
+        assertTrue(configured.rollbackSelection(reg.value()));
+        assertEquals(2, notifications.get(), "rollbackSelection must notify capacity release");
+    }
+
+    @Test
+    void kvTighteningAndDisabledKvDimensionMustNotSpuriouslyNotifyCapacity() {
+        var notifier = new CapacityNotifier();
+        var notifications = new java.util.concurrent.atomic.AtomicInteger();
+        notifier.addListener(ep -> notifications.incrementAndGet());
+
+        // (a) maxKvUsagePercent=90: tightening KV refreshes snapshot without notifying; loosening
+        // notifies once.
+        var kvStatus =
+                org.flexlb.worker.status.WorkerStatusTestSupport.createDiscovered(
+                        RoleType.DECODE, "default", "10.0.0.11", 8080, 8081, "site-a");
+        var kvEndpoint =
+                new DecodeEndpoint(
+                        kvStatus, new DecodeResources.AdmissionCapacity(2L, 90L, 0L), notifier);
+        var initial = new WorkerStatusResponse();
+        initial.setAlive(true);
+        initial.setTotalKvCacheTokens(1_000L);
+        initial.setAvailableKvCacheTokens(1_000L);
+        EndpointTestSupport.applyStatus(kvEndpoint, initial).run();
+        notifications.set(0);
+        long v0 = kvEndpoint.selectionSnapshot().admissionVersion();
+
+        var tighter1 = new WorkerStatusResponse();
+        tighter1.setAlive(true);
+        tighter1.setTotalKvCacheTokens(1_000L);
+        tighter1.setAvailableKvCacheTokens(800L);
+        EndpointTestSupport.applyStatus(kvEndpoint, tighter1).run();
+        var tighter2 = new WorkerStatusResponse();
+        tighter2.setAlive(true);
+        tighter2.setTotalKvCacheTokens(1_000L);
+        tighter2.setAvailableKvCacheTokens(600L);
+        EndpointTestSupport.applyStatus(kvEndpoint, tighter2).run();
+        assertEquals(0, notifications.get(), "KV tightening must not wake capacity waiters");
+        assertEquals(600L, kvEndpoint.selectionSnapshot().usage().availableKvTokens());
+        assertTrue(kvEndpoint.selectionSnapshot().admissionVersion() > v0);
+
+        var looser = new WorkerStatusResponse();
+        looser.setAlive(true);
+        looser.setTotalKvCacheTokens(1_000L);
+        looser.setAvailableKvCacheTokens(900L);
+        EndpointTestSupport.applyStatus(kvEndpoint, looser).run();
+        assertEquals(1, notifications.get(), "KV loosening must notify capacity once");
+
+        // (b) maxKvUsagePercent=-1, maxRunningStreamSize=2: KV fluctuations never notify; running
+        // stream decrease notifies once.
+        notifications.set(0);
+        var streamStatus =
+                org.flexlb.worker.status.WorkerStatusTestSupport.createDiscovered(
+                        RoleType.DECODE, "default", "10.0.0.12", 8080, 8081, "site-a");
+        var streamEndpoint =
+                new DecodeEndpoint(
+                        streamStatus,
+                        new DecodeResources.AdmissionCapacity(-1L, -1L, 2L),
+                        notifier);
+        var runFull = new WorkerStatusResponse();
+        runFull.setAlive(true);
+        runFull.setTotalKvCacheTokens(1_000L);
+        runFull.setAvailableKvCacheTokens(500L);
+        runFull.setRunningQueryLen(2);
+        EndpointTestSupport.applyStatus(streamEndpoint, runFull).run();
+        notifications.set(0);
+
+        var kvUp = new WorkerStatusResponse();
+        kvUp.setAlive(true);
+        kvUp.setTotalKvCacheTokens(1_000L);
+        kvUp.setAvailableKvCacheTokens(950L);
+        kvUp.setRunningQueryLen(2);
+        EndpointTestSupport.applyStatus(streamEndpoint, kvUp).run();
+        var kvDown = new WorkerStatusResponse();
+        kvDown.setAlive(true);
+        kvDown.setTotalKvCacheTokens(1_000L);
+        kvDown.setAvailableKvCacheTokens(100L);
+        kvDown.setRunningQueryLen(2);
+        EndpointTestSupport.applyStatus(streamEndpoint, kvDown).run();
+        assertEquals(0, notifications.get(), "disabled KV dimension must never trigger notify");
+
+        var runFreed = new WorkerStatusResponse();
+        runFreed.setAlive(true);
+        runFreed.setTotalKvCacheTokens(1_000L);
+        runFreed.setAvailableKvCacheTokens(100L);
+        runFreed.setRunningQueryLen(1);
+        EndpointTestSupport.applyStatus(streamEndpoint, runFreed).run();
+        assertEquals(1, notifications.get(), "running stream decrease must notify capacity once");
+    }
+
+    @Test
+    void tryAcquireUndeliveredRaceWithExternalCompletionRollsBackAndNotifiesOnce() {
+        var notifier = new CapacityNotifier();
+        var notifications = new java.util.concurrent.atomic.AtomicInteger();
+        notifier.addListener(ep -> notifications.incrementAndGet());
+        var configured =
+                new DecodeEndpoint(
+                        status, new DecodeResources.AdmissionCapacity(1L, 100L, 0L), notifier);
+        var response = new WorkerStatusResponse();
+        response.setAlive(true);
+        response.setTotalKvCacheTokens(1_000L);
+        response.setAvailableKvCacheTokens(1_000L);
+        EndpointTestSupport.applyStatus(configured, response).run();
+        notifications.set(0);
+
+        var waitHolder =
+                new java.util.concurrent.atomic.AtomicReference<DecodeEndpoint.ResourceWait>();
+        var registrationInvoked = new java.util.concurrent.atomic.AtomicBoolean();
+        WorkerRequest racingRequest =
+                () -> {
+                    // Fires inside tryAcquire's lock AFTER ended==false and right before
+                    // completeResourceWait, deterministically exercising registration != null &&
+                    // !delivered && rolledBack.
+                    if (registrationInvoked.compareAndSet(false, true)) {
+                        var resultField =
+                                (java.util.concurrent.CompletableFuture<
+                                                DecodeEndpoint.RequestRegistration>)
+                                        org.springframework.test.util.ReflectionTestUtils.getField(
+                                                waitHolder.get(), "result");
+                        assertNotNull(resultField);
+                        resultField.complete(null);
+                    }
+                    return "race-wait";
+                };
+        var wait =
+                configured.createResourceWait(
+                        racingRequest, 1L, 90, System.currentTimeMillis() + 60_000L, 100L, 100L);
+        waitHolder.set(wait);
+        assertTrue(configured.registerResourceWait(wait));
+        configured.tryAcquire(wait);
+
+        assertTrue(registrationInvoked.get(), "tryAcquire must have reached tryRegisterSelection");
+        org.junit.jupiter.api.Assertions.assertNull(
+                wait.result().toCompletableFuture().getNow(null),
+                "external null completion must have won completeResourceWait");
+        assertEquals(0L, configured.selectionSnapshot().usage().occupiedRequests());
+        assertEquals(
+                1,
+                notifications.get(),
+                "undelivered tryAcquire rollback must notify capacity exactly once");
+    }
 
     /**
      * Directly mutate the private counter to simulate drift.

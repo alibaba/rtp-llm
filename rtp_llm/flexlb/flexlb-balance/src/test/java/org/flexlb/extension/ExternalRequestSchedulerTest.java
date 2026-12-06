@@ -5,14 +5,20 @@ import org.flexlb.balance.queue.OrderedRequestQueue;
 import org.flexlb.balance.queue.SchedulingQueue;
 import org.flexlb.balance.request.Request;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.CancelReason;
+import org.flexlb.balance.schedule.DirectRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.ExpirationTimer;
+import org.flexlb.balance.schedule.QueuedRequestScheduler;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
+import org.flexlb.balance.schedule.RequestPreemptionTestSupport;
 import org.flexlb.balance.schedule.RequestRepository;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor;
+import org.flexlb.balance.schedule.RequestScheduler;
+import org.flexlb.balance.schedule.ResponseDispatcher;
+import org.flexlb.balance.schedule.RouteExecutionTracker;
 import org.flexlb.balance.schedule.SchedulerConfiguration;
+import org.flexlb.balance.schedule.SchedulerTestServices;
 import org.flexlb.balance.schedule.SchedulingMetadata;
 import org.flexlb.balance.schedule.SchedulingTestConfig;
 import org.flexlb.balance.schedule.SelectionTestSupport;
@@ -22,6 +28,8 @@ import org.flexlb.balance.strategy.RoleSelection;
 import org.flexlb.balance.strategy.SelectionResult;
 import org.flexlb.config.ConfigTestSupport;
 import org.flexlb.config.service.RoleType;
+import org.flexlb.worker.endpoint.CapacityKey;
+import org.flexlb.worker.endpoint.CapacityNotifier;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.EndpointTestSupport;
@@ -51,19 +59,19 @@ import static org.mockito.Mockito.when;
  * An extension in another package uses the same execution and settlement as built-in timing.
  */
 class ExternalRequestSchedulerTest {
-
     @Test
     void extensionChoosesWhenToDispatchAndUsesTheSharedResourceTransaction() throws Exception {
         try (var fixture = new Fixture()) {
             var request = fixture.request(98101L);
-            var response = fixture.scheduler.submit(request);
+            var response =
+                    SchedulerTestServices.submit(fixture.lifecycle, fixture.scheduler, request);
             assertFalse(response.isDone());
             assertEquals(0, fixture.endpoint.stats().locallyOwnedRequests());
             verifyNoInteractions(fixture.selector);
             fixture.advance();
             assertTrue(response.get(2, TimeUnit.SECONDS).isSuccess());
             assertEquals(1, fixture.endpoint.stats().locallyOwnedRequests());
-            assertNotNull(request.snapshot().committedRoute());
+            assertNotNull(request.committedRoute());
         }
     }
 
@@ -71,8 +79,9 @@ class ExternalRequestSchedulerTest {
     void cancellationRemovesPendingWorkBeforeTheExtensionRuns() throws Exception {
         try (var fixture = new Fixture()) {
             var request = fixture.request(98102L);
-            var response = fixture.scheduler.submit(request);
-            fixture.scheduler.cancel("98102", CancelReason.CLIENT_CANCELLED);
+            var response =
+                    SchedulerTestServices.submit(fixture.lifecycle, fixture.scheduler, request);
+            fixture.lifecycle.cancel("98102", CancelReason.CLIENT_CANCELLED);
             fixture.advance();
             assertFalse(response.get(2, TimeUnit.SECONDS).isSuccess());
             verifyNoInteractions(fixture.selector);
@@ -80,9 +89,36 @@ class ExternalRequestSchedulerTest {
         }
     }
 
-    /**
-     * Holds requests until an extension explicitly runs a scheduling turn.
-     */
+    @Test
+    void queuedExtensionCanRetryBlockedSelectionWithoutStartingPreemption() throws Exception {
+        try (var fixture = new Fixture(true, true)) {
+            var request = fixture.request(98104L);
+            var response =
+                    SchedulerTestServices.submit(fixture.lifecycle, fixture.scheduler, request);
+            var scheduler = (ManualQueuedScheduler) fixture.scheduler;
+            var blocker = new CapacityKey(RoleType.DECODE, "group", null);
+            scheduler.pending.schedule(
+                    context -> {
+                        var first = fixture.lifecycle.tryBeginSelection(context);
+                        assertNotNull(first);
+                        try {
+                            var result =
+                                    SelectionResult
+                                            .<org.flexlb.balance.schedule.RequestRoute, CapacityKey>
+                                                    blocked(blocker);
+                            assertEquals(SelectionResult.Status.BLOCKED, result.status());
+                        } finally {
+                            fixture.lifecycle.endSelection(first);
+                        }
+                        scheduler.scheduleRequest(context);
+                    });
+            assertFalse(response.isDone());
+            fixture.advance();
+            assertTrue(response.get(2, TimeUnit.SECONDS).isSuccess());
+            assertNotNull(request.committedRoute());
+        }
+    }
+
     private static final class ManualRequests {
         private final SchedulingQueue queue = new OrderedRequestQueue(false);
 
@@ -103,23 +139,14 @@ class ExternalRequestSchedulerTest {
     }
 
     /**
-     * Changes DIRECT scheduling triggers while retaining its immediate publication policy.
+     * Test direct scheduler that buffers submitted requests for deterministic step-by-step dispatch.
      */
-    private static final class ManualDirectScheduler
-            extends org.flexlb.balance.schedule.DirectRequestScheduler {
+    private static final class ManualDirectScheduler extends DirectRequestScheduler {
         private final ManualRequests pending = new ManualRequests();
         private final RequestRouteSelector selector;
 
-        ManualDirectScheduler(Fixture fixture, DeliveryMetricsReporter reporter) {
-            super(
-                    fixture.selector,
-                    fixture.requests,
-                    fixture.tasks,
-                    fixture.expiration,
-                    fixture.dispatcher,
-                    fixture.responses,
-                    reporter,
-                    mock(TheoryCacheHitReporter.class));
+        ManualDirectScheduler(Fixture fixture) {
+            super(fixture.selector, fixture.lifecycle);
             selector = fixture.selector;
         }
 
@@ -132,7 +159,7 @@ class ExternalRequestSchedulerTest {
         }
 
         @Override
-        protected void removeRequest(RequestContext context) {
+        public void removeRequest(RequestContext context) {
             pending.remove(context);
         }
 
@@ -149,28 +176,24 @@ class ExternalRequestSchedulerTest {
     }
 
     /**
-     * Changes QUEUE scheduling triggers while retaining Worker queue publication and cleanup.
+     * Test queued scheduler that buffers submitted requests for deterministic step-by-step dispatch.
      */
-    private static final class ManualQueuedScheduler
-            extends org.flexlb.balance.schedule.QueuedRequestScheduler {
+    private static final class ManualQueuedScheduler extends QueuedRequestScheduler {
         private final ManualRequests pending = new ManualRequests();
         private final RequestRouteSelector selector;
+        private final RequestLifecycle lifecycle;
 
-        ManualQueuedScheduler(Fixture fixture, DeliveryMetricsReporter reporter) {
+        ManualQueuedScheduler(Fixture fixture) {
             super(
                     fixture.config,
-                    fixture.selector,
-                    org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
+                    fixture.lifecycle,
                     fixture.requests,
-                    fixture.tasks,
-                    fixture.expiration,
-                    fixture.dispatcher,
-                    fixture.responses,
-                    reporter,
-                    mock(TheoryCacheHitReporter.class),
-                    new org.flexlb.worker.endpoint.CapacityNotifier(),
+                    fixture.selector,
+                    RequestPreemptionTestSupport.mock(),
+                    new CapacityNotifier(),
                     new OrderedRequestQueue(false));
             selector = fixture.selector;
+            lifecycle = fixture.lifecycle;
         }
 
         @Override
@@ -182,21 +205,24 @@ class ExternalRequestSchedulerTest {
         }
 
         @Override
-        protected void removeRequest(RequestContext context) {
+        public void removeRequest(RequestContext context) {
             pending.remove(context);
         }
 
         void advance() {
             pending.schedule(
                     context -> {
-                        var attempt = tryBeginRouteSelection(context);
-                        assertNotNull(attempt);
-                        assertEquals(
-                                SelectionResult.Status.SUCCESS,
-                                executeRouteSelection(
-                                                attempt,
-                                                () -> selector.selectAndRegister(context, null))
-                                        .status());
+                        var attempt = lifecycle.tryBeginSelection(context);
+                        assertNotNull(attempt, "a queued request must be able to begin selection");
+                        try {
+                            var selected = selector.selectAndRegister(context, null);
+                            assertEquals(SelectionResult.Status.SUCCESS, selected.status());
+                            assertEquals(
+                                    RequestLifecycle.RouteCommitResult.Status.COMMITTED,
+                                    lifecycle.commitRoute(attempt, selected.value()).status());
+                        } finally {
+                            lifecycle.endSelection(attempt);
+                        }
                         assertNull(
                                 context.currentSelectionAttempt(),
                                 "routing must finish before returning to the extension");
@@ -205,7 +231,7 @@ class ExternalRequestSchedulerTest {
     }
 
     /**
-     * Wires the manual scheduler to real endpoints and shared delivery services, then drains all accepted work during cleanup.
+     * Assembles a minimal scheduler lifecycle and mocked endpoints for custom extension tests.
      */
     private static final class Fixture implements AutoCloseable {
         final org.flexlb.config.FlexlbConfig config = SchedulingTestConfig.newConfig();
@@ -218,22 +244,18 @@ class ExternalRequestSchedulerTest {
         final ExpirationTimer expiration = assembly.expirationTimer(requests, deadlineTimer);
         final java.util.concurrent.ScheduledThreadPoolExecutor cleanupPool =
                 assembly.cleanupTimerExecutor();
-        final TaskTimer timer = assembly.taskTimer(cleanupPool);
-        final ResponseCompletionExecutor responses;
+        final ResponseDispatcher responses;
+        final RouteExecutionTracker executionTracker;
+        final RequestLifecycle lifecycle;
         final RequestRouteSelector selector = mock(RequestRouteSelector.class);
         final PrefillEndpoint endpoint;
         final DecodeEndpoint decode;
-        final AbstractRequestScheduler scheduler;
+        final RequestScheduler scheduler;
         final EngineRequestCanceller dispatcher;
-
         final EndpointRegistry endpoints = mock(EndpointRegistry.class);
 
         Fixture() {
-            this(false);
-        }
-
-        Fixture(boolean batch) {
-            this(batch, false);
+            this(false, false);
         }
 
         Fixture(boolean batch, boolean separateDecode) {
@@ -241,7 +263,6 @@ class ExternalRequestSchedulerTest {
                     batch
                             ? new org.flexlb.config.scheduler.SchedulerConfig()
                             : ConfigTestSupport.direct());
-
             var service = SchedulingTestConfig.configService(config);
             var reporter = mock(DeliveryMetricsReporter.class);
             var client = mock(EngineGrpcClient.class);
@@ -250,13 +271,19 @@ class ExternalRequestSchedulerTest {
                             call ->
                                     CompletableFuture.completedFuture(
                                             EngineGrpcClient.CancelReply.REQUEST_CLEANED));
-
             dispatcher = new EngineRequestCanceller(client);
-            responses = assembly.responseCompletions(service);
-            scheduler =
-                    batch
-                            ? new ManualQueuedScheduler(this, reporter)
-                            : new ManualDirectScheduler(this, reporter);
+            responses = assembly.responseDispatcher(service);
+            executionTracker =
+                    assembly.routeExecutionTracker(requests, expiration, dispatcher, tasks);
+            lifecycle =
+                    assembly.requestLifecycle(
+                            requests,
+                            expiration,
+                            responses,
+                            executionTracker,
+                            mock(TheoryCacheHitReporter.class));
+            scheduler = batch ? new ManualQueuedScheduler(this) : new ManualDirectScheduler(this);
+            SchedulerTestServices.bindScheduler(lifecycle, scheduler);
             endpoint =
                     EndpointTestSupport.realPrefill(
                             createDiscovered(
@@ -286,7 +313,6 @@ class ExternalRequestSchedulerTest {
                             call -> {
                                 RequestContext context = call.getArgument(0);
                                 var selectedRoles = new java.util.ArrayList<RoleSelection>();
-
                                 var metadata = new ServerStatus();
                                 metadata.setSuccess(true);
                                 metadata.setRequestId(context.getRequestId());
@@ -306,17 +332,16 @@ class ExternalRequestSchedulerTest {
                                             SelectionTestSupport.metadata(
                                                     decode, decodeMetadata, 0L));
                                 }
-
-                                return org.flexlb.balance.schedule.SchedulerTestServices
-                                        .registerSelection(context, selectedRoles);
+                                return SchedulerTestServices.registerSelection(
+                                        context, selectedRoles);
                             });
         }
 
+        @Override
         public void close() {
             org.mockito.Mockito.doAnswer(
                             invocation -> {
-                                org.flexlb.worker.endpoint.EndpointTestSupport.closeAndWait(
-                                        endpoint);
+                                EndpointTestSupport.closeAndWait(endpoint);
                                 EndpointTestSupport.awaitClosed(endpoint);
                                 if (decode != null) {
                                     EndpointTestSupport.closeAndWait(decode);
@@ -330,16 +355,16 @@ class ExternalRequestSchedulerTest {
                     org.flexlb.util.Failures.run(
                             null,
                             () ->
-                                    org.flexlb.balance.schedule.SchedulerTestServices
-                                            .shutdownScheduling(
-                                                    scheduler,
-                                                    requests,
-                                                    tasks,
-                                                    expiration,
-                                                    dispatcher,
-                                                    responses,
-                                                    endpoints,
-                                                    System.nanoTime()));
+                                    SchedulerTestServices.shutdownScheduling(
+                                            lifecycle,
+                                            executionTracker,
+                                            requests,
+                                            tasks,
+                                            expiration,
+                                            dispatcher,
+                                            responses,
+                                            endpoints,
+                                            System.nanoTime()));
             failure = org.flexlb.util.Failures.run(failure, deadlinePool::close);
             failure = org.flexlb.util.Failures.run(failure, cleanupPool::close);
             org.flexlb.util.Failures.rethrow(failure, "extension fixture failed to close");
@@ -353,7 +378,6 @@ class ExternalRequestSchedulerTest {
         RequestContext request(long id) {
             var context = new RequestContext(config);
             context.setRequest(Request.builder().requestId(String.valueOf(id)).seqLen(16L).build());
-
             context.setSchedulingMetadata(
                     SchedulingMetadata.of(50, null, System.currentTimeMillis() + 60_000L, 50));
             return context;

@@ -8,6 +8,7 @@ import org.flexlb.util.discovery.RoutingServiceDiscovery;
 import org.flexlb.util.discovery.ServiceDiscoveryProvider;
 import org.flexlb.util.discovery.ServiceDiscoveryType;
 import org.flexlb.util.discovery.ServiceHostListener;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -24,7 +25,7 @@ class WorkerAddressExpansionTest {
     @Test
     void normalizesDiscoveredHostsWithEndpointProtocolAndGroup() {
         DiscoveredHost discoveredHost =
-                DiscoveredHost.of("10.0.0.1", 8081, "site-a", "deployment-a");
+                new DiscoveredHost("10.0.0.1", 8081, "site-a", "deployment-a");
         RecordingProvider provider = new RecordingProvider(List.of(discoveredHost));
         RoutingServiceDiscovery discovery = new RoutingServiceDiscovery(List.of(provider));
         WorkerDiscoveryEndpoint endpoint = endpoint();

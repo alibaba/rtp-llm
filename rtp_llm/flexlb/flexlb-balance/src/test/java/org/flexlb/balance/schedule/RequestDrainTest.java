@@ -1,7 +1,6 @@
 package org.flexlb.balance.schedule;
 
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.RequestFuture;
 import org.flexlb.worker.endpoint.StrategyErrorType;
 import org.junit.jupiter.api.Test;
 
@@ -22,9 +21,9 @@ class RequestDrainTest {
     @Test
     void responseCompletionWakesDrainWithoutReleasingOrArchivingTheRequest() throws Exception {
         var requests = new RequestRepository();
-        var owner = mock(AbstractRequestScheduler.class);
+        var owner = mock(RequestLifecycle.class);
         var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 1L);
-        var response = new RequestFuture((kind, result, failure) -> false);
+        var response = RequestProtocolTestSupport.newTestFuture();
         assertEquals(
                 RequestRepository.RegistrationResult.REGISTERED,
                 requests.register(
@@ -32,7 +31,7 @@ class RequestDrainTest {
                         owner,
                         response,
                         60_000L,
-                        org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
+                        StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
         assertThrows(IllegalStateException.class, () -> requests.awaitResponses(Long.MAX_VALUE));
         requests.stopAccepting();
         assertFalse(requests.awaitResponses(System.nanoTime()));
@@ -59,10 +58,10 @@ class RequestDrainTest {
     @Test
     void failedAndCancelledResponsesAreDrainedButUnfinishedResponsesAreNot() {
         var requests = new RequestRepository();
-        var owner = mock(AbstractRequestScheduler.class);
-        var failed = new RequestFuture((kind, result, failure) -> false);
-        var cancelled = new RequestFuture((kind, result, failure) -> false);
-        var pending = new RequestFuture((kind, result, failure) -> false);
+        var owner = mock(RequestLifecycle.class);
+        var failed = RequestProtocolTestSupport.newTestFuture();
+        var cancelled = RequestProtocolTestSupport.newTestFuture();
+        var pending = RequestProtocolTestSupport.newTestFuture();
         var responses = java.util.List.of(failed, cancelled, pending);
         for (int i = 0; i < responses.size(); i++) {
             var context =
@@ -74,8 +73,7 @@ class RequestDrainTest {
                             owner,
                             responses.get(i),
                             60_000L,
-                            org.flexlb.worker.endpoint.StrategyErrorType
-                                    .SCHEDULING_DEADLINE_EXCEEDED));
+                            StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
         }
         requests.stopAccepting();
         failed.completeExceptionallyOwned(new IllegalStateException("test failure"));
@@ -91,13 +89,13 @@ class RequestDrainTest {
     void interruptedDrainPreservesInterruptAndLeavesTheRequestForSettlement() {
         var requests = new RequestRepository();
         var context = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 1L);
-        var response = new RequestFuture((kind, result, failure) -> false);
+        var response = RequestProtocolTestSupport.newTestFuture();
         requests.register(
                 context,
-                mock(AbstractRequestScheduler.class),
+                mock(RequestLifecycle.class),
                 response,
                 60_000L,
-                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+                StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
         requests.stopAccepting();
         Thread.currentThread().interrupt();
         try {

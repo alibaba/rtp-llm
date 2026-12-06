@@ -296,8 +296,8 @@ UT 专用入口优先删除，断言改走真实入口、已有快照或夹具�
 | `flexlb-util` / `util`       | 公共组件、连接、服务发现、常量及通用定义。                 |
 
 - `RequestScheduler` 和具体调度器放 `balance.schedule`；与调度共享身份和状态提交边界的
-  RequestContext、Repository、Lifecycle 同包维护。队列实现放 `balance.queue`，
-  选址放 `balance.strategy`，外部路由查询放 `balance.request`。
+  RequestContext、Repository、Lifecycle、RequestRoutingService 同包维护。队列与下发实现放 `balance.queue`，
+  选址放 `balance.strategy`，请求与响应纯数据模型放 `balance.request`。
 - Worker 公共身份留在 `worker`，请求记录、资源账本和资源协作接口放 `worker.endpoint`；
   状态对象、轮询更新及其指标放 `worker.status`，远程调用放 `worker.rpc`。
   Worker 缓存状态与更新信息放 `worker.cache`；

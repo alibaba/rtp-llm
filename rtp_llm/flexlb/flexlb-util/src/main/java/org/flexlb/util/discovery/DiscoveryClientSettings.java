@@ -8,7 +8,7 @@ import lombok.Setter;
  */
 @Getter
 @Setter
-public final class DiscoveryClientSettings {
+public final class DiscoveryClientSettings implements DiscoveryClientPolicy {
 
     private int connectTimeoutMs = 500;
     private int readTimeoutMs = 500;

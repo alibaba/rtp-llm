@@ -61,14 +61,7 @@ class DecodeStrategyTest {
             var endpoint = decodeEndpoint(registry, "127.0.0.1:8080@0");
             var snapshot = endpoint.selectionSnapshot();
             reserveQueued(endpoint, 1L, 0L, 800L, 0);
-            var result =
-                    endpoint.tryRegisterSelection(
-                            "new",
-                            snapshot,
-                            0L,
-                            200L,
-                            0,
-                            SchedulingTestConfig.capacity(configService.loadBalanceConfig()));
+            var result = endpoint.tryRegisterSelection("new", snapshot, 0L, 200L, 0);
             Assertions.assertEquals(
                     WorkerEndpoint.RegistrationStatus.CAPACITY_FULL, result.status());
             Assertions.assertFalse(endpoint.resourceSnapshot().requests().containsKey("new"));
@@ -143,8 +136,7 @@ class DecodeStrategyTest {
                                 Mockito.any(),
                                 Mockito.anyLong(),
                                 Mockito.anyLong(),
-                                Mockito.anyInt(),
-                                Mockito.any());
+                                Mockito.anyInt());
                 Assertions.assertTrue(endpoint.resourceSnapshot().requests().isEmpty());
             }
         } finally {
@@ -308,23 +300,21 @@ class DecodeStrategyTest {
                                         endpoint.selectionSnapshot(),
                                         128L,
                                         256L,
-                                        70,
-                                        org.flexlb.balance.schedule.SchedulingTestConfig.capacity(
-                                                configService.loadBalanceConfig()))
+                                        70)
                                 .value();
                 var queued = endpoint.resourceSnapshot();
                 Assertions.assertNotSame(empty, queued);
                 Assertions.assertTrue(empty.requests().isEmpty());
                 Assertions.assertEquals(
-                        new DecodeResources.Capacity(1L, 128L, 256L),
-                        queued.requests().get("42").placementRelease());
+                        new DecodeResources.Capacity(1L, 1L, 128L, 256L),
+                        queued.requests().get("42").releasedCapacity());
                 Assertions.assertEquals(1L, queued.selection().usage().occupiedRequests());
 
                 endpoint.releaseRequest(reservation);
                 Assertions.assertTrue(endpoint.resourceSnapshot().requests().isEmpty());
                 Assertions.assertEquals(
-                        new DecodeResources.Capacity(1L, 128L, 256L),
-                        queued.requests().get("42").placementRelease());
+                        new DecodeResources.Capacity(1L, 1L, 128L, 256L),
+                        queued.requests().get("42").releasedCapacity());
             }
         } finally {
             registry.close();
@@ -835,7 +825,6 @@ class DecodeStrategyTest {
         EndpointRegistry registry = decodeRegistry();
         reserveQueued(decodeEndpoint(registry, "127.0.0.1:8080@0"), 91L, 0L, 0L, 50);
         reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080@0"), 92L, 0L, 0L, 50);
-        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080@0"), 93L, 0L, 0L, 50);
 
         var result =
                 StrategyTestSupport.select(
@@ -936,7 +925,7 @@ class DecodeStrategyTest {
 
         Assertions.assertTrue(
                 endpoint.selectionSnapshot().realKvUsed()
-                        > new DecodeResources.AdmissionCapacity(0L, 90L)
+                        > new DecodeResources.AdmissionCapacity(0L, 90L, 0L)
                                 .kvBudget(endpoint.selectionSnapshot().totalKv()));
         Assertions.assertEquals(1_400L, endpoint.selectionSnapshot().usage().expectedKvUsed());
 
@@ -1001,7 +990,7 @@ class DecodeStrategyTest {
             var evidence = (Map<String, Object>) result.diagnostics().get("firstRejection");
             Assertions.assertEquals(observed.admissionVersion(), evidence.get("version"));
             Assertions.assertEquals(
-                    new DecodeResources.Capacity(1L, 0L, 0L), evidence.get("deficit"));
+                    new DecodeResources.Capacity(1L, 0L, 0L, 0L), evidence.get("deficit"));
             Assertions.assertEquals(
                     org.flexlb.worker.endpoint.StrategyErrorType.NO_DECODE_WORKER.getErrorCode(),
                     result.failure().getCode());
@@ -1047,7 +1036,7 @@ class DecodeStrategyTest {
                     java.util.Set.of("127.0.0.1:8080@0", "127.0.0.2:8080@0")
                             .contains(evidence.get("endpoint")));
             Assertions.assertEquals(
-                    new DecodeResources.Capacity(1L, 0L, 0L), evidence.get("deficit"));
+                    new DecodeResources.Capacity(1L, 0L, 0L, 0L), evidence.get("deficit"));
             Assertions.assertEquals("same-priority requests are ahead", evidence.get("reason"));
 
         } finally {
@@ -1104,7 +1093,7 @@ class DecodeStrategyTest {
             Assertions.assertEquals(
                     java.util.Set.of("endpoint", "version", "deficit", "reason"), example.keySet());
             Assertions.assertEquals(
-                    new DecodeResources.Capacity(1L, 0L, 0L), example.get("deficit"));
+                    new DecodeResources.Capacity(1L, 0L, 0L, 0L), example.get("deficit"));
         } finally {
             registry.close();
         }
@@ -1163,9 +1152,9 @@ class DecodeStrategyTest {
         configureQueue(policy);
         configureCost("running_size / max_running_size");
         registerWorker("127.0.0.1", 100L, 100L);
-        registerWorker("127.0.0.2", 1000L, 0L);
+        registerWorker("127.0.0.2", 1000L, 1000L);
         EndpointRegistry registry = decodeRegistry();
-        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080@0"), 91L, 0L, 0L, 50);
+        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080@0"), 91L, 900L, 900L, 50);
         StrategyTestSupport.DecodeRoutingFixture strategy = availableStrategy(registry);
         for (long requestId = 200L; requestId < 204L; requestId++) {
             ServerStatus selected = blockedStatus(strategy, request(200L, requestId), null);
@@ -1240,7 +1229,7 @@ class DecodeStrategyTest {
     }
 
     @ParameterizedTest
-    @ValueSource(longs = {-1L, 0L, 101L})
+    @ValueSource(longs = {-2L, 101L})
     void invalidKvPercentageFailsBeforeWorkerSelection(long percent) {
         configService
                 .loadBalanceConfig()
@@ -1379,11 +1368,14 @@ class DecodeStrategyTest {
         Assertions.assertEquals(SelectionResult.Status.BLOCKED, result.status());
         Assertions.assertNull(result.value());
         var view = (DecodeEndpoint.SelectionSnapshot) result.diagnostics().get("decodeCandidate");
-        return org.flexlb.worker.status.WorkerStatusTestSupport.serverStatus(
-                RoleType.DECODE,
-                inputs.getRequestId(),
-                view.topology(),
-                view.workerStatus().fields());
+        var status = new ServerStatus();
+        status.setRole(RoleType.DECODE);
+        status.setRequestId(inputs.getRequestId());
+        status.setServerIp(view.topology().ip());
+        status.setHttpPort(view.topology().port());
+        status.setGrpcPort(view.topology().grpcPort());
+        status.setGroup(view.topology().group());
+        return status;
     }
 
     private static ServerStatus selectStatus(

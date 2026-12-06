@@ -45,12 +45,17 @@ class RequestRouteStateTest {
             roles.add(
                     org.flexlb.balance.schedule.SelectionTestSupport.prefill(
                             endpoint, metadata, 13, null));
-            var result = new RequestRoute(context, roles);
+            var result =
+                    new RequestRoute(
+                            context.getRequestId(),
+                            context.getConfig().getRequestLifecycle(),
+                            roles);
             assertThrows(
                     IllegalStateException.class,
                     () ->
                             new RequestRoute(
-                                    context,
+                                    context.getRequestId(),
+                                    context.getConfig().getRequestLifecycle(),
                                     java.util.List.of(roles.getFirst(), roles.getFirst())));
             metadata.setGroup("changed");
             debug.setHitCacheLen(99);
@@ -75,10 +80,14 @@ class RequestRouteStateTest {
                     "original", result.successResponse().getServerStatus().getFirst().getGroup());
             assertThrows(UnsupportedOperationException.class, () -> result.roles().clear());
 
-            var another = new RequestRoute(context, result.roles());
+            var another =
+                    new RequestRoute(
+                            context.getRequestId(),
+                            context.getConfig().getRequestLifecycle(),
+                            result.roles());
             assertNotSame(result, another);
-            assertSame(context, result.ctx());
-            assertSame(context, another.ctx());
+            assertEquals(context.getRequestId(), result.requestId());
+            assertEquals(context.getRequestId(), another.requestId());
             assertSame(result.role(RoleType.PREFILL), another.role(RoleType.PREFILL));
             assertNull(result.decodeRegistration());
             assertNull(another.prefillRegistration());
@@ -121,18 +130,16 @@ class RequestRouteStateTest {
                 5000L,
                 1000L,
                 org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
-        context.endRequest(
-                RequestContext.RequestEndEvent.failure(
+        var outcome =
+                context.endPending(
                         null,
-                        RequestContext.EndCause.ROUTE_PUBLICATION_FAILED,
+                        RequestState.State.FAILED,
+                        null,
                         org.flexlb.worker.endpoint.StrategyErrorType.DISPATCH_FAILED,
-                        "failed"),
-                1001L,
-                SchedulerTestSupport.responseCandidate(
-                        context, RequestContext.ResponseKind.TERMINAL));
-        context.recordCleanupProgress(context.snapshot().route(), false, false, true, 1002L);
-        var state = RequestState.from(context.snapshot());
-        assertSame(context.snapshot().requestRecordForArchive(), state);
+                        "failed",
+                        1002L);
+        var state = context.toRequestState();
+        assertSame(outcome.archived(), state);
         assertEquals(RequestState.State.FAILED, state.state());
         assertEquals("ended", state.requestId());
         org.junit.jupiter.api.Assertions.assertFalse((Object) state instanceof RequestRoute);
@@ -150,7 +157,7 @@ class RequestRouteStateTest {
 
     @Test
     void requestStateJsonKeepsItsPublicFieldsAndOmitsRuntimeReferences() throws Exception {
-        var owner = org.mockito.Mockito.mock(AbstractRequestScheduler.class);
+        var owner = org.mockito.Mockito.mock(RequestLifecycle.class);
         var state =
                 new RequestState(
                         "request",

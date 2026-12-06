@@ -21,11 +21,18 @@ public final class RequestExecutionTestSupport {
         org.junit.jupiter.api.Assertions.assertNull(
                 metadata.prefillRegistration(),
                 "mock route input must not already own Prefill registration");
-        return org.mockito.Mockito.mock(
-                RequestRoute.class,
-                org.mockito.Mockito.withSettings()
-                        .useConstructor(metadata.ctx(), metadata.roles())
-                        .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        var context = SchedulerTestSupport.contextOf(metadata);
+        var route =
+                org.mockito.Mockito.mock(
+                        RequestRoute.class,
+                        org.mockito.Mockito.withSettings()
+                                .useConstructor(
+                                        context.getRequestId(),
+                                        context.getConfig().getRequestLifecycle(),
+                                        metadata.roles())
+                                .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        SchedulerTestSupport.associateRoute(route, context);
+        return route;
     }
 
     /**
@@ -44,7 +51,7 @@ public final class RequestExecutionTestSupport {
                             context.getRequest().getRawPriority(),
                             null,
                             context.getConfig()
-                                    .resolveExpiresAtMs(context.getTiming().startedAtMs()),
+                                    .resolveExpiresAtMs(context.telemetry().timing().startedAtMs()),
                             50));
         var ledger = org.flexlb.worker.endpoint.EndpointTestSupport.resources(prefill);
         var registered =
@@ -72,7 +79,13 @@ public final class RequestExecutionTestSupport {
                                         context.getRequestId(),
                                         org.flexlb.config.service.RoleType.DECODE),
                                 decodeRegistration));
-            return new RequestRoute(context, roles);
+            var route =
+                    new RequestRoute(
+                            context.getRequestId(),
+                            context.getConfig().getRequestLifecycle(),
+                            roles);
+            SchedulerTestSupport.associateRoute(route, context);
+            return route;
         } catch (RuntimeException | Error failure) {
             org.flexlb.util.Failures.append(
                     failure,

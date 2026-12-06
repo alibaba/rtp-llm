@@ -1,5 +1,6 @@
 package org.flexlb.worker.endpoint;
 
+import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
@@ -38,6 +39,7 @@ public class DecodeEndpoint extends WorkerEndpoint
     private final java.util.Set<ResourceWait> resourceWaits =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final CapacityNotifier capacityNotifier;
+    private final AdmissionCapacity admissionCapacity;
     private final Map<String, RequestRecord> registeredRequests = new ConcurrentHashMap<>();
 
     // Both request and KV reservations remain local until Decode confirms the request.
@@ -45,21 +47,46 @@ public class DecodeEndpoint extends WorkerEndpoint
     private long unconfirmedKvTokens;
     private long unconfirmedExpectedKvTokens;
     private volatile int reportedRequestCount;
+    private volatile int reportedRunningRequestCount;
+    private long lastObservedTotalKv;
+    private long lastObservedAvailableKv;
     private volatile long admissionVersion;
 
+    private volatile List<ResourceWait> activeResourceWaits = List.of();
     private volatile DecodeEndpoint.SelectionSnapshot selectionSnapshotCache;
 
-    DecodeEndpoint(WorkerStatus status, CapacityNotifier capacityNotifier) {
+    DecodeEndpoint(WorkerStatus status, FlexlbConfig config, CapacityNotifier capacityNotifier) {
+        this(status, AdmissionCapacity.fromConfig(config), capacityNotifier);
+    }
+
+    DecodeEndpoint(
+            WorkerStatus status,
+            AdmissionCapacity admissionCapacity,
+            CapacityNotifier capacityNotifier) {
         super(status);
+        this.admissionCapacity =
+                java.util.Objects.requireNonNull(admissionCapacity, "admissionCapacity");
         this.capacityNotifier =
                 java.util.Objects.requireNonNull(capacityNotifier, "capacityNotifier");
+        var initial = status.committedEngineObservation();
+        this.reportedRequestCount = computeReportedRequestCount(initial);
+        this.reportedRunningRequestCount = computeReportedRunningRequestCount(initial);
+        this.lastObservedTotalKv = Math.max(0L, initial.totalKvCacheTokens());
+        this.lastObservedAvailableKv = Math.max(0L, initial.availableKvCacheTokens());
+    }
+
+    public AdmissionCapacity admissionCapacity() {
+        return admissionCapacity;
     }
 
     public final boolean registerResourceWait(ResourceWait wait) {
         stateLock().lock();
         try {
-            return isResourceWaitEffective(wait, System.currentTimeMillis())
-                    && resourceWaits.add(wait);
+            boolean added =
+                    isResourceWaitEffective(wait, System.currentTimeMillis())
+                            && resourceWaits.add(wait);
+            if (added) refreshActiveResourceWaitsLocked();
+            return added;
         } finally {
             stateLock().unlock();
         }
@@ -79,40 +106,115 @@ public class DecodeEndpoint extends WorkerEndpoint
                 && getStatus().topologySnapshot() == wait.topology;
     }
 
+    /**
+     * Lock-free priority admission check against active Decode resource waits. Returns
+     * {@code false} when an effective higher-priority wait is protecting this endpoint.
+     */
+    public boolean allowsPriority(int priority, long nowMs) {
+        var waits = activeResourceWaits;
+        if (waits.isEmpty()) return true;
+        for (var wait : waits) {
+            if (wait.priority > priority && isResourceWaitEffective(wait, nowMs)) return false;
+        }
+        return true;
+    }
+
     public final void removeResourceWait(ResourceWait wait) {
         wait.revoke();
+        boolean removed;
         stateLock().lock();
         try {
-            resourceWaits.remove(wait);
+            removed = resourceWaits.remove(wait);
+            if (removed) refreshActiveResourceWaitsLocked();
         } finally {
             stateLock().unlock();
         }
         completeResourceWait(wait, null);
+        if (removed) capacityNotifier.notifyChanged(this);
     }
 
     public final void tryAcquire(ResourceWait wait) {
         RequestRegistration registration = null;
         boolean ended;
+        boolean removed = false;
         stateLock().lock();
         try {
             ended =
                     !resourceWaits.contains(wait)
                             || !isResourceWaitEffective(wait, System.currentTimeMillis());
-            if (!ended)
-                registration =
-                        tryRegisterSelection(
-                                        wait.request.getRequestId(),
-                                        selectionSnapshot(),
-                                        wait.hardKv,
-                                        wait.expectedKv,
-                                        wait.priority,
-                                        wait.capacity)
-                                .value();
-            if (ended || registration != null) resourceWaits.remove(wait);
+            if (!ended) {
+                var current = selectionSnapshot();
+                if (admissionCapacity
+                        .evaluate(current.usage(), wait.hardKv, wait.expectedKv, Capacity.NONE)
+                        .isZero()) {
+                    registration =
+                            tryRegisterSelection(
+                                            wait.request.getRequestId(),
+                                            current,
+                                            wait.hardKv,
+                                            wait.expectedKv,
+                                            wait.priority)
+                                    .value();
+                }
+            }
+            if ((ended || registration != null) && resourceWaits.remove(wait)) {
+                removed = true;
+                refreshActiveResourceWaitsLocked();
+            }
         } finally {
             stateLock().unlock();
         }
-        if (ended || registration != null) completeResourceWait(wait, registration);
+        boolean delivered = false;
+        boolean rolledBack = false;
+        if (ended || registration != null) {
+            delivered = completeResourceWait(wait, registration);
+            if (!delivered && registration != null) rolledBack = rollbackSelection(registration);
+        }
+        if (removed && (registration == null || (!delivered && !rolledBack))) {
+            capacityNotifier.notifyChanged(this);
+        }
+    }
+
+    public DecodeEndpoint.SelectionSnapshot selectionSnapshot() {
+        DecodeEndpoint.SelectionSnapshot observed = selectionSnapshotCache;
+        var committed = getStatus().committedWorkerStatus();
+        var fields = committed.fields();
+        long totalKv = Math.max(0L, fields.totalKvCacheTokens());
+        long availableKv = Math.max(0L, fields.availableKvCacheTokens());
+        if (observed != null
+                && observed.admissionVersion() == admissionVersion
+                && observed.topology() == getStatus().topologySnapshot()
+                && observed.usage().totalKvTokens() == totalKv
+                && observed.usage().availableKvTokens() == availableKv) {
+            return observed;
+        }
+        stateLock().lock();
+        try {
+            committed = getStatus().committedWorkerStatus();
+            fields = committed.fields();
+            totalKv = Math.max(0L, fields.totalKvCacheTokens());
+            availableKv = Math.max(0L, fields.availableKvCacheTokens());
+            WorkerStatus.TopologySnapshot topology = getStatus().topologySnapshot();
+            var cached = selectionSnapshotCache;
+            if (cached == null
+                    || cached.admissionVersion() != admissionVersion
+                    || cached.topology() != topology
+                    || cached.usage().totalKvTokens() != totalKv
+                    || cached.usage().availableKvTokens() != availableKv) {
+                cached =
+                        new DecodeEndpoint.SelectionSnapshot(
+                                ipPort(),
+                                getStatus().getGenerationId(),
+                                topology,
+                                admissionVersion,
+                                usageLocked(totalKv, availableKv),
+                                admissionCapacity);
+                selectionSnapshotCache = cached;
+            }
+            return cached;
+        } finally {
+            stateLock().unlock();
+        }
     }
 
     /**
@@ -123,8 +225,7 @@ public class DecodeEndpoint extends WorkerEndpoint
             DecodeEndpoint.SelectionSnapshot expected,
             long hardKv,
             long expectedKv,
-            int priority,
-            AdmissionCapacity capacity) {
+            int priority) {
         stateLock().lock();
         try {
             if (!acceptsNewRequests() || expected.generationId() != getStatus().getGenerationId())
@@ -132,50 +233,63 @@ public class DecodeEndpoint extends WorkerEndpoint
             var current = selectionSnapshot();
             if (!priorityAllowedLocked(priority))
                 return WorkerEndpoint.Registration.rejected(RegistrationStatus.CAPACITY_FULL);
-            if (!capacity.evaluate(current.usage(), hardKv, expectedKv, Capacity.NONE).isZero())
+            if (!admissionCapacity
+                    .evaluate(current.usage(), hardKv, expectedKv, Capacity.NONE)
+                    .isZero())
                 return WorkerEndpoint.Registration.rejected(RegistrationStatus.CAPACITY_FULL);
-            if (current.admissionVersion() != expected.admissionVersion()
-                    || current.workerStatus() != expected.workerStatus()
-                    || current.topology() != expected.topology())
+            if (current.topology() != expected.topology()
+                    || !current.usage().equals(expected.usage()))
                 return WorkerEndpoint.Registration.rejected(RegistrationStatus.VERSION_CONFLICT);
             if (!requestIdAvailable(requestId))
                 return WorkerEndpoint.Registration.rejected(RegistrationStatus.ALREADY_REGISTERED);
-            return new WorkerEndpoint.Registration<>(
-                    RegistrationStatus.REGISTERED,
-                    createReservation(requestId, hardKv, expectedKv, priority));
+            var reservation = createReservation(requestId, hardKv, expectedKv, priority);
+            return new WorkerEndpoint.Registration<>(RegistrationStatus.REGISTERED, reservation);
         } finally {
             stateLock().unlock();
         }
     }
 
-    public DecodeEndpoint.SelectionSnapshot selectionSnapshot() {
-        DecodeEndpoint.SelectionSnapshot observed = selectionSnapshotCache;
-        if (observed != null
-                && observed.admissionVersion() == admissionVersion
-                && observed.workerStatus() == getStatus().committedWorkerStatus()
-                && observed.topology() == getStatus().topologySnapshot()) {
-            return observed;
+    /**
+     * Removes an exact selection registration only while the worker has not confirmed execution.
+     */
+    @Override
+    public boolean rollbackSelection(WorkerEndpoint.RequestRegistration exact) {
+        var result = removeRegistration(exact, true);
+        checkState(
+                result != ReleaseResult.RETAINED,
+                "route rollback retained Decode resources: worker already confirmed the request");
+        if (result == ReleaseResult.REMOVED) {
+            capacityNotifier.notifyChanged(this);
+            return true;
         }
+        return false;
+    }
+
+    public ResourceSnapshot resourceSnapshot() {
         stateLock().lock();
         try {
-            WorkerStatus.CommittedWorkerStatus committed = getStatus().committedWorkerStatus();
-            WorkerStatus.TopologySnapshot topology = getStatus().topologySnapshot();
-            var cached = selectionSnapshotCache;
-            if (cached == null
-                    || cached.admissionVersion() != admissionVersion
-                    || cached.workerStatus() != committed
-                    || cached.topology() != topology) {
-                cached =
-                        new DecodeEndpoint.SelectionSnapshot(
-                                ipPort(),
-                                getStatus().getGenerationId(),
-                                topology,
-                                committed,
-                                admissionVersion,
-                                usage(committed.fields()));
-                selectionSnapshotCache = cached;
+            var active = getStatus().committedEngineObservation().runningTaskList();
+            Map<String, DecodeRequestView> captured = new HashMap<>();
+            for (var request : registeredRequests.values()) {
+                var task = active.get(request.requestId);
+                // Execution phase is worker telemetry, not a second local resource state.
+                var phase =
+                        !request.confirmed
+                                ? DecodeTaskPhase.LOCAL_RESERVED
+                                : task != null && task.phase() == TaskPhase.RUNNING
+                                        ? DecodeTaskPhase.RUNNING
+                                        : DecodeTaskPhase.ACCEPTED_NOT_RUNNING;
+                captured.put(
+                        request.requestId,
+                        new DecodeRequestView(
+                                request.requestId,
+                                request.priority,
+                                request.kvTokens,
+                                request.expectedKvTokens,
+                                phase,
+                                request.reservation()));
             }
-            return cached;
+            return new ResourceSnapshot(selectionSnapshot(), captured);
         } finally {
             stateLock().unlock();
         }
@@ -261,8 +375,7 @@ public class DecodeEndpoint extends WorkerEndpoint
             int priority,
             long deadlineMs,
             long hardKv,
-            long expectedKv,
-            AdmissionCapacity capacity) {
+            long expectedKv) {
         return new ResourceWait(
                 resourceWaitEndpointId,
                 getStatus().topologySnapshot(),
@@ -271,20 +384,7 @@ public class DecodeEndpoint extends WorkerEndpoint
                 priority,
                 deadlineMs,
                 hardKv,
-                expectedKv,
-                capacity);
-    }
-
-    /**
-     * Removes an exact selection registration only while the worker has not confirmed execution.
-     */
-    @Override
-    public boolean rollbackSelection(WorkerEndpoint.RequestRegistration exact) {
-        var result = removeRegistration(exact, true);
-        checkState(
-                result != ReleaseResult.RETAINED,
-                "route rollback retained Decode resources: worker already confirmed the request");
-        return result == ReleaseResult.REMOVED;
+                expectedKv);
     }
 
     /**
@@ -295,16 +395,6 @@ public class DecodeEndpoint extends WorkerEndpoint
         var result = removeRegistration(exact, false);
         if (result == ReleaseResult.REMOVED) capacityNotifier.notifyChanged(this);
         return result == ReleaseResult.REMOVED;
-    }
-
-    /**
-     * Removes only an unconfirmed exact registration. Absence completes cleanup; a confirmed
-     * registration returns false and remains owned by the remote execution lifecycle.
-     */
-    public boolean releaseUnconfirmedRequest(RequestRegistration exact) {
-        var result = removeRegistration(exact, true);
-        if (result == ReleaseResult.REMOVED) capacityNotifier.notifyChanged(this);
-        return result != ReleaseResult.RETAINED;
     }
 
     /**
@@ -340,12 +430,12 @@ public class DecodeEndpoint extends WorkerEndpoint
     }
 
     public AdmissionEvaluation evaluateSelection(
-            long hardKvTokens, long expectedKvTokens, int priority, AdmissionCapacity capacity) {
+            long hardKvTokens, long expectedKvTokens, int priority) {
         stateLock().lock();
         try {
             var snapshot = selectionSnapshot();
             var deficit =
-                    capacity.evaluate(
+                    admissionCapacity.evaluate(
                             snapshot.usage(), hardKvTokens, expectedKvTokens, Capacity.NONE);
             return new AdmissionEvaluation(
                     snapshot,
@@ -353,37 +443,7 @@ public class DecodeEndpoint extends WorkerEndpoint
                     deficit.isZero()
                             ? CapacityFailure.NONE
                             : classifyCapacityFailure(
-                                    hardKvTokens, expectedKvTokens, priority, snapshot, capacity));
-        } finally {
-            stateLock().unlock();
-        }
-    }
-
-    public ResourceSnapshot resourceSnapshot() {
-        stateLock().lock();
-        try {
-            var active = getStatus().committedEngineObservation().runningTaskList();
-            Map<String, DecodeRequestView> captured = new HashMap<>();
-            for (var request : registeredRequests.values()) {
-                var task = active.get(request.requestId);
-                // Execution phase is worker telemetry, not a second local resource state.
-                var phase =
-                        !request.confirmed
-                                ? DecodeTaskPhase.LOCAL_RESERVED
-                                : task != null && task.phase() == TaskPhase.RUNNING
-                                        ? DecodeTaskPhase.RUNNING
-                                        : DecodeTaskPhase.ACCEPTED_NOT_RUNNING;
-                captured.put(
-                        request.requestId,
-                        new DecodeRequestView(
-                                request.requestId,
-                                request.priority,
-                                request.kvTokens,
-                                request.expectedKvTokens,
-                                phase,
-                                request.reservation()));
-            }
-            return new ResourceSnapshot(selectionSnapshot(), captured);
+                                    hardKvTokens, expectedKvTokens, priority, snapshot));
         } finally {
             stateLock().unlock();
         }
@@ -425,17 +485,20 @@ public class DecodeEndpoint extends WorkerEndpoint
 
     @Override
     protected StatusChange updateStatusLocked(WorkerStatus.StatusObservation observation) {
-        var active = observation.engine().runningTaskList();
+        var engine = observation.engine();
+        var active = engine.runningTaskList();
         var finished = observation.finishedTasks();
         var events = new ArrayList<DecodeRequestStatus>();
         long now = System.currentTimeMillis();
+        boolean localChanged = false;
         for (var request : registeredRequests.values()) {
             var completed = finished.get(request.requestId);
             if (completed != null) {
                 events.add(
-                        DecodeRequestStatus.terminal(
+                        DecodeRequestStatus.finished(
                                 request.reservation(), request.events, completed.errorCode()));
                 removeRequestLocked(request);
+                localChanged = true;
                 continue;
             }
             var task = active.get(request.requestId);
@@ -447,22 +510,45 @@ public class DecodeEndpoint extends WorkerEndpoint
                     request.confirmed = true;
                     request.kvTokens = Math.max(0L, task.inputLength());
                     request.expectedKvTokens = request.kvTokens;
+                    localChanged = true;
                 }
                 request.observedAtMs = now;
                 events.add(DecodeRequestStatus.confirmed(request.reservation(), request.events));
             } else if (request.confirmed) {
                 removeRequestLocked(request);
+                localChanged = true;
             }
         }
-        long reported =
-                Math.max(
-                        active.size(),
-                        saturatedAddNonNegative(
-                                Math.max(0L, observation.engine().runningQueryLen()),
-                                Math.max(0L, observation.engine().waitingQueryLen())));
-        reportedRequestCount = (int) Math.min(reported, Integer.MAX_VALUE);
-        admissionVersion++;
-        return new StatusChange.Decode(events, true);
+        int nextReportedRequests = computeReportedRequestCount(engine);
+        int nextReportedRunning = computeReportedRunningRequestCount(engine);
+        long nextTotalKv = Math.max(0L, engine.totalKvCacheTokens());
+        long nextAvailableKv = Math.max(0L, engine.availableKvCacheTokens());
+        boolean stateChanged =
+                localChanged
+                        || nextReportedRequests != reportedRequestCount
+                        || nextReportedRunning != reportedRunningRequestCount
+                        || nextTotalKv != lastObservedTotalKv
+                        || nextAvailableKv != lastObservedAvailableKv;
+        boolean capacityLoosened =
+                localChanged
+                        || (admissionCapacity.hasRequestLimit()
+                                && nextReportedRequests < reportedRequestCount)
+                        || (admissionCapacity.hasRunningStreamLimit()
+                                && nextReportedRunning < reportedRunningRequestCount)
+                        || (admissionCapacity.hasKvLimit()
+                                && (nextAvailableKv > lastObservedAvailableKv
+                                        || nextTotalKv > lastObservedTotalKv));
+        reportedRequestCount = nextReportedRequests;
+        reportedRunningRequestCount = nextReportedRunning;
+        lastObservedTotalKv = nextTotalKv;
+        lastObservedAvailableKv = nextAvailableKv;
+        if (stateChanged) {
+            admissionVersion++;
+        }
+        if (!capacityLoosened && events.isEmpty()) {
+            return NO_STATUS_CHANGE;
+        }
+        return new StatusChange.Decode(events, capacityLoosened);
     }
 
     // WorkerCleanup and orphan cleanup.
@@ -491,6 +577,10 @@ public class DecodeEndpoint extends WorkerEndpoint
         }
     }
 
+    private void refreshActiveResourceWaitsLocked() {
+        activeResourceWaits = resourceWaits.isEmpty() ? List.of() : List.copyOf(resourceWaits);
+    }
+
     private boolean priorityAllowedLocked(int priority) {
         long now = System.currentTimeMillis();
         for (var wait : resourceWaits) {
@@ -505,6 +595,7 @@ public class DecodeEndpoint extends WorkerEndpoint
         try {
             waits = java.util.List.copyOf(resourceWaits);
             resourceWaits.clear();
+            activeResourceWaits = List.of();
         } finally {
             stateLock().unlock();
         }
@@ -512,11 +603,10 @@ public class DecodeEndpoint extends WorkerEndpoint
     }
 
     /**
-     * Completes outside the endpoint lock and returns an undeliverable reservation to this ledger.
+     * Completes outside the endpoint lock; callers handle undelivered reservation rollback.
      */
-    private void completeResourceWait(ResourceWait wait, RequestRegistration registration) {
-        if (!wait.result.complete(registration) && registration != null)
-            rollbackSelection(registration);
+    private boolean completeResourceWait(ResourceWait wait, RequestRegistration registration) {
+        return wait.result.complete(registration);
     }
 
     private ReleaseResult removeRegistration(
@@ -549,14 +639,6 @@ public class DecodeEndpoint extends WorkerEndpoint
         }
     }
 
-    private static RequestEventType workerEventType(DecodeRequestStatus observed) {
-        if (observed.kind() == DecodeRequestStatus.Kind.TERMINAL) {
-            if (observed.errorCode() == 0L) return RequestEventType.COMPLETED;
-            return RequestEventType.FAILED;
-        }
-        return RequestEventType.ALLOCATED;
-    }
-
     private void notifyRequestOfEndpointClose(RequestRecord request) {
         var reservation = request.reservation();
         publishWorkerRequest(
@@ -578,6 +660,9 @@ public class DecodeEndpoint extends WorkerEndpoint
             unconfirmedKvTokens = 0L;
             unconfirmedExpectedKvTokens = 0L;
             reportedRequestCount = 0;
+            reportedRunningRequestCount = 0;
+            lastObservedTotalKv = 0L;
+            lastObservedAvailableKv = 0L;
             admissionVersion++;
         } finally {
             stateLock().unlock();
@@ -606,16 +691,13 @@ public class DecodeEndpoint extends WorkerEndpoint
                         .containsKey(requestId);
     }
 
-    private CapacityUsage usage(WorkerStatus.EngineObservation fields) {
-        long reported =
-                fields.totalKvCacheTokens() > 0L
-                        ? Math.max(
-                                0L, fields.totalKvCacheTokens() - fields.availableKvCacheTokens())
-                        : 0L;
+    private CapacityUsage usageLocked(long totalKv, long availableKv) {
+        long reported = totalKv > 0L ? Math.max(0L, totalKv - availableKv) : 0L;
         return new CapacityUsage(
                 engineLoadLocked(),
-                Math.max(0L, fields.totalKvCacheTokens()),
-                Math.max(0L, fields.availableKvCacheTokens()),
+                runningLoadLocked(),
+                totalKv,
+                availableKv,
                 unconfirmedKvTokens,
                 saturatedAddNonNegative(reported, unconfirmedExpectedKvTokens));
     }
@@ -624,20 +706,42 @@ public class DecodeEndpoint extends WorkerEndpoint
         return reportedRequestCount + unconfirmedRequests;
     }
 
+    private int runningLoadLocked() {
+        return reportedRunningRequestCount + unconfirmedRequests;
+    }
+
+    private static int computeReportedRequestCount(WorkerStatus.EngineObservation engine) {
+        long reported =
+                Math.max(
+                        engine.runningTaskList().size(),
+                        saturatedAddNonNegative(
+                                Math.max(0L, engine.runningQueryLen()),
+                                Math.max(0L, engine.waitingQueryLen())));
+        return (int) Math.min(reported, Integer.MAX_VALUE);
+    }
+
+    private static int computeReportedRunningRequestCount(WorkerStatus.EngineObservation engine) {
+        long runningTasksFromList = 0L;
+        for (var task : engine.runningTaskList().values()) {
+            if (task.phase() == TaskPhase.RUNNING) runningTasksFromList++;
+        }
+        long reportedRunning =
+                Math.max(runningTasksFromList, Math.max(0L, engine.runningQueryLen()));
+        return (int) Math.min(reportedRunning, Integer.MAX_VALUE);
+    }
+
     /**
      * Classify only the dimensions that prevent this request from fitting.
      */
     private CapacityFailure classifyCapacityFailure(
-            long hardKvTokens,
-            long expectedKvTokens,
-            int priority,
-            SelectionSnapshot snapshot,
-            AdmissionCapacity capacity) {
+            long hardKvTokens, long expectedKvTokens, int priority, SelectionSnapshot snapshot) {
         var usage = snapshot.usage();
-        if (usage.totalKvTokens() > 0
-                && expectedKvTokens > capacity.kvBudget(usage.totalKvTokens())) {
+        if (admissionCapacity.hasKvLimit()
+                && usage.totalKvTokens() > 0
+                && expectedKvTokens > admissionCapacity.kvBudget(usage.totalKvTokens())) {
             return CapacityFailure.INSUFFICIENT_CAPACITY;
         }
+        var active = getStatus().committedEngineObservation().runningTaskList();
         Capacity lower = Capacity.NONE;
         Capacity higher = Capacity.NONE;
         Capacity same = Capacity.NONE;
@@ -646,7 +750,12 @@ public class DecodeEndpoint extends WorkerEndpoint
             if (!PriorityNormalizer.hasPriority(occupiedPriority)) {
                 continue;
             }
-            Capacity occupied = new Capacity(1L, entry.kvTokens, entry.expectedKvTokens);
+            var task = active.get(entry.requestId);
+            long running =
+                    !entry.confirmed || (task != null && task.phase() == TaskPhase.RUNNING)
+                            ? 1L
+                            : 0L;
+            Capacity occupied = new Capacity(1L, running, entry.kvTokens, entry.expectedKvTokens);
             if (occupiedPriority < priority) {
                 lower = lower.plus(occupied);
             } else if (occupiedPriority == priority) {
@@ -657,7 +766,7 @@ public class DecodeEndpoint extends WorkerEndpoint
         }
         // Removing lower-priority occupancy is a counterfactual for attribution,
         // not an authorization to preempt its owners.
-        var residual = capacity.evaluate(usage, hardKvTokens, expectedKvTokens, lower);
+        var residual = admissionCapacity.evaluate(usage, hardKvTokens, expectedKvTokens, lower);
         if (residual.isZero()) {
             return CapacityFailure.INSUFFICIENT_CAPACITY;
         }
@@ -668,17 +777,27 @@ public class DecodeEndpoint extends WorkerEndpoint
             DecodeResources.Capacity residual, Capacity higher, Capacity same) {
         Capacity attributed = higher.plus(same);
         if (residual.requests() > attributed.requests()
+                || residual.runningRequests() > attributed.runningRequests()
                 || residual.hardKvTokens() > attributed.hardKvTokens()
                 || residual.expectedKvTokens() > attributed.expectedKvTokens()) {
             return CapacityFailure.UNKNOWN_BLOCKER;
         }
         boolean higherBlocks =
                 residual.requests() > 0 && higher.requests() > 0
+                        || residual.runningRequests() > 0 && higher.runningRequests() > 0
                         || residual.hardKvTokens() > 0 && higher.hardKvTokens() > 0
                         || residual.expectedKvTokens() > 0 && higher.expectedKvTokens() > 0;
         return higherBlocks
                 ? CapacityFailure.BLOCKED_BY_HIGHER_PRIORITY
                 : CapacityFailure.BLOCKED_BY_SAME_PRIORITY;
+    }
+
+    private static RequestEventType workerEventType(DecodeRequestStatus observed) {
+        if (observed.kind() == DecodeRequestStatus.Kind.FINISHED) {
+            if (observed.errorCode() == 0L) return RequestEventType.COMPLETED;
+            return RequestEventType.FAILED;
+        }
+        return RequestEventType.ALLOCATED;
     }
 
     public record AdmissionEvaluation(
@@ -717,19 +836,19 @@ public class DecodeEndpoint extends WorkerEndpoint
     }
 
     /**
-     * Freezes Decode topology, worker observations and local capacity at one admission version.
+     * Freezes Decode topology, observed load and local capacity at one admission version.
      */
     public record SelectionSnapshot(
             String address,
             long generationId,
             WorkerStatus.TopologySnapshot topology,
-            WorkerStatus.CommittedWorkerStatus workerStatus,
             long admissionVersion,
-            CapacityUsage usage) {
+            CapacityUsage usage,
+            AdmissionCapacity admissionCapacity) {
         public SelectionSnapshot {
             java.util.Objects.requireNonNull(address, "address");
             java.util.Objects.requireNonNull(topology, "topology");
-            java.util.Objects.requireNonNull(workerStatus, "workerStatus");
+            java.util.Objects.requireNonNull(admissionCapacity, "admissionCapacity");
             checkArgument(generationId > 0L, "Decode routing view requires a positive generation");
         }
 
@@ -750,9 +869,10 @@ public class DecodeEndpoint extends WorkerEndpoint
     private static final class RequestRecord {
         private final String requestId;
         private final RequestRegistration registration;
+        private final int priority;
+
         private boolean confirmed;
         private WorkerEventSink events;
-        private final int priority;
         private long kvTokens;
         private long expectedKvTokens;
         private long observedAtMs = System.currentTimeMillis();
@@ -779,7 +899,6 @@ public class DecodeEndpoint extends WorkerEndpoint
      * DecodeEndpoint checks endpoint availability and completes or rolls back the reservation.
      */
     public static final class ResourceWait {
-        private volatile boolean revoked;
         private final Object endpointId;
         private final WorkerRequest request;
         private final long selectionId;
@@ -788,8 +907,9 @@ public class DecodeEndpoint extends WorkerEndpoint
         private final long deadlineMs;
         private final long hardKv;
         private final long expectedKv;
-        private final AdmissionCapacity capacity;
         private final CompletableFuture<RequestRegistration> result = new CompletableFuture<>();
+
+        private volatile boolean revoked;
 
         private ResourceWait(
                 Object endpointId,
@@ -799,8 +919,7 @@ public class DecodeEndpoint extends WorkerEndpoint
                 int priority,
                 long deadlineMs,
                 long hardKv,
-                long expectedKv,
-                AdmissionCapacity capacity) {
+                long expectedKv) {
             this.endpointId = endpointId;
             this.request = request;
             this.selectionId = selectionId;
@@ -809,7 +928,6 @@ public class DecodeEndpoint extends WorkerEndpoint
             this.deadlineMs = deadlineMs;
             this.hardKv = hardKv;
             this.expectedKv = expectedKv;
-            this.capacity = capacity;
         }
 
         public final WorkerRequest request() {

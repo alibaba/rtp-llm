@@ -9,14 +9,14 @@ FlexLB 是面向 AI 模型推理负载（RTP-LLM）的高性能智能负载均�
 
 ## 文档索引
 
-| 文档                                                                        | 内容                                                                                          |
-| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| [01-routing-and-balancing](01-routing-and-balancing.md)                     | Router / LoadBalancer 模式、角色多阶段路由与 group 链、回滚机制、四种策略算法                 |
-| [02-queue-scheduling](02-queue-scheduling.md)                               | RequestAdmissionService / QueuedRequestScheduler、请求生命周期与取消                          |
-| [03-resource-management](03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留                                                 |
-| [04-worker-sync-and-cache](04-worker-sync-and-cache.md)                     | Worker 状态 gRPC 同步、本地乐观预测、KV cache 三种匹配源（LOCAL_SYNC / KVCM / LOCAL_STANDBY） |
-| [05-lifecycle-and-consistency](05-lifecycle-and-consistency.md)             | 生命周期 Hook 与 /hook/\* 端点、ZooKeeper LeaderSelector 主选举、slave 转发                   |
-| [06-configuration-and-observability](06-configuration-and-observability.md) | 全量配置字段与默认值、HTTP 端点、日志架构、指标体系                                           |
+| 文档                                                                        | 内容                                                                                                    |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| [01-routing-and-balancing](01-routing-and-balancing.md)                     | Router / LoadBalancer 模式、角色多阶段路由与 group 链、回滚机制、四种策略算法                           |
+| [02-queue-scheduling](02-queue-scheduling.md)                               | RequestRoutingService / RequestLifecycle / QueuedRequestScheduler / RouteDispatcher、请求生命周期与取消 |
+| [03-resource-management](03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留                                                           |
+| [04-worker-sync-and-cache](04-worker-sync-and-cache.md)                     | Worker 状态 gRPC 同步、本地乐观预测、KV cache 三种匹配源（LOCAL_SYNC / KVCM / LOCAL_STANDBY）           |
+| [05-lifecycle-and-consistency](05-lifecycle-and-consistency.md)             | 生命周期 Hook 与 /hook/\* 端点、ZooKeeper LeaderSelector 主选举、slave 转发                             |
+| [06-configuration-and-observability](06-configuration-and-observability.md) | 全量配置字段与默认值、HTTP 端点、日志架构、指标体系                                                     |
 
 ## 技术栈
 
@@ -64,10 +64,10 @@ org.flexlb/
 │   └── loading/          加载、合并和校验
 │       └── source/、parser/
 ├── balance/
-│   ├── schedule/         RequestScheduler、请求登记、生命周期与清理
-│   ├── queue/            排序队列与容量等待
+│   ├── schedule/         RequestRoutingService、RequestScheduler、RequestLifecycle、RouteExecutionTracker 与清理
+│   ├── queue/            OrderedRequestQueue、RouteDispatcher 与 PrefillDispatchPolicy
 │   ├── strategy/         角色选择与路由组合
-│   ├── request/          路由使用的外部查询
+│   ├── request/          纯请求与响应数据（Request / Response）
 │   └── requestlog/、trace/、metrics/
 ├── worker/               Worker 公共身份
 │   ├── endpoint/         Worker 请求记录与资源
@@ -92,32 +92,24 @@ Engine 协议由 `flexlb-worker` 生成，调度协议由 `flexlb-api` 生成，
 
 ## 请求主链路
 
-Schedule 经一致性转发和入口校验后提交 RequestAdmissionService。
-DIRECT 立即执行选址；QUEUE 按 FIFO 或 PRIORITY 从全局队列逐个选择请求。
-RequestRouteSelector 组合角色，策略在 Endpoint 中登记容量；后续角色失败时完整回滚。
-Prefill 按 compute tokens 和配置上限选址，可用缓存优先；Decode 保留 KV 容量检查。
-完整路由提交后立即返回给前端，前端向选中的节点发送请求。
-QUEUE 没有合适节点时等待容量变化。完成、取消和下线按精确请求及 Endpoint 代际清理资源。
+Schedule 经一致性转发和入口校验后提交 `RequestRoutingService`（转交 `RequestLifecycle` 与当前 `RequestScheduler`）。
+DIRECT 立即执行选址；QUEUE 按 FIFO 或 PRIORITY 经 `OrderedRequestQueue`、`RouteDispatcher` 与每范围 `ScopeThrottleTable` 槽位预算反馈闭环调度请求。
+`RequestRouteSelector` 组合角色，各角色策略在 Endpoint 持锁原子登记容量；后续角色失败时经 `RoleSelection.rollback()` 完整回滚。
+Prefill 按 compute tokens、缓存命中与配置上限选址；Decode 统一按真实占用评估多维可用性（`maxEngineRequests`、`maxKvUsagePercent`、`maxRunningStreamSize`）。
+完整路由经 `RequestLifecycle.executeSelection` / `commitRoute` 原子提交后立即通过 `ResponseDispatcher` 返回给前端，提交后由 `RouteExecutionTracker` 推进远端状态对账、超时与取消清理。
+QUEUE 没有合适节点时按 `WaitScope` 停泊并由 `ScopeThrottleTable` 在真实容量放宽（按锁外 `freeSlotsHint` 累加预算、单拍按 `wakeCap` 分批泵出）、节点关闭快速失败或周期检查时探测；完成、取消和下线按精确请求登记与 Endpoint 代际清理资源。
 
 ## 核心不变量
 
-- **路由读、同步写**：`EngineWorkerStatus.MODEL_ROLE_WORKER_STATUS`（静态单例，四个角色各一个
-  `ConcurrentHashMap<ip:httpPort@index, WorkerStatus>`）由后台同步线程写、路由线程读；
-  `WorkerStatus` 内所有计数为 Atomic 字段，原子性是**字段级**而非快照级。
+- **状态同步归并写、选址快照读**：`EndpointRegistry` 按角色缓存不可变 Endpoint 列表；`WorkerStatusSynchronizer` 通过 `WorkerEndpoint.applyWorkerStatus` 在 `WorkerStatus` → `WorkerEndpoint` 锁序下归并引擎观测并发布不可变快照，选路在锁外读取缓存快照并在 `tryRegisterSelection` 内持单机状态锁原子复核。
 - **内部逻辑地址、外部物理地址**：worker 身份内部一律用逻辑 `ip:httpPort@index`
   （map key、cache 匹配、回滚、feedback，N=1 也是 `@0`）；对外（schedule 响应、gRPC 拨号）
   一律用物理地址，线上协议不出现 `@index`，仅 N>1 时 schedule 响应附加 wire
   `engine_index`。
-- **选中即记账，失败必回滚**：策略 `select()` 成功即 `putLocalTask()` 预扣队列时间与 KV
-  token；多阶段路由部分失败必须经 `rollBackRoutingFailure()` → `removeLocalTask()` 撤销。
-- **本地预测 + 引擎对账**：`localTaskMap` 记录 IN_TRANSIT 任务；引擎状态返回后
-  `updateTaskStates()` 对账（IN_TRANSIT→CONFIRMED→RUNNING→FINISHED / LOST），
-  `updateKvCacheTokens()` 回填在途任务的 KV 修正。
-- **策略必须注册**：4 个策略 bean 在构造函数中自注册进 `LoadBalanceStrategyFactory`；
-  `DefaultRouter` 用 `@DependsOn` 保证注册先于路由器构造。
-- **并发抢占用 CAS**：ShortestTTFT 系策略通过 `lastSelectedTime` 的 `compareAndSet`
-  防止多个调度线程基于同一快照选中同一 worker。
-- **master 优先，可降级**：启用一致性时 slave 把请求转发给 master；master 未知或不可达时
-  **降级为本地路由**（不是拒绝）。
+- **选中即登记，失败必回滚**：策略 `tryRegisterSelection` 在单机状态锁内检查代际、版本与容量并预扣本地账本；多角色部分失败或提交前取消必须经 `RoleSelection.rollback()` / `rollbackSelectedRouteResources()` 撤销已登记资源（并在移除有效预留后于锁外触发容量通知）。
+- **单向锁序与精确身份对账**：全局调度锁永不嵌套 Endpoint 锁或请求锁；各 Endpoint 按精确 `RequestRegistration` 对象身份与 `endpointGenerationId` 对账（`REGISTERED` → `COMMITTED` / `UNCONFIRMED` → `CONFIRMED` → 完成/释放），旧代际或旧重试回调绝不影响同 ID 新记录。
+- **显式 Spring 装配与单向组合**：`SchedulerConfiguration` 装配策略、`RequestLifecycle`、`RouteExecutionTracker`、`ResponseDispatcher` 与 `RequestScheduler`，调度器通过 `addPendingEndListener` 单向订阅待调度结束事件，无反向 `bindScheduler` 绑定、无策略自注册或构造期 `this` 逸出。
+- **无全局选点串行锁**：P/D/E 选址均在 Endpoint 锁外打分，通过 `AbstractWorkerSelectionStrategy` 有界版本重试循环处理并发排序冲突。
+- **master 优先，可降级**：启用一致性时 follower 把请求转发给 master；仅当 master 缺位、明确返回未接管请求的 `NOT_MASTER`，或 gRPC `UNAVAILABLE` 携带 `ConnectException`/`UnknownHostException`/`UnresolvedAddressException` 时降级为本地路由。
 - **KVCM 与 LOCAL_SYNC 互斥**：`kvcmEnabled` 时不再调度本地 cache 状态轮询，cache 匹配走
   KVCM，Local Standby 作为兜底（自动/手动 failover）。

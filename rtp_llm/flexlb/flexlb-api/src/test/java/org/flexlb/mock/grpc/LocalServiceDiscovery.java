@@ -63,14 +63,9 @@ public final class LocalServiceDiscovery implements ServiceDiscovery {
 
     @Override
     public void listen(DiscoveryEndpoint endpoint, ServiceHostListener listener) {
-        listen(endpoint.getAddress(), listener);
-    }
-
-    @Override
-    public void listen(String address, ServiceHostListener listener) {
         // Notify the listener once with the current view.
         if (listener != null) {
-            listener.onHostsChanged(getHosts(address));
+            listener.onHostsChanged(getHosts(endpoint.getAddress()));
         }
     }
 

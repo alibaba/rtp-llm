@@ -19,7 +19,11 @@ class ResourceWaitTest {
     void anotherEndpointCannotInstallWaitEvenWhenWorkerTopologyIsShared() {
         try (var fixture = new Fixture()) {
             var wait = fixture.waiter(60, Long.MAX_VALUE).resourceWait;
-            var other = new DecodeEndpoint(fixture.endpoint.getStatus(), new CapacityNotifier());
+            var other =
+                    new DecodeEndpoint(
+                            fixture.endpoint.getStatus(),
+                            new DecodeResources.AdmissionCapacity(0L, 100L, 0L),
+                            new CapacityNotifier());
             try {
                 org.junit.jupiter.api.Assertions.assertThrows(
                         IllegalArgumentException.class, () -> other.registerResourceWait(wait));
@@ -37,9 +41,7 @@ class ResourceWaitTest {
             var endpoint = org.mockito.Mockito.spy(fixture.endpoint);
             var request = mock(WorkerRequest.class);
             when(request.getRequestId()).thenReturn("cancel-during-allocation");
-            var wait =
-                    endpoint.createResourceWait(
-                            request, 1L, 60, Long.MAX_VALUE, 10L, 10L, fixture.capacity);
+            var wait = endpoint.createResourceWait(request, 1L, 60, Long.MAX_VALUE, 10L, 10L);
             assertTrue(endpoint.registerResourceWait(wait));
             org.mockito.Mockito.doAnswer(
                             call -> {
@@ -54,9 +56,7 @@ class ResourceWaitTest {
                                     DecodeEndpoint.SelectionSnapshot.class),
                             org.mockito.ArgumentMatchers.anyLong(),
                             org.mockito.ArgumentMatchers.anyLong(),
-                            org.mockito.ArgumentMatchers.anyInt(),
-                            org.mockito.ArgumentMatchers.any(
-                                    DecodeResources.AdmissionCapacity.class));
+                            org.mockito.ArgumentMatchers.anyInt());
 
             endpoint.tryAcquire(wait);
             assertNull(wait.result().toCompletableFuture().join());
@@ -151,10 +151,11 @@ class ResourceWaitTest {
      */
     private static final class Fixture implements AutoCloseable {
         private final DecodeResources.AdmissionCapacity capacity =
-                new DecodeResources.AdmissionCapacity(1, 100);
+                new DecodeResources.AdmissionCapacity(1, 100, 0);
         private final DecodeEndpoint endpoint =
                 EndpointTestSupport.decode(
-                        EndpointTestSupport.workerStatus(RoleType.DECODE, "127.0.0.1", 8000, 8001));
+                        EndpointTestSupport.workerStatus(RoleType.DECODE, "127.0.0.1", 8000, 8001),
+                        capacity);
 
         private int sequence;
 
@@ -173,15 +174,12 @@ class ResourceWaitTest {
         private Waiter waiter(int priority, long deadline) {
             var request = mock(WorkerRequest.class);
             when(request.getRequestId()).thenReturn("a-" + ++sequence);
-            var wait =
-                    endpoint.createResourceWait(
-                            request, sequence, priority, deadline, 10, 10, capacity);
+            var wait = endpoint.createResourceWait(request, sequence, priority, deadline, 10, 10);
             return new Waiter(request, wait);
         }
 
         private DecodeEndpoint.RequestRegistration register(String id, int priority) {
-            return endpoint.tryRegisterSelection(
-                            id, endpoint.selectionSnapshot(), 10, 10, priority, capacity)
+            return endpoint.tryRegisterSelection(id, endpoint.selectionSnapshot(), 10, 10, priority)
                     .value();
         }
     }

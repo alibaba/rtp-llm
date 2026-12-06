@@ -16,7 +16,6 @@ import org.flexlb.worker.endpoint.CapacityNotifierTestSupport;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
-import org.flexlb.worker.endpoint.WorkerAdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.flexlb.worker.status.ServerStatus;
 import org.flexlb.worker.status.WorkerStatus;
@@ -110,7 +109,7 @@ class GlobalQueueProgressTest {
                             f.admissionBlocked.add(id);
                             if (id == 1003L && releaseBeforeParking) {
                                 var finishingScheduler =
-                                        RequestProtocolTestSupport.placementScheduler(
+                                        RequestProtocolTestSupport.placementLifecycle(
                                                 f.mutations.get(id));
                                 doAnswer(
                                                 call -> {
@@ -119,7 +118,7 @@ class GlobalQueueProgressTest {
                                                     return null;
                                                 })
                                         .when(finishingScheduler)
-                                        .finishSelectionWithoutCommit(
+                                        .endSelection(
                                                 org.mockito.ArgumentMatchers.same(
                                                         f.mutations.get(id)),
                                                 any());
@@ -218,7 +217,7 @@ class GlobalQueueProgressTest {
                             f.admissionBlocked.add(id);
                             RequestRoute route = f.routes.get(id);
                             var scheduler =
-                                    RequestProtocolTestSupport.placementScheduler(
+                                    RequestProtocolTestSupport.placementLifecycle(
                                             f.mutations.get(id));
                             doAnswer(
                                             invocation -> {
@@ -228,7 +227,7 @@ class GlobalQueueProgressTest {
                                                 return null;
                                             })
                                     .when(scheduler)
-                                    .finishSelectionWithoutCommit(
+                                    .endSelection(
                                             org.mockito.ArgumentMatchers.same(f.mutations.get(id)),
                                             any());
                         }
@@ -255,11 +254,11 @@ class GlobalQueueProgressTest {
             f.submit(994L, "a");
             awaitCondition(
                     () -> {
-                        var saved = f.contexts.get(994L).getSchedulingDiagnostics();
+                        var saved = f.contexts.get(994L).telemetry().schedulingDiagnostics();
                         return saved != null && diagnostics.equals(saved.get("decision"));
                     });
-            verify(RequestProtocolTestSupport.placementScheduler(f.mutations.get(994L)))
-                    .finishSelectionWithoutCommit(
+            verify(RequestProtocolTestSupport.placementLifecycle(f.mutations.get(994L)))
+                    .endSelection(
                             org.mockito.ArgumentMatchers.same(f.mutations.get(994L)),
                             org.mockito.ArgumentMatchers.isNull());
         }
@@ -269,30 +268,26 @@ class GlobalQueueProgressTest {
     void unpublishedSelectionExitFailureReportsFailureAndReleasesPlanningSlot() throws Exception {
         try (Fixture f = new Fixture(RoleType.PREFILL)) {
             f.admissionBlocked.add(995L);
-            f.onSelection =
-                    id -> {
-                        if (id == 995L) {
-                            var scheduler =
-                                    RequestProtocolTestSupport.placementScheduler(
-                                            f.mutations.get(id));
-                            doThrow(new IllegalStateException("handle close failed"))
-                                    .when(scheduler)
-                                    .finishSelectionWithoutCommit(
-                                            org.mockito.ArgumentMatchers.same(f.mutations.get(id)),
-                                            org.mockito.ArgumentMatchers.isNull());
-                        }
-                    };
+            doThrow(new IllegalStateException("handle close failed"))
+                    .when(f.lifecycle)
+                    .endSelection(
+                            org.mockito.ArgumentMatchers.argThat(
+                                    attempt ->
+                                            attempt != null
+                                                    && "995"
+                                                            .equals(
+                                                                    attempt.requestContext()
+                                                                            .getRequestId())),
+                            org.mockito.ArgumentMatchers.isNull());
             f.submit(995L, "b");
             awaitCondition(
-                    () ->
-                            ReflectionTestUtils.getField(f.lifecycle, "requestProcessingFailure")
-                                    != null);
+                    () -> ReflectionTestUtils.getField(f.lifecycle, "processingFailure") != null);
             verify(f.lifecycle)
-                    .recordRequestFailure(
+                    .recordFailure(
                             org.mockito.ArgumentMatchers.argThat(
                                     failure -> "handle close failed".equals(failure.getMessage())));
-            verify(RequestProtocolTestSupport.placementScheduler(f.mutations.get(995L)))
-                    .finishSelectionWithoutCommit(
+            verify(RequestProtocolTestSupport.placementLifecycle(f.mutations.get(995L)))
+                    .endSelection(
                             org.mockito.ArgumentMatchers.same(f.mutations.get(995L)),
                             org.mockito.ArgumentMatchers.isNull());
             f.submit(996L, "b");
@@ -304,16 +299,29 @@ class GlobalQueueProgressTest {
     void routeRollbackFailureIsReportedWithoutStrandingThePlanningSlot() throws Exception {
         try (Fixture f = new Fixture(RoleType.PREFILL)) {
             var failure = new IllegalStateException("route rollback failed");
+            doAnswer(call -> call.callRealMethod())
+                    .when(f.lifecycle)
+                    .commitRoute(
+                            org.mockito.ArgumentMatchers.argThat(
+                                    attempt ->
+                                            attempt != null
+                                                    && "997"
+                                                            .equals(
+                                                                    attempt.requestContext()
+                                                                            .getRequestId())),
+                            any());
             f.onAdmission =
                     id -> {
                         if (id == 997L) {
-                            f.admissionBlocked.add(id);
                             var route = f.routes.get(id);
                             var decode = mock(DecodeEndpoint.class);
                             var reservation =
                                     new DecodeEndpoint.RequestRegistration(1L, String.valueOf(id));
+                            when(route.requestId()).thenReturn(String.valueOf(id));
                             when(route.decodeEndpoint()).thenReturn(decode);
                             when(route.decodeRegistration()).thenReturn(reservation);
+                            when(decode.confirmSelection(eq(reservation), any()))
+                                    .thenReturn(WorkerEndpoint.CommitStatus.UNAVAILABLE);
                             when(decode.registrationState(reservation))
                                     .thenReturn(
                                             org.flexlb.worker.endpoint.DecodeResources
@@ -325,10 +333,9 @@ class GlobalQueueProgressTest {
             RequestProtocolTestSupport.awaitCondition(
                     () -> SchedulerTestSupport.failure(f.lifecycle) == failure);
             verify(
-                            RequestProtocolTestSupport.placementScheduler(f.mutations.get(997L)),
+                            RequestProtocolTestSupport.placementLifecycle(f.mutations.get(997L)),
                             timeout(1_000))
-                    .finishSelectionWithoutCommit(
-                            org.mockito.ArgumentMatchers.same(f.mutations.get(997L)), any());
+                    .endSelection(org.mockito.ArgumentMatchers.same(f.mutations.get(997L)), any());
             f.submit(998L, "b");
             awaitCondition(() -> f.admitted.contains(998L));
         }
@@ -408,10 +415,9 @@ class GlobalQueueProgressTest {
         try (Fixture f = new Fixture(RoleType.PREFILL)) {
             doReturn(null).when(f.router).selectAndRegister(any(), nullable(String.class));
             f.submit(999L, "a");
-            verify(f.lifecycle, timeout(1_000))
-                    .publishResponse(eq(f.contexts.get(999L)), any(), eq(false));
-            verify(RequestProtocolTestSupport.placementScheduler(f.mutations.get(999L)))
-                    .finishSelectionWithoutCommit(
+            verify(f.lifecycle, timeout(1_000)).failBeforeCommit(eq(f.contexts.get(999L)), any());
+            verify(RequestProtocolTestSupport.placementLifecycle(f.mutations.get(999L)))
+                    .endSelection(
                             org.mockito.ArgumentMatchers.same(f.mutations.get(999L)),
                             org.mockito.ArgumentMatchers.isNull());
         }
@@ -434,12 +440,12 @@ class GlobalQueueProgressTest {
                                 throw cleanup;
                             })
                     .when(f.lifecycle)
-                    .finishSelectionWithoutCommit(
+                    .endSelection(
                             any(SelectionAttempt.class), org.mockito.ArgumentMatchers.isNull());
             f.submit(context, "a", 50);
             var response = ArgumentCaptor.forClass(Response.class);
             verify(f.lifecycle, timeout(5_000))
-                    .publishResponse(eq(f.contexts.get(992L)), response.capture(), eq(false));
+                    .failBeforeCommit(eq(f.contexts.get(992L)), response.capture());
             assertEquals(
                     "Routing failed: diagnostics failed", response.getValue().getErrorMessage());
             assertEquals(List.of(cleanup), List.of(primary.getSuppressed()));
@@ -447,8 +453,8 @@ class GlobalQueueProgressTest {
                     finishingThread.get().getName().startsWith("flexlb-global-planner-"),
                     "the selecting task must finish admission cleanup");
 
-            verify(RequestProtocolTestSupport.placementScheduler(f.mutations.get(992L)))
-                    .finishSelectionWithoutCommit(
+            verify(RequestProtocolTestSupport.placementLifecycle(f.mutations.get(992L)))
+                    .endSelection(
                             org.mockito.ArgumentMatchers.same(f.mutations.get(992L)),
                             org.mockito.ArgumentMatchers.isNull());
             assertFalse(f.admitted.contains(992L));
@@ -468,7 +474,7 @@ class GlobalQueueProgressTest {
                                 return future;
                             })
                     .when(f.lifecycle)
-                    .submit(any(), any(Runnable.class));
+                    .register(any(), any(), any(Runnable.class));
             f.submit(991L, "a");
             RequestProtocolTestSupport.awaitGlobalCapacityWaiters(f.scheduler, 1);
             QueuedRequestScheduler queue = (QueuedRequestScheduler) f.scheduler;
@@ -649,9 +655,9 @@ class GlobalQueueProgressTest {
                 assertFalse(f.admitted.contains(1L));
 
                 verify(
-                                RequestProtocolTestSupport.placementScheduler(f.mutations.get(1L)),
+                                RequestProtocolTestSupport.placementLifecycle(f.mutations.get(1L)),
                                 timeout(1000))
-                        .finishSelectionWithoutCommit(
+                        .endSelection(
                                 org.mockito.ArgumentMatchers.same(f.mutations.get(1L)),
                                 org.mockito.ArgumentMatchers.isNull());
             } finally {
@@ -680,9 +686,9 @@ class GlobalQueueProgressTest {
                 awaitCondition(() -> f.routes.containsKey(1L));
 
                 verify(
-                                RequestProtocolTestSupport.placementScheduler(f.mutations.get(1L)),
+                                RequestProtocolTestSupport.placementLifecycle(f.mutations.get(1L)),
                                 timeout(1000))
-                        .finishSelectionWithoutCommit(
+                        .endSelection(
                                 org.mockito.ArgumentMatchers.same(f.mutations.get(1L)),
                                 org.mockito.ArgumentMatchers.isNull());
                 assertTrue(f.admitted.isEmpty());
@@ -879,15 +885,14 @@ class GlobalQueueProgressTest {
                 assertTrue(selector.get().isDaemon());
                 assertEquals(List.of(id), f.admissionOrder);
 
-                verify(RequestProtocolTestSupport.placementScheduler(f.mutations.get(id)), never())
-                        .finishSelectionWithoutCommit(
+                verify(RequestProtocolTestSupport.placementLifecycle(f.mutations.get(id)), never())
+                        .endSelection(
                                 org.mockito.ArgumentMatchers.same(f.mutations.get(id)),
                                 org.mockito.ArgumentMatchers.isNull());
-                awaitCondition(() -> f.contexts.get(id).snapshot().selectionId() == 0L);
-                assertEquals(0L, f.contexts.get(id).snapshot().selectionId());
-                assertEquals(
-                        RequestContext.ResponseKind.ACK,
-                        f.contexts.get(id).snapshot().responseForFuture().responseKind());
+                awaitCondition(() -> f.contexts.get(id).currentSelectionAttempt() == null);
+                org.junit.jupiter.api.Assertions.assertNull(
+                        f.contexts.get(id).currentSelectionAttempt());
+                org.junit.jupiter.api.Assertions.assertNotNull(f.contexts.get(id).committedRoute());
                 verify(f.router)
                         .selectAndRegister(
                                 eq(f.contexts.get(id)),
@@ -930,10 +935,8 @@ class GlobalQueueProgressTest {
                     default -> throw new AssertionError(outcome);
                 }
                 if (outcome.equals("exception")) {
-                    var response = ArgumentCaptor.forClass(Response.class);
-                    verify(f.lifecycle, timeout(1000))
-                            .publishResponse(eq(f.contexts.get(id)), response.capture(), eq(false));
-                    assertFalse(response.getValue().isSuccess());
+                    var response = f.requests.get(id).get(2, TimeUnit.SECONDS);
+                    assertFalse(response.isSuccess());
                     assertFalse(f.admitted.contains(id));
                 } else {
                     awaitCondition(() -> f.admitted.contains(id));
@@ -996,9 +999,9 @@ class GlobalQueueProgressTest {
                 verify(decode, timeout(1000).times(1)).rollbackSelection(reservation);
 
                 verify(
-                                RequestProtocolTestSupport.placementScheduler(f.mutations.get(id)),
+                                RequestProtocolTestSupport.placementLifecycle(f.mutations.get(id)),
                                 timeout(1000).times(1))
-                        .finishSelectionWithoutCommit(
+                        .endSelection(
                                 org.mockito.ArgumentMatchers.same(f.mutations.get(id)),
                                 org.mockito.ArgumentMatchers.isNull());
                 verify(decode, never()).registrationState(reservation);
@@ -1159,8 +1162,8 @@ class GlobalQueueProgressTest {
         private volatile LongConsumer onAdmission = ignored -> {};
         private volatile LongConsumer onSelection = ignored -> {};
 
-        private final AbstractRequestScheduler scheduler;
-        private final AbstractRequestScheduler lifecycle;
+        private final QueuedRequestScheduler scheduler;
+        private final RequestLifecycle lifecycle;
         private final RoleType role;
         private final RequestRouteSelector router = mock(RequestRouteSelector.class);
         private final RequestPreemptionTestSupport.Controlled eviction =
@@ -1182,40 +1185,6 @@ class GlobalQueueProgressTest {
                 SchedulingTestConfig.allowVictim(config, PreemptionStage.DECODE_ENGINE_OWNED);
             }
             when(config.getInternalRuntime().getQueuePlannerThreads()).thenReturn(planners);
-            when(router.requestCapacities())
-                    .thenAnswer(
-                            call -> {
-                                var observed = new java.util.HashSet<String>(groups.values());
-                                var result = new java.util.ArrayList<WorkerAdmissionCapacity>();
-                                for (var group : observed)
-                                    result.add(
-                                            new WorkerAdmissionCapacity(
-                                                    CapacityKey.exact(
-                                                            role,
-                                                            group,
-                                                            String.valueOf(group) + ":8000"),
-                                                    1L
-                                                            + Integer.toUnsignedLong(
-                                                                    java.util.Objects.hashCode(
-                                                                            group)),
-                                                    System.nanoTime(),
-                                                    "a".equals(group) ? aSlots.get() : planners));
-                                return result;
-                            });
-            when(router.requestCapacity(any()))
-                    .thenAnswer(
-                            call -> {
-                                WorkerEndpoint endpoint = call.getArgument(0);
-                                var status = endpoint.getStatus();
-                                return new WorkerAdmissionCapacity(
-                                        CapacityKey.exact(
-                                                status.getRole(),
-                                                status.getGroup(),
-                                                endpoint.ipPort()),
-                                        status.getGenerationId(),
-                                        System.nanoTime(),
-                                        "a".equals(status.getGroup()) ? aSlots.get() : planners);
-                            });
             ConfigService service = mock(ConfigService.class);
             when(service.loadBalanceConfig()).thenReturn(config);
             when(router.resolvePolicyGroup(any()))
@@ -1228,20 +1197,26 @@ class GlobalQueueProgressTest {
 
             PrefillEndpoint a = endpoint("a");
             lifecycle = RequestProtocolTestSupport.schedulerMock();
-            when(lifecycle.submit(any(), org.mockito.ArgumentMatchers.any(Runnable.class)))
+            when(lifecycle.register(any(), any(), org.mockito.ArgumentMatchers.any(Runnable.class)))
                     .thenAnswer(
                             i -> {
                                 RequestContext context = i.getArgument(0);
-                                CompletableFuture<Response> future = new CompletableFuture<>();
+                                var future = RequestProtocolTestSupport.newTestFuture();
                                 requests.put(Long.parseLong(context.getRequestId()), future);
                                 contexts.put(Long.parseLong(context.getRequestId()), context);
-                                context.setFuture(future);
-                                if (!future.isDone())
-                                    ((AbstractRequestScheduler) i.getMock())
-                                            .scheduleRequest(i.getArgument(0));
+                                SchedulerTestSupport.bindOwner(
+                                        context, (RequestLifecycle) i.getMock());
+                                RequestProtocolTestSupport.register(
+                                        context,
+                                        context.getRequestId(),
+                                        System.currentTimeMillis(),
+                                        context.getRequestExpiresAtMs(),
+                                        60_000L,
+                                        org.flexlb.worker.endpoint.StrategyErrorType.QUEUE_TIMEOUT,
+                                        future);
                                 return future;
                             });
-            when(lifecycle.tryBeginRouteSelection(any(RequestContext.class)))
+            when(lifecycle.tryBeginSelection(any(RequestContext.class)))
                     .thenAnswer(
                             i -> {
                                 SelectionAttempt mutation =
@@ -1255,14 +1230,12 @@ class GlobalQueueProgressTest {
                             });
             org.mockito.Mockito.doAnswer(
                             commit -> {
-                                RequestRoute selectedRoute = commit.getArgument(0);
-                                RequestContext context = selectedRoute.ctx();
+                                SelectionAttempt attempt = commit.getArgument(0);
+                                RequestContext context = attempt.requestContext();
+                                RequestRoute selectedRoute = commit.getArgument(1);
                                 long id = Long.parseLong(context.getRequestId());
-                                if (!preempt || role != RoleType.DECODE) onAdmission.accept(id);
-                                if (stalePublications.remove(id)) return SelectionResult.retry();
-                                if (admissionBlocked.contains(id)) {
-                                    return SelectionResult.blocked(
-                                            CapacityKey.exact(role, "a", "a:8000"));
+                                if (stalePublications.remove(id)) {
+                                    return RequestLifecycle.RouteCommitResult.retry(null);
                                 }
                                 admissionOrder.add(id);
                                 admitted.add(id);
@@ -1276,10 +1249,10 @@ class GlobalQueueProgressTest {
                                                 List.of(
                                                         SelectionTestSupport.metadata(
                                                                 a, status, 0L)));
-                                return RequestProtocolTestSupport.published(selectedRoute, item);
+                                return RequestProtocolTestSupport.committed(selectedRoute, item);
                             })
                     .when(RequestProtocolTestSupport.publication(lifecycle))
-                    .publishSelectedRoute(any());
+                    .commitRoute(any(), any());
             when(router.selectAndRegister(any(), nullable(String.class)))
                     .thenAnswer(
                             i -> {
@@ -1297,16 +1270,13 @@ class GlobalQueueProgressTest {
                                 }
                                 RequestRoute route =
                                         RequestProtocolTestSupport.mockSelectedRoute(context);
-                                when(route.ctx()).thenReturn(context);
                                 routes.put(id, route);
-                                if (preempt && role == RoleType.DECODE) {
-                                    onAdmission.accept(id);
-                                    if (admissionBlocked.contains(id)) {
-                                        var blocker = CapacityKey.exact(role, "a", "a:8000");
-                                        if (route.decodeEndpoint() != null)
-                                            blockers.put(blocker, route.decodeEndpoint());
-                                        return SelectionResult.blocked(blocker);
-                                    }
+                                onAdmission.accept(id);
+                                if (admissionBlocked.contains(id)) {
+                                    var blocker = CapacityKey.exact(role, "a", "a:8000");
+                                    if (route.decodeEndpoint() != null)
+                                        blockers.put(blocker, route.decodeEndpoint());
+                                    return SelectionResult.blocked(blocker);
                                 }
                                 return SelectionResult.success(route);
                             });
@@ -1322,7 +1292,6 @@ class GlobalQueueProgressTest {
                                 long id = Long.parseLong(context.getRequestId());
                                 RequestRoute route =
                                         RequestProtocolTestSupport.mockSelectedRoute(context);
-                                when(route.ctx()).thenReturn(context);
                                 when(route.requestId()).thenReturn(String.valueOf(id));
                                 when(route.decodeEndpoint())
                                         .thenReturn(
@@ -1347,13 +1316,14 @@ class GlobalQueueProgressTest {
                                 return SelectionResult.success(route);
                             });
             scheduler =
-                    RequestProtocolTestSupport.injectPlacementDependencies(
-                            lifecycle,
-                            service,
-                            router,
-                            mock(DeliveryMetricsReporter.class),
-                            eviction,
-                            availability);
+                    (QueuedRequestScheduler)
+                            RequestProtocolTestSupport.injectPlacementDependencies(
+                                    lifecycle,
+                                    service,
+                                    router,
+                                    mock(DeliveryMetricsReporter.class),
+                                    eviction,
+                                    availability);
         }
 
         public void close() {

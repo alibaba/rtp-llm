@@ -123,7 +123,7 @@ class EndpointRegistryCloseTest {
                         assertSame(
                                 context.getBean(EndpointRegistry.class),
                                 context.getBean(
-                                        org.flexlb.worker.status.WorkerStatusProvider.class));
+                                        org.flexlb.worker.endpoint.WorkerStatusProvider.class));
                         return cache;
                     });
             context.refresh();

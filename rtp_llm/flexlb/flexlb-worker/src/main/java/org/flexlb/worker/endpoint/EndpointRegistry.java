@@ -35,7 +35,7 @@ import static com.google.common.base.Preconditions.checkState;
  */
 @Component
 public class EndpointRegistry
-        implements EndpointStats, org.flexlb.worker.status.WorkerStatusProvider {
+        implements EndpointStats, org.flexlb.worker.endpoint.WorkerStatusProvider {
     private static final org.slf4j.Logger logger =
             org.slf4j.LoggerFactory.getLogger(EndpointRegistry.class);
 
@@ -70,7 +70,7 @@ public class EndpointRegistry
         this.reporter = Objects.requireNonNull(reporter);
         this.capacityNotifier = Objects.requireNonNull(capacityNotifier);
         this.cacheAwareService = Objects.requireNonNull(cacheAwareService);
-        checkArgument(closeTimeoutMs > 0, "endpoint retirement timeout must be positive");
+        checkArgument(closeTimeoutMs > 0, "endpoint close timeout must be positive");
     }
 
     public void evictExpiredOrphans(long ttlMs, Predicate<String> retainForSchedulerCleanup) {
@@ -191,7 +191,7 @@ public class EndpointRegistry
                 }
             }
         }
-        Failures.rethrow(failure, "Worker retirement scan failed");
+        Failures.rethrow(failure, "Worker cleanup scan failed");
     }
 
     /**
@@ -247,7 +247,7 @@ public class EndpointRegistry
         }
         if (!cleanup.completion.isDone()) {
             try {
-                Thread.ofVirtual().name("worker-retirement").start(cleanup);
+                Thread.ofVirtual().name("worker-cleanup").start(cleanup);
             } catch (Throwable failure) {
                 cleanup.completion.completeExceptionally(failure);
             }
@@ -276,7 +276,7 @@ public class EndpointRegistry
             Failures.rethrow(completion.join(), "EndpointRegistry close failed");
             return;
         }
-        // Wait for admitted publication and withdrawal transactions, without holding a worker lock.
+        // Wait for admitted publication and close transactions, without holding a worker lock.
         publications.writeLock().lock();
         publications.writeLock().unlock();
         Throwable failure = null;
@@ -432,7 +432,8 @@ public class EndpointRegistry
             case PREFILL, PDFUSION ->
                     new PrefillEndpoint(
                             status, configService.loadBalanceConfig(), capacityNotifier);
-            case DECODE -> new DecodeEndpoint(status, capacityNotifier);
+            case DECODE ->
+                    new DecodeEndpoint(status, configService.loadBalanceConfig(), capacityNotifier);
             case ENCODER -> new EncoderEndpoint(status, capacityNotifier);
             case VIT -> new WorkerEndpoint(status);
             case FRONTEND -> throw new AssertionError("validated above");
@@ -447,11 +448,10 @@ public class EndpointRegistry
         status.cacheMutationLock.lock();
         status.trace().record(Stage.RETIREMENT_CACHE_LOCK_ACQUIRED);
         try {
-            checkState(
-                    !status.isActiveGeneration(), "Cache cleanup requires a retiring generation");
+            checkState(!status.isActiveGeneration(), "Cache cleanup requires a closing generation");
             if (statuses.get(address) != status) {
                 logger.error(
-                        "Status identity changed before retirement finalized for {}#{}",
+                        "Status identity changed before cleanup finalized for {}#{}",
                         address,
                         status.getGenerationId());
                 return true;
@@ -465,7 +465,7 @@ public class EndpointRegistry
             } catch (Throwable cacheCleanupFailure) {
                 status.trace().record(Stage.CACHE_CLEANUP_FAILED, cacheCleanupFailure);
                 logger.error(
-                        "Cache cleanup failed while retiring generation {} for {}",
+                        "Cache cleanup failed while closing generation {} for {}",
                         status.getGenerationId(),
                         address,
                         cacheCleanupFailure);
@@ -482,7 +482,7 @@ public class EndpointRegistry
             return true;
         } catch (Throwable finalizationFailure) {
             logger.error(
-                    "Status retirement finalization failed for {}#{}",
+                    "Status cleanup finalization failed for {}#{}",
                     address,
                     status.getGenerationId(),
                     finalizationFailure);
@@ -523,7 +523,7 @@ public class EndpointRegistry
                         capacityNotifier.notifyChanged(endpoint);
                     } catch (Throwable failure) {
                         logger.error(
-                                "Worker withdrawal notification failed for {}",
+                                "EndpointClosed notification failed for {}",
                                 status.routingAddress(),
                                 failure);
                     }
@@ -541,7 +541,7 @@ public class EndpointRegistry
             } catch (Throwable failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 completion.completeExceptionally(failure);
-                logger.error("Worker retirement failed for {}", status.routingAddress(), failure);
+                logger.error("Worker cleanup failed for {}", status.routingAddress(), failure);
             }
         }
     }

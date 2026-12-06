@@ -5,36 +5,53 @@ import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.RequestEventType;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.flexlb.worker.endpoint.WorkerRequestEvent;
+import org.flexlb.worker.rpc.EngineGrpcClient;
 
 /**
  * Builds role observations and remote-cleanup replies for request lifecycle scenarios.
  */
 public final class WorkerEventTestSupport {
-    static void publish(
-            AbstractRequestScheduler scheduler, RequestContext context, RequestEvent event) {
-        if (event.type() == RequestEventType.REMOTE_CLEANED
-                || event.type() == RequestEventType.REMOTE_FENCED) {
-            if (record(context, event)) scheduler.closeRequest(context, null);
-        } else scheduler.onWorkerRequestEvent(event.route(), event.workerEvent());
+    static void publish(RequestLifecycle lifecycle, RequestContext context, RequestEvent event) {
+        var tracker = SchedulerTestServices.executionTracker(lifecycle);
+        if (event.type() == RequestEventType.REMOTE_CLEANED) {
+            tracker.onEngineCancelReply(
+                    context, event.route(), EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+        } else if (event.type() == RequestEventType.REMOTE_FENCED) {
+            tracker.onEngineCancelReply(
+                    context, event.route(), EngineGrpcClient.CancelReply.FAILED);
+        } else {
+            tracker.onWorkerRequestEvent(context, event.route(), event.workerEvent());
+        }
+    }
+
+    static void publish(RequestScheduler scheduler, RequestContext context, RequestEvent event) {
+        publish(SchedulerTestServices.lifecycle(scheduler), context, event);
     }
 
     static boolean record(RequestContext context, RequestEvent event) {
-        if (event.type() == RequestEventType.REMOTE_CLEANED
-                || event.type() == RequestEventType.REMOTE_FENCED)
-            return context.recordRemoteCleanup(
-                    event.route(), event.type() == RequestEventType.REMOTE_CLEANED, event.nowMs());
-        return event.route() != null
-                && AbstractRequestScheduler.handleWorkerEvent(event.route(), event.workerEvent());
+        if (event == null || event.route() == null) return false;
+        if (event.type() == RequestEventType.REMOTE_CLEANED) {
+            synchronized (context) {
+                var e = context.activeExecution();
+                return e != null
+                        && e.route() == event.route()
+                        && e.markRemoteCleaned(event.nowMs());
+            }
+        }
+        return applyWorkerEvent(context, event.route(), event.workerEvent());
     }
 
-    static RequestContext.EndCause endCause(RequestEventType type) {
-        return switch (type) {
-            case COMPLETED -> RequestContext.EndCause.WORKER_COMPLETED;
-            case FAILED -> RequestContext.EndCause.WORKER_FAILED;
-            case PRIORITY_CANCELLED -> RequestContext.EndCause.PRIORITY_PREEMPTED;
-            case ENDPOINT_CLOSED -> RequestContext.EndCause.ENDPOINT_CLOSED;
-            default -> throw new IllegalArgumentException("Not a request ending: " + type);
-        };
+    static boolean applyWorkerEvent(
+            RequestContext ctx, RequestRoute route, WorkerRequestEvent event) {
+        synchronized (ctx) {
+            var e = ctx.activeExecution();
+            if (e == null || !e.matches(route, event)) return false;
+            var prevDeadlines = ctx.deadlines();
+            e.applyWorkerEvent(event);
+            var archived = ctx.archiveExecution(e, event.nowMs());
+            ctx.refreshDeadlines();
+            return archived != null || e.isEnding() || prevDeadlines != ctx.deadlines();
+        }
     }
 
     /**
@@ -62,7 +79,7 @@ public final class WorkerEventTestSupport {
             if (source == null
                     && route != null
                     && type != RequestEventType.ENDPOINT_CLOSED
-                    && role != null)
+                    && role != null) {
                 source =
                         switch (role) {
                             case DECODE -> route.decodeEndpoint();
@@ -70,6 +87,7 @@ public final class WorkerEventTestSupport {
                             case PREFILL, PDFUSION -> route.prefillEndpoint();
                             default -> null;
                         };
+            }
             return new WorkerRequestEvent(
                     registration, role, source, type, errorCode, detail, nowMs);
         }

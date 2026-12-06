@@ -8,6 +8,7 @@ import org.flexlb.config.service.ModelMetaConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.config.service.WorkerDiscoveryEndpoint;
 import org.flexlb.util.discovery.ServiceDiscovery;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -132,46 +133,7 @@ public class WorkerAddressService {
     public static List<WorkerHost> expandWorkerHosts(
             List<org.flexlb.util.discovery.DiscoveredHost> discoveredHosts,
             WorkerDiscoveryEndpoint endpoint) {
-        if (discoveredHosts == null || discoveredHosts.isEmpty()) {
-            return List.of();
-        }
-
-        boolean grpcEndpoint =
-                org.flexlb.util.network.BackendServiceProtocolEnum.GRPC
-                        .getName()
-                        .equals(endpoint.getProtocol());
-        int multiEngineNum = endpoint.getMultiEngineNum();
-        List<WorkerHost> normalizedHosts = new ArrayList<>(discoveredHosts.size() * multiEngineNum);
-        for (org.flexlb.util.discovery.DiscoveredHost host : discoveredHosts) {
-            int discoveredPort = host.getPort();
-            int httpPort = grpcEndpoint ? discoveredPort - 1 : discoveredPort;
-            int grpcPort = grpcEndpoint ? discoveredPort : discoveredPort + 1;
-            int workerStatusBasePort =
-                    endpoint.getWorkerStatusPort() == null
-                            ? grpcPort
-                            : endpoint.getWorkerStatusPort();
-            requireValidPort(httpPort, "httpPort");
-            requireValidPort(grpcPort, "grpcPort");
-            requireValidPort(httpPort + 5, "httpServerPort");
-            requireValidPort(workerStatusBasePort, "workerStatusPort");
-            requireValidPort(
-                    (long) workerStatusBasePort + multiEngineNum - 1, "lastWorkerStatusPort");
-            for (int engineIndex = 0; engineIndex < multiEngineNum; engineIndex++) {
-                normalizedHosts.add(
-                        new WorkerHost(
-                                host.getIp(),
-                                httpPort,
-                                grpcPort,
-                                httpPort + 5,
-                                workerStatusBasePort + engineIndex,
-                                host.getSite(),
-                                endpoint.getGroup(),
-                                host.getDeploymentName(),
-                                engineIndex,
-                                multiEngineNum));
-            }
-        }
-        return normalizedHosts;
+        return WorkerHost.expandWorkerHosts(discoveredHosts, endpoint);
     }
 
     @Scheduled(fixedRate = 2000)
@@ -290,12 +252,6 @@ public class WorkerAddressService {
                     endpoint.getAddress(),
                     endpoint.getGroup(),
                     hosts.size());
-        }
-    }
-
-    private static void requireValidPort(long port, String name) {
-        if (port <= 0 || port > 65535) {
-            throw new IllegalArgumentException(name + " must be in [1, 65535], received " + port);
         }
     }
 

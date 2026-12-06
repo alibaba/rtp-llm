@@ -24,7 +24,6 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -155,9 +154,7 @@ class SubmissionShutdownDeadlockTest {
                 // Pause after the first intake check; registration must recheck the repository
                 // gate.
                 assertTrue(beforeAcceptingReturn.await(3, TimeUnit.SECONDS));
-                assertNull(
-                        lateContext.getRequestScheduler(),
-                        "late submission has not registered yet");
+                assertFalse(lateContext.isRegistered(), "late submission has not registered yet");
 
                 f.runtime.requests().stopAccepting();
                 shutdown.start();
@@ -179,9 +176,8 @@ class SubmissionShutdownDeadlockTest {
                 assertEquals(
                         StrategyErrorType.SCHEDULER_UNAVAILABLE.getErrorCode(),
                         lateResult.get(3, TimeUnit.SECONDS).get(3, TimeUnit.SECONDS).getCode());
-                assertNull(
-                        lateContext.getRequestScheduler(),
-                        "stopped submission must remain unregistered");
+                assertFalse(
+                        lateContext.isRegistered(), "stopped submission must remain unregistered");
                 activeResult.get(3, TimeUnit.SECONDS).get(3, TimeUnit.SECONDS);
                 shutdownResult.get(3, TimeUnit.SECONDS);
 
@@ -206,7 +202,7 @@ class SubmissionShutdownDeadlockTest {
         final FlexlbConfig config = SchedulingTestConfig.newConfig();
         final RequestRouteSelector router = mock(RequestRouteSelector.class);
         final SchedulerTestServices runtime;
-        final AbstractRequestScheduler scheduler;
+        final RequestScheduler scheduler;
 
         Fixture(boolean queued) {
             if (queued) {

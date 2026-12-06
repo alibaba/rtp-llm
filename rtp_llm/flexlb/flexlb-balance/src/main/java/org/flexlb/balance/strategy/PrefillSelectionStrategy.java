@@ -19,6 +19,7 @@ import org.flexlb.worker.endpoint.WorkerEndpoint;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Shares Prefill cache estimates, exact registration and rollback across node-ranking policies.
@@ -54,6 +55,15 @@ public abstract class PrefillSelectionStrategy
     public abstract java.util.Optional<Selection> chooseBest(
             Request request, String group, List<PrefillEndpoint> inputs, CacheMatchResult matches);
 
+    protected java.util.Optional<Selection> chooseBestForAssignment(
+            Request request,
+            String group,
+            List<PrefillEndpoint> inputs,
+            CacheMatchResult matches,
+            Predicate<String> skipGroup) {
+        return chooseBest(request, group, inputs, matches);
+    }
+
     protected CacheEstimate estimate(
             Request request, PrefillEndpoint endpoint, CacheMatchResult matches) {
         var match =
@@ -86,9 +96,10 @@ public abstract class PrefillSelectionStrategy
         var candidate = endpoints.getEndpoint(role, selected.address());
         if (!(candidate instanceof PrefillEndpoint endpoint)
                 || !endpoint.acceptsNewRequests()
-                || endpoint.getStatus().getGenerationId() != selected.generationId())
+                || endpoint.getStatus().getGenerationId() != selected.generationId()) {
             return WorkerEndpoint.Registration.rejected(
                     WorkerEndpoint.RegistrationStatus.UNAVAILABLE);
+        }
         var accepted =
                 endpoint.tryRegisterSelection(
                         context.getRequestId(),
@@ -96,8 +107,134 @@ public abstract class PrefillSelectionStrategy
                         selected.computeTokens(),
                         PrefillTimePredictor.estimateDurationMs(
                                 request.getSeqLen(), selected.cacheHitTokens()));
-        if (accepted.status() != WorkerEndpoint.RegistrationStatus.REGISTERED)
+        if (accepted.status() != WorkerEndpoint.RegistrationStatus.REGISTERED) {
             return WorkerEndpoint.Registration.rejected(accepted.status());
+        }
+        return new WorkerEndpoint.Registration<>(
+                WorkerEndpoint.RegistrationStatus.REGISTERED,
+                completeRegistration(context, role, group, endpoint, accepted.value(), selected));
+    }
+
+    @Override
+    protected PrefillEndpoint candidate(Selection selected) {
+        return selected.input();
+    }
+
+    SelectionResult<RoleSelection, CapacityKey> selectAndRegisterFusion(
+            RequestContext context, String group) {
+        return selectPrefill(context, RoleType.PDFUSION, group);
+    }
+
+    SelectionResult<Assignment, CapacityKey> chooseAssignment(
+            RequestContext context,
+            RoleType role,
+            String policyGroup,
+            String group,
+            Predicate<String> skipGroup) {
+        var candidates = endpoints.<PrefillEndpoint>endpoints(role, null);
+        if (!hasAdmissibleCandidate(candidates, group, skipGroup)) {
+            return SelectionResult.blocked(
+                    new CapacityKey(role, group, null),
+                    Response.error(StrategyErrorType.forRole(role)),
+                    null);
+        }
+        var request = context.getRequest();
+        var matches = queryMatches(request, role, group, candidates);
+        var selected = chooseBestForAssignment(request, group, candidates, matches, skipGroup);
+        if (selected.isEmpty()) {
+            return SelectionResult.blocked(
+                    new CapacityKey(role, group, null),
+                    Response.error(StrategyErrorType.forRole(role)),
+                    null);
+        }
+        var chosen = selected.get();
+        String workerGroup = chosen.input().getStatus().topologySnapshot().group();
+        return SelectionResult.success(
+                new Assignment(role, policyGroup, workerGroup, chosen, System.nanoTime()));
+    }
+
+    SelectionResult<RoleSelection, CapacityKey> registerAssigned(
+            RequestContext context, Assignment assignment) {
+        var role = assignment.role();
+        var selected = assignment.selection();
+        var candidate = endpoints.getEndpoint(role, selected.address());
+        if (candidate != selected.input()
+                || !(candidate instanceof PrefillEndpoint endpoint)
+                || !endpoint.acceptsNewRequests()
+                || endpoint.getStatus().getGenerationId() != selected.generationId()) {
+            return SelectionResult.retry(Response.error(StrategyErrorType.forRole(role)));
+        }
+        long predictedDurationMs =
+                PrefillTimePredictor.estimateDurationMs(
+                        context.getRequest().getSeqLen(), selected.cacheHitTokens());
+        var accepted =
+                endpoint.tryRegisterAssignedSelection(
+                        context.getRequestId(),
+                        selected.generationId(),
+                        selected.computeTokens(),
+                        predictedDurationMs);
+        return switch (accepted.status()) {
+            case REGISTERED ->
+                    SelectionResult.success(
+                            completeRegistration(
+                                    context,
+                                    role,
+                                    assignment.group(),
+                                    endpoint,
+                                    accepted.value(),
+                                    selected));
+            case CAPACITY_FULL ->
+                    SelectionResult.blocked(
+                            CapacityKey.exact(role, assignment.group(), endpoint.ipPort()),
+                            Response.error(StrategyErrorType.forRole(role)),
+                            null);
+            case UNAVAILABLE, VERSION_CONFLICT ->
+                    SelectionResult.retry(Response.error(StrategyErrorType.forRole(role)));
+            case ALREADY_REGISTERED ->
+                    SelectionResult.rejected(Response.error(StrategyErrorType.INVALID_REQUEST));
+        };
+    }
+
+    private SelectionResult<RoleSelection, CapacityKey> selectPrefill(
+            RequestContext context, RoleType role, String group) {
+        var candidates = endpoints.<PrefillEndpoint>endpoints(role, null);
+        var request = context.getRequest();
+        var matches = queryMatches(request, role, group, candidates);
+        var scope = new CapacityKey(role, group, null);
+        return selectCandidates(
+                context,
+                scope,
+                new RegistrationCandidates<>(candidates),
+                current -> {
+                    var selected = chooseBest(request, group, current, matches);
+                    return selected.isPresent()
+                            ? SelectionResult.success(selected.get())
+                            : SelectionResult.blocked(
+                                    scope, Response.error(StrategyErrorType.forRole(role)), null);
+                });
+    }
+
+    private CacheMatchResult queryMatches(
+            Request request, RoleType role, String group, List<PrefillEndpoint> candidates) {
+        return candidates.isEmpty()
+                ? null
+                : cacheService.findMatchingEngines(
+                        new org.flexlb.cache.CacheMatchQuery(
+                                request.getRequestId(),
+                                request.getBlockCacheKeys(),
+                                request.getBlockSize(),
+                                role,
+                                group));
+    }
+
+    private RoleSelection completeRegistration(
+            RequestContext context,
+            RoleType role,
+            String group,
+            PrefillEndpoint endpoint,
+            PrefillEndpoint.RequestRegistration registration,
+            Selection selected) {
+        var request = context.getRequest();
         try {
             var status = endpoint.getStatus();
             var result =
@@ -106,9 +243,10 @@ public abstract class PrefillSelectionStrategy
                             status.topologySnapshot(),
                             selected.cacheHitTokens(),
                             selected.computeTokens(),
-                            accepted.value());
+                            registration);
             reportCacheAffinity(role, endpoint.getIp(), selected.affinityReason());
-            context.recordCacheSelection(role, endpoint.getIp(), selected.cacheHitTokens());
+            context.telemetry()
+                    .recordCacheSelection(role, endpoint.getIp(), selected.cacheHitTokens());
             reportSelection(role, request.getSeqLen(), selected);
             if (selected.cacheMatches() != null) {
                 try {
@@ -124,61 +262,12 @@ public abstract class PrefillSelectionStrategy
                     Logger.warn("Cache prediction observation failed", failure);
                 }
             }
-            return new WorkerEndpoint.Registration<>(
-                    WorkerEndpoint.RegistrationStatus.REGISTERED, result);
+            return result;
         } catch (RuntimeException | Error failure) {
             Failures.append(
-                    failure,
-                    Failures.run(null, () -> endpoint.rollbackSelection(accepted.value())));
+                    failure, Failures.run(null, () -> endpoint.rollbackSelection(registration)));
             throw failure;
         }
-    }
-
-    @Override
-    protected PrefillEndpoint candidate(Selection selected) {
-        return selected.input();
-    }
-
-    SelectionResult<RoleSelection, CapacityKey> selectAndRegisterFusion(
-            RequestContext context, String group) {
-        return selectPrefill(context, RoleType.PDFUSION, group);
-    }
-
-    private SelectionResult<RoleSelection, CapacityKey> selectPrefill(
-            RequestContext context, RoleType role, String group) {
-        var candidates = endpoints.<PrefillEndpoint>endpoints(role, null);
-        var request = context.getRequest();
-        var matches =
-                candidates.isEmpty()
-                        ? null
-                        : cacheService.findMatchingEngines(
-                                new org.flexlb.cache.CacheMatchQuery(
-                                        request.getRequestId(),
-                                        request.getBlockCacheKeys(),
-                                        request.getBlockSize(),
-                                        role,
-                                        group));
-        var scope = new CapacityKey(role, group, null);
-        return selectCandidates(
-                context,
-                scope,
-                new RegistrationCandidates<>(candidates),
-                current -> {
-                    var selected = chooseBest(request, group, current, matches);
-                    return selected.isPresent()
-                            ? SelectionResult.success(selected.get())
-                            : SelectionResult.blocked(
-                                    scope, Response.error(StrategyErrorType.forRole(role)), null);
-                });
-    }
-
-    private static long matchingBlockSize(
-            Request request, PrefillEndpoint input, CacheMatchResult matches) {
-        if (matches != null && matches.blockSize() > 0) return matches.blockSize();
-        if (request.getBlockSize() > 0) return request.getBlockSize();
-        if (request.getCacheKeyBlockSize() > 0) return request.getCacheKeyBlockSize();
-        var cache = input.getStatus().getCacheStatus();
-        return cache == null ? 0L : Math.max(0L, cache.getBlockSize());
     }
 
     private void reportCacheAffinity(RoleType role, String ip, String reason) {
@@ -190,8 +279,7 @@ public abstract class PrefillSelectionStrategy
         }
     }
 
-    private void reportSelection(
-            RoleType role, long seqLen, PrefillSelectionStrategy.Selection selected) {
+    private void reportSelection(RoleType role, long seqLen, Selection selected) {
         try {
             cacheReporter.reportSelectionCache(
                     role,
@@ -202,6 +290,28 @@ public abstract class PrefillSelectionStrategy
         } catch (Throwable telemetryFailure) {
             Logger.warn("Prefill cache telemetry failed", telemetryFailure);
         }
+    }
+
+    private static boolean hasAdmissibleCandidate(
+            List<PrefillEndpoint> candidates, String group, Predicate<String> skipGroup) {
+        for (var candidate : candidates) {
+            String workerGroup = candidate.getStatus().getGroup();
+            if (group != null && !group.equals(workerGroup)) continue;
+            if (group == null && skipGroup != null && skipGroup.test(workerGroup)) continue;
+            var snapshot = candidate.selectionSnapshot();
+            if (!snapshot.acceptingRequests() || snapshot.admissionBlocked()) continue;
+            return true;
+        }
+        return false;
+    }
+
+    private static long matchingBlockSize(
+            Request request, PrefillEndpoint input, CacheMatchResult matches) {
+        if (matches != null && matches.blockSize() > 0) return matches.blockSize();
+        if (request.getBlockSize() > 0) return request.getBlockSize();
+        if (request.getCacheKeyBlockSize() > 0) return request.getCacheKeyBlockSize();
+        var cache = input.getStatus().getCacheStatus();
+        return cache == null ? 0L : Math.max(0L, cache.getBlockSize());
     }
 
     protected record CacheEstimate(
@@ -222,4 +332,35 @@ public abstract class PrefillSelectionStrategy
             PrefillEndpoint input,
             org.flexlb.cache.CacheMatchResult cacheMatches,
             PrefillEndpoint.SelectionSnapshot selectionSnapshot) {}
+
+    /**
+     * Stage-1 Prefill assignment reusing the frozen {@link Selection}, worker group, and monotonic
+     * selection timestamp.
+     */
+    public record Assignment(
+            RoleType role,
+            String policyGroup,
+            String group,
+            Selection selection,
+            long chosenAtNanos) {
+        public PrefillEndpoint endpoint() {
+            return selection.input();
+        }
+
+        public long endpointGenerationId() {
+            return selection.generationId();
+        }
+
+        public long computeTokens() {
+            return selection.computeTokens();
+        }
+
+        public long cacheHitTokens() {
+            return selection.cacheHitTokens();
+        }
+
+        public boolean isExpired(long nowNanos, long ttlNanos) {
+            return ttlNanos > 0L && nowNanos - chosenAtNanos >= ttlNanos;
+        }
+    }
 }

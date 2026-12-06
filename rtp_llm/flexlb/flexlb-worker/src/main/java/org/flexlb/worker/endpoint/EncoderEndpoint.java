@@ -18,30 +18,14 @@ import java.util.Map;
 public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRollback {
     private Map<String, Tracked> requests = new HashMap<>();
 
-    private long capacityRevision;
-
     private final CapacityNotifier capacityNotifier;
+    private long lastReportedRequestCount;
 
     public EncoderEndpoint(WorkerStatus status, CapacityNotifier capacityNotifier) {
         super(status);
         this.capacityNotifier = capacityNotifier;
-    }
-
-    public WorkerAdmissionCapacity requestCapacity(int requestLimit) {
-        stateLock().lock();
-        try {
-            var snapshot = captureSelectionSnapshot(false);
-            var status = getStatus();
-            return new WorkerAdmissionCapacity(
-                    CapacityKey.exact(status.getRole(), snapshot.group(), ipPort()),
-                    status.getGenerationId(),
-                    capacityRevision,
-                    snapshot.available()
-                            ? Math.max(0L, requestLimit - snapshot.requestCount())
-                            : 0L);
-        } finally {
-            stateLock().unlock();
-        }
+        var initial = status.committedEngineObservation();
+        this.lastReportedRequestCount = computeReportedRequestCount(initial);
     }
 
     public SelectionSnapshot selectionSnapshot() {
@@ -81,7 +65,6 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                     || includeTokenWork && current.uncachedTokens() != expected.uncachedTokens())
                 return Registration.rejected(RegistrationStatus.VERSION_CONFLICT);
             var registration = new RequestRegistration(this, requestId, uncachedTokens);
-            capacityRevision++;
             requests.put(
                     requestId, new Tracked(registration, null, false, System.currentTimeMillis()));
             return new Registration<>(RegistrationStatus.REGISTERED, registration);
@@ -99,7 +82,6 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                     || entry.registration() != registration
                     || entry.phase() != RegistrationPhase.REGISTERED)
                 return CommitStatus.INVALID_REGISTRATION;
-            capacityRevision++;
             requests.put(
                     registration.requestId(),
                     new Tracked(
@@ -133,7 +115,6 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                 if (requests.get(entry.getKey()) == captured
                         && now - captured.lastObservedAtMs() > ttlMs) {
                     requests.remove(entry.getKey());
-                    capacityRevision++;
                     removed++;
                 }
             }
@@ -170,19 +151,21 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                                             request.kind(),
                                             request.errorCode(),
                                             ""));
-        failure = Failures.run(failure, () -> capacityNotifier.notifyChanged(this));
+        if (observed.capacityChanged())
+            failure = Failures.run(failure, () -> capacityNotifier.notifyChanged(this));
         Failures.rethrow(failure, "Encoder status publication failed");
     }
 
     @Override
     protected StatusChange updateStatusLocked(WorkerStatus.StatusObservation observation) {
-        capacityRevision++;
         List<RequestStatus> changes = new ArrayList<>();
+        boolean localChanged = false;
         var members = requests.entrySet().iterator();
         while (members.hasNext()) {
             var entry = members.next();
             var tracked = entry.getValue();
             if (observation.activeTasks().containsKey(entry.getKey())) {
+                if (!tracked.observed()) localChanged = true;
                 entry.setValue(
                         new Tracked(
                                 tracked.registration(),
@@ -200,6 +183,7 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
             var task = observation.finishedTasks().get(entry.getKey());
             if (task != null) {
                 members.remove();
+                localChanged = true;
                 if (tracked.phase() == RegistrationPhase.COMMITTED)
                     changes.add(
                             new RequestStatus(
@@ -211,23 +195,29 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                                     task.errorCode()));
             }
         }
-        return new StatusChange.Encoder(changes);
+        var engine = observation.engine();
+        long nextReportedCount = computeReportedRequestCount(engine);
+        boolean capacityChanged = localChanged || nextReportedCount < lastReportedRequestCount;
+        lastReportedRequestCount = nextReportedCount;
+        if (!capacityChanged && changes.isEmpty()) {
+            return NO_STATUS_CHANGE;
+        }
+        return new StatusChange.Encoder(changes, capacityChanged);
     }
 
     @Override
     protected void closeEndpoint() {
-        Map<String, Tracked> retired;
+        Map<String, Tracked> closedRequests;
         stateLock().lock();
         try {
             var result = requests;
             requests = new HashMap<>();
-            capacityRevision++;
-            retired = result;
+            closedRequests = result;
         } finally {
             stateLock().unlock();
         }
         Throwable failure = null;
-        for (var request : retired.values()) {
+        for (var request : closedRequests.values()) {
             if (request.phase() != RegistrationPhase.COMMITTED) continue;
             failure =
                     Failures.run(
@@ -239,10 +229,10 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                                             getStatus().getRole(),
                                             RequestEventType.ENDPOINT_CLOSED,
                                             0L,
-                                            "Encoder endpoint retired: " + ipPort()));
+                                            "Encoder endpoint closed: " + ipPort()));
         }
         failure = Failures.run(failure, () -> capacityNotifier.notifyChanged(this));
-        Failures.rethrow(failure, "Encoder retirement publication failed");
+        Failures.rethrow(failure, "Encoder close publication failed");
     }
 
     private boolean releaseRequest(
@@ -255,14 +245,18 @@ public final class EncoderEndpoint extends WorkerEndpoint implements SelectionRo
                     && current.registration() == registration
                     && (!requireUncommitted || current.phase() == RegistrationPhase.REGISTERED)) {
                 requests.remove(registration.requestId());
-                capacityRevision++;
                 removed = true;
             }
         } finally {
             stateLock().unlock();
         }
-        if (removed && !requireUncommitted) capacityNotifier.notifyChanged(this);
+        if (removed) capacityNotifier.notifyChanged(this);
         return removed;
+    }
+
+    private static long computeReportedRequestCount(WorkerStatus.EngineObservation engine) {
+        return com.google.common.math.LongMath.saturatedAdd(
+                Math.max(0L, engine.runningQueryLen()), Math.max(0L, engine.waitingQueryLen()));
     }
 
     private SelectionSnapshot captureSelectionSnapshot(boolean includeWork) {

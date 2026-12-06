@@ -11,7 +11,6 @@ import org.flexlb.config.service.ModelMetaConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.util.metrics.NoOpFlexMonitor;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
-import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.junit.jupiter.api.Test;
@@ -22,6 +21,8 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -64,13 +65,7 @@ class SelectionRegistrationTest {
             add(registry, RoleType.PREFILL, "p1");
             add(registry, RoleType.DECODE, "d1");
             var routing = selector(registry);
-            var policy =
-                    org.mockito.Mockito.spy(
-                            new DecodeStrategy(
-                                    config,
-                                    org.flexlb.balance.schedule.SchedulingTestConfig.capacity(
-                                            config.loadBalanceConfig()),
-                                    registry));
+            var policy = org.mockito.Mockito.spy(new DecodeStrategy(config, registry));
             org.mockito.Mockito.doAnswer(
                             call ->
                                     java.util.Optional.of(
@@ -226,7 +221,6 @@ class SelectionRegistrationTest {
                                     RoleType.DECODE,
                                     registry.endpoints(RoleType.DECODE, null).getFirst().ipPort());
             var snapshot = endpoint.selectionSnapshot();
-            var capacity = new DecodeResources.AdmissionCapacity(10, 100);
             var barrier = new java.util.concurrent.CyclicBarrier(2);
             try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
                 var results =
@@ -239,7 +233,7 @@ class SelectionRegistrationTest {
                                     () -> {
                                         barrier.await();
                                         return endpoint.tryRegisterSelection(
-                                                        id, snapshot, 100, 100, 50, capacity)
+                                                        id, snapshot, 100, 100, 50)
                                                 .status();
                                     }));
                 }
@@ -285,7 +279,7 @@ class SelectionRegistrationTest {
             var context = context("retired");
             var route = selector.selectAndRegister(context, null);
             assertEquals(SelectionResult.Status.SUCCESS, route.status());
-            org.junit.jupiter.api.Assertions.assertNull(context.snapshot().route());
+            org.junit.jupiter.api.Assertions.assertNull(context.committedRoute());
             assertEquals(
                     1,
                     route.value().decodeEndpoint().selectionSnapshot().usage().occupiedRequests());
@@ -298,6 +292,58 @@ class SelectionRegistrationTest {
                                     RoleType.DECODE,
                                     registry.endpoints(RoleType.DECODE, null).getFirst().ipPort());
             assertEquals(0, decode.selectionSnapshot().usage().occupiedRequests());
+        }
+    }
+
+    @Test
+    void choosePrefillAndSelectAssignedRouteRegisterPrefillThenDecodeThenVit() throws Exception {
+        var registry = StrategyTestSupport.endpointRegistry(config);
+        try (AutoCloseable cleanup = registry::close) {
+            add(registry, RoleType.PREFILL, "p1");
+            add(registry, RoleType.DECODE, "d1");
+            add(registry, RoleType.VIT, "v1");
+            var cache = mock(CacheAwareService.class);
+            when(cache.findMatchingEngines(any()))
+                    .thenReturn(
+                            org.flexlb.cache.CacheMatchResult.empty(
+                                    org.flexlb.cache.CacheMatchSource.LOCAL_SYNC));
+            var monitor = new NoOpFlexMonitor();
+            var metrics = new CacheMetricsReporter();
+            ReflectionTestUtils.setField(metrics, "monitor", monitor);
+            var prefill =
+                    org.mockito.Mockito.spy(
+                            new CostBasedPrefillStrategy(config, registry, cache, metrics));
+            var decode = org.mockito.Mockito.spy(new DecodeStrategy(config, registry));
+            var vit =
+                    org.mockito.Mockito.spy(
+                            new VitStrategy(
+                                    org.mockito.Mockito.mock(
+                                            org.flexlb.cache.VitWorkerCacheManager.class),
+                                    registry));
+            var model = mock(ModelMetaConfig.class);
+            when(model.requiredRoles())
+                    .thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL, RoleType.VIT));
+            var router =
+                    new RequestRouteSelector(
+                            registry, prefill, decode, vit, mock(EncoderStrategy.class), model);
+
+            var ctx = context("plan-order");
+            var assigned = router.choosePrefill(ctx, null);
+            assertEquals(SelectionResult.Status.SUCCESS, assigned.status());
+            var chooseOrder = org.mockito.Mockito.inOrder(decode, prefill);
+            chooseOrder.verify(decode).checkAvailableGroups(ctx, null);
+            chooseOrder
+                    .verify(prefill)
+                    .chooseAssignment(eq(ctx), eq(RoleType.PREFILL), isNull(), isNull(), any());
+
+            var registered = router.selectAndRegister(ctx, null, assigned.value());
+            assertEquals(SelectionResult.Status.SUCCESS, registered.status());
+            var registerOrder = org.mockito.Mockito.inOrder(prefill, decode, vit);
+            registerOrder.verify(prefill).registerAssigned(ctx, assigned.value());
+            registerOrder.verify(decode).selectAndRegister(ctx, "g");
+            registerOrder.verify(vit).selectAndRegister(ctx, "g");
+            assertEquals("v1:8080", registered.value().role(RoleType.VIT).endpoint().ipPort());
+            release(registered.value());
         }
     }
 
@@ -329,11 +375,7 @@ class SelectionRegistrationTest {
         return new RequestRouteSelector(
                 registry,
                 new CostBasedPrefillStrategy(config, registry, cache, metrics),
-                new DecodeStrategy(
-                        config,
-                        org.flexlb.balance.schedule.SchedulingTestConfig.capacity(
-                                config.loadBalanceConfig()),
-                        registry),
+                new DecodeStrategy(config, registry),
                 new VitStrategy(
                         org.mockito.Mockito.mock(org.flexlb.cache.VitWorkerCacheManager.class),
                         registry),

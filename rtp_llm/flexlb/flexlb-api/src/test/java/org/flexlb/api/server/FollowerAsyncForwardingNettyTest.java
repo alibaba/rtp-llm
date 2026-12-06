@@ -13,7 +13,7 @@ import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.config.ConfigService;
 import org.flexlb.master.MasterStatusService;
 import org.junit.jupiter.api.AfterEach;
@@ -141,7 +141,7 @@ class FollowerAsyncForwardingNettyTest {
                         follower.rejections.get(),
                         "async forwarding must not reject follower request tasks");
                 master.assertExactlyOnceAndOneHop();
-                verify(follower.requestScheduler, never()).submit(any());
+                verify(follower.requestScheduler, never()).register(any(), any(), any());
             } finally {
                 master.releaseResponses();
             }
@@ -239,7 +239,7 @@ class FollowerAsyncForwardingNettyTest {
                     "forward callback executor must not reject completions");
             assertTrue(executorDrained, "follower request executor did not drain");
             assertTrue(callbackExecutorDrained, "forward callback executor did not drain");
-            verify(follower.requestScheduler, never()).submit(any());
+            verify(follower.requestScheduler, never()).register(any(), any(), any());
         }
     }
 
@@ -523,9 +523,8 @@ class FollowerAsyncForwardingNettyTest {
     private static final class Follower implements AutoCloseable {
         private final AtomicInteger rejections = new AtomicInteger();
         private final AtomicInteger channelRejections = new AtomicInteger();
-        private final AbstractRequestScheduler requestScheduler =
-                mock(AbstractRequestScheduler.class);
-        private final AbstractRequestScheduler requestState = mock(AbstractRequestScheduler.class);
+        private final RequestLifecycle requestScheduler = mock(RequestLifecycle.class);
+        private final RequestLifecycle requestState = mock(RequestLifecycle.class);
 
         private final int requestQueueCapacity;
 

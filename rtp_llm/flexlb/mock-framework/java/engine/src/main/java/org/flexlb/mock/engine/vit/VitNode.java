@@ -20,7 +20,7 @@ import org.flexlb.mock.engine.EngineMain.Address;
  */
 public final class VitNode implements AutoCloseable {
     private final VitConfig config;
-    private final RpcService service;
+    final RpcService service;
     private final Address address=Address.local();
     private Server rpc;
     private ControlHttpServer api;
@@ -63,8 +63,6 @@ public final class VitNode implements AutoCloseable {
         }
     }
 
-    int inflight() { return service.preparation.inflight(); }
-
     /**
      * Serves native multimodal RPCs and owns their workers and pending replies.
      */
@@ -73,7 +71,7 @@ public final class VitNode implements AutoCloseable {
         private final VitMetrics metrics;
         private final VitCache cache;
         private final VitScheduler scheduler;
-        private final VitPreparation preparation;
+        final VitPreparation preparation;
         private final String instance=UUID.randomUUID().toString();
         private final ExecutorService replies=Executors.newVirtualThreadPerTaskExecutor();
 

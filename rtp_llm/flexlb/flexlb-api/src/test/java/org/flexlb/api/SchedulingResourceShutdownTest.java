@@ -1,10 +1,12 @@
 package org.flexlb.api;
 
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.ExpirationTimer;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRepository;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor;
+import org.flexlb.balance.schedule.RequestScheduler;
+import org.flexlb.balance.schedule.ResponseDispatcher;
+import org.flexlb.balance.schedule.RouteExecutionTracker;
 import org.flexlb.balance.schedule.SchedulerTestServices;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.junit.jupiter.api.Test;
@@ -38,6 +40,8 @@ class SchedulingResourceShutdownTest {
         var order =
                 inOrder(
                         f.scheduler,
+                        f.requestLifecycle,
+                        f.executions,
                         f.endpoints,
                         f.deadlines,
                         f.tasks,
@@ -45,16 +49,16 @@ class SchedulingResourceShutdownTest {
                         f.completions);
         order.verify(f.scheduler).close();
         order.verify(f.dispatcher).awaitStops();
-        order.verify(f.scheduler).awaitRequestWork();
+        order.verify(f.executions).awaitWork();
         order.verify(f.endpoints).close();
         order.verify(f.deadlines).close();
-        order.verify(f.scheduler).awaitRequestWork();
-        order.verify(f.scheduler).closeRemainingRequestsOnShutdown();
-        order.verify(f.scheduler).awaitRequestWork();
+        order.verify(f.executions).awaitWork();
+        order.verify(f.requestLifecycle).closeRemainingRequestsOnShutdown();
+        order.verify(f.executions).awaitWork();
         order.verify(f.dispatcher).awaitStops();
         order.verify(f.tasks).close();
         order.verify(f.completions).close();
-        order.verify(f.scheduler).throwIfRequestFailed();
+        order.verify(f.requestLifecycle).throwIfRequestFailed();
         f.lifecycle.offline();
         verify(f.scheduler).close();
     }
@@ -69,7 +73,7 @@ class SchedulingResourceShutdownTest {
         assertSame(first, assertThrows(IllegalStateException.class, () -> f.lifecycle.offline()));
         assertArrayEquals(new Throwable[] {second}, first.getSuppressed());
         verify(f.tasks).close();
-        verify(f.scheduler).throwIfRequestFailed();
+        verify(f.requestLifecycle).throwIfRequestFailed();
     }
 
     @Test
@@ -79,7 +83,7 @@ class SchedulingResourceShutdownTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         SchedulerTestServices.submitRequestWork(
-                f.scheduler,
+                f.executions,
                 () -> {
                     entered.countDown();
                     try {
@@ -93,14 +97,14 @@ class SchedulingResourceShutdownTest {
         try {
             assertThrows(TimeoutException.class, () -> shutdown.get(100, TimeUnit.MILLISECONDS));
             verify(f.endpoints, never()).close();
-            verify(f.scheduler, never()).closeRemainingRequestsOnShutdown();
+            verify(f.requestLifecycle, never()).closeRemainingRequestsOnShutdown();
             verify(f.completions, never()).close();
         } finally {
             release.countDown();
             shutdown.get(3, TimeUnit.SECONDS);
             tasks.close();
         }
-        verify(f.scheduler).closeRemainingRequestsOnShutdown();
+        verify(f.requestLifecycle).closeRemainingRequestsOnShutdown();
         verify(f.completions).close();
     }
 
@@ -111,7 +115,7 @@ class SchedulingResourceShutdownTest {
         var result = new CompletableFuture<Throwable>();
         try {
             SchedulerTestServices.submitRequestWork(
-                    f.scheduler,
+                    f.executions,
                     () -> {
                         try {
                             f.lifecycle.offline();
@@ -134,28 +138,36 @@ class SchedulingResourceShutdownTest {
      */
     private static class Fixture {
         final RequestRepository requests = new RequestRepository();
-        AbstractRequestScheduler scheduler;
+        final RequestScheduler scheduler;
+        final RouteExecutionTracker executions;
+        final RequestLifecycle requestLifecycle;
         final EndpointRegistry endpoints = mock(EndpointRegistry.class);
         final java.util.concurrent.ExecutorService tasks;
         final ExpirationTimer deadlines = mock(ExpirationTimer.class);
-        final ResponseCompletionExecutor completions = mock(ResponseCompletionExecutor.class);
+        final ResponseDispatcher completions = mock(ResponseDispatcher.class);
         final EngineRequestCanceller dispatcher = mock(EngineRequestCanceller.class);
         final ApplicationLifecycle lifecycle;
 
         Fixture(java.util.concurrent.ExecutorService tasks) {
             this.tasks = tasks;
-            scheduler =
+            executions =
                     org.mockito.Mockito.spy(
-                            new SchedulerTestServices.PassiveScheduler(
+                            new RouteExecutionTracker(requests, deadlines, dispatcher, tasks));
+            requestLifecycle =
+                    org.mockito.Mockito.spy(
+                            new RequestLifecycle(
                                     requests,
-                                    tasks,
                                     deadlines,
-                                    dispatcher,
                                     completions,
-                                    mock(org.flexlb.balance.metrics.DeliveryMetricsReporter.class),
+                                    executions,
                                     mock(
                                             org.flexlb.balance.requestlog.TheoryCacheHitReporter
                                                     .class)));
+            scheduler =
+                    org.mockito.Mockito.spy(
+                            new SchedulerTestServices.PassiveScheduler(
+                                    org.flexlb.worker.endpoint.StrategyErrorType
+                                            .SCHEDULING_DEADLINE_EXCEEDED));
             lifecycle =
                     new ApplicationLifecycle(
                             mock(org.flexlb.master.MasterStatusService.class),
@@ -164,6 +176,8 @@ class SchedulingResourceShutdownTest {
                             new org.springframework.mock.env.MockEnvironment(),
                             new org.flexlb.util.ApplicationWarmupState(),
                             scheduler,
+                            requestLifecycle,
+                            executions,
                             requests,
                             tasks,
                             deadlines,

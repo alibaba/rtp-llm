@@ -498,7 +498,7 @@ class ConfigServiceTest {
     }
 
     @Test
-    void decodeKvUsagePercentageRequiresOneThroughOneHundred() {
+    void decodeKvUsagePercentageRequiresMinusOneOrOneThroughOneHundred() {
         String field = "router.roles.decode.availability.maxKvUsagePercent";
         assertEquals(
                 90L,
@@ -508,7 +508,7 @@ class ConfigServiceTest {
                         .getDecode()
                         .getAvailability()
                         .getMaxKvUsagePercent());
-        for (long percent : new long[] {-1L, 0L, 101L}) {
+        for (long percent : new long[] {-2L, 0L, 101L}) {
             ConfigValidationException error =
                     assertThrows(
                             ConfigValidationException.class,
@@ -518,9 +518,8 @@ class ConfigServiceTest {
                                                     + percent
                                                     + "}}}}}"));
             assertTrue(error.getMessage().contains(field), error.getMessage());
-            assertTrue(error.getMessage().contains("[1.0, 100.0]"), error.getMessage());
         }
-        for (long percent : new long[] {1L, 90L, 100L}) {
+        for (long percent : new long[] {-1L, 1L, 90L, 100L}) {
             var config =
                     ConfigTestFixtures.parse(
                             "{\"router\":{\"roles\":{\"decode\":{\"availability\":{\"maxKvUsagePercent\":"
@@ -534,6 +533,43 @@ class ConfigServiceTest {
                             .getAvailability()
                             .getMaxKvUsagePercent());
         }
+    }
+
+    @Test
+    void decodeAvailabilitySupportsRunningStreamSizeAndDisabledDimensions() {
+        var config =
+                ConfigTestFixtures.parse(
+                        """
+                        {"router":{"roles":{"decode":{
+                          "costEstimator":{"expression":"running_size / max_running_size"},
+                          "availability":{
+                            "maxKvUsagePercent":-1,
+                            "maxEngineRequests":-1,
+                            "maxRunningStreamSize":64}}}}}
+                        """);
+        var availability = config.getRouter().getRoles().getDecode().getAvailability();
+        assertEquals(-1L, availability.getMaxKvUsagePercent());
+        assertEquals(-1L, availability.getMaxEngineRequests());
+        assertEquals(64L, availability.getMaxRunningStreamSize());
+
+        assertInvalid(
+                """
+                {"router":{"roles":{"decode":{
+                  "availability":{"maxRunningStreamSize":0}}}}}
+                """,
+                "maxRunningStreamSize");
+        assertInvalid(
+                """
+                {"router":{"roles":{"decode":{
+                  "availability":{"maxRunningStreamSize":-2}}}}}
+                """,
+                "maxRunningStreamSize");
+        assertInvalid(
+                """
+                {"router":{"roles":{"decode":{
+                  "availability":{"maxEngineRequests":-2}}}}}
+                """,
+                "maxEngineRequests");
     }
 
     @Test

@@ -4,7 +4,6 @@ import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.RequestFuture;
 import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.balance.strategy.RoleSelection;
 import org.flexlb.balance.strategy.SelectionResult;
@@ -18,7 +17,6 @@ import org.flexlb.worker.endpoint.CapacityNotifier;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
 import org.flexlb.worker.endpoint.StrategyErrorType;
-import org.flexlb.worker.endpoint.WorkerAdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint.CommitStatus;
 import org.flexlb.worker.rpc.EngineGrpcClient;
 import org.junit.jupiter.api.Test;
@@ -93,8 +91,8 @@ class RequestSchedulerContractTest {
                                 secondStarted.countDown();
                                 return rejection();
                             });
-            var firstResponse = f.scheduler.submit(first);
-            f.scheduler.submit(second);
+            var firstResponse = SchedulerTestServices.entry(f.requests).submit(first);
+            SchedulerTestServices.entry(f.requests).submit(second);
 
             var schedulerThread =
                     (Thread) ReflectionTestUtils.getField(f.scheduler, "schedulerThread");
@@ -138,7 +136,8 @@ class RequestSchedulerContractTest {
                             () -> {
                                 ready.set(false);
                                 resumed.countDown();
-                            });
+                            },
+                            () -> true);
             when(preemption.pendingWork())
                     .thenAnswer(
                             call -> {
@@ -194,8 +193,6 @@ class RequestSchedulerContractTest {
             when(f.router.selectAndRegister(any(), any()))
                     .thenReturn(SelectionResult.blocked(blocker), rejection());
             when(f.router.blockedEndpoint(blocker)).thenReturn(endpoint);
-            when(f.router.requestCapacity(endpoint))
-                    .thenReturn(new WorkerAdmissionCapacity(blocker, 1L, 1L, 1L));
             when(preemption.pendingWork())
                     .thenAnswer(
                             call -> {
@@ -226,7 +223,11 @@ class RequestSchedulerContractTest {
                             });
 
             f.scheduler.start();
-            assertFalse(f.scheduler.submit(request).get(2, TimeUnit.SECONDS).isSuccess());
+            assertFalse(
+                    SchedulerTestServices.entry(f.requests)
+                            .submit(request)
+                            .get(2, TimeUnit.SECONDS)
+                            .isSuccess());
             assertEquals(2, checks.get());
         }
     }
@@ -257,10 +258,12 @@ class RequestSchedulerContractTest {
                     .scheduleRequest(same(cancelled));
             try {
                 for (int i = 0; i < slots; i++) {
-                    f.requests.submit(f.context(25010L + i));
+                    SchedulerTestServices.entry(f.requests).submit(f.context(25010L + i));
                 }
                 RequestProtocolTestSupport.await(selectionsStarted);
-                var submission = CompletableFuture.supplyAsync(() -> f.requests.submit(cancelled));
+                var submission =
+                        CompletableFuture.supplyAsync(
+                                () -> SchedulerTestServices.entry(f.requests).submit(cancelled));
                 RequestProtocolTestSupport.await(enteringEnqueue);
                 f.requests.cancel(cancelled, CancelReason.CLIENT_CANCELLED);
                 allowEnqueue.countDown();
@@ -288,7 +291,7 @@ class RequestSchedulerContractTest {
             var cancellationRecorded = new CountDownLatch(1);
             var allowCleanup = new CountDownLatch(1);
             org.mockito.Mockito.doNothing().when(f.scheduler).scheduleRequest(request);
-            var response = f.requests.submit(request);
+            var response = SchedulerTestServices.entry(f.requests).submit(request);
             org.mockito.Mockito.doCallRealMethod().when(f.scheduler).scheduleRequest(request);
             doAnswer(
                             call -> {
@@ -297,7 +300,7 @@ class RequestSchedulerContractTest {
                                 return call.callRealMethod();
                             })
                     .when(f.scheduler)
-                    .closeRequest(same(request), org.mockito.ArgumentMatchers.isNull());
+                    .removeRequest(same(request));
             var cancellation =
                     CompletableFuture.runAsync(
                             () -> f.requests.cancel(request, CancelReason.CLIENT_CANCELLED));
@@ -336,10 +339,10 @@ class RequestSchedulerContractTest {
             var request = f.context(25031L);
             try {
                 for (int i = 0; i < slots; i++) {
-                    f.requests.submit(f.context(25040L + i));
+                    SchedulerTestServices.entry(f.requests).submit(f.context(25040L + i));
                 }
                 RequestProtocolTestSupport.await(selectionsStarted);
-                var response = f.requests.submit(request);
+                var response = SchedulerTestServices.entry(f.requests).submit(request);
                 var pending = (Collection<?>) ReflectionTestUtils.getField(f.scheduler, "pending");
                 synchronized (pending) {
                     assertTrue(pending.contains(request));
@@ -363,37 +366,12 @@ class RequestSchedulerContractTest {
     void waitingCountIncludesRegisteredRequestsBeforeTheFirstDecision() throws Exception {
         try (Fixture f = new Fixture(true, false)) {
             var context = f.context(945L);
-            var future = f.scheduler.submit(context);
+            var future = SchedulerTestServices.entry(f.requests).submit(context);
             assertFalse(future.isDone());
             assertEquals(1, f.scheduler.blockedRequestCount());
-            f.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+            f.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
             RequestProtocolTestSupport.awaitCondition(() -> f.scheduler.blockedRequestCount() == 0);
         }
-    }
-
-    @Test
-    void remoteCleanupDoesNotCompareRequestSnapshots() {
-        var scheduler =
-                mock(AbstractRequestScheduler.class, org.mockito.Mockito.CALLS_REAL_METHODS);
-        var context = mock(RequestContext.class);
-        var route = mock(RequestRoute.class);
-        when(route.ctx()).thenReturn(context);
-        when(context.getRequestScheduler()).thenReturn(scheduler);
-        var cleanup =
-                new WorkerEventTestSupport.RequestEvent(
-                        route,
-                        null,
-                        null,
-                        null,
-                        org.flexlb.worker.endpoint.RequestEventType.REMOTE_CLEANED,
-                        0L,
-                        null,
-                        1000L);
-
-        WorkerEventTestSupport.publish(scheduler, context, cleanup);
-
-        WorkerEventTestSupport.record(verify(context), cleanup);
-        verify(context, org.mockito.Mockito.never()).snapshot();
     }
 
     @ParameterizedTest
@@ -404,16 +382,15 @@ class RequestSchedulerContractTest {
                     .thenReturn(
                             SelectionResult.blocked(new CapacityKey(RoleType.PREFILL, null, null)));
             var context = f.context(944L);
-            var future = f.scheduler.submit(context);
+            var future = SchedulerTestServices.entry(f.requests).submit(context);
             RequestProtocolTestSupport.awaitCondition(() -> f.scheduler.blockedRequestCount() == 1);
 
             switch (ending) {
-                case "cancel" -> f.scheduler.cancel(context, CancelReason.CLIENT_CANCELLED);
+                case "cancel" -> f.requests.cancel(context, CancelReason.CLIENT_CANCELLED);
                 case "timeout" -> {
-                    var deadline =
-                            context.snapshot().deadlines().token(ExpirationTimer.Kind.REQUEST);
+                    var deadline = context.deadlines().token(ExpirationTimer.Kind.REQUEST);
                     assertNotNull(deadline);
-                    f.scheduler.onDeadline(deadline, deadline.atMs());
+                    f.requests.onDeadline(deadline, deadline.atMs());
                 }
                 case "failure" ->
                         assertTrue(
@@ -448,13 +425,12 @@ class RequestSchedulerContractTest {
                                                     org.flexlb.balance.requestlog
                                                             .TheoryCacheHitReporter.class)));
             var ownContext = f.context(942L);
-            org.mockito.Mockito.doNothing().when(f.requests).scheduleRequest(ownContext);
-            var ownFuture = f.requests.submit(ownContext, () -> {});
+            org.mockito.Mockito.doNothing().when(f.scheduler).scheduleRequest(ownContext);
+            var ownFuture = SchedulerTestServices.entry(f.requests).submit(ownContext, () -> {});
             var foreignConfig = SchedulingTestConfig.newConfig();
             foreignConfig.setScheduler(ConfigTestSupport.direct());
             var foreignContext = RequestProtocolTestSupport.context(foreignConfig, 943L);
-            var foreignFuture =
-                    SchedulerTestServices.lifecycle(other).submit(foreignContext, () -> {});
+            var foreignFuture = SchedulerTestServices.entry(other).submit(foreignContext, () -> {});
             try {
                 assertNull(
                         SchedulerTestServices.lifecycle(other)
@@ -516,18 +492,18 @@ class RequestSchedulerContractTest {
                                                     org.flexlb.balance.requestlog
                                                             .TheoryCacheHitReporter.class)));
             var oldContext = f.context(944L);
-            var oldFuture = SchedulerTestServices.lifecycle(other).submit(oldContext, () -> {});
+            var oldFuture = SchedulerTestServices.entry(other).submit(oldContext, () -> {});
             try {
                 SchedulerTestServices.lifecycle(other).cancel("944", CancelReason.CLIENT_CANCELLED);
                 oldFuture.get(3, TimeUnit.SECONDS);
-                var repository = f.requests.repository;
+                var repository = SchedulerTestSupport.repository(f.requests);
                 assertTrue(
-                        repository.removeExactTerminal(
-                                repository.findTerminal("944", RequestPhase.GENERATION),
+                        repository.removeExactArchived(
+                                repository.findArchived("944", RequestPhase.GENERATION),
                                 Long.MAX_VALUE));
 
                 var replacement = f.context(944L);
-                var future = f.requests.submit(replacement, () -> {});
+                var future = SchedulerTestServices.entry(f.requests).submit(replacement, () -> {});
                 assertNull(
                         SchedulerTestServices.lifecycle(other)
                                 .cancel("944", CancelReason.CLIENT_CANCELLED));
@@ -555,18 +531,18 @@ class RequestSchedulerContractTest {
             assertThrows(
                     NullPointerException.class,
                     () ->
-                            f.requests.repository.register(
-                                    request,
-                                    null,
-                                    new RequestFuture((a, b, c) -> false),
-                                    60_000L,
-                                    org.flexlb.worker.endpoint.StrategyErrorType
-                                            .SCHEDULING_DEADLINE_EXCEEDED));
+                            SchedulerTestSupport.repository(f.requests)
+                                    .register(
+                                            request,
+                                            null,
+                                            RequestProtocolTestSupport.newTestFuture(),
+                                            60_000L,
+                                            StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
             assertSame(originalFuture, request.getFuture());
-            assertNull(request.getRequestScheduler());
-            assertNull(f.requests.repository.findActive("900"));
+            assertFalse(request.isRegistered());
+            assertNull(SchedulerTestSupport.repository(f.requests).findActive("900"));
 
-            var future = f.requests.submit(request, () -> {});
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             var admission = SchedulerTestSupport.claim(f.requests, "900", future);
             try (var admissionCompletion1 = RequestProtocolTestSupport.finishOnExit(admission)) {
                 assertNotNull(admission);
@@ -583,10 +559,10 @@ class RequestSchedulerContractTest {
     void staleTimerCannotReopenADrainedGeneration() throws Exception {
         try (Fixture f = new Fixture(false, false)) {
             var request = f.context(901);
-            var future = f.requests.submit(request, () -> {});
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.requests)
                     .deadlines()
-                    .update(request, request.snapshot().deadlines());
+                    .update(request, request.deadlines());
             ExpirationTimer.Token deadline =
                     RequestProtocolTestSupport.field(request, "requestDeadline");
             assertNotNull(deadline);
@@ -614,7 +590,7 @@ class RequestSchedulerContractTest {
                                 assertTrue(resume.await(3, TimeUnit.SECONDS));
                                 return rejection();
                             });
-            var response = f.requests.submit(f.context(945L));
+            var response = SchedulerTestServices.entry(f.requests).submit(f.context(945L));
             try {
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
                 f.scheduler.stop();
@@ -646,7 +622,7 @@ class RequestSchedulerContractTest {
                                                 System.nanoTime() + TimeUnit.SECONDS.toNanos(2)));
                                 return rejection();
                             });
-            var response = f.requests.submit(f.context(946L));
+            var response = SchedulerTestServices.entry(f.requests).submit(f.context(946L));
             assertFalse(selfWait.get(500, TimeUnit.MILLISECONDS));
             f.requests.cancel("946", CancelReason.SHUTDOWN);
             assertFalse(response.get(3, TimeUnit.SECONDS).isSuccess());
@@ -670,7 +646,7 @@ class RequestSchedulerContractTest {
                                 }
                                 return rejection();
                             });
-            var response = f.requests.submit(f.context(947L));
+            var response = SchedulerTestServices.entry(f.requests).submit(f.context(947L));
             org.junit.jupiter.api.Assertions.assertInstanceOf(
                     IllegalStateException.class, selfClose.get(500, TimeUnit.MILLISECONDS));
             f.requests.cancel("947", CancelReason.SHUTDOWN);
@@ -839,42 +815,47 @@ class RequestSchedulerContractTest {
                             SchedulerTestSupport.dispatcher(),
                             service,
                             mock(EngineGrpcClient.class));
-            runtime.registerScheduler(
+            var lifecycle =
                     runtime.newLifecycle(
                             f.config,
                             new org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity(
-                                    0, 100),
-                            mock(org.flexlb.balance.requestlog.TheoryCacheHitReporter.class)));
+                                    0, 100, 0),
+                            mock(org.flexlb.balance.requestlog.TheoryCacheHitReporter.class));
+            var direct = new DirectRequestScheduler(f.router, lifecycle);
+            SchedulerTestServices.bindScheduler(lifecycle, direct);
+            SchedulerTestServices.bind(lifecycle, runtime);
+            SchedulerTestServices.bind(direct, lifecycle, runtime);
+            runtime.registerScheduler(direct);
             try {
                 var owner =
                         SchedulerTestSupport.lifecycle(
                                 SchedulerTestSupport.initializedScheduler(runtime));
                 var request = f.context(100);
-                var future = owner.submit(request, () -> {});
+                var future = SchedulerTestServices.entry(owner).submit(request, () -> {});
 
-                assertSame(owner, request.getRequestScheduler());
-                assertSame(owner, runtime.requests().findActive("100").getRequestScheduler());
+                assertSame(owner, runtime.requests().ownerOf(request));
+                assertSame(owner, runtime.requests().ownerOf(runtime.requests().findActive("100")));
 
                 var next = f.context(101);
-                var nextFuture = owner.submit(next, () -> {});
-                assertSame(owner, next.getRequestScheduler());
-                assertSame(owner, runtime.requests().findActive("101").getRequestScheduler());
+                var nextFuture = SchedulerTestServices.entry(owner).submit(next, () -> {});
+                assertSame(owner, runtime.requests().ownerOf(next));
+                assertSame(owner, runtime.requests().ownerOf(runtime.requests().findActive("101")));
                 owner.cancel("100", CancelReason.CLIENT_CANCELLED);
                 owner.cancel("101", CancelReason.CLIENT_CANCELLED);
                 future.get(3, TimeUnit.SECONDS);
                 nextFuture.get(3, TimeUnit.SECONDS);
                 RequestProtocolTestSupport.awaitCondition(
                         () ->
-                                runtime.requests().findTerminal("100", RequestPhase.GENERATION)
+                                runtime.requests().findArchived("100", RequestPhase.GENERATION)
                                                 != null
                                         && runtime.requests()
-                                                        .findTerminal(
+                                                        .findArchived(
                                                                 "101", RequestPhase.GENERATION)
                                                 != null);
                 org.junit.jupiter.api.Assertions.assertNotNull(
-                        runtime.requests().findTerminal("100", RequestPhase.GENERATION, owner));
+                        runtime.requests().findArchived("100", RequestPhase.GENERATION, owner));
                 org.junit.jupiter.api.Assertions.assertNotNull(
-                        runtime.requests().findTerminal("101", RequestPhase.GENERATION, owner));
+                        runtime.requests().findArchived("101", RequestPhase.GENERATION, owner));
             } finally {
                 SchedulerTestSupport.shutdown(runtime);
             }
@@ -884,7 +865,7 @@ class RequestSchedulerContractTest {
     @Test
     void stoppingIntakeIsIdempotentAndRejectsNewRequests() throws Exception {
         try (Fixture f = new Fixture(false)) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
 
             var request = f.context(1);
             when(f.router.selectAndRegister(request, null)).thenReturn(rejection());
@@ -912,7 +893,7 @@ class RequestSchedulerContractTest {
         CountDownLatch release = new CountDownLatch(1);
         try (Fixture f = new Fixture(queued);
                 var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
             var request = f.context(10);
             when(f.router.selectAndRegister(request, null))
                     .thenAnswer(
@@ -954,9 +935,10 @@ class RequestSchedulerContractTest {
     void registeredWorkCanStartAdmissionAfterStopAndCancellationStillWorks(boolean queued)
             throws Exception {
         try (Fixture f = new Fixture(queued)) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
             var request = f.context(20);
-            var future = f.requests.submit(request, () -> {});
+            org.mockito.Mockito.doNothing().when(f.scheduler).scheduleRequest(request);
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             SchedulerTestSupport.runtime(api).requests().stopAccepting();
             var admission = SchedulerTestSupport.claim(f.requests, "20", future);
             try (var admissionCompletion3 = RequestProtocolTestSupport.finishOnExit(admission)) {
@@ -980,9 +962,9 @@ class RequestSchedulerContractTest {
     @Test
     void cancelledFutureDoesNotHideAnOutstandingAdmission() throws Exception {
         try (Fixture f = new Fixture(true)) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
             var request = f.context(30);
-            var future = f.requests.submit(request, () -> {});
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             var admission = SchedulerTestSupport.claim(f.requests, "30", future);
             try (var admissionCompletion4 = RequestProtocolTestSupport.finishOnExit(admission)) {
                 assertNotNull(admission);
@@ -1002,10 +984,10 @@ class RequestSchedulerContractTest {
         CountDownLatch publishing = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         try (Fixture f = new Fixture(false)) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
             var request = f.context(40);
-            org.mockito.Mockito.doNothing().when(f.requests).scheduleRequest(request);
-            var future = f.requests.submit(request, () -> {});
+            org.mockito.Mockito.doNothing().when(f.scheduler).scheduleRequest(request);
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             CompletableFuture<Response> callback =
                     future.whenComplete(
                             (result, failure) -> {
@@ -1016,10 +998,8 @@ class RequestSchedulerContractTest {
             CompletableFuture<Void> shutdown = null;
             try {
                 assertTrue(
-                        f.requests.publishResponse(
-                                request,
-                                Response.error(StrategyErrorType.NO_PREFILL_WORKER),
-                                false));
+                        f.requests.failBeforeCommit(
+                                request, Response.error(StrategyErrorType.NO_PREFILL_WORKER)));
                 assertTrue(publishing.await(3, TimeUnit.SECONDS));
                 assertTrue(future.isDone());
                 assertEquals(0, SchedulerTestSupport.repository(f.requests).liveRequestCount());
@@ -1046,10 +1026,10 @@ class RequestSchedulerContractTest {
     @Test
     void cleanupFailureIsRetainedForShutdownReporting() throws Exception {
         try (Fixture f = new Fixture(false)) {
-            AbstractRequestScheduler api = f.scheduler;
+            RequestScheduler api = f.scheduler;
             var request = f.context(50);
-            org.mockito.Mockito.doNothing().when(f.requests).scheduleRequest(request);
-            var future = f.requests.submit(request, () -> {});
+            org.mockito.Mockito.doNothing().when(f.scheduler).scheduleRequest(request);
+            var future = SchedulerTestServices.entry(f.requests).submit(request, () -> {});
             var endpoint = mock(PrefillEndpoint.class);
             var route =
                     SchedulingTestConfig.createRoute(
@@ -1071,7 +1051,9 @@ class RequestSchedulerContractTest {
                                 route,
                                 RequestProtocolTestSupport.publication(() -> true)));
             }
-            request.recordRemoteCleanup(route, true, System.currentTimeMillis());
+            synchronized (request) {
+                request.activeExecution().markRemoteCleaned(System.currentTimeMillis());
+            }
             var failure = new IllegalStateException("endpoint release failed");
             var prefillRegistration = route.prefillRegistration();
             doThrow(failure).when(endpoint).releaseRequest(prefillRegistration);
@@ -1093,14 +1075,14 @@ class RequestSchedulerContractTest {
                     "cleanup failure must not revoke the selected response");
             assertEquals(
                     SchedulerTestSupport.Stage.FINALIZING, SchedulerTestSupport.stage(request));
-            verify(endpoint, times(3)).releaseRequest(prefillRegistration);
+            verify(endpoint, times(1)).releaseRequest(prefillRegistration);
             org.mockito.Mockito.doReturn(true).when(endpoint).releaseRequest(prefillRegistration);
-            f.requests.closeRequest(request, null);
+            SchedulerTestServices.executionTracker(f.requests).closeRemainingOnShutdown(f.requests);
             RequestProtocolTestSupport.awaitCondition(
-                    () -> !f.requests.repository.isCurrent(request));
+                    () -> !SchedulerTestSupport.repository(f.requests).isCurrent(request));
             SchedulerTestSupport.awaitRequestWork(
                     org.flexlb.balance.schedule.SchedulerTestSupport.runtime(f.requests));
-            verify(endpoint, times(4)).releaseRequest(prefillRegistration);
+            verify(endpoint, times(2)).releaseRequest(prefillRegistration);
             assertSame(failure, SchedulerTestSupport.failure(api));
             assertSame(
                     failure,
@@ -1136,18 +1118,10 @@ class RequestSchedulerContractTest {
                     "timer",
                     timer);
             try {
-                assertDoesNotThrow(
-                        () ->
-                                handle.requestContext()
-                                        .getRequestScheduler()
-                                        .finishSelectionWithoutCommit(handle, null));
+                assertDoesNotThrow(() -> f.requests.endSelection(handle));
                 assertSame(failure, SchedulerTestSupport.failure(f.requests));
                 assertNull(context.currentSelectionAttempt());
-                assertDoesNotThrow(
-                        () ->
-                                handle.requestContext()
-                                        .getRequestScheduler()
-                                        .finishSelectionWithoutCommit(handle, null));
+                assertDoesNotThrow(() -> f.requests.endSelection(handle));
                 verify(timer, times(3)).update(org.mockito.ArgumentMatchers.eq(context), any());
             } finally {
                 org.flexlb.balance.schedule.SchedulerTestServices.setDependency(
@@ -1157,6 +1131,49 @@ class RequestSchedulerContractTest {
                 SchedulerTestServices.entry(f.scheduler)
                         .cancel("940", CancelReason.CLIENT_CANCELLED);
             }
+        }
+    }
+
+    @Test
+    void directRetriesTransientPlanConflictsAndBoundsPersistentConflicts() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            var transientRequest = f.context(25050L);
+            var transientAttempts = new java.util.concurrent.atomic.AtomicInteger();
+            when(f.router.selectAndRegister(same(transientRequest), any()))
+                    .thenAnswer(
+                            call ->
+                                    transientAttempts.incrementAndGet() <= 3
+                                            ? SelectionResult.retry(
+                                                    Response.error(
+                                                            StrategyErrorType
+                                                                    .SCHEDULER_PLAN_CONFLICT))
+                                            : rejection());
+            var transientResponse =
+                    SchedulerTestServices.entry(f.scheduler)
+                            .submit(transientRequest)
+                            .get(3, TimeUnit.SECONDS);
+            assertEquals(
+                    StrategyErrorType.NO_PREFILL_WORKER.getErrorCode(),
+                    transientResponse.getCode());
+            assertEquals(4, transientAttempts.get());
+
+            var persistentRequest = f.context(25051L);
+            var persistentAttempts = new java.util.concurrent.atomic.AtomicInteger();
+            when(f.router.selectAndRegister(same(persistentRequest), any()))
+                    .thenAnswer(
+                            call -> {
+                                persistentAttempts.incrementAndGet();
+                                return SelectionResult.retry(
+                                        Response.error(StrategyErrorType.SCHEDULER_PLAN_CONFLICT));
+                            });
+            var persistentResponse =
+                    SchedulerTestServices.entry(f.scheduler)
+                            .submit(persistentRequest)
+                            .get(3, TimeUnit.SECONDS);
+            assertEquals(
+                    StrategyErrorType.SCHEDULER_PLAN_CONFLICT.getErrorCode(),
+                    persistentResponse.getCode());
+            assertEquals(5, persistentAttempts.get());
         }
     }
 
@@ -1172,8 +1189,8 @@ class RequestSchedulerContractTest {
         final FlexlbConfig config;
         final RequestRouteSelector router = mock(RequestRouteSelector.class);
         final CapacityNotifier capacityNotifier = new CapacityNotifier();
-        final AbstractRequestScheduler requests;
-        final AbstractRequestScheduler scheduler;
+        final RequestLifecycle requests;
+        final RequestScheduler scheduler;
 
         Fixture(boolean queued) {
             this(queued, true);
@@ -1189,7 +1206,7 @@ class RequestSchedulerContractTest {
             when(service.loadBalanceConfig()).thenReturn(config);
             var reporter = mock(DeliveryMetricsReporter.class);
             requests =
-                    SchedulerTestSupport.create(
+                    SchedulerTestSupport.createLifecycle(
                             service,
                             reporter,
                             mock(RequestSchedulerReporter.class),
@@ -1198,9 +1215,7 @@ class RequestSchedulerContractTest {
                             org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
                             capacityNotifier,
                             startPlacement);
-            scheduler =
-                    ((AbstractRequestScheduler)
-                            org.flexlb.balance.schedule.SchedulerTestServices.scheduler(requests));
+            scheduler = org.flexlb.balance.schedule.SchedulerTestServices.scheduler(requests);
         }
 
         @Override

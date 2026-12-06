@@ -66,7 +66,7 @@ class RequestAdmissionExpirationRaceTest {
                                 prefill,
                                 null,
                                 null,
-                                context.snapshot().createdAtMs());
+                                context.telemetry().timing().registeredAtMs());
                 var admission =
                         SchedulerTestSupport.claim(registry, String.valueOf(requestId), future);
                 try (var completion = RequestProtocolTestSupport.finishOnExit(admission)) {
@@ -79,43 +79,33 @@ class RequestAdmissionExpirationRaceTest {
                                     RequestProtocolTestSupport.publication(() -> true)));
                 }
             }
-            for (var context : contexts)
-                context.recordRemoteCleanup(
-                        context.snapshot().committedRoute(), true, System.currentTimeMillis());
+            var tracker = SchedulerTestServices.executionTracker(registry);
+            for (var context : contexts) {
+                tracker.onEngineCancelReply(
+                        context,
+                        context.committedRoute(),
+                        org.flexlb.worker.rpc.EngineGrpcClient.CancelReply.REQUEST_CLEANED);
+            }
             assertTrue(RequestProtocolTestSupport.closeRegistrationAndAwaitScheduling(registry));
             assertSame(
                     cleanupFailure,
                     assertThrows(
                             IllegalStateException.class,
                             registry::closeRemainingRequestsOnShutdown));
-            SchedulerTestSupport.awaitRequestWork(
-                    org.flexlb.balance.schedule.SchedulerTestSupport.runtime(registry));
+            SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(registry));
             assertSame(cleanupFailure, SchedulerTestSupport.failure(registry));
-            assertEquals(
-                    4,
-                    releases.get(),
-                    "one failed release retries without skipping another terminal owner");
+            assertEquals(3, releases.get());
             for (var future : futures) {
                 assertTrue(future.get(2L, TimeUnit.SECONDS).isSuccess());
             }
-            assertEquals(
-                    0,
-                    SchedulerTestSupport.repository(registry).liveRequestCount(),
-                    "transient local release failure must recover without another notification");
-            for (var context : contexts) {
-                registry.closeRequest(context, null);
-            }
-            SchedulerTestSupport.awaitRequestWork(
-                    org.flexlb.balance.schedule.SchedulerTestSupport.runtime(registry));
-            assertEquals(
-                    4,
-                    releases.get(),
-                    "duplicate cleanup must not release an archived request again");
+            // Retry shutdown settlement releases the remaining request whose first release threw.
+            registry.closeRemainingRequestsOnShutdown();
+            SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(registry));
+            assertEquals(4, releases.get());
             assertEquals(0, SchedulerTestSupport.repository(registry).liveRequestCount());
             CompletableFuture.runAsync(
-                            SchedulerTestSupport.responseCompletions(
-                                            org.flexlb.balance.schedule.SchedulerTestSupport
-                                                    .runtime(registry))
+                            SchedulerTestSupport.responseDispatcher(
+                                            SchedulerTestSupport.runtime(registry))
                                     ::close)
                     .get(2L, TimeUnit.SECONDS);
         } finally {

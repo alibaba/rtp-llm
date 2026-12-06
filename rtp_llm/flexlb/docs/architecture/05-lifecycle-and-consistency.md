@@ -34,14 +34,14 @@ KVCM 客户端通过 `isWarmupFinished()` 读取状态。该状态类不依赖 g
 
 **上线顺序**（`test` profile 下跳过）：
 
-1. 重置下线标志和预热状态，调用 `LBStatusConsistencyService.start()` 启动主选举。
+1. 重置下线标志和预热状态，调用 `MasterStatusService.start()` 启动主选举。
 2. 等待 3 秒供初始 Worker 同步，然后标记预热完成；等待被中断时恢复线程中断标志，
    预热完成标志仍在 finally 中置位。
 
 **下线顺序**：
 
 1. 置下线标志，使健康检查返回不可用。
-2. 调用 `LBStatusConsistencyService.offline()` 下线并让主。
+2. 调用 `MasterStatusService.offline()` 下线并让主。
 3. 调用 `FlexlbGrpcServer.drain()`，等待没有新 Schedule 请求的静默期；期间仍处理迟到请求。
    静默期由 `grpcServer.shutdownQuietPeriodMs` 控制，默认 5 秒。
 4. 关闭 gRPC 新请求入口，等待已接受的 RPC 完成，再允许 Spring 销毁服务资源。
@@ -51,24 +51,21 @@ KVCM 客户端通过 `isWarmupFinished()` 读取状态。该状态类不依赖 g
 同步执行下线流程；子容器的关闭事件不触发服务下线。成功完成后的重复下线调用直接返回。
 
 `ApplicationLifecycle` 在入口排空后负责共享调度资源的关停顺序：停止 Repository 接纳、
-等待响应、停止 Scheduler、清理请求，再关闭 EndpointRegistry、过期计时器和共享执行器。
-宽限期由应用计算。Scheduler 只停止自身调度、取消自身请求、等待自身清理，不关闭共享资源，
-也不从请求记录中寻找其他 Scheduler 来执行跨实例关停。当前装配只创建一个 Scheduler。
+等待响应、关闭 `RequestScheduler`（`scheduler.close()`）、通过 `RequestLifecycle.cancelActiveRequestsOnShutdown()` 取消在途请求、通过 `RouteExecutionTracker.awaitWork()` 等待异步清理，再关闭 EndpointRegistry、过期计时器、`RequestLifecycle.closeRemainingRequestsOnShutdown()`、`requestWorkExecutor` 和 `ResponseDispatcher`。
+宽限期由应用计算。`RequestLifecycle` 与 `RequestScheduler` 只停止自身调度和取消自身请求，不关闭共享资源，
+也不从请求记录中寻找其他调度实例。当前装配只创建一个 Scheduler。
 
-`SchedulerConfiguration` 创建并启动调度组件；应用生命周期通过构造器接收需要关闭的共享组件。
+`SchedulerConfiguration` 创建并装配 `ResponseDispatcher`、`RouteExecutionTracker`、`RequestLifecycle` 和 `RequestScheduler`；应用生命周期通过构造器接收需要关闭的共享组件。
 `taskTimer` 和 `deadlineTaskTimer` 的底层线程池由 Spring 在下线事件处理完成后的 bean
 销毁阶段关闭；手工创建计时器的测试夹具负责释放自己的线程池。
 
 调度资源关闭时，先停止接收新请求，等待已接受请求响应至调用方指定的截止时间；随后关闭请求注册，
 停止并等待 scheduler 和抢占任务，取消剩余请求。DIRECT 等待已提交的选路任务，QUEUE
-等待调度线程、planner 和剩余计划处理完成。接着等待投递及其准备资源释放回调、请求处理
-任务结束，再关闭 Endpoint。Endpoint 关闭产生的后续清理任务在关闭请求执行器前再次排空。
-这些等待复用各组件的执行状态，调度基类不另维护选路操作计数。
+等待调度线程、planner 和剩余计划处理完成。接着等待引擎取消任务（`EngineRequestCanceller.awaitStops`）和 `RouteExecutionTracker` 异步处理任务结束，再关闭 Endpoint。Endpoint 关闭产生的后续清理任务在关闭请求执行器和 `ResponseDispatcher` 前再次排空。
+这些等待复用各组件的执行状态，不另维护选路操作计数。
 
-请求任务池在改变接纳状态之前拒绝自身任务调用 close，避免任务等待自己完成。
-本地清理和远端 stop 使用不同排空条件；提交者尚未完成交接时也保留工作登记。
-执行器关闭期间仅允许正在执行的准确请求续接，防止丢失已接纳工作或重新开放无关请求。
-响应失败不重新建立发布登记，也不承担计时器安装恢复；deadline 在响应构造前通过 Timer.update 同步。
+在改变接纳状态之前，`ApplicationLifecycle.offline()` 依次调用 `RequestScheduler.checkShutdownThread()` 与 `RequestLifecycle.checkShutdownThread()`，统一校验当前线程不是 `RequestScheduler` 调度/选路线程、不是 `ResponseDispatcher` 回调线程、也不是 `RouteExecutionTracker` 异步清理或 `EngineRequestCanceller` 停止线程，避免关停等待自身。
+`ResponseDispatcher` 负责锁外响应回调派发与排空；deadline 在提交和状态更新后通过 `ExpirationTimer.update` 同步。
 
 停止接收后，尚未注册的新请求返回 `SCHEDULER_UNAVAILABLE`（8518）。Frontend 在响应
 不含入队标记、路由结果或生命周期记录时，以原请求重试不同的备用 FlexLB 节点。
@@ -81,7 +78,7 @@ KVCM 客户端通过 `isWarmupFinished()` 读取状态。该状态类不依赖 g
 
 ### 指标
 
-`GracefulLifecycleReporter`：gauge `graceful.lifecycle.event`，tag `type`
+`ApiMetricsReporter`：gauge `graceful.lifecycle.event`，tag `type`
 （`process_ok`/`zk_node_online`/`warmer_complete`/`online_complete`/`health_check_offline`/
 `zk_node_offline`/`shutdown_complete`/`shutdown_timeout`）+ `duration_ms`，值为时间戳。
 
@@ -126,24 +123,21 @@ Spring `server.port`，再回退 JVM `-Dserver.port` 和默认 7001（假定所�
 - **优雅让主**：`offline()` 置 `markOffline`、关闭 autoRejoin；若自己是 master，释放 latch
   后（多节点时）**每 1s 轮询直到 leader 变成别的 IP 才返回**——pre_stop 会等领导权实际转移。
 
-### LBStatusConsistencyService（Spring 门面，实现 MasterElectService）
+### MasterStatusService（Spring 门面，实现 MasterStatusView）
 
 - `handleMasterChange(req)`：`/rtp_llm/notify_master` 的接收端——校验 `roleId` 匹配后
-  `refreshMasterHost(true)` 强刷缓存。
+  调用 `zookeeperMasterElectService.updateLatestMaster()` 刷新主地址缓存。
 - `getMasterHostIpPort()`：master IP + 本机 serverPort。
-- `syncLBStatusFromMaster`（每 500ms 调度）与 `dumpLBStatus()` 目前是 **TODO 空实现**
-  （`/rtp_llm/schedule_snapshot` 恒返回成功占位）。
+- `dumpLBStatus()`：返回当前节点一致性开关、主从角色及本地/主节点地址快照（JSON）。
 
 ### Master 转发与本地降级
 
 `FlexlbServiceImpl` 在启用一致性且本节点非 Master 时通过 gRPC 转发调度请求。
-Master 缺位、明确返回未接管请求的 `NOT_MASTER`，或转发发生网络 I/O 故障时，
-本节点使用已有的路由与调度流程执行本地决策，PV 日志记录 `LOCAL_FALLBACK`。
+Master 缺位、明确返回未接管请求的 `NOT_MASTER`（不含入队标记、生命周期、路由或拒绝原因），
+或转发返回 gRPC `UNAVAILABLE` 且异常因果链中携带建连/解析前失败（`ConnectException`、
+`UnknownHostException` 或 `UnresolvedAddressException`）时，本节点使用已有的路由与调度流程执行本地决策，PV 日志记录 `LOCAL_FALLBACK`。
 
-网络故障通过异常因果链识别：gRPC `UNAVAILABLE` 或 `UNKNOWN` 携带
-`IOException`（包括连接拒绝、连接重置、连接关闭、DNS 解析失败）或
-`UnresolvedAddressException` 时允许本地决策。只有状态码而没有网络异常证据的失败、
-业务拒绝、RPC 超时和取消不触发本地降级。已过期或取消的请求不再进入本地调度。
+只有状态码而没有上述未建连异常证据的失败（包括 `UNKNOWN`、已建连后的连接重置/中断、业务拒绝、RPC 超时和取消）不触发本地降级，避免在 Master 可能已接收请求时重复调度。已过期或取消的请求不再进入本地调度。
 
 本地降级优先保证可用性，不依赖 ZooKeeper 选主完成。连接断开不能证明原 Master
 未接收请求，因此该模式不提供跨 Master 的严格单次调度保证；本地调用仍沿用原请求 ID

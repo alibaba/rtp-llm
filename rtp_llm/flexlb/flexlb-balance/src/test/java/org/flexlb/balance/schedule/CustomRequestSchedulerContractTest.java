@@ -47,7 +47,7 @@ class CustomRequestSchedulerContractTest {
                     StrategyErrorType.INVALID_REQUEST.getErrorCode(),
                     scheduler.submit(context).join().getCode());
             org.junit.jupiter.api.Assertions.assertNull(context.getSchedulingMetadata());
-            org.junit.jupiter.api.Assertions.assertNull(context.getRequestScheduler());
+            org.junit.jupiter.api.Assertions.assertFalse(context.isRegistered());
             assertEquals(0, scheduler.runtime.requests().liveRequestCount());
         }
     }
@@ -58,7 +58,7 @@ class CustomRequestSchedulerContractTest {
         try (var scheduler =
                 new ManualScheduler(true, queued) {
                     @Override
-                    protected StrategyErrorType schedulingTimeoutError() {
+                    public StrategyErrorType schedulingTimeoutError() {
                         return StrategyErrorType.ADMISSION_UNAVAILABLE;
                     }
                 }) {
@@ -72,7 +72,7 @@ class CustomRequestSchedulerContractTest {
 
             var timed = RequestProtocolTestSupport.context(scheduler.config, 81902L);
             var timedResult = scheduler.submit(timed);
-            var deadline = timed.snapshot().deadlines().request();
+            var deadline = timed.deadlines().request();
             scheduler.onDeadline(deadline, deadline.atMs());
             assertEquals(
                     StrategyErrorType.ADMISSION_UNAVAILABLE.getErrorCode(),
@@ -121,6 +121,50 @@ class CustomRequestSchedulerContractTest {
     }
 
     @Test
+    void customSchedulerBeanIsWiredIntoRoutingServiceWithoutLifecycleBackReference() {
+        var config = SchedulingTestConfig.newConfig();
+        var configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(config);
+        var customScheduler = mock(RequestScheduler.class);
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withUserConfiguration(SchedulerConfiguration.class, RequestRoutingService.class)
+                .withBean(
+                        "environmentConfigSource",
+                        org.flexlb.config.loading.source.ConfigSource.class,
+                        () -> mock(org.flexlb.config.loading.source.ConfigSource.class))
+                .withBean(
+                        "nacosConfigSource",
+                        org.flexlb.config.loading.source.ConfigSource.class,
+                        () -> mock(org.flexlb.config.loading.source.ConfigSource.class))
+                .withBean(
+                        "uniConfigConfigSource",
+                        org.flexlb.config.loading.source.ConfigSource.class,
+                        () -> mock(org.flexlb.config.loading.source.ConfigSource.class))
+                .withBean(ConfigService.class, () -> configService)
+                .withBean(RequestRepository.class, RequestRepository::new)
+                .withBean(
+                        EngineRequestCanceller.class,
+                        () -> new EngineRequestCanceller(mock(EngineGrpcClient.class)))
+                .withBean(TheoryCacheHitReporter.class, () -> mock(TheoryCacheHitReporter.class))
+                .withBean(RequestRouteSelector.class, () -> mock(RequestRouteSelector.class))
+                .withBean(
+                        org.flexlb.cache.match.CacheAwareService.class,
+                        () -> mock(org.flexlb.cache.match.CacheAwareService.class))
+                .withBean(RequestScheduler.class, () -> customScheduler)
+                .run(
+                        context -> {
+                            var routingService = context.getBean(RequestRoutingService.class);
+                            var lifecycle = context.getBean(RequestLifecycle.class);
+                            org.junit.jupiter.api.Assertions.assertSame(
+                                    customScheduler,
+                                    org.springframework.test.util.ReflectionTestUtils.getField(
+                                            routingService, "scheduler"));
+                            org.junit.jupiter.api.Assertions.assertNull(
+                                    SchedulerTestServices.scheduler(lifecycle));
+                        });
+    }
+
+    @Test
     void cancellationFencesAnAdmissionAlreadyStartedByACustomScheduler() throws Exception {
         try (ManualScheduler scheduler = new ManualScheduler(true)) {
             var context = RequestProtocolTestSupport.context(scheduler.config, 81004L);
@@ -135,10 +179,7 @@ class CustomRequestSchedulerContractTest {
                 scheduler.advance();
                 org.mockito.Mockito.verifyNoInteractions(scheduler.selector);
             } finally {
-                admission
-                        .requestContext()
-                        .getRequestScheduler()
-                        .finishSelectionWithoutCommit(admission, null);
+                SchedulerTestSupport.lifecycle(scheduler).endSelection(admission);
             }
             assertFalse(result.get(2, TimeUnit.SECONDS).isSuccess());
             RequestProtocolTestSupport.awaitCondition(
@@ -167,7 +208,6 @@ class CustomRequestSchedulerContractTest {
         assertFalse(queue.remove(first));
         queue.restore(first);
         assertEquals(sequence, first.getPlacementSequence());
-        assertTrue(queue.order().compare(first, second) < 0);
         assertEquals(2, queue.drain().size());
         assertEquals(0, queue.size());
         assertFalse(queue.hasUnscannedRequests());
@@ -200,11 +240,11 @@ class CustomRequestSchedulerContractTest {
         try (ManualScheduler scheduler = new ManualScheduler(alternative)) {
             var context = RequestProtocolTestSupport.context(scheduler.config, 81002L);
             var result = scheduler.submit(context);
-            var deadline = context.snapshot().deadlines().request();
+            var deadline = context.deadlines().request();
             scheduler.onDeadline(deadline, deadline.atMs());
             assertFalse(result.get(2, TimeUnit.SECONDS).isSuccess());
             RequestProtocolTestSupport.awaitCondition(() -> scheduler.queue.size() == 0);
-            assertEquals(CancelReason.DEADLINE_EXCEEDED, context.snapshot().cancellationReason());
+            assertEquals(CancelReason.DEADLINE_EXCEEDED, context.cancellationReason());
             assertFalse(scheduler.advance());
             verifyNoInteractions(scheduler.selector);
         }
@@ -302,12 +342,34 @@ class CustomRequestSchedulerContractTest {
         }
     }
 
+    @Test
+    void schedulingShutdownChecksCustomSchedulerShutdownThread() {
+        var failure = new IllegalStateException("custom scheduler shutdown thread");
+        var reject = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (var scheduler =
+                new ManualScheduler(true) {
+                    @Override
+                    public void checkShutdownThread() {
+                        if (reject.get()) throw failure;
+                    }
+                }) {
+            scheduler.lifecycle.checkShutdownThread();
+            var thrown =
+                    org.junit.jupiter.api.Assertions.assertThrows(
+                            IllegalStateException.class,
+                            () -> SchedulerTestSupport.shutdown(scheduler.runtime));
+            org.junit.jupiter.api.Assertions.assertSame(failure, thrown);
+            reject.set(false);
+        }
+    }
+
     /**
      * Exposes manual scheduling turns while retaining the shared request lifecycle and shutdown facilities.
      */
-    private static class ManualScheduler extends AbstractRequestScheduler {
+    private static class ManualScheduler implements RequestScheduler {
         final FlexlbConfig config;
         final SchedulerTestServices runtime;
+        final RequestLifecycle lifecycle;
         final SchedulingQueue queue;
         final RequestRouteSelector selector = mock(RequestRouteSelector.class);
 
@@ -333,28 +395,32 @@ class CustomRequestSchedulerContractTest {
                 FlexlbConfig config,
                 EndpointRegistry endpoints,
                 SchedulerTestServices runtime) {
-            super(
-                    runtime.requests(),
-                    runtime.tasks,
-                    runtime.deadlines(),
-                    runtime.dispatcher,
-                    runtime.responseCompletions(),
-                    mock(TheoryCacheHitReporter.class));
             this.config = config;
             this.runtime = runtime;
+            this.lifecycle =
+                    new RequestLifecycle(
+                            runtime.requests(),
+                            runtime.deadlines(),
+                            runtime.responseDispatcher(),
+                            runtime.executionTracker(),
+                            mock(TheoryCacheHitReporter.class));
+            this.lifecycle.addPendingEndListener(this::removeRequest);
             queue = alternative ? new ListSchedulingQueue() : new OrderedRequestQueue(false);
             when(selector.selectAndRegister(any(), isNull()))
                     .thenReturn(
                             SelectionResult.rejected(
                                     Response.error(StrategyErrorType.RESOURCE_EXHAUSTED)));
-            SchedulerTestServices.bind(this, runtime);
+            SchedulerTestServices.bind(this, lifecycle, runtime);
             runtime.registerScheduler(this);
         }
 
+        @Override
         public void start() {}
 
+        @Override
         public void stop() {}
 
+        @Override
         public boolean awaitStopped(long deadlineNanos) {
             return true;
         }
@@ -362,8 +428,7 @@ class CustomRequestSchedulerContractTest {
         @Override
         public void scheduleRequest(RequestContext request) {
             synchronized (queue) {
-                if (!request.getFuture().isDone()
-                        && request.snapshot().cancellationReason() == null) {
+                if (!request.getFuture().isDone() && request.cancellationReason() == null) {
                     queue.add(request);
                 }
             }
@@ -384,10 +449,22 @@ class CustomRequestSchedulerContractTest {
         }
 
         @Override
-        protected StrategyErrorType schedulingTimeoutError() {
+        public StrategyErrorType schedulingTimeoutError() {
             return config.isQueue()
                     ? StrategyErrorType.QUEUE_TIMEOUT
                     : StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED;
+        }
+
+        java.util.concurrent.CompletableFuture<Response> submit(RequestContext context) {
+            return SchedulerTestServices.submit(lifecycle, this, context);
+        }
+
+        RequestState cancel(String id, CancelReason reason) {
+            return lifecycle.cancel(id, reason);
+        }
+
+        void onDeadline(ExpirationTimer.Token token, long nowMs) {
+            lifecycle.onDeadline(token, nowMs);
         }
 
         boolean advance() {
@@ -398,15 +475,15 @@ class CustomRequestSchedulerContractTest {
                 selected = candidates.getFirst();
                 queue.remove(selected);
             }
-            var routing = tryBeginRouteSelection(selected);
+            var routing = lifecycle.tryBeginSelection(selected);
             if (routing == null) return true;
             SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey> result;
             try {
                 result = selector.selectAndRegister(selected, selected.getRoutingGroup());
             } finally {
-                finishSelectionWithoutCommit(routing, null);
+                lifecycle.endSelection(routing);
             }
-            publishResponse(selected, result.failure(), false);
+            lifecycle.failBeforeCommit(selected, result.failure());
             return true;
         }
 

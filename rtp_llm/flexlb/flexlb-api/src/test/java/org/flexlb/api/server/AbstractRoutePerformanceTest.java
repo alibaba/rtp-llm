@@ -7,6 +7,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.StreamObserver;
 import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import org.flexlb.api.ServerScheduleLatencyRecorder;
 import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
@@ -40,7 +41,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.mock.env.MockEnvironment;
 
 import java.net.ServerSocket;
@@ -79,6 +81,7 @@ import static org.mockito.Mockito.withSettings;
 abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
     private FlexlbGrpcServer server;
     private NioEventLoopGroup serverLoops;
+    private NioEventLoopGroup clientLoops;
 
     private final List<ManagedChannel> channels = new ArrayList<>();
     private final List<FlexlbServiceGrpc.FlexlbServiceStub> stubs = new ArrayList<>();
@@ -105,6 +108,21 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
         cfg.getGrpcServer().setExecutorMaxSize(32);
         cfg.getGrpcServer().setExecutorQueueSize(65536);
         cfg.getGrpcServer().setMaxReceivingRequests(8192);
+        if ("QUEUE".equals(mode())) {
+            var dispatch = cfg.queueScheduler().getPrefillDispatch();
+            String dispatchPolicy = System.getProperty("flexlb.perf.dispatchPolicy");
+            if (dispatchPolicy != null && !dispatchPolicy.isBlank()) {
+                dispatch.setPolicy(
+                        org.flexlb.config.scheduler.PrefillDispatchConfig.PolicyType.valueOf(
+                                dispatchPolicy.trim().toUpperCase()));
+            }
+            String dispatchOrder = System.getProperty("flexlb.perf.dispatchOrder");
+            if (dispatchOrder != null && !dispatchOrder.isBlank()) {
+                dispatch.setQueueOrder(
+                        org.flexlb.config.scheduler.PrefillDispatchConfig.QueueOrder.valueOf(
+                                dispatchOrder.trim().toUpperCase()));
+            }
+        }
         if (scenario() != Scenario.AVAILABLE) {
             cfg.getRequestLifecycle().setDispatchTimeoutMs(250L);
             if (scenario() == Scenario.PREFILL_LIMITED) {
@@ -164,12 +182,10 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                 endpointRegistry,
                 new org.flexlb.balance.schedule.SchedulerConfiguration()
                         .prefillStrategy(configService, endpointRegistry, cache, cacheMetrics),
-                new DecodeStrategy(
-                        configService,
-                        new org.flexlb.balance.schedule.SchedulerConfiguration()
-                                .decodeAdmissionCapacity(configService),
+                new DecodeStrategy(configService, endpointRegistry),
+                new VitStrategy(
+                        mock(VitWorkerCacheManager.class, withSettings().stubOnly()),
                         endpointRegistry),
-                new VitStrategy(mock(VitWorkerCacheManager.class), endpointRegistry),
                 new EncoderStrategy(configService, endpointRegistry),
                 meta);
     }
@@ -220,12 +236,16 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                 };
         var service =
                 new FlexlbServiceImpl(
-                        new org.flexlb.balance.request.RequestRoutingService(
+                        new org.flexlb.balance.schedule.RequestRoutingService(
                                 scheduler,
+                                org.flexlb.balance.schedule.SchedulerTestServices.scheduler(
+                                        scheduler),
                                 requestRegistry(),
                                 (org.flexlb.balance.strategy.RequestRouteSelector)
                                         org.springframework.test.util.ReflectionTestUtils.getField(
-                                                scheduler, "router"),
+                                                org.flexlb.balance.schedule.SchedulerTestServices
+                                                        .scheduler(scheduler),
+                                                "router"),
                                 new CacheAwareService(null, null, null, null) {
                                     @Override
                                     public void updateFromRoutedRequest(
@@ -240,7 +260,7 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                         requestRegistry(),
                         standalone,
                         new ApiMetricsReporter(new NoOpFlexMonitor()),
-                        mock(FlexlbGrpcForwarder.class),
+                        mock(FlexlbGrpcForwarder.class, withSettings().stubOnly()),
                         recorder,
                         createRequestSchedulerReporter());
         int port;
@@ -259,9 +279,14 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                         new GrpcServerTimingInterceptor(),
                         new GrpcRequestHeadersInterceptor());
         server.start();
+        clientLoops = new NioEventLoopGroup(4);
         for (int i = 0; i < 4; i++) {
             ManagedChannel channel =
-                    NettyChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
+                    NettyChannelBuilder.forAddress("127.0.0.1", port)
+                            .eventLoopGroup(clientLoops)
+                            .channelType(NioSocketChannel.class)
+                            .usePlaintext()
+                            .build();
             channels.add(channel);
             stubs.add(FlexlbServiceGrpc.newStub(channel));
         }
@@ -277,6 +302,8 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
     void stopMaster() throws Exception {
         for (ManagedChannel channel : channels) channel.shutdownNow();
         for (ManagedChannel channel : channels) channel.awaitTermination(5, TimeUnit.SECONDS);
+        if (clientLoops != null)
+            clientLoops.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
         if (server != null) server.shutdown();
         if (serverLoops != null)
             serverLoops.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
@@ -286,9 +313,9 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {3000, 10000})
+    @MethodSource("routeLoads")
     @Timeout(90)
-    void routeRpcAt750PrefillAndDecode(int qps) throws Exception {
+    void routeRpcAt750PrefillAndDecode(int qps, int measuredSeconds) throws Exception {
         java.nio.file.Files.deleteIfExists(resultPath(qps));
         for (ManagedChannel channel : channels) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -309,7 +336,7 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
         usedDecode.clear();
         peakActiveRoutes.set(0);
         assertAll(
-                () -> traffic(qps, 10, true),
+                () -> traffic(qps, measuredSeconds, true),
                 () -> {
                     awaitWorkerCompletions();
                     if (scenario() != Scenario.AVAILABLE) {
@@ -322,6 +349,10 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                             "E2E_RECOVERY mode=%s scenario=%s qps=%d ledgers_empty=true%n",
                             mode(), scenario(), qps);
                 });
+    }
+
+    static List<Arguments> routeLoads() {
+        return List.of(Arguments.of(3000, 10), Arguments.of(10000, 10));
     }
 
     private int traffic(int qps, int seconds, boolean measured) throws Exception {
@@ -440,6 +471,11 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                 result.put(
                         "request_order",
                         config.getScheduler().getOrdering().getPolicy().getType().name());
+                if ("QUEUE".equals(mode())) {
+                    var dispatch = config.queueScheduler().getPrefillDispatch();
+                    result.put("prefill_dispatch_policy", dispatch.getPolicy().name());
+                    result.put("prefill_dispatch_order", dispatch.getQueueOrder().name());
+                }
                 result.put("priority_enabled", config.isPriorityOrdering());
                 result.put("rejections", rejected.get());
                 result.put("rejection_codes", rejectionCodes);
@@ -582,7 +618,17 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
                             }
                         });
             }
-            assertEquals(0, failures.get(), firstError.get());
+            assertEquals(
+                    0,
+                    failures.get(),
+                    () ->
+                            "Offered %d RPCs at %d QPS, successful=%d, expected capacity rejections=%d, first unexpected failure=%s"
+                                    .formatted(
+                                            count,
+                                            qps,
+                                            count - rejected.get() - failures.get(),
+                                            rejected.get(),
+                                            firstError.get()));
             return rejected.get();
         } finally {
             resourceSampler.close();
@@ -610,7 +656,7 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
         try {
             RequestContext ctx = requestRegistry().findActive(Long.toString(id));
             assertNotNull(ctx, "successful routing must retain its request until completion");
-            var route = ctx.snapshot().route();
+            var route = ctx.committedRoute();
             assertNotNull(route);
             if (scenario() == Scenario.PREFILL_LIMITED) {
                 assertTrue(
@@ -690,10 +736,29 @@ abstract class AbstractRoutePerformanceTest extends FlexLBMockTestBase {
     private java.nio.file.Path resultPath(int qps) {
         String policy = config.getRouter().getRoles().getPrefill().getSelection().getType().name();
         String order = config.getScheduler().getOrdering().getPolicy().getType().name();
-        String suffix =
-                policy.equals("COST_BASED") && order.equals("FIFO")
-                        ? ""
-                        : "-" + policy + "-" + order;
+        StringBuilder suffix = new StringBuilder();
+        var groupSelector = config.getRouter().getGroupSelector();
+        if (config.isPriorityOrdering() && groupSelector != null) {
+            suffix.append("-priority-")
+                    .append(groupSelector.getDefaultTargets().size())
+                    .append("groups");
+        }
+        if (!policy.equals("COST_BASED") || !order.equals("FIFO")) {
+            suffix.append('-').append(policy).append('-').append(order);
+        }
+        if ("QUEUE".equals(mode())) {
+            var dispatch = config.queueScheduler().getPrefillDispatch();
+            if (dispatch.getPolicy()
+                            != org.flexlb.config.scheduler.PrefillDispatchConfig.PolicyType
+                                    .IMMEDIATE
+                    || dispatch.getQueueOrder()
+                            != org.flexlb.config.scheduler.PrefillDispatchConfig.QueueOrder.FIFO) {
+                suffix.append('-')
+                        .append(dispatch.getPolicy().name())
+                        .append('-')
+                        .append(dispatch.getQueueOrder().name());
+            }
+        }
         return java.nio.file.Path.of(
                 "target",
                 "route-performance",

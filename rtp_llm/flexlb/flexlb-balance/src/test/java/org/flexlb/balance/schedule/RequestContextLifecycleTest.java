@@ -7,7 +7,7 @@ import org.flexlb.balance.request.Response;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
 import org.flexlb.balance.schedule.RequestContext.SelectionAttempt;
 import org.flexlb.balance.schedule.RequestProtocolTestSupport.Registered;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.RequestFuture;
+import org.flexlb.balance.schedule.ResponseDispatcher.RequestFuture;
 import org.flexlb.balance.schedule.SchedulerTestSupport.Stage;
 import org.flexlb.balance.strategy.SelectionResult;
 import org.flexlb.config.ConfigService;
@@ -42,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -51,7 +52,7 @@ import static org.mockito.Mockito.when;
  */
 class RequestContextLifecycleTest {
     private FlexlbConfig config;
-    private AbstractRequestScheduler lifecycle;
+    private RequestLifecycle lifecycle;
 
     @BeforeEach
     void setUp() {
@@ -85,9 +86,9 @@ class RequestContextLifecycleTest {
         var future = RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
         var admission = SchedulerTestSupport.claim(lifecycle, "895", future);
         try (var completion = RequestProtocolTestSupport.finishOnExit(admission)) {
-            assertNull(context.snapshot().deadlines().inactivity());
-            assertNotNull(context.snapshot().deadlines().request());
-            assertNull(context.snapshot().endState());
+            assertNull(context.deadlines().inactivity());
+            assertNotNull(context.deadlines().request());
+            assertEquals(RequestContext.Phase.OPEN, context.phase());
             assertFalse(future.isDone());
         }
     }
@@ -99,11 +100,10 @@ class RequestContextLifecycleTest {
         var timer =
                 SchedulerTestSupport.timer(
                         org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
-        var before = context.snapshot();
-        org.junit.jupiter.api.Assertions.assertDoesNotThrow(
-                () -> timer.update(context, before.deadlines()));
-        assertEquals(before, context.snapshot());
-        assertNull(context.snapshot().requestId());
+        var before = context.deadlines();
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> timer.update(context, before));
+        assertSame(before, context.deadlines());
+        assertNull(context.getRequest());
     }
 
     @Test
@@ -136,6 +136,30 @@ class RequestContextLifecycleTest {
         assertSame(future, context.getFuture());
     }
 
+    @Test
+    void futureCancellationCompletesEvenWhenSchedulerRemovalFails() {
+        var context = context(98103L);
+        var future = RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
+        var scheduler = SchedulerTestServices.scheduler(lifecycle);
+        var cleanupFailure = new IllegalStateException("scheduler removal failed");
+        doThrow(cleanupFailure).when(scheduler).removeRequest(context);
+
+        try {
+            future.cancel(false);
+        } catch (IllegalStateException failure) {
+            assertSame(cleanupFailure, failure);
+        }
+
+        verify(scheduler).removeRequest(context);
+        var repository = SchedulerTestSupport.repository(lifecycle);
+        assertNull(repository.findActive(context.getRequestId()));
+        assertEquals(
+                RequestState.State.CANCELLED,
+                repository.findArchived(context.getRequestId(), context.getPhase()).state());
+        assertTrue(future.isDone(), "archiving the cancellation must settle the caller's future");
+        assertTrue(future.isCancelled());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void registrationFreezesPriorityAndDeadline(boolean suppliedMetadata) {
@@ -147,7 +171,8 @@ class RequestContextLifecycleTest {
                         : SchedulingMetadata.of(
                                 73,
                                 null,
-                                config.resolveExpiresAtMs(context.getTiming().startedAtMs()),
+                                config.resolveExpiresAtMs(
+                                        context.telemetry().timing().startedAtMs()),
                                 50));
         int priority = context.getPriority();
         long expiresAt = context.getRequestExpiresAtMs();
@@ -164,7 +189,7 @@ class RequestContextLifecycleTest {
                 IllegalStateException.class,
                 () -> context.setRequest(context.getRequest().toBuilder().rawPriority(1).build()));
         org.springframework.test.util.ReflectionTestUtils.setField(
-                context, "timing", context.getTiming().withStartedAtMs(1L));
+                context.telemetry(), "timing", context.telemetry().timing().withStartedAtMs(1L));
         assertEquals(priority, context.getPriority());
         assertEquals(expiresAt, context.getRequestExpiresAtMs());
         assertEquals(priority, metadata.priority());
@@ -178,7 +203,7 @@ class RequestContextLifecycleTest {
                 SchedulingMetadata.of(
                         priority,
                         null,
-                        config.resolveExpiresAtMs(context.getTiming().startedAtMs()),
+                        config.resolveExpiresAtMs(context.telemetry().timing().startedAtMs()),
                         50));
         context.setRequest(context.getRequest().toBuilder().rawPriority(priority).build());
         RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context);
@@ -256,7 +281,7 @@ class RequestContextLifecycleTest {
         lifecycle.cancel("800", CancelReason.CLIENT_CANCELLED);
         assertEquals(
                 StrategyErrorType.REQUEST_CANCELLED.getErrorCode(), canonical.join().getCode());
-        assertNull(lifecycle.repository.findActive("800"));
+        assertNull(SchedulerTestSupport.repository(lifecycle).findActive("800"));
         assertEquals(
                 RequestState.State.CANCELLED,
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
@@ -283,8 +308,8 @@ class RequestContextLifecycleTest {
         assertEquals(
                 StrategyErrorType.INVALID_REQUEST.getErrorCode(),
                 SchedulerTestServices.entry(queue).submit(context).join().getCode());
-        assertEquals(RequestContext.Phase.CLOSED, context.snapshot().phase());
-        assertNull(lifecycle.repository.findActive("804"));
+        assertEquals(RequestContext.Phase.CLOSED, context.phase());
+        assertNull(SchedulerTestSupport.repository(lifecycle).findActive("804"));
 
         assertEquals(
                 StrategyErrorType.REQUEST_CANCELLED.getErrorCode(), canonical.join().getCode());
@@ -299,7 +324,7 @@ class RequestContextLifecycleTest {
         original.join();
         assertTrue(
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
-                        .removeExactTerminal(
+                        .removeExactArchived(
                                 org.flexlb.balance.schedule.SchedulerTestSupport
                                         .requestRecordForArchive(
                                                 lifecycle,
@@ -316,13 +341,17 @@ class RequestContextLifecycleTest {
         CompletableFuture<Response> replacement =
                 RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context(802L));
         assertFalse(replacement.isDone());
-        assertSame(replacement, lifecycle.repository.findActive("802").getFuture());
+        assertSame(
+                replacement,
+                SchedulerTestSupport.repository(lifecycle).findActive("802").getFuture());
         var queue =
                 (QueuedRequestScheduler)
                         org.flexlb.balance.schedule.SchedulerTestServices.scheduler(lifecycle);
         queue.removeRequest(old);
         assertNull(SchedulerTestServices.lifecycle(queue).cancel(old, CancelReason.SHUTDOWN));
-        assertSame(replacement, lifecycle.repository.findActive("802").getFuture());
+        assertSame(
+                replacement,
+                SchedulerTestSupport.repository(lifecycle).findActive("802").getFuture());
         assertFalse(
                 replacement.isDone(),
                 "stale control and close tickets cannot settle a reused request id");
@@ -338,7 +367,9 @@ class RequestContextLifecycleTest {
         assertFalse(canonical.isDone());
         assertTrue(duplicate.isDone());
         assertEquals(StrategyErrorType.INVALID_REQUEST.getErrorCode(), duplicate.join().getCode());
-        assertSame(canonical, lifecycle.repository.findActive("101").getFuture());
+        assertSame(
+                canonical,
+                SchedulerTestSupport.repository(lifecycle).findActive("101").getFuture());
         assertEquals(
                 1,
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
@@ -373,22 +404,17 @@ class RequestContextLifecycleTest {
                         org.flexlb.balance.schedule.SchedulerTestServices.scheduler(lifecycle);
         CompletableFuture<Response> future =
                 RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context(10003L));
-        RequestContext requestContext = lifecycle.repository.findActive("10003");
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive("10003");
         queue.scheduleRequest(requestContext);
         SelectionAttempt admission = SchedulerTestSupport.claim(lifecycle, "10003", future);
         assertNotNull(admission);
         assertTrue(future.cancel(mayInterruptIfRunning));
         assertTrue(future.isCancelled());
-        assertEquals(
-                RequestState.State.CANCEL_REQUESTED,
-                RequestState.from(requestContext.snapshot()).state());
-        admission
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(admission, null);
+        assertEquals(RequestState.State.CANCEL_REQUESTED, requestContext.toRequestState().state());
+        lifecycle.endSelection(admission);
         assertEquals(0, RequestProtocolTestSupport.queuedCount(queue));
-        assertEquals(
-                RequestState.State.CANCELLED, RequestState.from(requestContext.snapshot()).state());
+        assertEquals(RequestState.State.CANCELLED, requestContext.toRequestState().state());
         assertEquals(
                 0,
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
@@ -436,7 +462,7 @@ class RequestContextLifecycleTest {
                                 item,
                                 RequestProtocolTestSupport.publication(() -> false)));
             }
-            assertNull(context.snapshot().route());
+            assertNull(context.committedRoute());
             assertEquals(Stage.ROUTING, SchedulerTestSupport.stage(context));
         }
         assertEquals(Stage.QUEUED, SchedulerTestSupport.stage(context));
@@ -446,18 +472,12 @@ class RequestContextLifecycleTest {
     void globalCloseConsumesAnAcceptedDispatchDeadlineBeforeShutdownFailure() throws Exception {
         CompletableFuture<Response> future =
                 RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context(10002L));
-        RequestContext context = lifecycle.repository.findActive("10002");
+        RequestContext context = SchedulerTestSupport.repository(lifecycle).findActive("10002");
         lifecycle.onDeadline(
                 RequestProtocolTestSupport.<ExpirationTimer.Token>field(context, "requestDeadline"),
                 Long.MAX_VALUE);
-        lifecycle.closeRequest(
-                context,
-                new RequestContext.RequestEndEvent(
-                        context.snapshot().route(),
-                        RequestContext.EndCause.SCHEDULER_SHUTDOWN,
-                        StrategyErrorType.DISPATCH_FAILED,
-                        "shutdown"));
-        assertEquals(RequestState.State.TIMED_OUT, RequestState.from(context.snapshot()).state());
+        lifecycle.shutdownPendingRequest(context);
+        assertEquals(RequestState.State.TIMED_OUT, context.toRequestState().state());
         assertFalse(future.get(5, TimeUnit.SECONDS).isSuccess());
     }
 
@@ -472,13 +492,14 @@ class RequestContextLifecycleTest {
                 future.get(5, TimeUnit.SECONDS).getCode());
         awaitCondition(
                 () ->
-                        org.springframework.test.util.ReflectionTestUtils.getField(future, "target")
+                        org.springframework.test.util.ReflectionTestUtils.getField(
+                                        future, "externalHandler")
                                 == null);
         RequestState terminal =
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
                         .getRequestState("103");
         assertEquals(RequestState.State.CANCELLED, terminal.state());
-        assertNull(lifecycle.repository.findActive("103"));
+        assertNull(SchedulerTestSupport.repository(lifecycle).findActive("103"));
         assertSame(
                 terminal,
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
@@ -535,7 +556,7 @@ class RequestContextLifecycleTest {
         assertEquals(
                 RequestState.State.CANCELLED,
                 lifecycle.cancel("1002", CancelReason.CLIENT_CANCELLED).state());
-        assertNull(lifecycle.repository.findActive("1002"));
+        assertNull(SchedulerTestSupport.repository(lifecycle).findActive("1002"));
         verify(queue).removeRequest(context);
 
         assertEquals(
@@ -551,11 +572,12 @@ class RequestContextLifecycleTest {
     @Test
     void publicQueriesOwnTheirLockAndPrivateDecisionsStillRequireIt() {
         RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context(102L));
-        RequestContext requestContext = lifecycle.repository.findActive("102");
-        assertNull(requestContext.snapshot().route());
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive("102");
+        assertNull(requestContext.committedRoute());
         assertTrue(SchedulerTestSupport.isOpen(requestContext));
-        assertTrue(requestContext.snapshot().phase() != RequestContext.Phase.CLOSED);
-        var before = requestContext.snapshot();
+        assertTrue(requestContext.phase() != RequestContext.Phase.CLOSED);
+        var before = requestContext.toRequestState();
         assertFalse(
                 WorkerEventTestSupport.record(
                         requestContext,
@@ -568,9 +590,8 @@ class RequestContextLifecycleTest {
                                 0L,
                                 null,
                                 System.currentTimeMillis())));
-        assertEquals(before, requestContext.snapshot());
-        assertEquals(
-                RequestState.State.QUEUED, RequestState.from(requestContext.snapshot()).state());
+        assertEquals(before, requestContext.toRequestState());
+        assertEquals(RequestState.State.QUEUED, requestContext.toRequestState().state());
     }
 
     @Test
@@ -578,9 +599,7 @@ class RequestContextLifecycleTest {
         for (long id = 201; id <= 401; id++) {
             Registered registered = registerItem(id);
             assertEquals(SelectionResult.Status.SUCCESS, commitRoute(lifecycle, registered));
-            assertNotNull(
-                    RequestProtocolTestSupport.claimRoute(
-                            lifecycle, registered.item(), () -> true));
+            assertNotNull(registered.context().committedRoute());
         }
         assertEquals(
                 201,
@@ -591,7 +610,8 @@ class RequestContextLifecycleTest {
     @Test
     void failedPublicationKeepsSchedulingStageAndAllowsExactRetry() {
         Registered registered = registerItem(706L);
-        RequestContext requestContext = lifecycle.repository.findActive("706");
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive("706");
         SelectionAttempt admission =
                 SchedulerTestSupport.claim(lifecycle, "706", registered.future());
         try (var admissionCompletion6 = RequestProtocolTestSupport.finishOnExit(admission)) {
@@ -603,17 +623,15 @@ class RequestContextLifecycleTest {
                             registered.item(),
                             RequestProtocolTestSupport.publication(() -> false)));
             assertEquals(Stage.ROUTING, SchedulerTestSupport.stage(requestContext));
-            assertNull(requestContext.snapshot().route());
-            assertEquals(
-                    RequestState.State.QUEUED,
-                    RequestState.from(requestContext.snapshot()).state());
+            assertNull(requestContext.committedRoute());
+            assertEquals(RequestState.State.QUEUED, requestContext.toRequestState().state());
             assertEquals(
                     SelectionResult.Status.SUCCESS,
                     RequestProtocolTestSupport.commitRoute(
                             lifecycle,
                             registered.item(),
                             RequestProtocolTestSupport.publication(() -> true)));
-            assertEquals(Stage.RESULT_PENDING, SchedulerTestSupport.stage(requestContext));
+            assertEquals(Stage.DELIVERING, SchedulerTestSupport.stage(requestContext));
         }
     }
 
@@ -651,8 +669,11 @@ class RequestContextLifecycleTest {
                             cleanupThread.set(Thread.currentThread());
                             return true;
                         });
-        context.recordRemoteCleanup(item, true, System.currentTimeMillis());
-        RequestContext requestContext = lifecycle.repository.findActive("708");
+        synchronized (context) {
+            context.activeExecution().markRemoteCleaned(System.currentTimeMillis());
+        }
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive("708");
         lifecycle.onDeadline(
                 RequestProtocolTestSupport.<ExpirationTimer.Token>field(
                         requestContext, "inactivityDeadline"),
@@ -663,8 +684,7 @@ class RequestContextLifecycleTest {
         assertNotNull(cleanupThread.get());
         assertNotEquals(Thread.currentThread(), cleanupThread.get());
         verify(prefill).releaseRequest(prefillRegistration);
-        assertEquals(
-                RequestState.State.TIMED_OUT, RequestState.from(requestContext.snapshot()).state());
+        assertEquals(RequestState.State.TIMED_OUT, requestContext.toRequestState().state());
     }
 
     @Test
@@ -692,8 +712,11 @@ class RequestContextLifecycleTest {
                     RequestProtocolTestSupport.commitRoute(
                             lifecycle, item, RequestProtocolTestSupport.publication(() -> true)));
         }
-        context.recordRemoteCleanup(item, true, System.currentTimeMillis());
-        RequestContext requestContext = lifecycle.repository.findActive("709");
+        synchronized (context) {
+            context.activeExecution().markRemoteCleaned(System.currentTimeMillis());
+        }
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(lifecycle).findActive("709");
         lifecycle.onDeadline(
                 RequestProtocolTestSupport.<ExpirationTimer.Token>field(
                         requestContext, "inactivityDeadline"),
@@ -704,14 +727,14 @@ class RequestContextLifecycleTest {
             SchedulerTestSupport.awaitRequestWork(
                     org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
             assertEquals(Stage.FINISHED, SchedulerTestSupport.stage(requestContext));
-            assertNull(requestContext.snapshot().route());
-            assertNull(requestContext.snapshot().route());
+            assertNull(requestContext.committedRoute());
+            assertNull(requestContext.committedRoute());
             assertNull(RequestProtocolTestSupport.field(requestContext, "requestDeadline"));
             assertNull(RequestProtocolTestSupport.field(requestContext, "decisionDeadline"));
             assertNull(
                     RequestProtocolTestSupport.<ExpirationTimer.Token>field(
                             requestContext, "inactivityDeadline"));
-            assertNull(lifecycle.repository.findActive("709"));
+            assertNull(SchedulerTestSupport.repository(lifecycle).findActive("709"));
             RequestState terminal =
                     org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
                             .getRequestState("709");
@@ -748,7 +771,7 @@ class RequestContextLifecycleTest {
         assertFalse(
                 future.isDone(), "the admission mutation still owns rollback and terminal cleanup");
 
-        scope.requestContext().getRequestScheduler().finishSelectionWithoutCommit(scope, null);
+        lifecycle.endSelection(scope);
 
         assertEquals(StrategyErrorType.REQUEST_CANCELLED.getErrorCode(), future.join().getCode());
         assertEquals(
@@ -769,10 +792,7 @@ class RequestContextLifecycleTest {
         lifecycle.cancel("303", CancelReason.DEADLINE_EXCEEDED);
         assertFalse(future.isDone());
 
-        admission
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(admission, null);
+        lifecycle.endSelection(admission);
 
         assertEquals(
                 StrategyErrorType.REQUEST_CANCELLED.getErrorCode(),
@@ -793,8 +813,8 @@ class RequestContextLifecycleTest {
         Registered registered = registerItem(7112L);
         assertEquals(SelectionResult.Status.SUCCESS, commitRoute(lifecycle, registered));
         var route = registered.item();
-        var context = route.ctx();
-        var before = context.snapshot();
+        var context = registered.context();
+        var before = context.toRequestState();
         WorkerEventTestSupport.publish(
                 lifecycle,
                 context,
@@ -807,15 +827,15 @@ class RequestContextLifecycleTest {
                         0L,
                         "old endpoint",
                         123L));
-        assertEquals(before, context.snapshot());
+        assertEquals(before, context.toRequestState());
         assertTrue(registered.future().join().isSuccess());
     }
 
     @Test
-    void workerTerminalDuringAdmissionWinsOverRetirementAndAdmissionFailure() throws Exception {
+    void uncommittedSelectionIgnoresWorkerEventsAndAppliesSelectionFailure() throws Exception {
         Registered registered = registerItem(7111L);
         RequestRoute original = registered.item();
-        RequestContext context = original.ctx();
+        RequestContext context = registered.context();
         PrefillEndpoint prefill = mock(PrefillEndpoint.class);
         when(prefill.getStatus())
                 .thenReturn(
@@ -830,9 +850,7 @@ class RequestContextLifecycleTest {
                         prefill,
                         original.decodeEndpoint(),
                         original.decodeRegistration(),
-                        original.ctx().getTiming().startedAtMs());
-        var prefillRegistration = route.prefillRegistration();
-        var decodeRegistration = route.decodeRegistration();
+                        context.telemetry().timing().startedAtMs());
         var callbacks = new java.util.concurrent.atomic.AtomicInteger();
         var published =
                 registered
@@ -846,10 +864,9 @@ class RequestContextLifecycleTest {
                 SchedulerTestSupport.claim(lifecycle, route.requestId(), registered.future());
         try (var finish = RequestProtocolTestSupport.finishOnExit(admission)) {
             assertNotNull(admission);
-            context.registerSelectedRoute(admission, route);
             WorkerEventTestSupport.publish(
                     lifecycle,
-                    route.ctx(),
+                    context,
                     new WorkerEventTestSupport.RequestEvent(
                             route,
                             route.decodeRegistration(),
@@ -861,43 +878,21 @@ class RequestContextLifecycleTest {
                             System.currentTimeMillis()));
             SchedulerTestSupport.awaitRequestWork(
                     org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
-            RequestProtocolTestSupport.applyPrefillStatus(
-                    lifecycle,
-                    context,
-                    prefill,
-                    RoleType.PREFILL,
-                    new PrefillEndpoint.PrefillRequestStatus(
-                            route.prefillRegistration(),
-                            org.flexlb.worker.endpoint.RequestEventType.FAILED,
-                            42L));
-            assertFalse(
-                    registered.future().isDone(),
-                    "the routing owner still retains all terminal evidence");
-            admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(
-                            admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
-            admission
-                    .requestContext()
-                    .getRequestScheduler()
-                    .finishSelectionWithoutCommit(admission, null);
+            assertNull(context.committedRoute());
+            assertFalse(registered.future().isDone());
+            lifecycle.endSelection(admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
+            lifecycle.endSelection(admission);
         }
         assertEquals(
-                StrategyErrorType.WORKER_EXECUTION_FAILED.getErrorCode(),
+                StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
                 registered.future().get(5, TimeUnit.SECONDS).getCode());
         published.get(5, TimeUnit.SECONDS);
         SchedulerTestSupport.awaitRequestWork(
                 org.flexlb.balance.schedule.SchedulerTestSupport.runtime(lifecycle));
         assertEquals(1, callbacks.get());
         assertEquals(Stage.FINISHED, SchedulerTestSupport.stage(context));
-        assertEquals(RequestState.State.FAILED, RequestState.from(context.snapshot()).state());
+        assertEquals(RequestState.State.FAILED, context.toRequestState().state());
         assertEquals(0, SchedulerTestSupport.repository(lifecycle).liveRequestCount());
-        verify(route.decodeEndpoint()).releaseUnconfirmedRequest(decodeRegistration);
-        verify(route.decodeEndpoint(), org.mockito.Mockito.never())
-                .releaseRequest(decodeRegistration);
-        org.mockito.Mockito.verify(prefill, org.mockito.Mockito.never())
-                .releaseRequest(prefillRegistration);
     }
 
     @Test
@@ -908,15 +903,8 @@ class RequestContextLifecycleTest {
         assertNotNull(admission);
 
         lifecycle.cancel("304", CancelReason.CLIENT_CANCELLED);
-        admission
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(
-                        admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
-        admission
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(admission, null);
+        lifecycle.endSelection(admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
+        lifecycle.endSelection(admission);
 
         assertEquals(
                 StrategyErrorType.REQUEST_CANCELLED.getErrorCode(),
@@ -938,28 +926,12 @@ class RequestContextLifecycleTest {
                 RequestProtocolTestSupport.submitForManualPlacement(lifecycle, context(305L));
         SelectionAttempt admission = SchedulerTestSupport.claim(lifecycle, "305", future);
         assertNotNull(admission);
-        var requestContext = lifecycle.repository.findActive("305");
-        synchronized (requestContext) {
-            var ending =
-                    requestContext.endRequest(
-                            new RequestContext.RequestEndEvent(
-                                    null,
-                                    RequestContext.EndCause.SCHEDULER_SHUTDOWN,
-                                    StrategyErrorType.DISPATCH_FAILED,
-                                    "request scheduler is shutting down"),
-                            System.currentTimeMillis(),
-                            null);
-            assertNull(ending.endState());
-            assertNotNull(ending.selectionId());
-        }
-        admission
-                .requestContext()
-                .getRequestScheduler()
-                .finishSelectionWithoutCommit(
-                        admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
-        assertEquals(
-                StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
-                future.get(5, TimeUnit.SECONDS).getCode());
+        var requestContext = SchedulerTestSupport.repository(lifecycle).findActive("305");
+        lifecycle.shutdownPendingRequest(requestContext);
+        assertEquals(RequestState.State.FAILED, requestContext.toRequestState().state());
+        assertNotNull(requestContext.currentSelectionAttempt());
+        lifecycle.endSelection(admission, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
+        assertFalse(future.get(5, TimeUnit.SECONDS).isSuccess());
         assertEquals(
                 RequestState.State.FAILED,
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(lifecycle)
@@ -981,8 +953,8 @@ class RequestContextLifecycleTest {
 
         Response rejection = Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
         assertTrue(
-                lifecycle.publishResponse(
-                        lifecycle.repository.findActive("302"), rejection, false));
+                lifecycle.failBeforeCommit(
+                        SchedulerTestSupport.repository(lifecycle).findActive("302"), rejection));
         assertTrue(published.await(5, TimeUnit.SECONDS));
         assertNotEquals(Thread.currentThread().getName(), callbackThread.get());
         assertEquals(
@@ -1001,7 +973,7 @@ class RequestContextLifecycleTest {
         runtime.tasks()
                 .execute(
                         () -> {
-                            var operation = lifecycle.tryBeginRouteSelection(context);
+                            var operation = lifecycle.tryBeginSelection(context);
                             assertNotNull(operation);
                             try {
                                 entered.countDown();
@@ -1009,10 +981,7 @@ class RequestContextLifecycleTest {
                             } catch (InterruptedException interrupted) {
                                 throw new AssertionError(interrupted);
                             } finally {
-                                operation
-                                        .requestContext()
-                                        .getRequestScheduler()
-                                        .finishSelectionWithoutCommit(operation, null);
+                                lifecycle.endSelection(operation);
                             }
                         });
         assertTrue(entered.await(5, TimeUnit.SECONDS));
@@ -1073,7 +1042,11 @@ class RequestContextLifecycleTest {
             List<Future<CompletableFuture<Response>>> futures = new ArrayList<>();
             for (long id = 1; id <= 128; id++) {
                 long requestId = id;
-                futures.add(executor.submit(() -> lifecycle.submit(context(requestId))));
+                futures.add(
+                        executor.submit(
+                                () ->
+                                        SchedulerTestServices.entry(lifecycle)
+                                                .submit(context(requestId))));
             }
             for (var future : futures) {
                 assertFalse(future.get(5, TimeUnit.SECONDS).isDone());

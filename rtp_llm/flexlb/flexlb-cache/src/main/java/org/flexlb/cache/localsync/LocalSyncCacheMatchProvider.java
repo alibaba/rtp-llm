@@ -10,7 +10,7 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.cache.CacheStatus;
 import org.flexlb.worker.cache.WorkerCacheUpdateResult;
 import org.flexlb.worker.rpc.EngineAddressResolver;
-import org.flexlb.worker.status.WorkerHost;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.flexlb.worker.status.WorkerStatus;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;

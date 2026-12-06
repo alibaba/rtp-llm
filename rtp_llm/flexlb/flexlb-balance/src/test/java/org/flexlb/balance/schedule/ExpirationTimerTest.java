@@ -66,8 +66,8 @@ class ExpirationTimerTest {
     void lateCallbackFromReplacementTimerCannotReachLifecycleAfterClose() {
         var requests = mock(RequestRepository.class);
         var context = registeredContext();
-        var owner = mock(AbstractRequestScheduler.class);
-        when(context.getRequestScheduler()).thenReturn(owner);
+        var owner = mock(RequestLifecycle.class);
+        when(requests.ownerOf(context)).thenReturn(owner);
         when(requests.isCurrent(context)).thenReturn(true);
         var callback = new AtomicReference<Runnable>();
         var task = mock(java.util.concurrent.Future.class);
@@ -299,8 +299,8 @@ class ExpirationTimerTest {
             String kind, boolean earlyFire, boolean installed, boolean cancel) {
         var requests = mock(RequestRepository.class);
         var context = registeredContext();
-        var owner = mock(AbstractRequestScheduler.class);
-        when(context.getRequestScheduler()).thenReturn(owner);
+        var owner = mock(RequestLifecycle.class);
+        when(requests.ownerOf(context)).thenReturn(owner);
         when(requests.isCurrent(context)).thenReturn(true);
         var executor = mock(TaskTimer.class);
         var timer = new ExpirationTimer(requests, executor);
@@ -368,9 +368,7 @@ class ExpirationTimerTest {
 
     private static RequestContext registeredContext() {
         var context = mock(RequestContext.class);
-        var snapshot = mock(RequestContext.Snapshot.class);
-        when(snapshot.requestId()).thenReturn("1");
-        when(context.snapshot()).thenReturn(snapshot);
+        when(context.isRegistered()).thenReturn(true);
         return context;
     }
 
@@ -379,7 +377,7 @@ class ExpirationTimerTest {
      */
     private static final class Fixture implements AutoCloseable {
         private final RequestContext context = registeredContext();
-        private final AbstractRequestScheduler owner = mock(AbstractRequestScheduler.class);
+        private final RequestLifecycle owner = mock(RequestLifecycle.class);
         private final ExpirationTimer timer;
         private final Object[] handles;
         private final ScheduledFuture<?> inactivityTask;
@@ -389,7 +387,7 @@ class ExpirationTimerTest {
         private Fixture() {
             var access = mock(RequestRepository.class);
             when(access.isCurrent(context)).thenReturn(true);
-            when(context.getRequestScheduler()).thenReturn(owner);
+            when(access.ownerOf(context)).thenReturn(owner);
             timer = new ExpirationTimer(access, (task, delay) -> mock(ScheduledFuture.class));
             timer.update(
                     context,

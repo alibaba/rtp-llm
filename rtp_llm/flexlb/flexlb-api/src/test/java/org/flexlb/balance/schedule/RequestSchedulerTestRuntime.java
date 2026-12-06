@@ -40,8 +40,8 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
     private final RequestRepository requests = new RequestRepository();
     private final CapacityNotifier capacityNotifier = new CapacityNotifier();
     private final EndpointRegistry registry;
-    private final AbstractRequestScheduler scheduler;
-    private final AbstractRequestScheduler entry;
+    private final RequestScheduler scheduler;
+    private final RequestLifecycle entry;
     private final SchedulerTestServices runtime;
     private final BindingRouter router;
 
@@ -52,14 +52,16 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
             RequestSchedulerReporter requestReporter,
             EngineGrpcClient engineClient) {
         ConfigService runtimeConfig = configService;
-        var capacity = new SchedulerConfiguration().decodeAdmissionCapacity(configService);
+        var capacity =
+                org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity.fromConfig(
+                        configService.loadBalanceConfig());
         this.registry =
                 new EndpointRegistry(
                         configService,
                         deliveryReporter,
                         capacityNotifier,
                         org.mockito.Mockito.mock(org.flexlb.cache.match.CacheAwareService.class));
-        this.router = new BindingRouter(registry, configService, capacity);
+        this.router = new BindingRouter(registry, configService);
         var assembledRuntime =
                 new SchedulerTestServices(
                         requests,
@@ -68,33 +70,32 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
                         requestReporter,
                         deliveryStrategy,
                         runtimeConfig,
-                        engineClient);
+                        engineClient,
+                        System::currentTimeMillis,
+                        false);
         this.runtime = assembledRuntime;
         var eviction =
                 new DefaultRequestPreemption(
-                        requests,
-                        requestReporter,
-                        configService,
+                        requests, requestReporter, configService, new DecodePreemptionPlanner());
+        this.entry =
+                runtime.newLifecycle(
+                        configService.loadBalanceConfig(),
                         capacity,
-                        new DecodePreemptionPlanner());
+                        new org.flexlb.balance.requestlog.TheoryCacheHitReporter());
         this.scheduler =
                 SchedulerTestServices.create(
-                        runtime.newLifecycle(
-                                configService.loadBalanceConfig(),
-                                capacity,
-                                new org.flexlb.balance.requestlog.TheoryCacheHitReporter()),
+                        entry,
                         configService.loadBalanceConfig(),
                         router,
                         eviction,
                         capacityNotifier,
                         new OrderedRequestQueue(
                                 configService.loadBalanceConfig().isPriorityOrdering()));
-        entry = SchedulerTestServices.lifecycle(scheduler);
         runtime.registerScheduler(scheduler);
         scheduler.start();
     }
 
-    public AbstractRequestScheduler entry() {
+    public RequestLifecycle entry() {
         return entry;
     }
 
@@ -102,7 +103,7 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
         return requests;
     }
 
-    public AbstractRequestScheduler scheduler() {
+    public RequestScheduler scheduler() {
         return scheduler;
     }
 
@@ -127,12 +128,7 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
      */
     public RequestRoute activeRoute(long requestId) {
         RequestContext requestContext = requests.findActive(String.valueOf(requestId));
-        if (requestContext == null) {
-            return null;
-        }
-        synchronized (requestContext) {
-            return requestContext.snapshot().route();
-        }
+        return requestContext == null ? null : requestContext.committedRoute();
     }
 
     /**
@@ -196,7 +192,7 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
 
     /**
      * Convert a fixture's successful route metadata into the exact pinned
-     * queue-admission capability consumed by {@link AbstractRequestScheduler}.
+     * queue-admission capability consumed by {@link RequestLifecycle}.
      */
     public SelectionResult<RequestRoute, CapacityKey> routeResult(
             RequestContext context, Response response) {
@@ -249,10 +245,7 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
     private static final class BindingRouter extends RequestRouteSelector {
         private RequestRouteSelector delegate;
 
-        private BindingRouter(
-                EndpointRegistry workers,
-                ConfigService configService,
-                org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity capacity) {
+        private BindingRouter(EndpointRegistry workers, ConfigService configService) {
             // Real constructor dependencies keep Mockito instrumentation out of
             // the selector classes exercised by the bound production router.
             super(
@@ -264,7 +257,7 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
                                     org.flexlb.cache.match.CacheAwareService.class),
                             org.mockito.Mockito.mock(
                                     org.flexlb.cache.metrics.CacheMetricsReporter.class)),
-                    new DecodeStrategy(configService, capacity, workers),
+                    new DecodeStrategy(configService, workers),
                     new VitStrategy(
                             org.mockito.Mockito.mock(org.flexlb.cache.VitWorkerCacheManager.class),
                             workers),
@@ -273,9 +266,30 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
         }
 
         @Override
+        public boolean usesDispatcher(RequestContext context) {
+            return requireBound().usesDispatcher(context);
+        }
+
+        @Override
+        public SelectionResult<
+                        org.flexlb.balance.strategy.PrefillSelectionStrategy.Assignment,
+                        CapacityKey>
+                choosePrefill(RequestContext context, String policyGroup) {
+            return requireBound().choosePrefill(context, policyGroup);
+        }
+
+        @Override
         public SelectionResult<RequestRoute, CapacityKey> selectAndRegister(
                 RequestContext context, String policyGroup) {
             return requireBound().selectAndRegister(context, policyGroup);
+        }
+
+        @Override
+        public SelectionResult<RequestRoute, CapacityKey> selectAndRegister(
+                RequestContext context,
+                String policyGroup,
+                org.flexlb.balance.strategy.PrefillSelectionStrategy.Assignment assignedPrefill) {
+            return requireBound().selectAndRegister(context, policyGroup, assignedPrefill);
         }
 
         @Override

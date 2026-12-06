@@ -13,6 +13,8 @@ import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
+import static com.google.common.base.Preconditions.checkState;
+
 /**
  * Runs bounded cancellation retries and reports replies and failures through caller-supplied callbacks.
  * Reply callbacks retain the exact published route and are drained during shutdown, including late replies.
@@ -79,8 +81,10 @@ public final class EngineRequestCanceller {
         for (var task : activeStops) task.retryIfDue(now);
     }
 
-    boolean isStoppingOnCurrentThread() {
-        return Boolean.TRUE.equals(executingStop.get());
+    void checkShutdownThread() {
+        checkState(
+                !Boolean.TRUE.equals(executingStop.get()),
+                "shutdown cannot wait for its own cancellation callback");
     }
 
     /**
@@ -88,17 +92,19 @@ public final class EngineRequestCanceller {
      * Completion ends the cancellation attempts; the caller separately tracks resource cleanup.
      */
     CompletableFuture<Void> cancelRequest(
+            RequestContext context,
             RequestRoute claim,
             BiConsumer<RequestRoute, EngineGrpcClient.CancelReply> replyHandler,
             Consumer<Throwable> failureHandler) {
+        Objects.requireNonNull(context, "context");
         Objects.requireNonNull(replyHandler, "replyHandler");
         Objects.requireNonNull(failureHandler, "failureHandler");
         for (; ; ) {
-            var delivery = claim.ctx().snapshot().committedRoute();
+            var delivery = context.committedRoute();
             if (delivery == null || delivery != claim) {
                 return CompletableFuture.completedFuture(null);
             }
-            var task = record(claim, replyHandler, failureHandler);
+            var task = record(context, claim, replyHandler, failureHandler);
             synchronized (task) {
                 if (task.closed) {
                     sessions.remove(claim, task);
@@ -120,6 +126,7 @@ public final class EngineRequestCanceller {
     }
 
     private StopTask record(
+            RequestContext context,
             RequestRoute claim,
             BiConsumer<RequestRoute, EngineGrpcClient.CancelReply> replyHandler,
             Consumer<Throwable> failureHandler) {
@@ -127,7 +134,7 @@ public final class EngineRequestCanceller {
         if (existing != null) {
             return existing;
         }
-        var created = new StopTask(claim, replyHandler, failureHandler);
+        var created = new StopTask(context, claim, replyHandler, failureHandler);
         var previous = sessions.putIfAbsent(claim, created);
         if (previous != null) {
             activeStops.remove(created);
@@ -164,11 +171,12 @@ public final class EngineRequestCanceller {
         private long retryAfterNanos;
 
         StopTask(
+                RequestContext context,
                 RequestRoute claim,
                 BiConsumer<RequestRoute, EngineGrpcClient.CancelReply> replyHandler,
                 Consumer<Throwable> failureHandler) {
             this.claim = claim;
-            this.context = claim.ctx();
+            this.context = context;
             this.replyHandler = replyHandler;
             this.failureHandler = failureHandler;
             activeStops.add(this);
@@ -269,13 +277,13 @@ public final class EngineRequestCanceller {
                 deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLEANUP_TIMEOUT_MS);
             }
             while (!shouldStopSendingCancel()) {
-                if (System.nanoTime() >= deadline) break;
+                if (System.nanoTime() - deadline >= 0L) break;
                 if (rpc != null) {
-                    await(Math.min(deadline, rpcDeadline), rpc::isDone);
+                    await(earlierNanos(deadline, rpcDeadline), rpc::isDone);
                     long completedAt = rpc.getNow(System.nanoTime());
                     rpc = null;
                     await(
-                            Math.min(
+                            earlierNanos(
                                     deadline,
                                     completedAt
                                             + TimeUnit.MILLISECONDS.toNanos(
@@ -283,7 +291,7 @@ public final class EngineRequestCanceller {
                             () -> false);
                 }
                 if (shouldStopSendingCancel()
-                        || System.nanoTime() >= deadline
+                        || System.nanoTime() - deadline >= 0L
                         || attempts >= MAX_ATTEMPTS) {
                     break;
                 }
@@ -297,13 +305,11 @@ public final class EngineRequestCanceller {
             if (closed) {
                 return true;
             }
-            var state = context.snapshot();
-            var delivery = state.committedRoute();
-            if (delivery != claim) {
+            if (context.committedRoute() != claim) {
                 close();
                 return true;
             }
-            if (state.prefillWorkerReleaseConfirmed() && state.decodeWorkerReleaseConfirmed()) {
+            if (context.isRemoteReleased(claim)) {
                 return true;
             }
             return remoteCleanupConfirmed;
@@ -322,9 +328,12 @@ public final class EngineRequestCanceller {
             }
         }
 
+        private static long earlierNanos(long left, long right) {
+            return left - right <= 0L ? left : right;
+        }
+
         private void sendCancel() {
-            var state = context.snapshot();
-            var reason = state.cancellationReason();
+            var reason = context.cancellationReason();
             var decode = claim.decodeEndpoint();
             org.flexlb.worker.endpoint.WorkerEndpoint target =
                     decode != null ? decode : claim.prefillEndpoint();
@@ -396,7 +405,8 @@ public final class EngineRequestCanceller {
             if (finished.complete(null)) {
                 failureHandler.accept(
                         new IllegalStateException(
-                                "delivery stop ended without release proof: request_id="
+                                "delivery stop ended without worker release confirmation:"
+                                        + " request_id="
                                         + context.getRequestId()));
             }
         }

@@ -32,14 +32,14 @@ public class ServerScheduleLatencyRecorder {
         Window current = window;
         current.completions.record(responseCompletedNanos);
 
+        var timing = context.telemetry().timing();
         long grpcEntryNanos =
-                context.getTiming().grpcReceivedNanos() > 0
-                        ? context.getTiming().grpcReceivedNanos()
-                        : context.getTiming().startedNanos();
+                timing.grpcReceivedNanos() != 0L
+                        ? timing.grpcReceivedNanos()
+                        : timing.startedNanos();
         current.serverTotal.recordBetween(grpcEntryNanos, responseCompletedNanos);
-        current.grpcQueue.recordBetween(grpcEntryNanos, context.getTiming().startedNanos());
-        current.routeSubmit.recordBetween(
-                context.getTiming().startedNanos(), context.getTiming().routeCommitStartedNanos());
+        current.grpcQueue.recordBetween(grpcEntryNanos, timing.startedNanos());
+        current.routeSubmit.recordBetween(timing.startedNanos(), timing.routeCommitStartedNanos());
     }
 
     public Map<String, Object> snapshot() {
@@ -103,24 +103,29 @@ public class ServerScheduleLatencyRecorder {
      * Counts events and their observation interval to calculate the window's rate.
      */
     private static final class WindowRate {
+        private static final long UNSET = Long.MIN_VALUE;
+
         private final LongAdder count = new LongAdder();
-        private final AtomicLong firstNanos = new AtomicLong(Long.MAX_VALUE);
-        private final AtomicLong lastNanos = new AtomicLong(Long.MIN_VALUE);
+        private final AtomicLong firstNanos = new AtomicLong(UNSET);
+        private final AtomicLong lastNanos = new AtomicLong(UNSET);
 
         private void record(long timestampNanos) {
             count.increment();
-            firstNanos.accumulateAndGet(timestampNanos, Math::min);
-            lastNanos.accumulateAndGet(timestampNanos, Math::max);
+            firstNanos.accumulateAndGet(
+                    timestampNanos, (cur, val) -> cur == UNSET || val - cur < 0L ? val : cur);
+            lastNanos.accumulateAndGet(
+                    timestampNanos, (cur, val) -> cur == UNSET || val - cur > 0L ? val : cur);
         }
 
         private double qps() {
             long samples = count();
             long first = firstNanos.get();
             long last = lastNanos.get();
-            if (samples < 2 || first == Long.MAX_VALUE || last <= first) {
+            long span = last - first;
+            if (samples < 2 || first == UNSET || last == UNSET || span <= 0L) {
                 return 0.0;
             }
-            return round3((samples - 1) * 1_000_000_000.0 / (last - first));
+            return round3((samples - 1) * 1_000_000_000.0 / span);
         }
 
         private long count() {
@@ -144,7 +149,7 @@ public class ServerScheduleLatencyRecorder {
         }
 
         private void recordBetween(long startNanos, long endNanos) {
-            if (startNanos <= 0 || endNanos < startNanos) {
+            if (startNanos == 0L || endNanos == 0L || endNanos - startNanos < 0L) {
                 return;
             }
             long valueMs = TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos);

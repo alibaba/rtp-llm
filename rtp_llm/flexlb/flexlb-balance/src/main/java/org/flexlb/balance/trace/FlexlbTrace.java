@@ -172,7 +172,7 @@ public final class FlexlbTrace {
 
     public static void setScheduleDuration(
             Context context, AttributeKey<Long> key, long startNanos, long endNanos) {
-        if (startNanos > 0 && endNanos >= startNanos) {
+        if (startNanos != 0L && endNanos - startNanos >= 0L) {
             setScheduleAttribute(
                     context, key, TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos));
         }

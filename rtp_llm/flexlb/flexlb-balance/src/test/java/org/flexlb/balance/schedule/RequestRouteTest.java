@@ -43,7 +43,7 @@ class RequestRouteTest {
         try {
             var result =
                     SelectionResult.success(
-                            new RequestRoute(
+                            routeOf(
                                     context,
                                     List.of(
                                             SelectionTestSupport.metadata(
@@ -76,7 +76,7 @@ class RequestRouteTest {
                 assertEquals(
                         worker.getStatus().getDpRank(),
                         route.role(RoleType.PREFILL).toServerStatus(route.requestId()).getDpRank());
-                assertEquals(10L, route.computeTokens());
+                assertEquals(10L, route.role(RoleType.PREFILL).computeTokens());
                 assertSame(selectedEndpoint, route.prefillEndpoint());
                 assertSame(worker, route.prefillEndpoint());
                 assertTrue(!selectedEndpoint.hasStoppedAcceptingRequests());
@@ -117,7 +117,7 @@ class RequestRouteTest {
                             route.add(
                                     SelectionTestSupport.prefill(
                                             selectedEndpoint, metadata, 10L, registration));
-                            new RequestRoute(context(), route);
+                            routeOf(context(), route);
                             return;
                         }
                         route.add(
@@ -125,7 +125,7 @@ class RequestRouteTest {
                                         selectedEndpoint,
                                         metadata,
                                         invalid.equals("work") ? -1L : 10L));
-                        new RequestRoute(context(), route);
+                        routeOf(context(), route);
                     });
             assertFalse(selectedEndpoint.hasStoppedAcceptingRequests());
         } finally {
@@ -143,7 +143,7 @@ class RequestRouteTest {
             assertThrows(
                     IllegalStateException.class,
                     () ->
-                            new RequestRoute(
+                            routeOf(
                                     context(),
                                     List.of(
                                             SelectionTestSupport.metadata(
@@ -191,7 +191,7 @@ class RequestRouteTest {
                 route.add(SelectionTestSupport.metadata(worker, metadata, 1L));
                 if (!retireBeforeAdd)
                     org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(worker);
-                var selected = new RequestRoute(context(), route);
+                var selected = routeOf(context(), route);
                 org.junit.jupiter.api.Assertions.assertSame(
                         worker, RequestRoute.firstUnavailableEndpoint(selected.roles()));
             } finally {
@@ -229,7 +229,7 @@ class RequestRouteTest {
                         SelectionTestSupport.metadata(
                                 selectedEndpoint, metadata(worker), role == 'P' ? 1L : -1L));
             }
-            var selected = new RequestRoute(context(), route);
+            var selected = routeOf(context(), route);
             assertEquals(
                     roles,
                     selected.successResponse().getServerStatus().stream()
@@ -276,6 +276,11 @@ class RequestRouteTest {
             org.flexlb.worker.endpoint.EndpointTestSupport.closeAsync(worker);
             org.flexlb.worker.endpoint.EndpointTestSupport.awaitClosed(worker);
         }
+    }
+
+    private static RequestRoute routeOf(RequestContext context, List<RoleSelection> roles) {
+        return new RequestRoute(
+                context.getRequestId(), context.getConfig().getRequestLifecycle(), roles);
     }
 
     private static RequestContext context() {

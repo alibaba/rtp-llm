@@ -1,7 +1,6 @@
 package org.flexlb.worker.endpoint;
 
 import org.flexlb.balance.metrics.DeliveryMetricsReporter;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.RequestRoute;
 import org.flexlb.config.service.RoleType;
@@ -190,6 +189,13 @@ public final class EndpointTestSupport {
                             org.mockito.Mockito.when(endpoint.ipPort()).thenReturn(view.address());
                             org.mockito.Mockito.when(endpoint.acceptsNewRequests())
                                     .thenReturn(true);
+                            org.mockito.Mockito.when(
+                                            endpoint.allowsPriority(
+                                                    org.mockito.ArgumentMatchers.anyInt(),
+                                                    org.mockito.ArgumentMatchers.anyLong()))
+                                    .thenReturn(true);
+                            org.mockito.Mockito.when(endpoint.admissionCapacity())
+                                    .thenReturn(view.admissionCapacity());
                             return endpoint;
                         })
                 .toList();
@@ -215,11 +221,10 @@ public final class EndpointTestSupport {
                 expected += request.expectedKvTokens();
             }
         }
-        var fields = snapshot.selection().workerStatus().fields();
+        var usage = snapshot.selection().usage();
         long reported =
-                fields.totalKvCacheTokens() > 0L
-                        ? Math.max(
-                                0L, fields.totalKvCacheTokens() - fields.availableKvCacheTokens())
+                usage.totalKvTokens() > 0L
+                        ? Math.max(0L, usage.totalKvTokens() - usage.availableKvTokens())
                         : 0L;
         org.junit.jupiter.api.Assertions.assertEquals(
                 DecodeResources.Capacity.saturatedAddNonNegative(reported, expected),
@@ -231,6 +236,12 @@ public final class EndpointTestSupport {
     /**
      * Register a selected Decode request before delivery through the production admission boundary.
      */
+    public static DecodeEndpoint decode(
+            WorkerStatus status, DecodeResources.AdmissionCapacity capacity) {
+        return new DecodeEndpoint(
+                status, capacity, new org.flexlb.worker.endpoint.CapacityNotifier());
+    }
+
     public static DecodeEndpoint.RequestRegistration registerDecode(
             DecodeEndpoint endpoint, long requestId, long hardKv, long expectedKv, int priority) {
         var acquired =
@@ -239,8 +250,7 @@ public final class EndpointTestSupport {
                         endpoint.selectionSnapshot(),
                         hardKv,
                         expectedKv,
-                        priority,
-                        new DecodeResources.AdmissionCapacity(0L, 100L));
+                        priority);
         org.junit.jupiter.api.Assertions.assertEquals(
                 WorkerEndpoint.RegistrationStatus.REGISTERED, acquired.status());
         return acquired.value();
@@ -272,7 +282,15 @@ public final class EndpointTestSupport {
     }
 
     public static DecodeEndpoint decode(WorkerStatus status) {
-        return new DecodeEndpoint(status, new CapacityNotifier());
+        return new DecodeEndpoint(
+                status,
+                new DecodeResources.AdmissionCapacity(0L, 100L, 0L),
+                new CapacityNotifier());
+    }
+
+    public static DecodeEndpoint decode(
+            WorkerStatus status, org.flexlb.config.FlexlbConfig config) {
+        return new DecodeEndpoint(status, config, new CapacityNotifier());
     }
 
     public static PrefillEndpoint prefill(
@@ -311,8 +329,7 @@ public final class EndpointTestSupport {
      * Prefill cleanup.
      */
     public static boolean isQueued(DecodeResources.ResourceSnapshot snapshot, String requestId) {
-        var request = snapshot.requests().get(requestId);
-        return request != null && request.phase().isMasterQueued();
+        return snapshot.requests().containsKey(requestId);
     }
 
     public static WorkerStatus workerStatus(RoleType role, String ip, int port, int grpcPort) {
@@ -342,7 +359,10 @@ public final class EndpointTestSupport {
     }
 
     static DecodeEndpoint decodeEndpoint(WorkerStatus status) {
-        return new DecodeEndpoint(status, new org.flexlb.worker.endpoint.CapacityNotifier());
+        return new DecodeEndpoint(
+                status,
+                new DecodeResources.AdmissionCapacity(0L, 100L, 0L),
+                new org.flexlb.worker.endpoint.CapacityNotifier());
     }
 
     static WorkerEndpoint.Registration<DecodeEndpoint.RequestRegistration> reserveQueuedDecode(
@@ -363,8 +383,7 @@ public final class EndpointTestSupport {
                             endpoint.selectionSnapshot(),
                             hard,
                             expected,
-                            priority,
-                            capacity);
+                            priority);
         }
     }
 
@@ -373,8 +392,8 @@ public final class EndpointTestSupport {
         return state.evictExpiredRequests(ttlMs, retained);
     }
 
-    static AbstractRequestScheduler noopEventSink() {
-        return org.mockito.Mockito.mock(AbstractRequestScheduler.class);
+    static WorkerEventSink noopEventSink() {
+        return org.mockito.Mockito.mock(WorkerEventSink.class);
     }
 
     static void publishStatus(WorkerStatus status, WorkerStatusResponse response) {
@@ -423,6 +442,15 @@ public final class EndpointTestSupport {
 
     static boolean commitEncoder(
             EncoderEndpoint endpoint, RequestRoute route, int limit, long tokens) {
+        return commitEncoder(endpoint, route, limit, tokens, null);
+    }
+
+    static boolean commitEncoder(
+            EncoderEndpoint endpoint,
+            RequestRoute route,
+            int limit,
+            long tokens,
+            WorkerEventSink eventSink) {
         var registered =
                 endpoint.tryRegisterSelection(
                         route.requestId(),
@@ -435,10 +463,25 @@ public final class EndpointTestSupport {
         org.mockito.Mockito.doReturn(registered.value()).when(route).encoderRegistration();
         return endpoint.confirmSelection(
                         registered.value(),
-                        event ->
-                                route.ctx()
-                                        .getRequestScheduler()
-                                        .onWorkerRequestEvent(route, event))
+                        event -> {
+                            if (eventSink != null) {
+                                eventSink.onWorkerRequestEvent(event);
+                                return;
+                            }
+                            var context =
+                                    org.flexlb.balance.schedule.SchedulerTestSupport.contextOf(
+                                            route);
+                            var owner =
+                                    org.flexlb.balance.schedule.SchedulerTestSupport.ownerOf(
+                                            context);
+                            var tracker =
+                                    org.flexlb.balance.schedule.SchedulerTestServices
+                                            .executionTracker(owner);
+                            if (tracker != null) {
+                                org.flexlb.balance.schedule.SchedulerTestServices
+                                        .onWorkerRequestEvent(tracker, context, route, event);
+                            }
+                        })
                 == CommitStatus.COMMITTED;
     }
 
@@ -446,17 +489,27 @@ public final class EndpointTestSupport {
         RequestRoute item = org.mockito.Mockito.mock(RequestRoute.class);
         org.mockito.Mockito.when(item.requestId()).thenReturn(String.valueOf(requestId));
         org.flexlb.balance.schedule.SchedulerTestSupport.bindEndpointOwner(endpoint, item);
+        var context = org.flexlb.balance.schedule.SchedulerTestSupport.contextOf(item);
         {
             var reservation = reserveUnqueued(endpoint, item, predictedMs);
             {
                 var handoff =
                         endpoint.confirmSelection(
                                 reservation,
-                                event ->
-                                        item.ctx()
-                                                .getRequestScheduler()
-                                                .onWorkerRequestEvent(item, event),
-                                item.ctx().getPlacementSequence());
+                                event -> {
+                                    var owner =
+                                            org.flexlb.balance.schedule.SchedulerTestSupport
+                                                    .ownerOf(context);
+                                    var tracker =
+                                            org.flexlb.balance.schedule.SchedulerTestServices
+                                                    .executionTracker(owner);
+                                    if (tracker != null) {
+                                        org.flexlb.balance.schedule.SchedulerTestServices
+                                                .onWorkerRequestEvent(
+                                                        tracker, context, item, event);
+                                    }
+                                },
+                                context.getPlacementSequence());
                 try (var preparationReservation =
                         EndpointTestSupport.preparation(endpoint, reservation)) {
                     // The endpoint ledger owns this request until authoritative termination.

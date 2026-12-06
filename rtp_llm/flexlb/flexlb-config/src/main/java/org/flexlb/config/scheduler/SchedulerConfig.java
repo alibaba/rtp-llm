@@ -29,6 +29,8 @@ public final class SchedulerConfig {
 
     private QueueOrderingConfig ordering = new QueueOrderingConfig();
 
+    private PrefillDispatchConfig prefillDispatch = new PrefillDispatchConfig();
+
     public enum Type {
         DIRECT,
         QUEUE

@@ -34,7 +34,7 @@ class PlaybackTest {
     @Test void naturalEndDrainsQueueAndConsumesRealNativeResponses() throws Exception {
         try (var h = new BackendRpcTransportTest.Harness(); var load = worker(frontendReplayPlan(master(h), 3, 10, 2, 4), new FrontendMetrics(), h)) {
             load.begin(System.currentTimeMillis() + 30);
-            var result = load.await(5000);
+            var result = awaitDone(load, 5000);
             assertTrue(result.done()); assertFalse(result.stopped()); assertTrue(result.errors().isEmpty(), result.toString());
             assertEquals(3, result.issued()); assertEquals(3, result.finished()); assertEquals(0, result.unissued());
             assertEquals(3, h.schedules.get());
@@ -57,7 +57,7 @@ class PlaybackTest {
         try (var h = new BackendRpcTransportTest.Harness(); var load = worker(frontendReplayPlan(master(h), 30, 500, 1, 1), new FrontendMetrics(), h)) {
             h.tokenDelay = 300;
             load.begin(System.currentTimeMillis() + 30);
-            var result = load.await(5000);
+            var result = awaitDone(load, 5000);
             assertTrue(result.errors().getFirst().contains("queue full"));
             assertTrue(result.issued() <= 1); assertEquals(result.issued(), result.finished());
             assertEquals(30 - result.issued(), result.unissued());
@@ -67,7 +67,7 @@ class PlaybackTest {
     @Test void stopBeforeBeginDoesNotSendAndIsIdempotent() throws Exception {
         try (var h = new BackendRpcTransportTest.Harness(); var load = worker(frontendReplayPlan(master(h), 3, 10, 1, 2), new FrontendMetrics(), h)) {
             load.halt(); load.halt();
-            var result = load.await(5000);
+            var result = awaitDone(load, 5000);
             assertEquals(0, result.issued()); assertEquals(3, result.unissued()); assertTrue(result.errors().isEmpty());
             assertThrows(IllegalStateException.class, () -> load.begin(System.currentTimeMillis() + 30));
         }
@@ -82,7 +82,7 @@ class PlaybackTest {
                 assertFalse(state.get(1, TimeUnit.SECONDS).done());
             }
             load.halt();
-            var result = load.await(5000);
+            var result = awaitDone(load, 5000);
             assertEquals(result, new ObjectMapper().readValue(directory.resolve("result.json").toFile(), State.class));
         }
     }
@@ -96,7 +96,7 @@ class PlaybackTest {
                 load.begin(System.currentTimeMillis() + 30);
                 assertTrue(h.scheduleEntered.await(2, TimeUnit.SECONDS));
                 load.halt(); long issued = load.state().issued();
-                var result = load.await(5000);
+                var result = awaitDone(load, 5000);
                 assertEquals(issued, result.issued()); assertEquals(issued, result.finished());
                 assertEquals(0, result.inflight()); assertTrue(result.errors().getFirst().contains("drain timed out"));
             }
@@ -109,7 +109,7 @@ class PlaybackTest {
             var metrics = new FrontendMetrics();
             try (var load = worker(frontendReplayPlan(master(h), 3, 10, 1, 4), metrics, h)) {
                 load.begin(System.currentTimeMillis() + 30);
-                var result = load.await(5000);
+                var result = awaitDone(load, 5000);
                 assertEquals(3, result.finished()); assertTrue(result.errors().isEmpty());
                 assertTrue(metrics.scrape().contains("py_rtp_success_qps_metric_total{role=\"frontend\",} 0.0"));
                 assertTrue(metrics.scrape().contains("mock_frontend_requests_finished_total{role=\"frontend\",outcome=\"error\",} 3.0"));
@@ -280,6 +280,20 @@ class PlaybackTest {
         assertThrows(IllegalArgumentException.class, () -> new Start(List.of("m:1"), "/input.mckidx", Double.NaN, null, 1, 1, 100, 100));
         assertThrows(IllegalArgumentException.class, () -> new Start(List.of("m:1"), "/input.mckidx", 0.0, null, 1, 1, 100, 100));
         assertThrows(IllegalArgumentException.class, () -> new Start(null, null, 1.0, null, 1, 1, 100, 100));
+    }
+
+    private static State awaitDone(ReplayWorker load, long timeoutMillis) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (true) {
+            State current = load.state();
+            if (current.done()) {
+                return current;
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new TimeoutException("ReplayWorker did not finish within " + timeoutMillis + "ms");
+            }
+            Thread.sleep(2);
+        }
     }
 
     private ReplayWorker worker(FrontendReplayPlan plan, FrontendMetrics metrics, BackendRpcTransportTest.Harness harness)

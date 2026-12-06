@@ -76,7 +76,7 @@ public class WorkerEndpoint {
      * Reduce one private status observation and publish it at the role's
      * consistency boundary. Any returned scheduler facts were derived from
      * exact endpoint-owned identities and are consumed only after this method
-     * has released the DiscoveryEndpoint lock.
+     * has released the WorkerEndpoint lock.
      */
     public final StatusChange applyWorkerStatus(
             WorkerStatus ws, WorkerStatus.PreparedStatus prepared) {
@@ -87,7 +87,7 @@ public class WorkerEndpoint {
         try {
             checkState(
                     !hasStoppedAcceptingRequests(),
-                    "DiscoveryEndpoint has stopped accepting requests");
+                    "WorkerEndpoint has stopped accepting requests");
             try {
                 if (!observation.alive()) stopAdmission();
                 var changes = updateStatusLocked(observation);
@@ -96,7 +96,7 @@ public class WorkerEndpoint {
             } catch (Throwable failure) {
                 stopAdmission();
                 throw Failures.propagate(
-                        failure, "DiscoveryEndpoint status update/publication failed");
+                        failure, "WorkerEndpoint status update/publication failed");
             }
         } finally {
             stateLock.unlock();
@@ -117,8 +117,8 @@ public class WorkerEndpoint {
     }
 
     /**
-     * New requests require both a schedulable Worker and an DiscoveryEndpoint accepting requests.
-     * Admission callers recheck this while holding the DiscoveryEndpoint state lock.
+     * New requests require both a schedulable Worker and a WorkerEndpoint accepting requests.
+     * Admission callers recheck this while holding the WorkerEndpoint state lock.
      */
     public final boolean acceptsNewRequests() {
         return !hasStoppedAcceptingRequests() && status.isAvailableForScheduling();
@@ -138,7 +138,7 @@ public class WorkerEndpoint {
     }
 
     /**
-     * Updates role-specific request records while the DiscoveryEndpoint lock is held.
+     * Updates role-specific request records while the WorkerEndpoint lock is held.
      * The caller publishes the WorkerStatus snapshot before releasing that lock.
      */
     protected StatusChange updateStatusLocked(WorkerStatus.StatusObservation observation) {
@@ -146,7 +146,7 @@ public class WorkerEndpoint {
     }
 
     /**
-     * Delivers an already validated request event outside the status and DiscoveryEndpoint locks.
+     * Delivers an already validated request event outside the status and WorkerEndpoint locks.
      */
     protected final void publishWorkerRequest(
             RequestRegistration registration,
@@ -168,7 +168,7 @@ public class WorkerEndpoint {
     }
 
     /**
-     * Remove request records in the DiscoveryEndpoint state lock, then notify outside it.
+     * Remove request records in the WorkerEndpoint state lock, then notify outside it.
      */
     protected void closeEndpoint() {}
 
@@ -186,7 +186,7 @@ public class WorkerEndpoint {
 
     /**
      * Stops request admission and Worker updates without starting resource cleanup.
-     * WorkerStatus locking precedes the DiscoveryEndpoint lock, matching status publication.
+     * WorkerStatus locking precedes the WorkerEndpoint lock, matching status publication.
      */
     final void stopAcceptingRequests() {
         status.lock.lock();
@@ -256,9 +256,11 @@ public class WorkerEndpoint {
         record None() implements StatusChange {}
 
         /**
-         * Freezes Encoder request observations for status processing outside the endpoint lock.
+         * Freezes Encoder request observations and whether capacity changed for status processing
+         * outside the endpoint lock.
          */
-        record Encoder(java.util.List<EncoderEndpoint.RequestStatus> requests)
+        record Encoder(
+                java.util.List<EncoderEndpoint.RequestStatus> requests, boolean capacityChanged)
                 implements StatusChange {
             public Encoder {
                 requests = java.util.List.copyOf(requests);
@@ -312,7 +314,7 @@ public class WorkerEndpoint {
     /**
      * The local request registration stage, independent of Worker execution reports.
      */
-    public enum RegistrationPhase {
+    protected enum RegistrationPhase {
         REGISTERED,
         COMMITTED
     }

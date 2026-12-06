@@ -5,16 +5,25 @@ import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Request;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRoute;
 import org.flexlb.balance.schedule.RequestSchedulerTestRuntime;
+import org.flexlb.balance.schedule.SchedulerTestServices;
 import org.flexlb.balance.schedule.SchedulingMetadata;
+import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
+import org.flexlb.balance.strategy.DecodeStrategy;
+import org.flexlb.balance.strategy.EncoderStrategy;
 import org.flexlb.balance.strategy.RequestRouteSelector;
+import org.flexlb.balance.strategy.VitStrategy;
+import org.flexlb.cache.VitWorkerCacheManager;
+import org.flexlb.cache.match.CacheAwareService;
+import org.flexlb.cache.metrics.CacheMetricsReporter;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.InternalRuntimeSettings;
+import org.flexlb.config.service.ModelMetaConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.util.metrics.GrpcReporter;
 import org.flexlb.util.metrics.NoOpFlexMonitor;
@@ -51,7 +60,7 @@ import static org.mockito.Mockito.withSettings;
 /**
  * Base class for mock-worker integration tests.
  *
- * <p>Sets up a real {@link AbstractRequestScheduler} backed by a real
+ * <p>Sets up a real {@link RequestLifecycle} backed by a real
  * {@link EngineGrpcClient} that creates real Netty gRPC channels to
  * mock workers.  No Spring Boot context, no model loading, no GPU.
  *
@@ -60,7 +69,7 @@ import static org.mockito.Mockito.withSettings;
  *
  * <p>Architecture:
  * <pre>
- * Real AbstractRequestScheduler (test-only composition root)
+ * Real RequestLifecycle (test-only composition root)
  *   ├── Real EngineRequestCanceller
  *   │     └── Real EngineGrpcClient (real Netty channels)
  *   │           ↕  real gRPC (Netty)
@@ -81,7 +90,7 @@ public abstract class FlexLBMockTestBase {
     // ==================== Managed resources ====================
     protected MockPrefillWorker mockPrefillWorker;
     protected MockDecodeWorker mockDecodeWorker;
-    protected AbstractRequestScheduler scheduler;
+    protected RequestLifecycle scheduler;
     protected EndpointRegistry endpointRegistry;
     protected FlexlbConfig config;
     protected ConfigService configService;
@@ -292,6 +301,20 @@ public abstract class FlexLBMockTestBase {
         return MockWorkerBehavior.builder().build();
     }
 
+    protected final RequestRouteSelector createProductionRouter(ModelMetaConfig meta) {
+        return new RequestRouteSelector(
+                endpointRegistry,
+                new CostBasedPrefillStrategy(
+                        configService,
+                        endpointRegistry,
+                        mock(CacheAwareService.class),
+                        mock(CacheMetricsReporter.class)),
+                new DecodeStrategy(configService, endpointRegistry),
+                new VitStrategy(mock(VitWorkerCacheManager.class), endpointRegistry),
+                new EncoderStrategy(configService, endpointRegistry),
+                meta);
+    }
+
     protected RequestRouteSelector createRouter() {
         RequestRouteSelector fixedRouter = mock(RequestRouteSelector.class);
         when(fixedRouter.selectAndRegister(any(RequestContext.class), any()))
@@ -339,7 +362,7 @@ public abstract class FlexLBMockTestBase {
      * Submit a request with the given ID and default seq_len=128.
      */
     protected CompletableFuture<Response> submitRequest(long requestId) {
-        return scheduler.submit(createRequestContext(requestId));
+        return SchedulerTestServices.entry(scheduler).submit(createRequestContext(requestId));
     }
 
     // ==================== Internal: RequestContext construction ====================
@@ -361,7 +384,8 @@ public abstract class FlexLBMockTestBase {
      * Submit a request with the given ID and seq_len.
      */
     protected CompletableFuture<Response> submitRequest(long requestId, long seqLen) {
-        return scheduler.submit(createRequestContext(requestId, seqLen));
+        return SchedulerTestServices.entry(scheduler)
+                .submit(createRequestContext(requestId, seqLen));
     }
 
     // ==================== Helper: endpoint accessors ====================
@@ -410,6 +434,35 @@ public abstract class FlexLBMockTestBase {
 
         log.info("Additional prefill worker started: {} (grpc={})", ipPort, actualGrpcPort);
         return worker;
+    }
+
+    protected final WorkerEndpoint publishEndpoint(
+            RoleType role,
+            String ip,
+            int httpPort,
+            int grpcPort,
+            long dpRank,
+            long availableKv,
+            long totalKv) {
+        WorkerStatus status =
+                createDiscovered(role, workerGroup(dpRank), ip, httpPort, grpcPort, null);
+        WorkerStatusResponse initial = workerStatusResponse(role, dpRank, availableKv, totalKv, 1L);
+        status.lock.lock();
+        try {
+            WorkerStatusTestSupport.recordSuccessfulPoll(status, true);
+            WorkerStatus.PreparedStatus prepared =
+                    status.prepareStatus(
+                            WorkerStatusTestSupport.freezeStatusResponse(status, initial));
+            return endpointRegistry
+                    .updateEndpoint(status.routingAddress(), status, prepared)
+                    .endpoint();
+        } finally {
+            status.lock.unlock();
+        }
+    }
+
+    protected String workerGroup(long dpRank) {
+        return "test-group";
     }
 
     /**
@@ -548,7 +601,7 @@ public abstract class FlexLBMockTestBase {
                 SchedulingMetadata.of(
                         request.getRawPriority(),
                         null,
-                        config.resolveExpiresAtMs(ctx.getTiming().startedAtMs()),
+                        config.resolveExpiresAtMs(ctx.telemetry().timing().startedAtMs()),
                         config.defaultPriority()));
 
         return ctx;
@@ -614,29 +667,6 @@ public abstract class FlexLBMockTestBase {
                                 public void onCompleted() {}
                             });
                 });
-    }
-
-    private WorkerEndpoint publishEndpoint(
-            RoleType role,
-            String ip,
-            int httpPort,
-            int grpcPort,
-            long dpRank,
-            long availableKv,
-            long totalKv) {
-        WorkerStatus status = createDiscovered(role, "test-group", ip, httpPort, grpcPort, null);
-        WorkerStatusResponse initial = workerStatusResponse(role, dpRank, availableKv, totalKv, 1L);
-        status.lock.lock();
-        try {
-            WorkerStatus.PreparedStatus prepared =
-                    status.prepareStatus(
-                            WorkerStatusTestSupport.freezeStatusResponse(status, initial));
-            return endpointRegistry
-                    .updateEndpoint(status.routingAddress(), status, prepared)
-                    .endpoint();
-        } finally {
-            status.lock.unlock();
-        }
     }
 
     private static WorkerStatusResponse workerStatusResponse(

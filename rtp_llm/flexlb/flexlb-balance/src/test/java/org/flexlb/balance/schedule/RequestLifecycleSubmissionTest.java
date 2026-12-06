@@ -56,7 +56,7 @@ class RequestLifecycleSubmissionTest {
         var context = RequestProtocolTestSupport.context(config, 700L);
         Span span = mock(Span.class);
         when(span.storeInContext(any(Context.class))).thenCallRealMethod();
-        context.setTraceContext(Context.root().with(span));
+        context.telemetry().setTraceContext(Context.root().with(span));
         when(router.selectAndRegister(context, null))
                 .thenReturn(
                         SelectionResult.rejected(
@@ -64,9 +64,8 @@ class RequestLifecycleSubmissionTest {
         try {
             var result =
                     SchedulerTestServices.entry(
-                                    (AbstractRequestScheduler)
-                                            org.flexlb.balance.schedule.SchedulerTestServices
-                                                    .scheduler(owner))
+                                    org.flexlb.balance.schedule.SchedulerTestServices.scheduler(
+                                            owner))
                             .submit(context);
             assertSame(context.getFuture(), result);
             assertEquals(
@@ -99,22 +98,63 @@ class RequestLifecycleSubmissionTest {
         assertNull(context.getResponse());
     }
 
-    private static AbstractRequestScheduler owner(
+    @org.junit.jupiter.api.Test
+    void preCommitRequestDeadlineResolvesDirectlyWithoutBorrowingExecutionTracker()
+            throws Exception {
+        var config = SchedulingTestConfig.newConfig();
+        var repository = new RequestRepository();
+        var deadlineTasks = new java.util.ArrayList<Runnable>();
+        var timer =
+                new ExpirationTimer(
+                        repository,
+                        (action, delayMs) -> {
+                            deadlineTasks.add(action);
+                            return CompletableFuture.completedFuture(null);
+                        });
+        var responses = new ResponseDispatcher(1);
+        var executionTracker = mock(RouteExecutionTracker.class);
+        var lifecycle =
+                new RequestLifecycle(
+                        repository,
+                        timer,
+                        responses,
+                        executionTracker,
+                        mock(TheoryCacheHitReporter.class));
+        try {
+            var context = RequestProtocolTestSupport.context(config, 704L);
+            long deadlineMs = System.currentTimeMillis() + 25L;
+            context.setSchedulingMetadata(SchedulingMetadata.of(50, null, deadlineMs, 50));
+            var future = lifecycle.register(context, StrategyErrorType.QUEUE_TIMEOUT, () -> {});
+            assertEquals(1, deadlineTasks.size());
+            while (System.currentTimeMillis() < deadlineMs) {
+                Thread.sleep(5L);
+            }
+            deadlineTasks.getFirst().run();
+            var response = future.get(3, TimeUnit.SECONDS);
+            assertEquals(StrategyErrorType.QUEUE_TIMEOUT.getErrorCode(), response.getCode());
+            org.mockito.Mockito.verifyNoInteractions(executionTracker);
+        } finally {
+            timer.close();
+            responses.close();
+        }
+    }
+
+    private static RequestLifecycle owner(
             FlexlbConfig config, TheoryCacheHitReporter trace, RequestRouteSelector router) {
         var service = mock(ConfigService.class);
         when(service.loadBalanceConfig()).thenReturn(config);
-        return SchedulerTestSupport.create(
-                service,
-                mock(DeliveryMetricsReporter.class),
-                mock(RequestSchedulerReporter.class),
-                trace,
-                router,
-                org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
-                new CapacityNotifier());
+        return SchedulerTestServices.lifecycle(
+                SchedulerTestSupport.create(
+                        service,
+                        mock(DeliveryMetricsReporter.class),
+                        mock(RequestSchedulerReporter.class),
+                        trace,
+                        router,
+                        org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
+                        new CapacityNotifier()));
     }
 
-    private static AbstractRequestScheduler owner(
-            FlexlbConfig config, TheoryCacheHitReporter trace) {
+    private static RequestLifecycle owner(FlexlbConfig config, TheoryCacheHitReporter trace) {
         var service = mock(ConfigService.class);
         when(service.loadBalanceConfig()).thenReturn(config);
         return SchedulerTestSupport.create(

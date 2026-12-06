@@ -4,12 +4,10 @@ import org.flexlb.balance.queue.OrderedRequestQueue;
 import org.flexlb.balance.request.Request;
 import org.flexlb.balance.request.Response;
 import org.flexlb.balance.schedule.RequestContext.SelectionAttempt;
-import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.balance.strategy.RoleSelection;
 import org.flexlb.balance.strategy.SelectionResult;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.service.RoleType;
-import org.flexlb.worker.endpoint.CapacityNotifier;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
@@ -24,8 +22,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
-import static org.flexlb.balance.schedule.RequestContext.EndCause;
-import static org.flexlb.balance.schedule.RequestContext.RequestEndEvent;
 import static org.flexlb.balance.schedule.WorkerEventTestSupport.RequestEvent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -35,75 +31,45 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Shared lifecycle primitives for scheduler contract tests.
  */
 final class RequestProtocolTestSupport {
-    private RequestProtocolTestSupport() {}
+    private static final ResponseDispatcher TEST_RESPONSE_DISPATCHER = new ResponseDispatcher(1);
 
-    static void register(
-            RequestContext context,
-            String requestId,
-            long nowMs,
-            long expiresAtMs,
-            long inactivityTimeoutMs,
-            StrategyErrorType timeoutError) {
-        if (context.snapshot().requestId() != null) return;
-        if (context.getRequest() == null) {
-            context.setRequest(
-                    org.flexlb.balance.request.Request.builder().requestId(requestId).build());
-        }
-        context.setSchedulingMetadata(
-                org.flexlb.balance.schedule.SchedulingMetadata.of(
-                        context.getPriority(), null, expiresAtMs, 50));
-        var future = context.getFuture();
-        context.register(
-                context.getRequestScheduler(),
-                future instanceof ResponseCompletionExecutor.RequestFuture response
-                        ? response
-                        : null,
-                nowMs,
-                inactivityTimeoutMs,
-                timeoutError);
-        if (!(future instanceof ResponseCompletionExecutor.RequestFuture))
-            context.setFuture(future);
-    }
+    private RequestProtocolTestSupport() {}
 
     static SelectedRoute plan(RequestContext context, RequestRoute routing) {
         return new SelectedRoute(context, routing, admissionHandle(context));
     }
 
     static SelectionAttempt admissionHandle(RequestContext context) {
-        var scheduler = context.getRequestScheduler();
-        if (scheduler != null
-                && scheduler.repository != null
-                && scheduler.repository.isCurrent(context)
+        var lifecycle = SchedulerTestSupport.ownerOf(context);
+        if (lifecycle != null
+                && SchedulerTestSupport.repository(lifecycle) != null
+                && SchedulerTestSupport.repository(lifecycle).isCurrent(context)
                 && context.currentSelectionAttempt() != null) {
             return context.currentSelectionAttempt();
         }
-        if (scheduler == null) {
-            scheduler = schedulerMock();
-            SchedulerTestSupport.bindOwner(context, scheduler);
+        if (lifecycle == null) {
+            lifecycle = lifecycleMock();
+            SchedulerTestSupport.bindOwner(context, lifecycle);
         }
         if (context.getFuture() == null) {
             context.setFuture(new CompletableFuture<>());
         }
-        RequestProtocolTestSupport.register(
+        register(
                 context,
                 context.getRequestId(),
                 System.currentTimeMillis(),
                 Long.MAX_VALUE,
                 60_000L,
-                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+                StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
         if (context.currentSelectionAttempt() == null) context.beginRouteSelection();
-        var operation = context.currentSelectionAttempt();
-        return operation;
+        return context.currentSelectionAttempt();
     }
 
-    /**
-     * Isolates queue ordering from the common request protocol.
-     */
-    static AbstractRequestScheduler schedulerMock() {
+    static RequestLifecycle lifecycleMock() {
         var config = SchedulingTestConfig.newConfig();
         var service = org.mockito.Mockito.mock(org.flexlb.config.ConfigService.class);
         org.mockito.Mockito.when(service.loadBalanceConfig()).thenReturn(config);
-        var scheduler =
+        var lifecycle =
                 SchedulerTestSupport.create(
                         service,
                         org.mockito.Mockito.mock(
@@ -113,20 +79,97 @@ final class RequestProtocolTestSupport {
                         org.mockito.Mockito.mock(
                                 org.flexlb.balance.requestlog.TheoryCacheHitReporter.class));
         org.mockito.Mockito.doReturn(null)
-                .when(scheduler)
-                .submit(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
-        return scheduler;
+                .when(lifecycle)
+                .register(
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any());
+        return lifecycle;
+    }
+
+    static void register(
+            RequestContext context,
+            String requestId,
+            long nowMs,
+            long expiresAtMs,
+            long inactivityTimeoutMs,
+            StrategyErrorType timeoutError) {
+        register(
+                context,
+                requestId,
+                nowMs,
+                expiresAtMs,
+                inactivityTimeoutMs,
+                timeoutError,
+                context.getFuture());
+    }
+
+    static void register(
+            RequestContext context,
+            String requestId,
+            long nowMs,
+            long expiresAtMs,
+            long inactivityTimeoutMs,
+            StrategyErrorType timeoutError,
+            CompletableFuture<Response> future) {
+        if (context.isRegistered()) return;
+        if (context.getRequest() == null) {
+            context.setRequest(Request.builder().requestId(requestId).build());
+        }
+        context.setSchedulingMetadata(
+                SchedulingMetadata.of(context.getPriority(), null, expiresAtMs, 50));
+        var owner = SchedulerTestSupport.ownerOf(context);
+        var repo = owner == null ? null : SchedulerTestSupport.repository(owner);
+        if (repo != null && !org.mockito.Mockito.mockingDetails(repo).isMock()) {
+            var responseFuture =
+                    future instanceof ResponseDispatcher.RequestFuture rf ? rf : newTestFuture();
+            repo.register(
+                    context,
+                    owner,
+                    responseFuture,
+                    inactivityTimeoutMs,
+                    StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+            if (!(future instanceof ResponseDispatcher.RequestFuture)) {
+                ReflectionTestUtils.setField(context, "future", future);
+            }
+        } else {
+            context.register(
+                    future instanceof ResponseDispatcher.RequestFuture response ? response : null,
+                    nowMs,
+                    inactivityTimeoutMs,
+                    StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+            if (!(future instanceof ResponseDispatcher.RequestFuture)) {
+                context.setFuture(future);
+            }
+        }
+    }
+
+    static ResponseDispatcher.RequestFuture newTestFuture() {
+        var holder = new ResponseDispatcher.RequestFuture[1];
+        holder[0] =
+                new ResponseDispatcher.RequestFuture(
+                        TEST_RESPONSE_DISPATCHER,
+                        (kind, response, failure) ->
+                                switch (kind) {
+                                    case RESPONSE -> holder[0].completeOwned(response);
+                                    case FAILURE -> holder[0].completeExceptionallyOwned(failure);
+                                    case CANCELLATION -> holder[0].cancelOwned();
+                                });
+        return holder[0];
+    }
+
+    static RequestLifecycle schedulerMock() {
+        return lifecycleMock();
     }
 
     static SelectionAttempt admissionForInvocation(org.mockito.invocation.InvocationOnMock call) {
         RequestContext context = call.getArgument(0);
-        SchedulerTestSupport.bindOwner(context, (AbstractRequestScheduler) call.getMock());
+        SchedulerTestSupport.bindOwner(context, (RequestLifecycle) call.getMock());
         return admissionHandle(context);
     }
 
-    static AbstractRequestScheduler placementScheduler(SelectionAttempt operation) {
-        return (AbstractRequestScheduler)
-                ReflectionTestUtils.getField(operation.requestContext(), "requestScheduler");
+    static RequestLifecycle placementLifecycle(SelectionAttempt operation) {
+        return SchedulerTestSupport.ownerOf(operation.requestContext());
     }
 
     static RequestRoute planRouting(SelectedRoute plan) {
@@ -147,9 +190,6 @@ final class RequestProtocolTestSupport {
                 context, java.util.List.of(SelectionTestSupport.metadata(prefill, status, 0L)));
     }
 
-    /**
-     * Scheduler control-flow fixture with an explicit mock resource owner, constructed before routing.
-     */
     static RequestRoute mockSelectedRoute(
             RequestContext context, java.util.List<RoleSelection> roles) {
         var registered = new java.util.ArrayList<RoleSelection>();
@@ -158,44 +198,42 @@ final class RequestProtocolTestSupport {
                 var record = org.mockito.Mockito.mock(PrefillEndpoint.RequestRegistration.class);
                 org.mockito.Mockito.doReturn(context.getRequestId()).when(record).requestId();
                 registered.add(
-                        org.flexlb.balance.schedule.SelectionTestSupport.prefill(
+                        SelectionTestSupport.prefill(
                                 (PrefillEndpoint) role.endpoint(),
                                 role.toServerStatus(context.getRequestId()),
                                 role.computeTokens(),
                                 record));
-            } else registered.add(role);
+            } else {
+                registered.add(role);
+            }
         }
         var route =
                 org.mockito.Mockito.mock(
                         RequestRoute.class,
                         org.mockito.Mockito.withSettings()
-                                .useConstructor(context, registered)
+                                .useConstructor(
+                                        context.getRequestId(),
+                                        context.getConfig().getRequestLifecycle(),
+                                        registered)
                                 .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        SchedulerTestSupport.associateRoute(route, context);
         return route;
     }
 
-    static SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey> published(
-            RequestRoute selected, RequestRoute route) {
+    static RequestLifecycle.RouteCommitResult committed(RequestRoute selected, RequestRoute route) {
         recordPrefillReservation(selected);
-        var context = selected.ctx();
+        var context = SchedulerTestSupport.contextOf(selected);
         var operation = context.currentSelectionAttempt();
-        var publication = selected;
         long now = System.currentTimeMillis();
         synchronized (context) {
-            context.registerSelectedRoute(operation, publication);
             context.tryCommitRoute(
-                    operation,
-                    publication,
-                    SchedulerTestSupport.responseCandidate(
-                            context, RequestContext.ResponseKind.ACK),
-                    now,
-                    0L);
+                    operation, selected, now, 0L, StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
         }
-        return SelectionResult.success(publication);
+        return RequestLifecycle.RouteCommitResult.committed();
     }
 
     static boolean recordPrefillReservation(RequestRoute route) {
-        org.junit.jupiter.api.Assertions.assertNotNull(route.prefillRegistration());
+        assertNotNull(route.prefillRegistration());
         return true;
     }
 
@@ -209,17 +247,17 @@ final class RequestProtocolTestSupport {
                                                 || endpoint.getStatus()
                                                         .isAvailableForScheduling()));
         org.mockito.Mockito.lenient()
+                .when(
+                        endpoint.allowsPriority(
+                                org.mockito.ArgumentMatchers.anyInt(),
+                                org.mockito.ArgumentMatchers.anyLong()))
+                .thenReturn(true);
+        org.mockito.Mockito.lenient()
                 .when(endpoint.registrationState(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(DecodeResources.RegistrationState.NOT_REGISTERED);
         org.mockito.Mockito.lenient()
                 .when(endpoint.releaseRequest(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(true);
-        org.mockito.Mockito.lenient()
-                .when(endpoint.releaseUnconfirmedRequest(org.mockito.ArgumentMatchers.any()))
-                .thenAnswer(
-                        call ->
-                                endpoint.registrationState(call.getArgument(0))
-                                        != DecodeResources.RegistrationState.CONFIRMED);
         org.mockito.Mockito.lenient()
                 .when(
                         endpoint.tryRegisterSelection(
@@ -227,31 +265,350 @@ final class RequestProtocolTestSupport {
                                 org.mockito.ArgumentMatchers.any(),
                                 org.mockito.ArgumentMatchers.anyLong(),
                                 org.mockito.ArgumentMatchers.anyLong(),
-                                org.mockito.ArgumentMatchers.anyInt(),
-                                org.mockito.ArgumentMatchers.any()))
+                                org.mockito.ArgumentMatchers.anyInt()))
                 .thenAnswer(
-                        call -> {
-                            return new WorkerEndpoint.Registration<>(
-                                    WorkerEndpoint.RegistrationStatus.REGISTERED,
-                                    new DecodeEndpoint.RequestRegistration(
-                                            1L, call.getArgument(0)));
-                        });
+                        call ->
+                                new WorkerEndpoint.Registration<>(
+                                        WorkerEndpoint.RegistrationStatus.REGISTERED,
+                                        new DecodeEndpoint.RequestRegistration(
+                                                1L, call.getArgument(0))));
         return endpoint;
     }
 
+    static boolean publish(Publication action) {
+        action.publish();
+        return action.published();
+    }
+
+    static boolean closeRegistrationAndAwaitScheduling(RequestLifecycle lifecycle) {
+        if (!SchedulerTestSupport.repository(lifecycle).closeRegistration()) return false;
+        var scheduler = SchedulerTestServices.scheduler(lifecycle);
+        if (scheduler != null) scheduler.close();
+        return true;
+    }
+
+    static boolean closeRegistrationAndAwaitScheduling(RequestScheduler scheduler) {
+        return closeRegistrationAndAwaitScheduling(SchedulerTestSupport.lifecycle(scheduler));
+    }
+
+    static void expireInactiveRequest(
+            RequestLifecycle lifecycle, RequestContext context, long nowMs) {
+        if (context == null) return;
+        var deadline = context.deadlines().inactivity();
+        if (deadline != null) lifecycle.onDeadline(deadline, nowMs);
+        SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(lifecycle));
+    }
+
+    static void expireInactiveRequest(
+            RequestScheduler scheduler, RequestContext context, long nowMs) {
+        expireInactiveRequest(SchedulerTestSupport.lifecycle(scheduler), context, nowMs);
+    }
+
+    static SelectionAttempt beginAdmission(RequestLifecycle lifecycle, RequestContext context) {
+        return SchedulerTestSupport.claim(lifecycle, context.getRequestId(), context.getFuture());
+    }
+
+    static SelectionAttempt beginAdmission(RequestScheduler scheduler, RequestContext context) {
+        return beginAdmission(SchedulerTestSupport.lifecycle(scheduler), context);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> T field(RequestContext context, String name) {
+        return (T)
+                switch (name) {
+                    case "requestDeadline" -> context.deadlines().request();
+                    case "decisionDeadline" -> context.deadlines().visibility();
+                    case "inactivityDeadline" -> context.deadlines().inactivity();
+                    case "cancellationReason" -> context.cancellationReason();
+                    default -> ReflectionTestUtils.getField(context, name);
+                };
+    }
+
+    static boolean recordCancellation(
+            RequestLifecycle lifecycle,
+            RequestContext context,
+            CancelReason reason,
+            String detail) {
+        var error =
+                reason == CancelReason.DEADLINE_EXCEEDED
+                        ? StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED
+                        : StrategyErrorType.REQUEST_CANCELLED;
+        synchronized (context) {
+            return context.endPending(
+                            reason,
+                            reason == CancelReason.DEADLINE_EXCEEDED
+                                    ? RequestState.State.TIMED_OUT
+                                    : RequestState.State.CANCELLED,
+                            null,
+                            error,
+                            detail,
+                            System.currentTimeMillis())
+                    != null;
+        }
+    }
+
+    static RequestScheduler injectPlacementDependencies(
+            RequestLifecycle owner,
+            org.flexlb.config.ConfigService service,
+            org.flexlb.balance.strategy.RequestRouteSelector router,
+            org.flexlb.balance.metrics.DeliveryMetricsReporter reporter,
+            RequestPreemption eviction,
+            org.flexlb.worker.endpoint.CapacityNotifier availability) {
+        var config = service.loadBalanceConfig();
+        var runtime = SchedulerTestSupport.runtime(owner);
+        var previous = SchedulerTestServices.scheduler(owner);
+        if (previous != null) {
+            previous.close();
+        }
+        ReflectionTestUtils.setField(runtime, "scheduler", null);
+        RequestScheduler scheduler =
+                config.isQueue()
+                        ? org.mockito.Mockito.mock(
+                                QueuedRequestScheduler.class,
+                                org.mockito.Mockito.withSettings()
+                                        .useConstructor(
+                                                config,
+                                                owner,
+                                                runtime.requests(),
+                                                router,
+                                                eviction,
+                                                availability,
+                                                new OrderedRequestQueue(
+                                                        config.isPriorityOrdering()))
+                                        .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS))
+                        : org.mockito.Mockito.mock(
+                                DirectRequestScheduler.class,
+                                org.mockito.Mockito.withSettings()
+                                        .useConstructor(router, owner)
+                                        .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        SchedulerTestServices.bind(scheduler, owner, runtime);
+        runtime.registerScheduler(scheduler);
+        scheduler.start();
+        return scheduler;
+    }
+
+    static void close(RequestLifecycle lifecycle) {
+        close(SchedulerTestServices.scheduler(lifecycle));
+    }
+
+    static void close(RequestScheduler scheduler) {
+        if (scheduler == null) return;
+        SchedulerTestSupport.runtime(scheduler).requests().stopAccepting();
+        if (scheduler instanceof QueuedRequestScheduler queue) queue.close();
+    }
+
+    static int queuedCount(RequestScheduler scheduler) {
+        if (!(scheduler instanceof QueuedRequestScheduler queue)) return 0;
+        var lock = (ReentrantLock) ReflectionTestUtils.getField(queue, "lock");
+        lock.lock();
+        try {
+            var ordered = (OrderedRequestQueue) ReflectionTestUtils.getField(queue, "orderedQueue");
+            return ordered.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    static CompletableFuture<Response> submitForManualPlacement(
+            RequestScheduler owner, RequestContext context) {
+        return SchedulerTestSupport.lifecycle(owner)
+                .register(context, owner.schedulingTimeoutError(), () -> {});
+    }
+
+    static CompletableFuture<Response> submitForManualPlacement(
+            RequestLifecycle owner, RequestContext context) {
+        var scheduler = SchedulerTestServices.scheduler(owner);
+        var timeoutError =
+                scheduler != null
+                        ? scheduler.schedulingTimeoutError()
+                        : (context != null
+                                        && context.getConfig() != null
+                                        && context.getConfig().isQueue()
+                                ? StrategyErrorType.QUEUE_TIMEOUT
+                                : StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+        return owner.register(context, timeoutError, () -> {});
+    }
+
+    static void applyPrefillStatus(
+            RequestLifecycle lifecycle,
+            PrefillEndpoint source,
+            RoleType role,
+            PrefillEndpoint.PrefillRequestStatus status) {
+        applyPrefillStatus(
+                lifecycle,
+                SchedulerTestSupport.repository(lifecycle)
+                        .findActive(status.registration().requestId()),
+                source,
+                role,
+                status);
+    }
+
+    static void applyPrefillStatus(
+            RequestLifecycle lifecycle,
+            RequestContext context,
+            PrefillEndpoint source,
+            RoleType role,
+            PrefillEndpoint.PrefillRequestStatus status) {
+        if (context == null) return;
+        SchedulerTestServices.executionTracker(lifecycle)
+                .onWorkerRequestEvent(
+                        context,
+                        context.committedRoute(),
+                        new org.flexlb.worker.endpoint.WorkerRequestEvent(
+                                status.registration(),
+                                role,
+                                source,
+                                status.eventType(),
+                                status.errorCode(),
+                                null,
+                                System.currentTimeMillis()));
+        SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(lifecycle));
+    }
+
+    static void applyDecodeStatus(
+            RequestLifecycle lifecycle,
+            DecodeEndpoint source,
+            DecodeResources.DecodeRequestStatus status) {
+        applyDecodeStatus(
+                lifecycle,
+                SchedulerTestSupport.repository(lifecycle)
+                        .findActive(status.reservation().requestId()),
+                source,
+                status);
+    }
+
+    static void applyDecodeStatus(
+            RequestLifecycle lifecycle,
+            RequestContext context,
+            DecodeEndpoint source,
+            DecodeResources.DecodeRequestStatus status) {
+        if (context == null) return;
+        var route = context.committedRoute();
+        if (route == null || route.decodeEndpoint() != source) return;
+        var kind =
+                status.kind() == DecodeResources.DecodeRequestStatus.Kind.FINISHED
+                        ? status.errorCode() == 0L
+                                ? RequestEventType.COMPLETED
+                                : RequestEventType.FAILED
+                        : RequestEventType.ALLOCATED;
+        WorkerEventTestSupport.publish(
+                lifecycle,
+                context,
+                new RequestEvent(
+                        route,
+                        status.reservation(),
+                        RoleType.DECODE,
+                        null,
+                        kind,
+                        status.errorCode(),
+                        null,
+                        System.currentTimeMillis()));
+        SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(lifecycle));
+    }
+
+    static void expireInactivity(
+            RequestLifecycle lifecycle,
+            RequestContext context,
+            ExpirationTimer.Token exact,
+            long nowMs) {
+        lifecycle.onDeadline(exact, nowMs);
+        SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(lifecycle));
+    }
+
+    static RequestContext context(FlexlbConfig config, long requestId) {
+        Request request =
+                Request.builder().requestId(String.valueOf(requestId)).seqLen(16L).build();
+        SchedulingTestConfig.configureRequiredValues(config);
+        RequestContext context = new RequestContext(config);
+        context.setRequest(request);
+        context.setSchedulingMetadata(
+                SchedulingMetadata.of(
+                        50, null, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1), 50));
+        return context;
+    }
+
+    static void bind(RequestLifecycle lifecycle, Registered registered) {
+        SelectionAttempt admission =
+                SchedulerTestSupport.claim(
+                        lifecycle, registered.item().requestId(), registered.future());
+        try (var ignored = finishOnExit(admission)) {
+            assertNotNull(admission);
+            assertEquals(
+                    SelectionResult.Status.SUCCESS,
+                    commitRoute(lifecycle, registered.item(), publication(() -> true)));
+        }
+    }
+
     static AdmissionCompletion finishOnExit(SelectionAttempt handle) {
+        var owner = handle == null ? null : SchedulerTestSupport.ownerOf(handle.requestContext());
         return () -> {
-            if (handle != null) {
-                handle.requestContext()
-                        .getRequestScheduler()
-                        .finishSelectionWithoutCommit(handle, null);
+            if (handle != null && owner != null) {
+                owner.endSelection(handle);
             }
         };
     }
 
-    static RequestProtocolTestSupport.Publication publication(
-            java.util.function.BooleanSupplier action) {
-        return new RequestProtocolTestSupport.Publication() {
+    static SelectionResult.Status commitRoute(
+            RequestLifecycle lifecycle, RequestRoute route, Publication action) {
+        var context = SchedulerTestSupport.contextOf(route);
+        if (context == null && lifecycle != null) {
+            context = SchedulerTestSupport.repository(lifecycle).findActive(route.requestId());
+        }
+        var admission = context.currentSelectionAttempt();
+        if (admission == null || !context.canPublishRoute(admission)) {
+            return SelectionResult.Status.CLOSED;
+        }
+        Throwable failure = org.flexlb.util.Failures.run(null, action::publish);
+        boolean published = action.published();
+        boolean recorded = published && context.canPublishRoute(admission);
+        if (recorded) {
+            long nowMs = System.currentTimeMillis();
+            synchronized (context) {
+                recorded =
+                        context.tryCommitRoute(
+                                admission,
+                                route,
+                                nowMs,
+                                0L,
+                                StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+            }
+            if (recorded) {
+                SchedulerTestSupport.runtime(lifecycle)
+                        .responseDispatcher()
+                        .dispatchResponse(context.requestFuture(), route.successResponse());
+                SchedulerTestServices.executionTracker(lifecycle).onRouteCommitted(context);
+            }
+        }
+        if (!recorded) {
+            failure =
+                    org.flexlb.util.Failures.append(
+                            failure, org.flexlb.util.Failures.run(null, route::rollbackSelections));
+        }
+        org.flexlb.util.Failures.rethrow(failure, "test publication failed");
+        return recorded
+                ? SelectionResult.Status.SUCCESS
+                : context.canPublishRoute(admission)
+                        ? SelectionResult.Status.BLOCKED
+                        : SelectionResult.Status.CLOSED;
+    }
+
+    static SelectionResult.Status commitRoute(
+            RequestScheduler scheduler, RequestRoute route, Publication action) {
+        return commitRoute(SchedulerTestSupport.lifecycle(scheduler), route, action);
+    }
+
+    static SelectionResult.Status commitRoute(RequestLifecycle lifecycle, Registered registered) {
+        SelectionAttempt admission =
+                SchedulerTestSupport.claim(
+                        lifecycle, registered.item().requestId(), registered.future());
+        try (var ignored = finishOnExit(admission)) {
+            assertNotNull(admission);
+            return commitRoute(lifecycle, registered.item(), publication(() -> true));
+        }
+    }
+
+    static Publication publication(BooleanSupplier action) {
+        return new Publication() {
             private boolean published;
 
             @Override
@@ -266,450 +623,16 @@ final class RequestProtocolTestSupport {
         };
     }
 
-    static boolean publish(RequestProtocolTestSupport.Publication action) {
-        action.publish();
-        return action.published();
+    static RequestLifecycle publication(RequestScheduler scheduler) {
+        return SchedulerTestSupport.lifecycle(scheduler);
     }
 
-    static boolean closeRegistrationAndAwaitScheduling(AbstractRequestScheduler scheduler) {
-        if (!SchedulerTestSupport.repository(scheduler).closeRegistration()) {
-            return false;
-        }
-        scheduler.close();
-        return true;
+    static RequestLifecycle publication(RequestLifecycle lifecycle) {
+        return lifecycle;
     }
 
-    static void expireInactiveRequest(
-            AbstractRequestScheduler scheduler, RequestContext context, long nowMs) {
-        if (context == null) {
-            return;
-        }
-        var deadline = context.snapshot().deadlines().inactivity();
-        if (deadline != null) {
-            scheduler.onDeadline(deadline, nowMs);
-        }
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(scheduler));
-    }
-
-    static SelectionAttempt beginAdmission(
-            AbstractRequestScheduler scheduler, RequestContext context) {
-        return SchedulerTestSupport.claim(scheduler, context.getRequestId(), context.getFuture());
-    }
-
-    @SuppressWarnings("unchecked")
-    static <T> T field(RequestContext context, String name) {
-        var state = context.snapshot();
-        return (T)
-                switch (name) {
-                    case "requestDeadline" -> state.deadlines().request();
-                    case "decisionDeadline" -> state.deadlines().visibility();
-                    case "inactivityDeadline" -> state.deadlines().inactivity();
-                    case "lastWorkerStatusAtMs" ->
-                            ReflectionTestUtils.getField(context, "lastActivityAtMs");
-                    case "cancellationReason" ->
-                            state.cancellationReason() == null ? null : state.cancellationReason();
-                    default -> ReflectionTestUtils.getField(context, name);
-                };
-    }
-
-    /**
-     * Seed cancellation in state-only fixtures without exposing an internal production operation.
-     */
-    static boolean recordCancellation(
-            AbstractRequestScheduler scheduler,
-            RequestContext context,
-            CancelReason reason,
-            String detail) {
-        return context.requestCancel(
-                reason,
-                false,
-                System.currentTimeMillis(),
-                reason == CancelReason.DEADLINE_EXCEEDED
-                        ? org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED
-                        : org.flexlb.worker.endpoint.StrategyErrorType.REQUEST_CANCELLED,
-                detail,
-                null);
-    }
-
-    /**
-     * Inspect a private decision in state-only fixtures without widening the production API.
-     */
-    static <T> T inspect(
-            AbstractRequestScheduler scheduler,
-            RequestContext requestContext,
-            String decision,
-            Object... arguments) {
-        synchronized (requestContext) {
-            if (decision.equals("inactivityExpiresAtMsLocked")) {
-                return (T) Long.valueOf(requestContext.snapshot().inactivityExpiresAtMs());
-            }
-            boolean requestDecision =
-                    java.util.Arrays.stream(RequestContext.class.getDeclaredMethods())
-                            .anyMatch(method -> method.getName().equals(decision));
-            return requestDecision
-                    ? ReflectionTestUtils.invokeMethod(requestContext, decision, arguments)
-                    : ReflectionTestUtils.invokeMethod(
-                            scheduler, decision, prepend(requestContext, arguments));
-        }
-    }
-
-    static QueuedRequestScheduler publication(AbstractRequestScheduler requests) {
-        return (QueuedRequestScheduler) requests;
-    }
-
-    /**
-     * Rewire an already-bound owner only for protocol/fault-injection fixtures.
-     */
-    static AbstractRequestScheduler injectPlacementDependencies(
-            AbstractRequestScheduler owner,
-            org.flexlb.config.ConfigService service,
-            RequestRouteSelector router,
-            org.flexlb.balance.metrics.DeliveryMetricsReporter reporter,
-            org.flexlb.balance.schedule.RequestPreemption eviction,
-            CapacityNotifier availability) {
-        var config = service.loadBalanceConfig();
-        ReflectionTestUtils.setField(
-                org.flexlb.balance.schedule.SchedulerTestServices.scheduler(owner),
-                "router",
-                router);
-        if (org.flexlb.balance.schedule.SchedulerTestServices.scheduler(owner)
-                instanceof QueuedRequestScheduler queue) {
-            ReflectionTestUtils.setField(queue, "preemption", eviction);
-            ReflectionTestUtils.setField(
-                    queue,
-                    "plannerCount",
-                    Math.max(1, config.getInternalRuntime().getQueuePlannerThreads()));
-
-            var schedulingQueue = new OrderedRequestQueue(config.isPriorityOrdering());
-            ReflectionTestUtils.setField(queue, "orderedQueue", schedulingQueue);
-            ReflectionTestUtils.setField(
-                    queue,
-                    "scanBudgetMultiplier",
-                    config.queueScheduler().getScanBudgetMultiplier());
-            var oldAvailability =
-                    (CapacityNotifier) ReflectionTestUtils.getField(queue, "capacityNotifier");
-            var listener =
-                    (CapacityNotifier.Listener)
-                            ReflectionTestUtils.getField(queue, "capacityListener");
-            oldAvailability.removeListener(listener);
-            ReflectionTestUtils.setField(queue, "capacityNotifier", availability);
-            availability.addListener(listener);
-            eviction.setWakeup(() -> ReflectionTestUtils.invokeMethod(queue, "requestRun"));
-            org.mockito.Mockito.doCallRealMethod()
-                    .when(queue)
-                    .removeRequest(org.mockito.ArgumentMatchers.any());
-            SchedulerTestSupport.startScheduling(queue);
-        }
-        var scheduler = (AbstractRequestScheduler) SchedulerTestServices.scheduler(owner);
-        scheduler.start();
-        return scheduler;
-    }
-
-    static void close(AbstractRequestScheduler lifecycle) {
-        close(org.flexlb.balance.schedule.SchedulerTestServices.scheduler(lifecycle));
-    }
-
-    static void close(RequestScheduler scheduler) {
-        SchedulerTestSupport.runtime(scheduler).requests().stopAccepting();
-        if (scheduler instanceof QueuedRequestScheduler queue) {
-            queue.close();
-        }
-    }
-
-    static int queuedCount(RequestScheduler scheduler) {
-        if (!(scheduler instanceof QueuedRequestScheduler queue)) {
-            return 0;
-        }
-        var lock = (ReentrantLock) ReflectionTestUtils.getField(queue, "lock");
-        lock.lock();
-        try {
-            var ordered = (OrderedRequestQueue) ReflectionTestUtils.getField(queue, "orderedQueue");
-            return ordered.size();
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    static AbstractRequestScheduler initialize(
-            ResponseCompletionExecutor publisher,
-            RequestContext context,
-            ExpirationTimer deadlines) {
-        var config = org.mockito.Mockito.mock(org.flexlb.config.ConfigService.class);
-        org.mockito.Mockito.when(config.loadBalanceConfig()).thenReturn(context.getConfig());
-        var owner =
-                SchedulerTestSupport.create(
-                        config,
-                        org.mockito.Mockito.mock(
-                                org.flexlb.balance.metrics.DeliveryMetricsReporter.class),
-                        org.mockito.Mockito.mock(
-                                org.flexlb.balance.metrics.RequestSchedulerReporter.class),
-                        org.mockito.Mockito.mock(
-                                org.flexlb.balance.requestlog.TheoryCacheHitReporter.class));
-        org.flexlb.balance.schedule.SchedulerTestServices.setDependency(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(owner),
-                "responseCompletions",
-                publisher);
-        org.flexlb.balance.schedule.SchedulerTestServices.setDependency(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(owner),
-                "timer",
-                deadlines);
-        submitForManualPlacement(owner, context);
-        return owner;
-    }
-
-    static CompletableFuture<Response> submitForManualPlacement(
-            RequestScheduler owner, RequestContext context) {
-        return submitForManualPlacement(SchedulerTestSupport.lifecycle(owner), context);
-    }
-
-    static CompletableFuture<Response> submitForManualPlacement(
-            AbstractRequestScheduler owner, RequestContext context) {
-        // Protocol fixtures provide the initial route themselves. Later retries use the policy.
-        if (org.mockito.Mockito.mockingDetails(owner).isMock()) {
-            org.mockito.Mockito.doNothing().doCallRealMethod().when(owner).scheduleRequest(context);
-        }
-        return owner.submit(context, () -> {});
-    }
-
-    static void applyPrefillStatus(
-            AbstractRequestScheduler scheduler,
-            PrefillEndpoint source,
-            RoleType role,
-            PrefillEndpoint.PrefillRequestStatus status) {
-        applyPrefillStatus(
-                scheduler,
-                scheduler.repository.findActive(status.registration().requestId()),
-                source,
-                role,
-                status);
-    }
-
-    static void applyPrefillStatus(
-            AbstractRequestScheduler scheduler,
-            RequestContext context,
-            PrefillEndpoint source,
-            RoleType role,
-            PrefillEndpoint.PrefillRequestStatus status) {
-        if (context == null) {
-            return;
-        }
-        scheduler.onWorkerRequestEvent(
-                context.snapshot().route(),
-                new org.flexlb.worker.endpoint.WorkerRequestEvent(
-                        status.registration(),
-                        role,
-                        source,
-                        status.eventType(),
-                        status.errorCode(),
-                        null,
-                        System.currentTimeMillis()));
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(scheduler));
-    }
-
-    static void applyDecodeStatus(
-            AbstractRequestScheduler scheduler,
-            DecodeEndpoint source,
-            DecodeResources.DecodeRequestStatus status) {
-        applyDecodeStatus(
-                scheduler,
-                scheduler.repository.findActive(status.reservation().requestId()),
-                source,
-                status);
-    }
-
-    static void applyDecodeStatus(
-            AbstractRequestScheduler scheduler,
-            RequestContext context,
-            DecodeEndpoint source,
-            DecodeResources.DecodeRequestStatus status) {
-        if (context == null) {
-            return;
-        }
-        var route = context.snapshot().route();
-        if (route == null || route.decodeEndpoint() != source) {
-            return;
-        }
-        var kind =
-                status.kind() == DecodeResources.DecodeRequestStatus.Kind.TERMINAL
-                        ? status.errorCode() == 0L
-                                ? RequestEventType.COMPLETED
-                                : RequestEventType.FAILED
-                        : RequestEventType.ALLOCATED;
-        WorkerEventTestSupport.publish(
-                scheduler,
-                context,
-                new RequestEvent(
-                        route,
-                        status.reservation(),
-                        RoleType.DECODE,
-                        null,
-                        kind,
-                        status.errorCode(),
-                        null,
-                        System.currentTimeMillis()));
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(scheduler));
-    }
-
-    static void expireInactivity(
-            AbstractRequestScheduler scheduler,
-            RequestContext context,
-            ExpirationTimer.Token exact,
-            long nowMs) {
-        scheduler.onDeadline(exact, nowMs);
-        SchedulerTestSupport.awaitRequestWork(
-                org.flexlb.balance.schedule.SchedulerTestSupport.runtime(scheduler));
-    }
-
-    static RequestState.State endFixture(RequestContext context, EndCause kind, String detail) {
-        return context.endRequest(
-                        RequestEndEvent.failure(
-                                context.snapshot().route(),
-                                kind,
-                                StrategyErrorType.DISPATCH_FAILED,
-                                detail),
-                        System.currentTimeMillis(),
-                        null)
-                .endState();
-    }
-
-    static void closing(RequestRoute route) {
-        var ctx = route.ctx();
-        long now = System.currentTimeMillis();
-        RequestProtocolTestSupport.register(
-                ctx,
-                route.requestId(),
-                now,
-                now + 60_000L,
-                60_000L,
-                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
-        var admission = ctx.beginRouteSelection();
-        org.junit.jupiter.api.Assertions.assertNotNull(admission);
-        synchronized (ctx) {
-            ctx.registerSelectedRoute(admission, route);
-            ctx.tryCommitRoute(
-                    admission,
-                    route,
-                    SchedulerTestSupport.responseCandidate(ctx, RequestContext.ResponseKind.ACK),
-                    now,
-                    0L);
-        }
-        ctx.finishSelectionWithoutCommit(admission, null, now);
-        ctx.endRequest(
-                RequestContext.RequestEndEvent.failure(
-                        route,
-                        RequestContext.EndCause.ROUTE_PUBLICATION_FAILED,
-                        org.flexlb.worker.endpoint.StrategyErrorType.DISPATCH_FAILED,
-                        "test failure"),
-                now,
-                null);
-    }
-
-    static RequestContext context(FlexlbConfig config, long requestId) {
-        Request request =
-                Request.builder().requestId(String.valueOf(requestId)).seqLen(16L).build();
-        SchedulingTestConfig.configureRequiredValues(config);
-        RequestContext context = new RequestContext(config);
-        context.setRequest(request);
-
-        context.setSchedulingMetadata(
-                SchedulingMetadata.of(
-                        50, null, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1), 50));
-        return context;
-    }
-
-    static void bind(AbstractRequestScheduler lifecycle, Registered registered) {
-        SelectionAttempt admission =
-                SchedulerTestSupport.claim(
-                        lifecycle, registered.item().requestId(), registered.future());
-        try (var admissionCompletion1 = RequestProtocolTestSupport.finishOnExit(admission)) {
-            assertNotNull(admission);
-            assertTrue(
-                    (RequestProtocolTestSupport.commitRoute(
-                                    lifecycle,
-                                    registered.item(),
-                                    RequestProtocolTestSupport.publication(() -> true))
-                            == org.flexlb.balance.strategy.SelectionResult.Status.SUCCESS));
-        }
-    }
-
-    static void beginRouteResult(AbstractRequestScheduler lifecycle, Registered registered) {
+    static void beginRouteResult(RequestLifecycle lifecycle, Registered registered) {
         assertEquals(SelectionResult.Status.SUCCESS, commitRoute(lifecycle, registered));
-    }
-
-    static SelectionResult.Status commitRoute(
-            AbstractRequestScheduler lifecycle, RequestRoute route, Publication action) {
-        var admission = lifecycle.currentSelectionAttempt(route);
-        if (admission == null) return SelectionResult.Status.CLOSED;
-        Throwable failure = org.flexlb.util.Failures.run(null, action::publish);
-        boolean published = action.published();
-        boolean recorded = published && route.ctx().canPublishRoute(admission);
-        if (recorded) {
-            var context = route.ctx();
-            long nowMs = System.currentTimeMillis();
-            try (var completion =
-                    new ResponseCompletionExecutor.Registration(
-                            SchedulerTestSupport.runtime(lifecycle).responseCompletions(),
-                            context,
-                            (ResponseCompletionExecutor.RequestFuture) context.getFuture(),
-                            RequestContext.ResponseKind.ACK)) {
-                synchronized (context) {
-                    context.registerSelectedRoute(admission, route);
-                    recorded = context.tryCommitRoute(admission, route, completion, nowMs, 0L);
-                    if (recorded)
-                        completion.prepare(
-                                ResponseCompletionExecutor.RequestFuture.Completion.RESPONSE,
-                                route.successResponse(),
-                                null);
-                }
-                if (recorded) completion.publish(false);
-            }
-        }
-        if (!recorded)
-            failure =
-                    org.flexlb.util.Failures.append(
-                            failure, AbstractRequestScheduler.finishUnpublishedRoute(route, null));
-        org.flexlb.util.Failures.rethrow(failure, "test publication failed");
-        return recorded
-                ? SelectionResult.Status.SUCCESS
-                : route.ctx().canPublishRoute(admission)
-                        ? SelectionResult.Status.BLOCKED
-                        : SelectionResult.Status.CLOSED;
-    }
-
-    static SelectionResult.Status commitRoute(
-            AbstractRequestScheduler lifecycle, Registered registered) {
-        SelectionAttempt admission =
-                SchedulerTestSupport.claim(
-                        lifecycle, registered.item().requestId(), registered.future());
-        try (var admissionCompletion2 = RequestProtocolTestSupport.finishOnExit(admission)) {
-            assertNotNull(admission);
-            return RequestProtocolTestSupport.commitRoute(
-                    lifecycle,
-                    registered.item(),
-                    RequestProtocolTestSupport.publication(() -> true));
-        }
-    }
-
-    static RequestRoute claimRouteWithoutPrediction(
-            AbstractRequestScheduler scheduler, RequestRoute route, BooleanSupplier handoff) {
-        return claimRoute(scheduler, route, handoff);
-    }
-
-    static RequestRoute claimRoute(
-            AbstractRequestScheduler scheduler, RequestRoute route, BooleanSupplier handoff) {
-        if (route.ctx().snapshot().committedRoute() != null)
-            return handoff.getAsBoolean() ? route : null;
-        if (!handoff.getAsBoolean()) return null;
-        Boolean committed =
-                org.springframework.test.util.ReflectionTestUtils.invokeMethod(
-                        scheduler,
-                        "tryCommitDelivery",
-                        route,
-                        route.ctx().currentSelectionAttempt());
-        return Boolean.TRUE.equals(committed) ? route : null;
     }
 
     static void awaitGlobalCapacityWaiters(RequestScheduler scheduler, int expected)
@@ -720,17 +643,10 @@ final class RequestProtocolTestSupport {
     static void awaitCondition(BooleanSupplier condition) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
-            if (condition.getAsBoolean()) {
-                return;
-            }
+            if (condition.getAsBoolean()) return;
             Thread.sleep(1L);
         }
         assertTrue(condition.getAsBoolean(), "condition did not become true");
-    }
-
-    static void awaitGlobalCapacityWaiters(AbstractRequestScheduler scheduler, int expected)
-            throws InterruptedException {
-        awaitCondition(() -> scheduler.blockedRequestCount() == expected);
     }
 
     static void await(CountDownLatch latch) {
@@ -745,29 +661,27 @@ final class RequestProtocolTestSupport {
     }
 
     static void decodeRetired(
-            AbstractRequestScheduler scheduler,
+            RequestLifecycle lifecycle,
             RequestContext context,
             DecodeEndpoint source,
             DecodeEndpoint.RequestRegistration reservation) {
-        var route = context.snapshot().route();
-        if (route == null || route.decodeEndpoint() != source) {
-            return;
-        }
+        var route = context.committedRoute();
+        if (route == null || route.decodeEndpoint() != source) return;
         WorkerEventTestSupport.publish(
-                scheduler,
+                lifecycle,
                 context,
-                new WorkerEventTestSupport.RequestEvent(
+                new RequestEvent(
                         route,
                         reservation,
                         RoleType.DECODE,
                         route.decodeEndpoint(),
-                        org.flexlb.worker.endpoint.RequestEventType.ENDPOINT_CLOSED,
+                        RequestEventType.ENDPOINT_CLOSED,
                         0L,
                         "Decode endpoint generation retired",
                         System.currentTimeMillis()));
     }
 
-    static <T> T awaitResult(java.util.concurrent.CompletableFuture<T> future) {
+    static <T> T awaitResult(CompletableFuture<T> future) {
         try {
             return future.get(5L, TimeUnit.SECONDS);
         } catch (Exception failure) {
@@ -779,74 +693,69 @@ final class RequestProtocolTestSupport {
             RequestContext context, SelectionAttempt selecting, RequestRoute route) {
         synchronized (context) {
             if (!context.canPublishRoute(selecting)) return false;
-            context.registerSelectedRoute(selecting, route);
-            long nowMs = context.snapshot().updatedAtMs();
             return context.tryCommitRoute(
                     selecting,
                     route,
-                    SchedulerTestSupport.responseCandidate(
-                            context, RequestContext.ResponseKind.ACK),
-                    nowMs,
-                    0L);
+                    System.currentTimeMillis(),
+                    0L,
+                    StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
         }
-    }
-
-    private static void run(Runnable continuation) {
-        if (continuation != null) {
-            continuation.run();
-        }
-    }
-
-    private static Object[] prepend(RequestContext context, Object[] arguments) {
-        Object[] all = new Object[arguments.length + 1];
-        all[0] = context;
-        System.arraycopy(arguments, 0, all, 1, arguments.length);
-        return all;
     }
 
     /**
-     * Keeps a selected route with its placement operation and closes any unfinished attempt when
-     * the fixture exits.
+     * Scoped test handle holding an unpublished route and rolling back its registrations on close.
      */
     static final class SelectedRoute implements AutoCloseable {
         final RequestContext context;
         final RequestRoute route;
+        private final RequestLifecycle owner;
         private SelectionAttempt operation;
 
         SelectedRoute(RequestContext context, RequestRoute route, SelectionAttempt operation) {
             this.context = context;
             this.route = route;
             this.operation = operation;
+            this.owner = operation == null ? null : placementLifecycle(operation);
         }
 
         @Override
         public void close() {
             var finishing = operation;
             operation = null;
-            if (finishing == null) return;
-            var failure =
-                    AbstractRequestScheduler.finishUnpublishedRoute(
-                            context.snapshot().route() == route ? null : route, finishing);
-            if (failure != null) placementScheduler(finishing).recordRequestFailure(failure);
+            if (finishing == null || owner == null) return;
+            Throwable failure =
+                    context.committedRoute() == route
+                            ? null
+                            : org.flexlb.util.Failures.run(null, route::rollbackSelections);
+            var rollbackError =
+                    failure == null
+                            ? null
+                            : Response.buildErrorResponse(
+                                    StrategyErrorType.DISPATCH_FAILED, "route rollback failed");
+            failure =
+                    org.flexlb.util.Failures.run(
+                            failure, () -> owner.endSelection(finishing, rollbackError));
+            if (failure != null) owner.recordFailure(failure);
         }
     }
 
-    /**
-     * Releases the test admission scope after its controlled operation finishes.
-     */
     interface AdmissionCompletion extends AutoCloseable {
         @Override
         void close();
     }
 
-    /**
-     * Runs a test route publication and retains whether the publication succeeded.
-     */
     interface Publication {
         boolean published();
 
         void publish();
     }
 
-    record Registered(RequestRoute item, CompletableFuture<Response> future) {}
+    /**
+     * Pairs a registered test route with its response future for lifecycle assertions.
+     */
+    record Registered(RequestRoute item, CompletableFuture<Response> future) {
+        RequestContext context() {
+            return SchedulerTestSupport.contextOf(item);
+        }
+    }
 }

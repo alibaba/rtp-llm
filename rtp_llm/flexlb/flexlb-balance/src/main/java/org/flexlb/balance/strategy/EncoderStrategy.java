@@ -8,7 +8,6 @@ import org.flexlb.util.Failures;
 import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.EncoderEndpoint;
 import org.flexlb.worker.endpoint.EndpointRegistry;
-import org.flexlb.worker.endpoint.WorkerAdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.springframework.stereotype.Component;
 
@@ -32,10 +31,6 @@ public class EncoderStrategy
         this.endpoints = Objects.requireNonNull(endpoints);
         this.maxRequests =
                 config.loadBalanceConfig().getRouter().getRoles().getEncoder().getMaxRequests();
-    }
-
-    public WorkerAdmissionCapacity requestCapacity(EncoderEndpoint endpoint) {
-        return endpoint.requestCapacity(maxRequests);
     }
 
     @Override

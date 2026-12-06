@@ -17,7 +17,7 @@ import org.flexlb.api.protocol.FlexlbScheduleProtocol.FlexlbScheduleResponsePB;
 import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.config.ConfigService;
 import org.flexlb.master.MasterStatusService;
 import org.junit.jupiter.api.Test;
@@ -78,16 +78,17 @@ class FlexlbGrpcDrainTest {
                 {"requestLifecycle":{"inactivityTimeoutMs": 60000},
                  "grpcServer":{"shutdownQuietPeriodMs":100}}
                 """));
-        var routes = mock(org.flexlb.balance.schedule.AbstractRequestScheduler.class);
+        var routes = mock(org.flexlb.balance.schedule.RequestLifecycle.class);
         var success = new Response();
         success.setSuccess(true);
         success.setCode(200);
-        when(routes.submit(any())).thenReturn(CompletableFuture.completedFuture(success));
+        when(routes.register(any(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(success));
         var service =
                 FlexlbServiceTestSupport.create(
                         routes,
                         org.flexlb.balance.schedule.SchedulerTestSupport.repository(
-                                mock(AbstractRequestScheduler.class)),
+                                mock(RequestLifecycle.class)),
                         mock(MasterStatusService.class),
                         mock(ApiMetricsReporter.class),
                         mock(FlexlbGrpcForwarder.class),
@@ -150,7 +151,7 @@ class FlexlbGrpcDrainTest {
             assertTrue(drainer.isAlive());
             resume.countDown();
             assertTrue(pending.get(3, TimeUnit.SECONDS).getSuccess());
-            verify(routes, times(1)).submit(any());
+            verify(routes, times(1)).register(any(), any(), any());
             drainer.join(3000);
             assertFalse(drainer.isAlive());
         } finally {

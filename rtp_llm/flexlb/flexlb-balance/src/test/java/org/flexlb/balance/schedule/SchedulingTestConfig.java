@@ -38,7 +38,7 @@ public final class SchedulingTestConfig {
                             context.getRequest().getRawPriority(),
                             null,
                             context.getConfig()
-                                    .resolveExpiresAtMs(context.getTiming().startedAtMs()),
+                                    .resolveExpiresAtMs(context.telemetry().timing().startedAtMs()),
                             50));
         }
         // Production selection always supplies Prefill; state-only fixtures may omit its behavior.
@@ -94,8 +94,10 @@ public final class SchedulingTestConfig {
             roles.add(
                     org.flexlb.balance.schedule.SelectionTestSupport.decode(
                             (DecodeEndpoint) fixtureWorker(decodeEndpoint), decode, reservation));
-        RequestRoute selected = new RequestRoute(context, roles);
-
+        RequestRoute selected =
+                new RequestRoute(
+                        context.getRequestId(), context.getConfig().getRequestLifecycle(), roles);
+        SchedulerTestSupport.associateRoute(selected, context);
         return selected;
     }
 
@@ -108,7 +110,7 @@ public final class SchedulingTestConfig {
 
     public static org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity capacity(
             FlexlbConfig config) {
-        return new SchedulerConfiguration().decodeAdmissionCapacity(configService(config));
+        return org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity.fromConfig(config);
     }
 
     public static org.flexlb.config.ConfigService configService(FlexlbConfig config) {
@@ -117,16 +119,20 @@ public final class SchedulingTestConfig {
         return service;
     }
 
-    public static org.flexlb.balance.schedule.DecodePreemptionPlanner.DecodePreemptionDecision
-            planDecode(
-                    org.flexlb.balance.request.Request request,
-                    int priority,
-                    org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity capacity,
-                    org.flexlb.worker.endpoint.DecodeResources.ResourceSnapshot snapshot,
-                    PreemptionConfig preemption,
-                    java.util.Map<String, String> failures) {
-        return new org.flexlb.balance.schedule.DecodePreemptionPlanner()
-                .planDecode(request, priority, capacity, snapshot, preemption, failures);
+    public static java.util.List<String> plannedPreemptionRequestIds(
+            org.flexlb.balance.request.Request request,
+            int priority,
+            org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity capacity,
+            org.flexlb.worker.endpoint.DecodeResources.ResourceSnapshot snapshot,
+            PreemptionConfig preemption,
+            java.util.Map<String, String> failures) {
+        var proposal =
+                new org.flexlb.balance.schedule.DecodePreemptionPlanner()
+                        .planDecode(request, priority, capacity, snapshot, preemption, failures)
+                        .proposal();
+        return proposal == null
+                ? null
+                : proposal.requestsToPreempt().stream().map(v -> v.requestId()).toList();
     }
 
     public static FlexlbConfig newConfig() {

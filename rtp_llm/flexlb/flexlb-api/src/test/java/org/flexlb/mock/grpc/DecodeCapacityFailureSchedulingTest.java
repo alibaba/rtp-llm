@@ -1,14 +1,7 @@
 package org.flexlb.mock.grpc;
 
 import org.flexlb.balance.schedule.CancelReason;
-import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
-import org.flexlb.balance.strategy.DecodeStrategy;
-import org.flexlb.balance.strategy.EncoderStrategy;
 import org.flexlb.balance.strategy.RequestRouteSelector;
-import org.flexlb.balance.strategy.VitStrategy;
-import org.flexlb.cache.VitWorkerCacheManager;
-import org.flexlb.cache.match.CacheAwareService;
-import org.flexlb.cache.metrics.CacheMetricsReporter;
 import org.flexlb.config.service.ModelMetaConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.mock.FlexLBMockTestBase;
@@ -39,21 +32,7 @@ class DecodeCapacityFailureSchedulingTest extends FlexLBMockTestBase {
         ModelMetaConfig meta = mock(ModelMetaConfig.class);
         when(meta.requiredRoles()).thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL));
         when(meta.getServiceRoutes()).thenReturn(List.of());
-        return new RequestRouteSelector(
-                endpointRegistry,
-                new CostBasedPrefillStrategy(
-                        configService,
-                        endpointRegistry,
-                        mock(CacheAwareService.class),
-                        mock(CacheMetricsReporter.class)),
-                new DecodeStrategy(
-                        configService,
-                        new org.flexlb.balance.schedule.SchedulerConfiguration()
-                                .decodeAdmissionCapacity(configService),
-                        endpointRegistry),
-                new VitStrategy(mock(VitWorkerCacheManager.class), endpointRegistry),
-                new EncoderStrategy(configService, endpointRegistry),
-                meta);
+        return createProductionRouter(meta);
     }
 
     @Test
@@ -119,7 +98,8 @@ class DecodeCapacityFailureSchedulingTest extends FlexLBMockTestBase {
         context.setSchedulingMetadata(
                 org.flexlb.balance.schedule.SchedulingMetadata.of(
                         0, null, System.currentTimeMillis() + 2000L, config.defaultPriority()));
-        var future = scheduler.submit(context);
+        var future =
+                org.flexlb.balance.schedule.SchedulerTestServices.entry(scheduler).submit(context);
         awaitBlocked();
         var expired = future.get(5, TimeUnit.SECONDS);
         assertFalse(expired.isSuccess());

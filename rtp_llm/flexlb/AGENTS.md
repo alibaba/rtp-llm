@@ -63,15 +63,15 @@ modules. `mock-framework/` builds its own test reactor.
 架构设计文档在 [docs/architecture/](docs/architecture/00-overview.md)（稳态架构文档，
 描述当前代码长什么样；架构变了必须同步更新）：
 
-| 文档                                                                                          | 内容                                                 |
-| --------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| [00-overview](docs/architecture/00-overview.md)                                               | 模块划分、技术栈、请求主链路、核心不变量             |
-| [01-routing-and-balancing](docs/architecture/01-routing-and-balancing.md)                     | Router / LoadBalancer、角色多阶段路由、回滚、策略    |
-| [02-queue-scheduling](docs/architecture/02-queue-scheduling.md)                               | PriorityScheduler / WorkerBatcher 调度、请求生命周期 |
-| [03-resource-management](docs/architecture/03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留        |
-| [04-worker-sync-and-cache](docs/architecture/04-worker-sync-and-cache.md)                     | Worker 状态同步、KV cache 索引                       |
-| [05-lifecycle-and-consistency](docs/architecture/05-lifecycle-and-consistency.md)             | 优雅上下线 Hook、ZooKeeper 主选举                    |
-| [06-configuration-and-observability](docs/architecture/06-configuration-and-observability.md) | 环境变量配置、HTTP 端点、监控指标                    |
+| 文档                                                                                          | 内容                                                   |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [00-overview](docs/architecture/00-overview.md)                                               | 模块划分、技术栈、请求主链路、核心不变量               |
+| [01-routing-and-balancing](docs/architecture/01-routing-and-balancing.md)                     | RequestRouteSelector、角色多阶段路由、回滚与策略       |
+| [02-queue-scheduling](docs/architecture/02-queue-scheduling.md)                               | QueuedRequestScheduler / RouteDispatcher、请求生命周期 |
+| [03-resource-management](docs/architecture/03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留          |
+| [04-worker-sync-and-cache](docs/architecture/04-worker-sync-and-cache.md)                     | Worker 状态同步、KV cache 索引                         |
+| [05-lifecycle-and-consistency](docs/architecture/05-lifecycle-and-consistency.md)             | 优雅上下线 Hook、ZooKeeper 主选举                      |
+| [06-configuration-and-observability](docs/architecture/06-configuration-and-observability.md) | 环境变量配置、HTTP 端点、监控指标                      |
 
 ## Build Commands
 
@@ -90,8 +90,11 @@ modules. `mock-framework/` builds its own test reactor.
 # Full build with tests
 ./mvnw clean install
 
-# Run all tests
+# Run all tests (includes selection-performance and route-performance)
 ./mvnw test
+
+# Run all FlexLB and mock-framework Java tests
+./mvnw -f mock-framework/pom.xml test -pl java/protocol,java/metrics,java/engine,java/frontend,java/master,java/zookeeper -am
 
 # Run tests for a specific module
 ./mvnw test -pl flexlb-balance -am
@@ -204,6 +207,7 @@ python3 tools/order_java_members.py --apply
 - 测试类结构镜像源码结构（如 `DefaultRouterTest` 对应 `DefaultRouter`）。
 - Mock 外部依赖（gRPC 客户端、cache manager、config service）。
 - 重点覆盖：路由逻辑、策略选择、错误处理、回滚行为。
+- 完整单测必须执行标准 `test` phase（`./mvnw test` / `./mvnw -f mock-framework/pom.xml test`），不得通过 `surefire:test@default-test` 跳过 `selection-performance` 和 `route-performance`。
 
 ## Important Reminders
 

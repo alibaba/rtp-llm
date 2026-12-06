@@ -6,10 +6,12 @@ import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Request;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.EngineRequestCanceller;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestSchedulerTestRuntime;
+import org.flexlb.balance.schedule.RouteExecutionTracker;
+import org.flexlb.balance.schedule.SchedulerTestServices;
 import org.flexlb.balance.schedule.SchedulingMetadata;
 import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.balance.strategy.SelectionResult;
@@ -48,36 +50,44 @@ import static org.mockito.Mockito.when;
 class SchedulingShutdownTest {
     @Test
     void drainsIngressBeforeClosingSchedulingOnce() {
-        var scheduling = mock(AbstractRequestScheduler.class);
+        var scheduler = mock(org.flexlb.balance.schedule.RequestScheduler.class);
+        var scheduling = mock(RequestLifecycle.class);
         var grpc = mock(FlexlbGrpcServer.class);
-        var application = application(scheduling, grpc);
+        var application = application(scheduler, scheduling, grpc);
         application.offline();
         application.offline();
-        var order = inOrder(grpc, scheduling);
+        var order = inOrder(grpc, scheduler, scheduling);
+        order.verify(scheduler).checkShutdownThread();
         order.verify(scheduling).checkShutdownThread();
         order.verify(grpc).drain();
-        order.verify(scheduling).stopAndCancelRequests();
-        verify(scheduling).stopAndCancelRequests();
+        order.verify(scheduler).close();
+        order.verify(scheduling).cancelActiveRequestsOnShutdown();
+        verify(scheduler).close();
+        verify(scheduling).cancelActiveRequestsOnShutdown();
     }
 
     @Test
     void reportsSchedulingShutdownFailure() {
-        var scheduling = mock(AbstractRequestScheduler.class);
+        var scheduler = mock(org.flexlb.balance.schedule.RequestScheduler.class);
+        var scheduling = mock(RequestLifecycle.class);
         var failure = new IllegalStateException("scheduling cleanup failed");
-        doThrow(failure).when(scheduling).stopAndCancelRequests();
+        doThrow(failure).when(scheduling).cancelActiveRequestsOnShutdown();
         assertSame(
                 failure,
                 assertThrows(
                         IllegalStateException.class,
-                        () -> application(scheduling, mock(FlexlbGrpcServer.class)).offline()));
+                        () ->
+                                application(scheduler, scheduling, mock(FlexlbGrpcServer.class))
+                                        .offline()));
     }
 
     @Test
     void rejectsUnsafeShutdownBeforeWaitingForApplicationMonitor() throws Exception {
-        var scheduling = mock(AbstractRequestScheduler.class);
+        var scheduler = mock(org.flexlb.balance.schedule.RequestScheduler.class);
+        var scheduling = mock(RequestLifecycle.class);
         var grpc = mock(FlexlbGrpcServer.class);
         doThrow(new IllegalStateException("owned callback")).when(scheduling).checkShutdownThread();
-        var application = application(scheduling, grpc);
+        var application = application(scheduler, scheduling, grpc);
         synchronized (application) {
             java.util.concurrent.CompletableFuture.runAsync(
                             () -> assertThrows(IllegalStateException.class, application::offline))
@@ -106,7 +116,11 @@ class SchedulingShutdownTest {
                         mock(DeliveryMetricsReporter.class),
                         mock(RequestSchedulerReporter.class),
                         engine)) {
-            var application = application(runtime.scheduler(), grpc);
+            var application =
+                    application(
+                            runtime.scheduler(),
+                            SchedulerTestServices.lifecycle(runtime.scheduler()),
+                            grpc);
             var router = mock(RequestRouteSelector.class);
             var enteringOffline = new CountDownLatch(1);
             var shutdownOutcome = new CompletableFuture<Throwable>();
@@ -129,7 +143,7 @@ class SchedulingShutdownTest {
             request.setSchedulingMetadata(SchedulingMetadata.of(50, null, Long.MAX_VALUE, 50));
 
             synchronized (application) {
-                runtime.entry().submit(request);
+                SchedulerTestServices.entry(runtime.scheduler()).submit(request);
                 assertTrue(
                         enteringOffline.await(3, TimeUnit.SECONDS), "Selection must call offline");
                 var failure =
@@ -143,19 +157,24 @@ class SchedulingShutdownTest {
     }
 
     private static ApplicationLifecycle application(
-            AbstractRequestScheduler scheduling, FlexlbGrpcServer grpc) {
+            org.flexlb.balance.schedule.RequestScheduler scheduler,
+            RequestLifecycle scheduling,
+            FlexlbGrpcServer grpc) {
+        var tracker = SchedulerTestServices.executionTracker(scheduling);
         return new ApplicationLifecycle(
                 mock(MasterStatusService.class),
                 grpc,
                 mock(ApiMetricsReporter.class),
                 new MockEnvironment(),
                 new ApplicationWarmupState(),
+                scheduler,
                 scheduling,
+                tracker != null ? tracker : mock(RouteExecutionTracker.class),
                 mock(org.flexlb.balance.schedule.RequestRepository.class),
                 mock(java.util.concurrent.ExecutorService.class),
                 mock(org.flexlb.balance.schedule.ExpirationTimer.class),
                 mock(org.flexlb.balance.schedule.EngineRequestCanceller.class),
-                mock(org.flexlb.balance.schedule.ResponseCompletionExecutor.class),
+                mock(org.flexlb.balance.schedule.ResponseDispatcher.class),
                 mock(org.flexlb.worker.endpoint.EndpointRegistry.class),
                 0L);
     }

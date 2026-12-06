@@ -48,8 +48,8 @@ class LocalSyncCacheMatchProviderTest {
 
         provider.onAddressUpdate(
                 List.of(
-                        new org.flexlb.worker.status.WorkerHost(
-                                "10.0.0.1", 8080, 8081, 8085, "", "")));
+                        new org.flexlb.worker.rpc.WorkerHost(
+                                "10.0.0.1", 8080, 8081, 8085, 8081, "", "", "", 0, 1)));
 
         verify(kvCacheManager).removeStaleEngineCaches(List.of("10.0.0.1:8080"));
     }

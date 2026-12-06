@@ -177,7 +177,7 @@ public class DeliveryMetricsReporter implements org.flexlb.worker.endpoint.Endpo
     // ==================== Queue metrics ====================
 
     /**
-     * Report one Prefill ownership snapshot using the existing per-worker series.
+     * Report one Prefill in-flight registration snapshot using the existing per-worker series.
      */
     private void reportPrefillInflight(
             String engineIp, int locallyOwnedRequests, long maxObservedAgeMs) {

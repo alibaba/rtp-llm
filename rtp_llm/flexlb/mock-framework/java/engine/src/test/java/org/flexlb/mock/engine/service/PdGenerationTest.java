@@ -666,7 +666,7 @@ class PdGenerationTest {
     @Test void sampledLengthIsStableAcrossRoundWidths() throws Exception {
         var compute = ComputeModel.fromJson(new ObjectMapper().readTree("""
             {"forward":{"expression":"1"},"output":{"mean_tokens":10,"stddev_percent":20,"seed":42}}
-            """));
+            """), Map.of());
         int expected = compute.decodeOutputLimit("77", 3, 20, false);
         for (int width : new int[]{1, 4}) {
             try (var p = node("prefill", 16, 1);

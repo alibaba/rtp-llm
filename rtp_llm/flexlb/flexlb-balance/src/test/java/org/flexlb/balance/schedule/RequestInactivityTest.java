@@ -26,104 +26,120 @@ class RequestInactivityTest {
             names = {"PREFILL", "DECODE"})
     void matchingActivityRenewsInactivityWithoutChangingRoute(RoleType role) {
         var context = context();
-        var route = context.snapshot().route();
-        var previous = context.snapshot().deadlines().inactivity();
+        var route = context.committedRoute();
+        var previous = context.deadlines().inactivity();
         org.junit.jupiter.api.Assertions.assertFalse(
-                WorkerEventTestSupport.record(
+                WorkerEventTestSupport.applyWorkerEvent(
                         context,
+                        route,
                         event(
-                                route,
-                                role,
-                                org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
-                                1500L)));
-        assertEquals(2500L, context.snapshot().inactivityExpiresAtMs());
-        assertSame(route, context.snapshot().route());
-        assertSame(previous, context.snapshot().deadlines().inactivity());
-        assertEquals(RequestContext.Phase.OPEN, context.snapshot().phase());
+                                        route,
+                                        role,
+                                        org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
+                                        1500L)
+                                .workerEvent()));
+        assertEquals(2500L, context.activeExecution().inactivityExpiresAtMs());
+        assertSame(route, context.committedRoute());
+        assertSame(previous, context.deadlines().inactivity());
+        assertEquals(RequestContext.Phase.OPEN, context.phase());
     }
 
     @Test
     void obsoleteRouteAndDecodeReservationCannotRenewInactivity() {
         var context = context();
-        var before = context.snapshot();
+        var route = context.committedRoute();
+        long beforeInactivity = context.activeExecution().inactivityExpiresAtMs();
+        var beforeDeadlines = context.deadlines();
         var oldRoute = mock(RequestRoute.class);
-        when(oldRoute.ctx()).thenReturn(context);
         org.junit.jupiter.api.Assertions.assertFalse(
-                WorkerEventTestSupport.record(
+                WorkerEventTestSupport.applyWorkerEvent(
                         context,
+                        oldRoute,
                         event(
-                                oldRoute,
-                                RoleType.PREFILL,
-                                org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
-                                1500L)));
-        var route = before.route();
+                                        oldRoute,
+                                        RoleType.PREFILL,
+                                        org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
+                                        1500L)
+                                .workerEvent()));
         org.junit.jupiter.api.Assertions.assertFalse(
-                WorkerEventTestSupport.record(
+                WorkerEventTestSupport.applyWorkerEvent(
                         context,
+                        route,
                         new WorkerEventTestSupport.RequestEvent(
-                                route,
-                                new DecodeEndpoint.RequestRegistration(1L, "request"),
-                                RoleType.DECODE,
-                                null,
-                                org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
-                                0L,
-                                null,
-                                1500L)));
-        assertEquals(before, context.snapshot());
+                                        route,
+                                        new DecodeEndpoint.RequestRegistration(1L, "request"),
+                                        RoleType.DECODE,
+                                        null,
+                                        org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
+                                        0L,
+                                        null,
+                                        1500L)
+                                .workerEvent()));
+        assertEquals(beforeInactivity, context.activeExecution().inactivityExpiresAtMs());
+        assertSame(beforeDeadlines, context.deadlines());
     }
 
     @Test
     void onlyCompletedPrefillStartsDecodeHandoffDeadline() {
         var context = context();
-        var route = context.snapshot().route();
-        assertNull(context.snapshot().deadlines().visibility());
-        WorkerEventTestSupport.record(
+        var route = context.committedRoute();
+        assertNull(context.deadlines().visibility());
+        WorkerEventTestSupport.applyWorkerEvent(
                 context,
+                route,
                 event(
-                        route,
-                        RoleType.PREFILL,
-                        org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
-                        1200L));
-        assertNull(context.snapshot().deadlines().visibility());
-        WorkerEventTestSupport.record(
+                                route,
+                                RoleType.PREFILL,
+                                org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
+                                1200L)
+                        .workerEvent());
+        assertNull(context.deadlines().visibility());
+        WorkerEventTestSupport.applyWorkerEvent(
                 context,
+                route,
                 event(
-                        route,
-                        RoleType.PREFILL,
-                        org.flexlb.worker.endpoint.RequestEventType.COMPLETED,
-                        1500L));
-        assertEquals(11500L, context.snapshot().deadlines().visibility().atMs());
-        WorkerEventTestSupport.record(
+                                route,
+                                RoleType.PREFILL,
+                                org.flexlb.worker.endpoint.RequestEventType.COMPLETED,
+                                1500L)
+                        .workerEvent());
+        assertEquals(11500L, context.deadlines().visibility().atMs());
+        WorkerEventTestSupport.applyWorkerEvent(
                 context,
+                route,
                 event(
-                        route,
-                        RoleType.DECODE,
-                        org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
-                        1600L));
-        assertNull(context.snapshot().deadlines().visibility());
-        assertEquals(2600L, context.snapshot().inactivityExpiresAtMs());
+                                route,
+                                RoleType.DECODE,
+                                org.flexlb.worker.endpoint.RequestEventType.ACTIVE,
+                                1600L)
+                        .workerEvent());
+        assertNull(context.deadlines().visibility());
+        assertEquals(2600L, context.activeExecution().inactivityExpiresAtMs());
     }
 
     @Test
     void inactivityCancelsUnreleasedRoleAfterSuccessfulCompletion() {
         var context = context();
-        var route = context.snapshot().route();
-        WorkerEventTestSupport.record(
+        var route = context.committedRoute();
+        WorkerEventTestSupport.applyWorkerEvent(
                 context,
+                route,
                 event(
-                        route,
-                        RoleType.DECODE,
-                        org.flexlb.worker.endpoint.RequestEventType.COMPLETED,
-                        1500L));
-        var completed = context.snapshot();
-        context.recordCleanupProgress(route, false, true, true, 1500L);
-        org.junit.jupiter.api.Assertions.assertTrue(context.snapshot().notificationsDone());
-        context.recordDeadline(context.snapshot().deadlines().inactivity(), 2500L, null);
-        assertSame(completed.endState(), context.snapshot().endState());
-        org.junit.jupiter.api.Assertions.assertNotNull(context.snapshot().cancellationReason());
-        org.junit.jupiter.api.Assertions.assertFalse(context.snapshot().notificationsDone());
-        org.junit.jupiter.api.Assertions.assertFalse(
-                context.snapshot().prefillWorkerReleaseConfirmed());
+                                route,
+                                RoleType.DECODE,
+                                org.flexlb.worker.endpoint.RequestEventType.COMPLETED,
+                                1500L)
+                        .workerEvent());
+        var completedState = context.activeExecution().endState();
+        synchronized (context) {
+            var execution = context.activeExecution();
+            execution.markInactivityTimeout("request inactive", 2500L);
+            context.refreshDeadlines();
+        }
+        assertSame(completedState, context.activeExecution().endState());
+        org.junit.jupiter.api.Assertions.assertNotNull(context.cancellationReason());
+        org.junit.jupiter.api.Assertions.assertTrue(context.activeExecution().needsEngineCancel());
+        org.junit.jupiter.api.Assertions.assertFalse(context.isRemoteReleased(route));
     }
 
     private static RequestContext context() {
@@ -147,7 +163,8 @@ class RequestInactivityTest {
         when(prefillRegistration.requestId()).thenReturn("request");
         var route =
                 new RequestRoute(
-                        context,
+                        context.getRequestId(),
+                        context.getConfig().getRequestLifecycle(),
                         java.util.List.of(
                                 org.flexlb.balance.strategy.RoleSelection.prefill(
                                         prefill,
@@ -161,18 +178,16 @@ class RequestInactivityTest {
                                         new DecodeEndpoint.RequestRegistration(1L, "request"))));
         var selecting = context.beginRouteSelection();
         synchronized (context) {
-            context.registerSelectedRoute(selecting, route);
             org.junit.jupiter.api.Assertions.assertTrue(
                     context.tryCommitRoute(
                             selecting,
                             route,
-                            SchedulerTestSupport.responseCandidate(
-                                    context, RequestContext.ResponseKind.ACK),
                             1000L,
-                            0L));
+                            0L,
+                            StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED));
         }
         assertNull(context.currentSelectionAttempt());
-        org.junit.jupiter.api.Assertions.assertNotNull(context.snapshot().responseForFuture());
+        org.junit.jupiter.api.Assertions.assertNotNull(context.committedRoute());
         return context;
     }
 

@@ -139,23 +139,6 @@ class GrpcChannelPoolTest {
     }
 
     @Test
-    void replacesExpectedChannel() {
-        ManagedChannel firstChannel = mock(ManagedChannel.class);
-        ManagedChannel secondChannel = mock(ManagedChannel.class);
-        AtomicInteger created = new AtomicInteger();
-        GrpcChannelPool<String> pool =
-                new GrpcChannelPool<>(
-                        ignored -> created.getAndIncrement() == 0 ? firstChannel : secondChannel);
-        GrpcChannelPool.PooledChannel first = pool.getOrCreate("target");
-
-        GrpcChannelPool.PooledChannel replacement = pool.replace("target", first);
-
-        assertSame(secondChannel, replacement.getChannel());
-        assertSame(replacement, pool.getOrCreate("target"));
-        verify(firstChannel).shutdown();
-    }
-
-    @Test
     void boundedShutdownForcesChannelThatDoesNotTerminate() throws InterruptedException {
         ManagedChannel channel = mock(ManagedChannel.class);
         when(channel.awaitTermination(1, TimeUnit.SECONDS)).thenReturn(false);

@@ -6,7 +6,6 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.EndpointTestSupport;
-import org.flexlb.worker.endpoint.StrategyErrorType;
 import org.flexlb.worker.status.TaskInfo;
 import org.flexlb.worker.status.TaskPhase;
 import org.flexlb.worker.status.WorkerStatusResponse;
@@ -65,9 +64,7 @@ class DefaultRequestPreemptionTest {
     void cancelAckDoesNotCompleteWaitAndLowerPriorityCannotTakeReleasedResources() {
         try (var f = new Fixture()) {
             assertTrue(f.preemption.start(f.selection, f.endpoint, f.acquired::set));
-            assertNotNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(
-                            f.request, "currentResourceWait"));
+            assertNotNull(currentResourceWait(f.request));
             verify(f.victimScheduler).cancel(f.victim, CancelReason.PRIORITY_PREEMPTED);
             f.runChecks();
             assertNull(f.acquired.get());
@@ -81,9 +78,7 @@ class DefaultRequestPreemptionTest {
             f.endpoint.rollbackSelection(c);
             f.runChecks();
             assertNotNull(f.acquired.get());
-            assertNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(
-                            f.request, "currentResourceWait"));
+            assertNull(currentResourceWait(f.request));
             assertTrue(f.preemption.isIdle());
             assertEquals(1, f.endpoint.selectionSnapshot().usage().occupiedRequests());
         }
@@ -94,16 +89,12 @@ class DefaultRequestPreemptionTest {
         try (var f = new Fixture()) {
             assertTrue(f.preemption.start(f.selection, f.endpoint, f.acquired::set));
             assertTrue(
-                    f.request.requestCancel(
+                    RequestProtocolTestSupport.recordCancellation(
+                            SchedulerTestSupport.ownerOf(f.request),
+                            f.request,
                             CancelReason.CLIENT_CANCELLED,
-                            false,
-                            System.currentTimeMillis(),
-                            StrategyErrorType.REQUEST_CANCELLED,
-                            "cancelled",
-                            null));
-            assertNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(
-                            f.request, "currentResourceWait"));
+                            "cancelled"));
+            assertNull(currentResourceWait(f.request));
             f.releaseWorker();
             assertNotNull(f.register("b", 20));
             f.runChecks();
@@ -136,9 +127,7 @@ class DefaultRequestPreemptionTest {
             assertTrue(f.preemption.isIdle());
             f.runChecks();
             assertEquals(1, completions.get(), "late checks must not resume twice");
-            assertNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(
-                            f.request, "currentResourceWait"));
+            assertNull(currentResourceWait(f.request));
         }
     }
 
@@ -147,12 +136,22 @@ class DefaultRequestPreemptionTest {
         try (var f = new Fixture()) {
             f.preemption.start(f.selection, f.endpoint, f.acquired::set);
             f.preemption.stopAdmission();
-            assertNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(
-                            f.request, "currentResourceWait"));
+            assertNull(currentResourceWait(f.request));
             f.runChecks();
             assertTrue(f.preemption.isIdle());
             assertEquals(1, f.endpoint.selectionSnapshot().usage().occupiedRequests());
+        }
+    }
+
+    private static DecodeEndpoint.ResourceWait currentResourceWait(RequestContext request) {
+        synchronized (request) {
+            var stage =
+                    org.springframework.test.util.ReflectionTestUtils.getField(request, "stage");
+            return stage != null && "Pending".equals(stage.getClass().getSimpleName())
+                    ? (DecodeEndpoint.ResourceWait)
+                            org.springframework.test.util.ReflectionTestUtils.getField(
+                                    stage, "resourceWait")
+                    : null;
         }
     }
 
@@ -161,14 +160,14 @@ class DefaultRequestPreemptionTest {
      */
     private static final class Fixture implements AutoCloseable {
         private final RequestRepository repository = mock(RequestRepository.class);
-        private final AbstractRequestScheduler victimScheduler =
-                mock(AbstractRequestScheduler.class);
+        private final RequestLifecycle victimScheduler = mock(RequestLifecycle.class);
         private final RequestContext victim = mock(RequestContext.class);
         private final DecodeResources.AdmissionCapacity capacity =
-                new DecodeResources.AdmissionCapacity(1, 100);
+                new DecodeResources.AdmissionCapacity(1, 100, 0);
         private final DecodeEndpoint endpoint =
                 EndpointTestSupport.decode(
-                        EndpointTestSupport.workerStatus(RoleType.DECODE, "127.0.0.1", 8000, 8001));
+                        EndpointTestSupport.workerStatus(RoleType.DECODE, "127.0.0.1", 8000, 8001),
+                        capacity);
         private final RequestContext request;
         private final RequestContext.SelectionAttempt selection;
         private final DefaultRequestPreemption preemption;
@@ -188,13 +187,11 @@ class DefaultRequestPreemptionTest {
             task.setPhase(TaskPhase.RUNNING);
             update(Map.of("victim", task));
             var route = mock(RequestRoute.class);
-            var snapshot = mock(RequestContext.Snapshot.class);
-            when(victim.snapshot()).thenReturn(snapshot);
-            when(snapshot.route()).thenReturn(route);
-            when(victim.getRequestScheduler()).thenReturn(victimScheduler);
+            when(victim.committedRoute()).thenReturn(route);
             when(route.decodeEndpoint()).thenReturn(endpoint);
             when(route.decodeRegistration()).thenReturn(victimRegistration);
             doReturn(victim).when(repository).findActive("victim");
+            doReturn(victimScheduler).when(repository).ownerOf(victim);
             request = RequestProtocolTestSupport.context(config, 99001L);
             request.setSchedulingMetadata(SchedulingMetadata.of(90, null, Long.MAX_VALUE, 50));
             selection = RequestProtocolTestSupport.admissionHandle(request);
@@ -203,7 +200,6 @@ class DefaultRequestPreemptionTest {
                             repository,
                             mock(org.flexlb.balance.metrics.RequestSchedulerReporter.class),
                             SchedulingTestConfig.configService(config),
-                            capacity,
                             new DecodePreemptionPlanner());
         }
 
@@ -216,7 +212,7 @@ class DefaultRequestPreemptionTest {
                         .rollbackSelection(acquired.get().registration());
             preemption.close();
             EndpointTestSupport.closeAndWait(endpoint);
-            RequestProtocolTestSupport.close(request.getRequestScheduler());
+            RequestProtocolTestSupport.close(SchedulerTestSupport.ownerOf(request));
         }
 
         private void runChecks() {
@@ -224,8 +220,7 @@ class DefaultRequestPreemptionTest {
         }
 
         private DecodeEndpoint.RequestRegistration register(String id, int priority) {
-            return endpoint.tryRegisterSelection(
-                            id, endpoint.selectionSnapshot(), 10, 10, priority, capacity)
+            return endpoint.tryRegisterSelection(id, endpoint.selectionSnapshot(), 10, 10, priority)
                     .value();
         }
 

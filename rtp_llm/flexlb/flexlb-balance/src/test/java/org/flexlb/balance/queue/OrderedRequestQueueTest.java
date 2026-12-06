@@ -2,10 +2,14 @@ package org.flexlb.balance.queue;
 
 import org.flexlb.balance.schedule.RequestContext;
 import org.flexlb.balance.schedule.SchedulingTestConfig;
+import org.flexlb.config.service.RoleType;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -203,6 +207,48 @@ class OrderedRequestQueueTest {
         assertEquals(List.of(next), queue.scanForPlanningCandidates(1, 1, candidate -> true));
     }
 
+    @Test
+    void checkingDecodePriorityAcrossGroupsStaysCheapWhenOneGroupBacksUp() {
+        var groups = IntStream.range(0, 32).mapToObj(i -> "group-" + i).toList();
+        var queue = new OrderedRequestQueue(true);
+        var saturatedGroup = new SchedulingQueue.WaitScope(RoleType.DECODE, groups.getFirst());
+        int[] expectedPriorities = new int[groups.size()];
+        Arrays.fill(expectedPriorities, Integer.MIN_VALUE);
+        expectedPriorities[0] = 90;
+        for (int i = 2; i < groups.size(); i += 2) {
+            var request = entry(10);
+            queue.add(request);
+            queue.park(request, new SchedulingQueue.WaitScope(RoleType.DECODE, groups.get(i)));
+            expectedPriorities[i] = 10;
+        }
+
+        for (int i = 0; i < 128; i++) addHighPriorityWaiter(queue, saturatedGroup);
+        long shallowNanos = medianDecodePrioritySweepNanos(queue, groups, expectedPriorities);
+        for (int i = 128; i < 32_768; i++) addHighPriorityWaiter(queue, saturatedGroup);
+        long deepNanos = medianDecodePrioritySweepNanos(queue, groups, expectedPriorities);
+
+        // The scheduler checks these groups under one lock. Allow timer noise and an 8x
+        // slowdown for 256x more waiters in a single group.
+        long budgetNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), 8 * shallowNanos);
+        assertTrue(
+                deepNanos <= budgetNanos,
+                () ->
+                        "32 Decode group checks with 128 vs 32768 waiters: "
+                                + TimeUnit.NANOSECONDS.toMicros(shallowNanos)
+                                + " vs "
+                                + TimeUnit.NANOSECONDS.toMicros(deepNanos)
+                                + " us; budget "
+                                + TimeUnit.NANOSECONDS.toMicros(budgetNanos)
+                                + " us");
+    }
+
+    private static void addHighPriorityWaiter(
+            OrderedRequestQueue queue, SchedulingQueue.WaitScope scope) {
+        var request = entry(90);
+        queue.add(request);
+        queue.park(request, scope);
+    }
+
     private static RequestContext entry(int priority) {
         var context = new RequestContext(ENTRY_CONFIG);
         context.setRequest(org.flexlb.balance.request.Request.builder().build());
@@ -211,5 +257,26 @@ class OrderedRequestQueueTest {
                         priority, null, Long.MAX_VALUE, 50));
 
         return context;
+    }
+
+    private static long medianDecodePrioritySweepNanos(
+            OrderedRequestQueue queue, List<String> groups, int[] expectedPriorities) {
+        long[] samples = new long[9];
+        // The first pass warms the same lookups that the second pass measures.
+        for (int pass = 0; pass < 2; pass++) {
+            for (int sample = 0; sample < samples.length; sample++) {
+                long start = System.nanoTime();
+                for (int i = 0; i < groups.size(); i++) {
+                    int priority =
+                            queue.highestParkedPriority(
+                                    new SchedulingQueue.WaitScope(RoleType.DECODE, groups.get(i)),
+                                    waiter -> !waiter.isResponseDone());
+                    assertEquals(expectedPriorities[i], priority);
+                }
+                samples[sample] = System.nanoTime() - start;
+            }
+        }
+        Arrays.sort(samples);
+        return samples[samples.length / 2];
     }
 }

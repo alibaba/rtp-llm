@@ -10,8 +10,8 @@ import org.flexlb.config.service.RoleType;
 import org.flexlb.config.service.ServiceRoute;
 import org.flexlb.util.discovery.DiscoveryEndpoint;
 import org.flexlb.worker.cache.KvCacheGroupMode;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.Collection;

@@ -98,13 +98,6 @@ public class ConfigService {
         return currentFlexlbConfig.get();
     }
 
-    /**
-     * DSV4 compatibility alias retained for existing integrations.
-     */
-    public ServiceRoute loadModelServiceConfig() {
-        return modelServiceConfig();
-    }
-
     public ServiceRoute modelServiceConfig() {
         return currentModelServiceConfig.get();
     }

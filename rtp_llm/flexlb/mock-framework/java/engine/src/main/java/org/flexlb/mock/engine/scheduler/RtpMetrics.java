@@ -148,8 +148,6 @@ public final class RtpMetrics {
 
     public List<Collector.MetricFamilySamples> collect() { return MetricTags.collect(registry, tags); }
 
-    public String scrape() { return MetricTags.scrape(registry, tags); }
-
     void schedulerRound(int waiting, int running) {
         boolean active = waiting > 0 || running > 0;
         if (active || schedulingActive) {
@@ -228,11 +226,6 @@ public final class RtpMetrics {
         events.observe("rtp_llm_stream_cache_device_reuse_length", reused);
         events.observe("rtp_llm_kv_cache_match_to_ready_latency_us", elapsedNanos / 1000.0,
             Map.of("load_attempted", "false"));
-    }
-
-    void stepCompleted(StepStats step) {
-        stepCompleted(step, Map.of(0, new TokenCounts(prefill ? step.computed() : 0, prefill ? step.input() : 0,
-            prefill ? 0 : step.acceptedTokens(), prefill ? step.computed() : step.acceptedTokens())));
     }
 
     void stepCompleted(StepStats step, Map<Integer, TokenCounts> byPriority) {

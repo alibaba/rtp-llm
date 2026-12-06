@@ -38,9 +38,6 @@ class EndpointRegistrationTest {
     void eachEndpointRollsBackOnlyItsExactUncommittedRegistration(
             org.flexlb.config.service.RoleType role) {
         var status = EndpointTestSupport.workerStatus(role, "127.0.0.1", 8001, 8002);
-        var repository =
-                org.flexlb.balance.schedule.SchedulerTestSupport.repository(
-                        EndpointTestSupport.noopEventSink());
         var notifications = org.mockito.Mockito.mock(CapacityNotifier.class);
         WorkerEndpoint endpoint;
         java.util.function.Function<String, WorkerEndpoint.RequestRegistration> register;
@@ -57,17 +54,16 @@ class EndpointRegistrationTest {
                                         .value();
             }
             case DECODE -> {
-                var decode = new DecodeEndpoint(status, notifications);
+                var decode =
+                        new DecodeEndpoint(
+                                status,
+                                new DecodeResources.AdmissionCapacity(4, 100, 0),
+                                notifications);
                 endpoint = decode;
                 register =
                         id ->
                                 decode.tryRegisterSelection(
-                                                id,
-                                                decode.selectionSnapshot(),
-                                                10,
-                                                10,
-                                                50,
-                                                new DecodeResources.AdmissionCapacity(4, 100))
+                                                id, decode.selectionSnapshot(), 10, 10, 50)
                                         .value();
             }
             case ENCODER -> {
@@ -98,7 +94,8 @@ class EndpointRegistrationTest {
             org.junit.jupiter.api.Assertions.assertNotNull(replacement);
             org.junit.jupiter.api.Assertions.assertFalse(rollback.rollbackSelection(original));
             org.junit.jupiter.api.Assertions.assertTrue(rollback.rollbackSelection(replacement));
-            org.mockito.Mockito.verifyNoInteractions(notifications);
+            org.mockito.Mockito.verify(notifications, org.mockito.Mockito.times(2))
+                    .notifyChanged(endpoint);
         } finally {
             EndpointTestSupport.closeAndWait(endpoint);
         }

@@ -9,7 +9,6 @@ import org.flexlb.config.cache.LocalSyncCacheMatchingConfig;
 import org.flexlb.config.loading.ConfigSchemaVersion;
 import org.flexlb.config.master.ConsistencyConfig;
 import org.flexlb.config.master.NoConsistencyConfig;
-import org.flexlb.config.master.ZookeeperConsistencyConfig;
 import org.flexlb.config.monitoring.ObservabilityConfig;
 import org.flexlb.config.routing.OptimizerRuntimeConfig;
 import org.flexlb.config.routing.RoutingConfig;
@@ -72,11 +71,6 @@ public final class FlexlbConfig {
             return kvcm;
         }
         throw new IllegalStateException("KVCM cache matching configuration is not active");
-    }
-
-    @JsonIgnore
-    public boolean isConsistencyEnabled() {
-        return consistency instanceof ZookeeperConsistencyConfig;
     }
 
     @JsonIgnore

@@ -269,13 +269,13 @@ class ServiceMetricsReporterTest {
         Request request =
                 Request.builder().seqLen(512L).cacheKeyBlockSize(1024L).blockSize(2048L).build();
         context.setRequest(request);
-        context.setRequestMessageBytes(8192L);
+        context.telemetry().setRequestMessageBytes(8192L);
 
         apiReporter.reportRequestPayload(
                 false,
                 request.getSeqLen(),
                 request.getCacheKeyBlockSize(),
-                context.getRequestMessageBytes());
+                context.telemetry().requestMessageBytes());
 
         FlexMetricTags expectedTags = FlexMetricTags.of("success", "false");
         verify(monitor).report(MetricConstant.REQUEST_SEQ_LEN, expectedTags, 512.0);
@@ -1255,7 +1255,8 @@ class ServiceMetricsReporterTest {
     private void reportBalance(RequestContext data) {
         var response = data.getResponse();
         apiReporter.reportBalancingService(
-                response.getCode(), System.currentTimeMillis() - data.getTiming().startedAtMs());
+                response.getCode(),
+                System.currentTimeMillis() - data.telemetry().timing().startedAtMs());
         for (var selected : response.getServerStatus()) {
             if (selected == null || selected.getRole() == null) continue;
             schedulerReporter.reportSelectionResult(

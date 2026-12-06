@@ -32,6 +32,7 @@ class WorkerEndpointCloseTest {
         var endpoint =
                 new DecodeEndpoint(
                         EndpointTestSupport.workerStatus(RoleType.DECODE, "10.0.0.1", 8080, 8081),
+                        new DecodeResources.AdmissionCapacity(2, 100, 0),
                         notifier);
         var status = new WorkerStatusResponse();
         status.setTotalKvCacheTokens(1000L);
@@ -39,13 +40,7 @@ class WorkerEndpointCloseTest {
         EndpointTestSupport.applyStatus(endpoint, status).run();
         for (var id : java.util.List.of("first", "second")) {
             var registration =
-                    endpoint.tryRegisterSelection(
-                                    id,
-                                    endpoint.selectionSnapshot(),
-                                    10,
-                                    10,
-                                    1,
-                                    new DecodeResources.AdmissionCapacity(2, 100))
+                    endpoint.tryRegisterSelection(id, endpoint.selectionSnapshot(), 10, 10, 1)
                             .value();
             assertNotNull(registration);
             endpoint.confirmSelection(

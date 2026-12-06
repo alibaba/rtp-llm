@@ -34,16 +34,15 @@ public enum StrategyErrorType {
     // on persistent errors such as OOM or input-too-long.
     WORKER_EXECUTION_FAILED(8513, false),
     // Auto-TPM: plan retries exhausted purely by optimistic-concurrency conflicts
-    // (VERSION_MISMATCH / eviction CONFLICT on every attempt, design doc 16.3).
+    // (VERSION_MISMATCH / preemption CONFLICT on every attempt, design doc 16.3).
     // Distinct from NO_AVAILABLE_WORKER, which still covers capacity shortage.
     SCHEDULER_PLAN_CONFLICT(8515, false),
     // Returned only before scheduler admission; the same request may run on another node.
     NOT_MASTER(8517, false),
     // Rejected before registration: retry on another scheduler, not the stopping node.
     SCHEDULER_UNAVAILABLE(8518, true),
-    // Auto-TPM request selected for preemption terminal: an already-admitted request was cancelled
-    // by
-    // a strictly higher-priority admission attempt.
+    // Auto-TPM request cancelled by preemption: an already-admitted request was cancelled by a
+    // strictly higher-priority admission attempt.
     PRIORITY_PREEMPTED(8429, false),
     // Auto-TPM incoming rejection caused by a proven priority blocker.  The
     // typed AdmissionRejectReason distinguishes higher- and same-priority.

@@ -106,7 +106,7 @@ class SchedulerRequestWorkTest {
             assertTrue(later.await(5, TimeUnit.SECONDS));
             SchedulerTestSupport.closeRequestWork(executor);
             org.junit.jupiter.api.Assertions.assertDoesNotThrow(
-                    executor.scheduling()::throwIfRequestFailed);
+                    executor.executionTracker()::throwIfFailed);
         } finally {
             close(executor);
         }
@@ -265,7 +265,7 @@ class SchedulerRequestWorkTest {
     private static RequestContext requestContext(long requestId) {
         FlexlbConfig config = SchedulingTestConfig.newConfig();
         RequestContext context = RequestProtocolTestSupport.context(config, requestId);
-        var owner = org.mockito.Mockito.mock(AbstractRequestScheduler.class);
+        var owner = org.mockito.Mockito.mock(RequestLifecycle.class);
         SchedulerTestSupport.bindOwner(context, owner);
         return context;
     }

@@ -7,7 +7,6 @@ import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
-import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.EndpointCleanupTestSupport;
 import org.flexlb.worker.endpoint.EndpointTestSupport;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
@@ -39,7 +38,7 @@ import static org.mockito.Mockito.when;
  */
 class EndpointCleanupOwnershipTest {
     private FlexlbConfig config;
-    private AbstractRequestScheduler registry;
+    private RequestLifecycle registry;
 
     @BeforeEach
     void setup() {
@@ -75,7 +74,10 @@ class EndpointCleanupOwnershipTest {
                         .map(context -> context.getRequestId())
                         .collect(java.util.stream.Collectors.toSet());
         long id = 7001L;
-        registry.submit(RequestProtocolTestSupport.context(config, id), () -> {});
+        registry.register(
+                RequestProtocolTestSupport.context(config, id),
+                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED,
+                () -> {});
         var endpoint =
                 EndpointTestSupport.decode(
                         createDiscovered(RoleType.DECODE, null, "127.0.0.1", 8080, 8081, null));
@@ -157,8 +159,7 @@ class EndpointCleanupOwnershipTest {
                                                 endpoint.selectionSnapshot(),
                                                 200L,
                                                 350L,
-                                                50,
-                                                new DecodeResources.AdmissionCapacity(100, 100));
+                                                50);
                                 assertEquals(
                                         WorkerEndpoint.RegistrationStatus.ALREADY_REGISTERED,
                                         acquired.status());
@@ -181,7 +182,8 @@ class EndpointCleanupOwnershipTest {
                                 ::retainsIdentity));
         assertDecodeLedger(endpoint, 1, 0, 200L, 350L);
 
-        RequestContext requestContext = registry.repository.findActive(String.valueOf(id));
+        RequestContext requestContext =
+                SchedulerTestSupport.repository(registry).findActive(String.valueOf(id));
         registry.cancel(String.valueOf(id), CancelReason.CLIENT_CANCELLED);
         assertEquals(
                 0,
@@ -195,7 +197,7 @@ class EndpointCleanupOwnershipTest {
                         .getRequestState(requestContext.getRequestId());
         assertTrue(
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(registry)
-                        .removeExactTerminal(
+                        .removeExactArchived(
                                 org.flexlb.balance.schedule.SchedulerTestSupport
                                         .requestRecordForArchive(registry, retiredRecord1),
                                 Long.MAX_VALUE));
@@ -219,7 +221,10 @@ class EndpointCleanupOwnershipTest {
     @Test
     void confirmedRecordIsRetainedUntilExactTerminalRecordRemoval() {
         long id = 7005L;
-        registry.submit(RequestProtocolTestSupport.context(config, id), () -> {});
+        registry.register(
+                RequestProtocolTestSupport.context(config, id),
+                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED,
+                () -> {});
         var endpoint =
                 EndpointTestSupport.decode(
                         createDiscovered(RoleType.DECODE, null, "127.0.0.1", 8080, 8081, null));
@@ -232,7 +237,8 @@ class EndpointCleanupOwnershipTest {
                         org.flexlb.balance.schedule.SchedulerTestSupport.repository(registry)
                                 ::retainsIdentity));
         assertDecodeLedger(endpoint, 0, 1, 0L, 0L);
-        RequestContext original = registry.repository.findActive(String.valueOf(id));
+        RequestContext original =
+                SchedulerTestSupport.repository(registry).findActive(String.valueOf(id));
         registry.cancel(String.valueOf(id), CancelReason.CLIENT_CANCELLED);
         assertEquals(
                 0,
@@ -246,15 +252,18 @@ class EndpointCleanupOwnershipTest {
                         .getRequestState(original.getRequestId());
         assertTrue(
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(registry)
-                        .removeExactTerminal(
+                        .removeExactArchived(
                                 org.flexlb.balance.schedule.SchedulerTestSupport
                                         .requestRecordForArchive(registry, retiredRecord3),
                                 Long.MAX_VALUE));
 
-        registry.submit(RequestProtocolTestSupport.context(config, id), () -> {});
+        registry.register(
+                RequestProtocolTestSupport.context(config, id),
+                org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED,
+                () -> {});
         assertFalse(
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(registry)
-                        .removeExactTerminal(
+                        .removeExactArchived(
                                 org.flexlb.balance.schedule.SchedulerTestSupport
                                         .requestRecordForArchive(registry, retiredRecord3),
                                 Long.MAX_VALUE));
@@ -271,7 +280,7 @@ class EndpointCleanupOwnershipTest {
         registry.cancel(String.valueOf(id), CancelReason.CLIENT_CANCELLED);
         assertTrue(
                 org.flexlb.balance.schedule.SchedulerTestSupport.repository(registry)
-                        .removeExactTerminal(
+                        .removeExactArchived(
                                 org.flexlb.balance.schedule.SchedulerTestSupport
                                         .requestRecordForArchive(
                                                 registry,
@@ -408,8 +417,11 @@ class EndpointCleanupOwnershipTest {
                     executor.submit(
                             () -> {
                                 await(checkedAbsent);
-                                registry.submit(
-                                        RequestProtocolTestSupport.context(config, id), () -> {});
+                                registry.register(
+                                        RequestProtocolTestSupport.context(config, id),
+                                        org.flexlb.worker.endpoint.StrategyErrorType
+                                                .SCHEDULING_DEADLINE_EXCEEDED,
+                                        () -> {});
                                 registered.countDown();
                                 await(swept);
                                 return acquire.get();

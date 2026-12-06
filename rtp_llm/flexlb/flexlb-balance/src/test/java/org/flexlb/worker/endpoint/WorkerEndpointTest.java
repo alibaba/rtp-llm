@@ -71,7 +71,7 @@ class WorkerEndpointTest {
         WorkerStatus liveStatus = endpoint.getStatus();
         assertSame(status, liveStatus);
         assertTrue(liveStatus.pollHealth().reportedAlive());
-        assertEquals(42L, (long) liveStatus.getAvailableConcurrency());
+        assertEquals(42L, (long) liveStatus.committedEngineObservation().availableConcurrency());
         assertEquals(3L, liveStatus.getDpRank());
     }
 
@@ -117,15 +117,16 @@ class WorkerEndpointTest {
         }
         assertEquals(RoleType.DECODE, status.getRole());
         assertTrue(status.pollHealth().reportedAlive());
-        assertEquals(8L, (long) status.getAvailableConcurrency());
-        assertEquals(25.0, status.getStepLatencyMs(), 0.001);
-        assertEquals(100L, status.getIterateCount());
-        assertEquals(4L, status.getDpSize());
+        var fields = status.committedEngineObservation();
+        assertEquals(8L, (long) fields.availableConcurrency());
+        assertEquals(25.0, fields.stepLatencyMs(), 0.001);
+        assertEquals(100L, fields.iterateCount());
+        assertEquals(4L, fields.dpSize());
         assertEquals(2L, status.getTpSize());
         assertEquals(1L, status.getDpRank());
-        assertEquals(131072L, status.getMaxSeqLen());
-        assertEquals(262144L, status.getMaxBatchTokensSize());
-        assertEquals(10000L, status.committedEngineObservation().availableKvCacheTokens());
+        assertEquals(131072L, fields.maxSeqLen());
+        assertEquals(262144L, fields.maxBatchTokensSize());
+        assertEquals(10000L, fields.availableKvCacheTokens());
         assertEquals(5L, status.appliedStatusCursor().statusVersion());
         assertEquals(3L, status.appliedStatusCursor().latestFinishedTaskVersion());
     }

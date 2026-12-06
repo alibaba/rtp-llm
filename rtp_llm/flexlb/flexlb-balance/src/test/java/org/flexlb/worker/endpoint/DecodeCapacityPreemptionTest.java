@@ -1,8 +1,7 @@
 package org.flexlb.worker.endpoint;
 
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
-import org.flexlb.balance.schedule.DecodePreemptionPlanner.DecodePreemptionPlan;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestRepository;
 import org.flexlb.balance.schedule.RequestRoute;
 import org.flexlb.balance.schedule.SchedulingTestConfig;
@@ -34,12 +33,11 @@ class DecodeCapacityPreemptionTest {
         var endpoint =
                 new DecodeEndpoint(
                         EndpointTestSupport.workerStatus(RoleType.DECODE, "10.0.0.1", 8080, 8081),
+                        new DecodeResources.AdmissionCapacity(1, 100, 0),
                         notifier);
         updateCapacity(endpoint, 1000);
-        var capacity = new DecodeResources.AdmissionCapacity(1, 100);
         var first =
-                endpoint.tryRegisterSelection(
-                                "first", endpoint.selectionSnapshot(), 100, 100, 10, capacity)
+                endpoint.tryRegisterSelection("first", endpoint.selectionSnapshot(), 100, 100, 10)
                         .value();
         assertNotNull(first);
         var notifications = new java.util.concurrent.atomic.AtomicInteger();
@@ -57,8 +55,7 @@ class DecodeCapacityPreemptionTest {
                                             endpoint.selectionSnapshot(),
                                             100,
                                             100,
-                                            20,
-                                            capacity)
+                                            20)
                                     .status());
                 };
         notifier.addListener(listener);
@@ -94,8 +91,10 @@ class DecodeCapacityPreemptionTest {
             long nextHard,
             long nextExpected,
             boolean admitted) {
-        var endpoint = endpoint(available);
-        var capacity = new DecodeResources.AdmissionCapacity(requestLimit, kvPercent);
+        var endpoint =
+                endpoint(
+                        available,
+                        new DecodeResources.AdmissionCapacity(requestLimit, kvPercent, 0));
         try {
             var first =
                     endpoint.tryRegisterSelection(
@@ -103,19 +102,13 @@ class DecodeCapacityPreemptionTest {
                                     endpoint.selectionSnapshot(),
                                     firstHard,
                                     firstExpected,
-                                    10,
-                                    capacity)
+                                    10)
                             .value();
             assertNotNull(first);
             var before = endpoint.selectionSnapshot().usage();
             var result =
                     endpoint.tryRegisterSelection(
-                            "next",
-                            endpoint.selectionSnapshot(),
-                            nextHard,
-                            nextExpected,
-                            20,
-                            capacity);
+                            "next", endpoint.selectionSnapshot(), nextHard, nextExpected, 20);
             assertEquals(
                     admitted
                             ? WorkerEndpoint.RegistrationStatus.REGISTERED
@@ -137,12 +130,11 @@ class DecodeCapacityPreemptionTest {
 
     @org.junit.jupiter.api.Test
     void duplicateAndOldIdentityReleaseCannotFreeReplacementCapacity() {
-        var endpoint = endpoint(1000);
-        var capacity = new DecodeResources.AdmissionCapacity(1, 100);
+        var endpoint = endpoint(1000, new DecodeResources.AdmissionCapacity(1, 100, 0));
         try {
             var first =
                     endpoint.tryRegisterSelection(
-                                    "same", endpoint.selectionSnapshot(), 100, 200, 10, capacity)
+                                    "same", endpoint.selectionSnapshot(), 100, 200, 10)
                             .value();
             assertNotNull(first);
             assertFalse(
@@ -153,7 +145,7 @@ class DecodeCapacityPreemptionTest {
             assertFalse(endpoint.releaseRequest(first));
             var replacement =
                     endpoint.tryRegisterSelection(
-                                    "same", endpoint.selectionSnapshot(), 200, 300, 10, capacity)
+                                    "same", endpoint.selectionSnapshot(), 200, 300, 10)
                             .value();
             assertNotNull(replacement);
             var before = endpoint.selectionSnapshot();
@@ -168,12 +160,11 @@ class DecodeCapacityPreemptionTest {
 
     @org.junit.jupiter.api.Test
     void workerReportsDetermineConfirmedRequestSlots() {
-        var endpoint = endpoint(1000);
-        var capacity = new DecodeResources.AdmissionCapacity(2, 100);
+        var endpoint = endpoint(1000, new DecodeResources.AdmissionCapacity(2, 100, 0));
         try {
             var local =
                     endpoint.tryRegisterSelection(
-                                    "local", endpoint.selectionSnapshot(), 100, 200, 10, capacity)
+                                    "local", endpoint.selectionSnapshot(), 100, 200, 10)
                             .value();
             assertNotNull(local);
             reportRunning(endpoint, "local", 900);
@@ -199,11 +190,10 @@ class DecodeCapacityPreemptionTest {
 
     @org.junit.jupiter.api.Test
     void cancellationPlanDoesNotReserveCapacityForIncomingRequest() {
-        var endpoint = endpoint(500L);
-        var policy = new DecodeResources.AdmissionCapacity(1L, 100L);
+        var policy = new DecodeResources.AdmissionCapacity(1L, 100L, 0L);
+        var endpoint = endpoint(500L, policy);
         var a =
-                endpoint.tryRegisterSelection(
-                                "1", endpoint.selectionSnapshot(), 100, 100, 30, policy)
+                endpoint.tryRegisterSelection("1", endpoint.selectionSnapshot(), 100, 100, 30)
                         .value();
         assertNotNull(a);
         var task = new org.flexlb.worker.status.TaskInfo();
@@ -215,46 +205,40 @@ class DecodeCapacityPreemptionTest {
         status.setAvailableKvCacheTokens(500L);
         status.setRunningTaskInfo(java.util.Map.of("1", task));
         EndpointTestSupport.applyStatus(endpoint, status).run();
-        var proposal = plan(endpoint, 100, 100, policy, PreemptionStage.DECODE_ENGINE_OWNED);
-        assertEquals(
-                List.of("1"),
-                proposal.requestsToPreempt().stream().map(v -> v.requestId()).toList());
+        var requestIds = plan(endpoint, 100, 100, policy, PreemptionStage.DECODE_ENGINE_OWNED);
+        assertEquals(List.of("1"), requestIds);
         assertEquals(
                 WorkerEndpoint.RegistrationStatus.CAPACITY_FULL,
-                endpoint.tryRegisterSelection(
-                                "b", endpoint.selectionSnapshot(), 100, 100, 70, policy)
+                endpoint.tryRegisterSelection("b", endpoint.selectionSnapshot(), 100, 100, 70)
                         .status());
         assertTrue(endpoint.releaseRequest(a));
         assertEquals(
                 WorkerEndpoint.RegistrationStatus.CAPACITY_FULL,
-                endpoint.tryRegisterSelection(
-                                "c", endpoint.selectionSnapshot(), 100, 100, 60, policy)
+                endpoint.tryRegisterSelection("c", endpoint.selectionSnapshot(), 100, 100, 60)
                         .status());
         updateCapacity(endpoint, 1000L);
         // The released slot belongs to ordinary admission, regardless of which request requested
         // cancellation.
         assertEquals(
                 WorkerEndpoint.RegistrationStatus.REGISTERED,
-                endpoint.tryRegisterSelection(
-                                "c", endpoint.selectionSnapshot(), 100, 100, 60, policy)
+                endpoint.tryRegisterSelection("c", endpoint.selectionSnapshot(), 100, 100, 60)
                         .status());
         assertEquals(
                 WorkerEndpoint.RegistrationStatus.CAPACITY_FULL,
-                endpoint.tryRegisterSelection(
-                                "b", endpoint.selectionSnapshot(), 100, 100, 70, policy)
+                endpoint.tryRegisterSelection("b", endpoint.selectionSnapshot(), 100, 100, 70)
                         .status());
     }
 
     private static RequestContext bindRequest(
             RequestRepository repository,
-            AbstractRequestScheduler scheduler,
+            RequestLifecycle lifecycle,
             DecodeEndpoint endpoint,
             DecodeEndpoint.RequestRegistration reservation) {
         var context = mock(RequestContext.class, RETURNS_DEEP_STUBS);
         var route = mock(RequestRoute.class);
         when(repository.findActive(reservation.requestId())).thenReturn(context);
-        when(context.getRequestScheduler()).thenReturn(scheduler);
-        when(context.snapshot().route()).thenReturn(route);
+        org.flexlb.balance.schedule.SchedulerTestSupport.stubOwner(repository, context, lifecycle);
+        when(context.committedRoute()).thenReturn(route);
         when(route.decodeEndpoint()).thenReturn(endpoint);
         when(route.decodeRegistration()).thenReturn(reservation);
         return context;
@@ -272,7 +256,7 @@ class DecodeCapacityPreemptionTest {
         EndpointTestSupport.applyStatus(endpoint, status).run();
     }
 
-    private static DecodePreemptionPlan plan(
+    private static List<String> plan(
             DecodeEndpoint endpoint,
             long hardKvTokens,
             long expectedKvTokens,
@@ -288,17 +272,19 @@ class DecodeCapacityPreemptionTest {
                         .maxNewTokens((int) (expectedKvTokens - hardKvTokens))
                         .build();
         var snapshot = endpoint.resourceSnapshot();
-        DecodePreemptionPlan proposal =
-                SchedulingTestConfig.planDecode(request, 70, policy, snapshot, preemption, failures)
-                        .proposal();
-        assertNotNull(proposal, failures.toString());
-        return proposal;
+        List<String> planned =
+                SchedulingTestConfig.plannedPreemptionRequestIds(
+                        request, 70, policy, snapshot, preemption, failures);
+        assertNotNull(planned, failures.toString());
+        return planned;
     }
 
-    private static DecodeEndpoint endpoint(long availableKv) {
+    private static DecodeEndpoint endpoint(
+            long availableKv, DecodeResources.AdmissionCapacity capacity) {
         DecodeEndpoint endpoint =
                 EndpointTestSupport.decode(
-                        EndpointTestSupport.workerStatus(RoleType.DECODE, "10.0.0.1", 8080, 8081));
+                        EndpointTestSupport.workerStatus(RoleType.DECODE, "10.0.0.1", 8080, 8081),
+                        capacity);
         updateCapacity(endpoint, availableKv);
         return endpoint;
     }

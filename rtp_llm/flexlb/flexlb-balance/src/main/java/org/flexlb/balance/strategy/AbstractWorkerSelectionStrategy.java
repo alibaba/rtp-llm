@@ -8,14 +8,17 @@ import org.flexlb.worker.endpoint.WorkerEndpoint;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
 /**
  * Selects and registers one role, owning candidate exclusion and bounded version-conflict retries.
- * Subclasses provide ranking and role-specific registration; the loop returns only registered selections.
+ * Subclasses provide ranking and role-specific registration; the loop returns only registered
+ * selections and temporarily defers repeatedly conflicting candidates when alternatives exist.
  */
 public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
     private static final int MAX_VERSION_CONFLICTS = 8;
@@ -34,9 +37,12 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
 
         int conflicts = 0;
         SelectionResult<RoleSelection, CapacityKey> lastFull = null;
+        Set<CandidateT> conflicted = null;
+        List<CandidateT> deferred = null;
         while (!candidates.remaining.isEmpty()) {
             var choice = choose.apply(Collections.unmodifiableList(candidates.remaining));
             if (choice.status() != SelectionResult.Status.SUCCESS) {
+                if (restoreDeferred(candidates, deferred, conflicted)) continue;
                 if (lastFull != null && choice.status() == SelectionResult.Status.REJECTED)
                     return lastFull;
                 return choice.asFailure();
@@ -64,7 +70,20 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
                     if (++conflicts >= MAX_VERSION_CONFLICTS)
                         return SelectionResult.retry(
                                 Response.error(StrategyErrorType.SCHEDULER_PLAN_CONFLICT));
+                    if (accepted.status() == WorkerEndpoint.RegistrationStatus.VERSION_CONFLICT
+                            && candidates.remaining.size() > 1) {
+                        if (conflicted == null) {
+                            conflicted = Collections.newSetFromMap(new IdentityHashMap<>());
+                        }
+                        if (!conflicted.add(original)) {
+                            if (deferred == null) deferred = new ArrayList<>(4);
+                            deferred.add(candidates.mutableRemaining().remove(index));
+                        }
+                    }
                 }
+            }
+            if (candidates.remaining.isEmpty()) {
+                restoreDeferred(candidates, deferred, conflicted);
             }
         }
         return lastFull != null ? lastFull : SelectionResult.retry();
@@ -84,6 +103,15 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
                 scope, Response.error(StrategyErrorType.RESOURCE_EXHAUSTED), null);
     }
 
+    private static <T> boolean restoreDeferred(
+            RegistrationCandidates<T> candidates, List<T> deferred, Set<T> conflicted) {
+        if (deferred == null || deferred.isEmpty()) return false;
+        candidates.replaceRemaining(deferred);
+        deferred.clear();
+        if (conflicted != null) conflicted.clear();
+        return true;
+    }
+
     /**
      * Tracks remaining candidates for one role selection without mutating the source list.
      */
@@ -100,6 +128,10 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
         private List<T> mutableRemaining() {
             if (remaining == initial) remaining = new ArrayList<>(initial);
             return remaining;
+        }
+
+        private void replaceRemaining(List<T> next) {
+            remaining = new ArrayList<>(next);
         }
     }
 }

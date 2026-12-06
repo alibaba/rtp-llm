@@ -11,7 +11,7 @@ import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.config.ConfigService;
 import org.flexlb.master.MasterStatusService;
 import org.flexlb.worker.endpoint.StrategyErrorType;
@@ -88,9 +88,9 @@ class ScheduleForwardMatrixTest {
             StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED.getErrorCode();
 
     // ---- shared mocks for the schedule() matrix ----
-    private AbstractRequestScheduler requestScheduler;
+    private RequestLifecycle requestScheduler;
 
-    private final AbstractRequestScheduler requestState = mock(AbstractRequestScheduler.class);
+    private final RequestLifecycle requestState = mock(RequestLifecycle.class);
 
     private MasterStatusService consistency;
     private ApiMetricsReporter serviceMetricsReporter;
@@ -104,7 +104,7 @@ class ScheduleForwardMatrixTest {
 
     @BeforeEach
     void setUp() {
-        requestScheduler = mock(AbstractRequestScheduler.class);
+        requestScheduler = mock(RequestLifecycle.class);
         consistency = mock(MasterStatusService.class);
         serviceMetricsReporter = mock(ApiMetricsReporter.class);
         grpcForwarder = mock(FlexlbGrpcForwarder.class);
@@ -161,7 +161,7 @@ class ScheduleForwardMatrixTest {
         service.schedule(request(90_001L), observer);
 
         verify(grpcForwarder, never()).forwardScheduleToMaster(any());
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any());
         assertSuccessfulResponse(observer);
         assertSinglePvContains("\"scheduleOrigin\":\"LOCAL_MASTER\"");
     }
@@ -195,7 +195,7 @@ class ScheduleForwardMatrixTest {
         verify(grpcForwarder, never()).forwardCancelToMaster(any());
 
         // The failed forward is terminal: no local routing attempt at all.
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any());
         assertSinglePvContains("\"code\":8511");
         assertSinglePvContains("\"scheduleOrigin\":\"FORWARD_FAILED\"");
     }
@@ -221,7 +221,7 @@ class ScheduleForwardMatrixTest {
         verify(grpcForwarder, never())
                 .forwardCompensatingCancelToMaster(
                         any(), any(), any(io.opentelemetry.context.Context.class));
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any());
         assertSuccessfulResponse(observer);
         assertSinglePvContains("\"scheduleOrigin\":\"LOCAL_FALLBACK\"");
     }
@@ -256,7 +256,7 @@ class ScheduleForwardMatrixTest {
         verify(observer, times(1)).onNext(masterResponse);
         verify(observer, times(1)).onCompleted();
         verify(observer, never()).onError(any());
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any());
         verify(grpcForwarder, never())
                 .forwardCompensatingCancelToMaster(
                         any(), any(), any(io.opentelemetry.context.Context.class));
@@ -279,7 +279,7 @@ class ScheduleForwardMatrixTest {
         service.schedule(request(90_005L), observer);
 
         verifyNoInteractions(grpcForwarder);
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any());
         assertSuccessfulResponse(observer);
         assertSinglePvContains("\"scheduleOrigin\":\"LOCAL_STANDALONE\"");
     }
@@ -306,7 +306,7 @@ class ScheduleForwardMatrixTest {
         service.schedule(request(90_006L), observer);
 
         verify(grpcForwarder, never()).forwardCancelToMaster(any());
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any());
         assertSuccessfulResponse(observer);
         assertSinglePvContains("\"scheduleOrigin\":\"LOCAL_FALLBACK\"");
     }
@@ -451,7 +451,7 @@ class ScheduleForwardMatrixTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(any()))
+        when(requestScheduler.register(any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(response));
     }
 

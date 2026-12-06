@@ -6,7 +6,7 @@ import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.cache.CacheMatchQuery;
 import org.flexlb.cache.localstandby.LocalStandbyCacheManager;
 import org.flexlb.cache.localstandby.LocalStandbyCacheMatchProvider;
@@ -19,9 +19,9 @@ import org.flexlb.config.cache.CacheMatchConfiguration;
 import org.flexlb.config.cache.LocalStandbyConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.master.MasterStatusService;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.status.ServerStatus;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -79,9 +79,9 @@ class FlexlbScheduleLocalStandbyTest {
                         null,
                         null,
                         new CacheMetadataUpdateOrchestrator(configuration, null, provider));
-        AbstractRequestScheduler router = mock(AbstractRequestScheduler.class);
+        RequestLifecycle router = mock(RequestLifecycle.class);
         CompletableFuture<Response> routed = new CompletableFuture<>();
-        when(router.submit(any())).thenReturn(routed);
+        when(router.register(any(), any(), any())).thenReturn(routed);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
         try {
@@ -115,8 +115,8 @@ class FlexlbScheduleLocalStandbyTest {
 
     @Test
     void failedScheduleDoesNotUpdateIndex() {
-        AbstractRequestScheduler router = mock(AbstractRequestScheduler.class);
-        when(router.submit(any()))
+        RequestLifecycle router = mock(RequestLifecycle.class);
+        when(router.register(any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(response(RoleType.PREFILL, false)));
         CacheAwareService cache = mock(CacheAwareService.class);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -132,8 +132,8 @@ class FlexlbScheduleLocalStandbyTest {
 
     @Test
     void metadataUpdateFailurePreservesSuccessfulSchedule() {
-        AbstractRequestScheduler router = mock(AbstractRequestScheduler.class);
-        when(router.submit(any()))
+        RequestLifecycle router = mock(RequestLifecycle.class);
+        when(router.register(any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(response(RoleType.PREFILL, true)));
         CacheAwareService cache = mock(CacheAwareService.class);
         doThrow(new IllegalStateException("metadata update unavailable"))
@@ -151,7 +151,7 @@ class FlexlbScheduleLocalStandbyTest {
         verify(observer, never()).onError(any());
     }
 
-    private FlexlbServiceImpl service(AbstractRequestScheduler router, CacheAwareService cache) {
+    private FlexlbServiceImpl service(RequestLifecycle router, CacheAwareService cache) {
         ConfigService config = mock(ConfigService.class);
         FlexlbConfig routingConfig = new FlexlbConfig();
         when(config.loadBalanceConfig()).thenReturn(routingConfig);

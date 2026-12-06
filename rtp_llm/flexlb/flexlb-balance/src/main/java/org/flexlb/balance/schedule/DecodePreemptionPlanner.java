@@ -24,11 +24,22 @@ import static com.google.common.base.Preconditions.checkArgument;
 /**
  * Selects lower-priority requests whose released capacity can admit the incoming request.
  */
-public final class DecodePreemptionPlanner {
+final class DecodePreemptionPlanner {
+    private static final int MIN_PRIORITY_RANK = 0;
+    private static final int MAX_PRIORITY_RANK = 4;
+    private static final int PRIORITY_RANK_BASE = 30;
+    private static final int PRIORITY_POINTS_PER_RANK = 10;
+    private static final long COST_RADIX = 1_024L;
+    private static final long KV_TOKENS_PER_COST_BUCKET = 1_024L;
+    private static final long MASTER_QUEUED_STAGE_WEIGHT = 1L;
+    private static final long ACCEPTED_STAGE_WEIGHT = 16L;
+    private static final long RUNNING_STAGE_WEIGHT = 64L;
+    private static final long H_DECODE_SLOT_FULL = 4L;
+    private static final long H_DECODE_KV_FULL = 8L;
+
     /**
-     * Candidate preference for slot preemption (design doc 11.3, first = evicted
-     * first): priority asc → stage asc (reserved before accepted) →
-     * requestId asc.
+     * Candidate preference for slot preemption (first = preempted first):
+     * priority asc → stage asc (reserved before accepted) → requestId asc.
      */
     static final Comparator<DecodeRequestView> DECODE_SLOT_ORDER =
             Comparator.comparingInt(DecodeRequestView::priority)
@@ -36,22 +47,19 @@ public final class DecodePreemptionPlanner {
                     .thenComparing(DecodeRequestView::requestId);
 
     /**
-     * Candidate preference for KV preemption (design doc 12.4): priority asc →
-     * stage asc (reserved before accepted) → kvBucket desc (bigger
-     * releases first, fewer requests selected for preemption) → requestId asc.
+     * Candidate preference for KV preemption: priority asc → stage asc (reserved before accepted)
+     * → kvBucket desc (bigger releases first, fewer requests selected) → requestId asc.
      */
     static final Comparator<DecodeRequestView> DECODE_KV_ORDER =
             Comparator.comparingInt(DecodeRequestView::priority)
                     .thenComparingInt(v -> v.phase().ordinal())
-                    .thenComparing(
-                            v -> PriorityCostFunction.kvBucket(v.kvTokens()),
-                            Comparator.reverseOrder())
+                    .thenComparing(v -> kvBucket(v.kvTokens()), Comparator.reverseOrder())
                     .thenComparing(DecodeRequestView::requestId);
 
     /**
      * Selects a low-cost cancellation plan for the snapshot's request and KV deficit.
      */
-    public DecodePreemptionDecision planDecode(
+    DecodePreemptionDecision planDecode(
             Request request,
             int incomingPriority,
             AdmissionCapacity capacity,
@@ -88,14 +96,14 @@ public final class DecodePreemptionPlanner {
             Capacity deficit,
             List<DecodeRequestView> candidates,
             Map<String, String> failures) {
-        var kvCandidates =
-                deficit.requests() > 0L && deficit.hasKv()
-                        ? new ArrayList<>(candidates)
-                        : candidates;
+        boolean needSlots = deficit.requests() > 0L || deficit.runningRequests() > 0L;
+        var slotCandidates =
+                needSlots && deficit.hasKv() ? new ArrayList<>(candidates) : candidates;
+        var kvCandidates = needSlots && deficit.hasKv() ? new ArrayList<>(candidates) : candidates;
         var slots =
-                deficit.requests() > 0L
+                needSlots
                         ? selectRequestsToPreempt(
-                                request, capacity, ep, Capacity.NONE, candidates, false)
+                                request, capacity, ep, Capacity.NONE, slotCandidates, false)
                         : null;
         var kv =
                 deficit.hasKv()
@@ -135,41 +143,73 @@ public final class DecodePreemptionPlanner {
             Capacity priorRelease,
             List<DecodeRequestView> candidates,
             boolean reclaimKv) {
-        if (reclaimKv)
-            candidates.removeIf(requestToPreempt -> requestToPreempt.expectedKvTokens() <= 0L);
-        long requiredSlots = deficit(request, capacity, ep, priorRelease).requests();
-        if (!reclaimKv && candidates.size() < requiredSlots)
-            return PreemptionSelection.fail("insufficient_lower_priority_candidates");
-        candidates.sort(reclaimKv ? DECODE_KV_ORDER : DECODE_SLOT_ORDER);
-        int limit = reclaimKv ? candidates.size() : (int) requiredSlots;
-        long caseWeight =
-                reclaimKv
-                        ? PriorityCostFunction.H_DECODE_KV_FULL
-                        : PriorityCostFunction.H_DECODE_SLOT_FULL;
+        if (!reclaimKv) {
+            return selectSlotRequestsToPreempt(request, capacity, ep, priorRelease, candidates);
+        }
+        candidates.removeIf(requestToPreempt -> requestToPreempt.expectedKvTokens() <= 0L);
+        candidates.sort(DECODE_KV_ORDER);
         Capacity release = Capacity.NONE;
         var harm = PriorityHarmProfile.builder();
         int selected = 0;
-        while (selected < limit) {
-            if (reclaimKv && !deficit(request, capacity, ep, priorRelease.plus(release)).hasKv())
-                break;
+        while (selected < candidates.size()) {
+            if (!deficit(request, capacity, ep, priorRelease.plus(release)).hasKv()) break;
             var requestToPreempt = candidates.get(selected++);
-            long length =
-                    reclaimKv
-                            ? PriorityCostFunction.lengthWasteCost(requestToPreempt.kvTokens())
-                            : 1L;
+            long length = lengthWasteCost(requestToPreempt.kvTokens());
             harm.add(
                     requestToPreempt.priority(),
-                    BigInteger.valueOf(caseWeight)
-                            .multiply(
-                                    BigInteger.valueOf(
-                                            PriorityCostFunction.g(requestToPreempt.phase())))
+                    BigInteger.valueOf(H_DECODE_KV_FULL)
+                            .multiply(BigInteger.valueOf(stageWeight(requestToPreempt.phase())))
                             .multiply(BigInteger.valueOf(length)));
-            release = release.plus(requestToPreempt.placementRelease());
+            release = release.plus(requestToPreempt.releasedCapacity());
         }
-        if (reclaimKv && deficit(request, capacity, ep, priorRelease.plus(release)).hasKv())
+        if (deficit(request, capacity, ep, priorRelease.plus(release)).hasKv())
             return PreemptionSelection.fail("insufficient_releasable_kv");
         return new PreemptionSelection(
                 candidates.subList(0, selected), harm.build(), release, null);
+    }
+
+    private static PreemptionSelection selectSlotRequestsToPreempt(
+            Request request,
+            AdmissionCapacity capacity,
+            ResourceSnapshot ep,
+            Capacity priorRelease,
+            List<DecodeRequestView> candidates) {
+        var remaining = deficit(request, capacity, ep, priorRelease);
+        long requiredRunning = remaining.runningRequests();
+        long requiredRequests = remaining.requests();
+        candidates.sort(DECODE_SLOT_ORDER);
+        List<DecodeRequestView> picked = new ArrayList<>();
+        Capacity release = Capacity.NONE;
+        var harm = PriorityHarmProfile.builder();
+        if (requiredRunning > 0L) {
+            var iterator = candidates.iterator();
+            while (iterator.hasNext() && release.runningRequests() < requiredRunning) {
+                var candidate = iterator.next();
+                if (candidate.releasedCapacity().runningRequests() <= 0L) continue;
+                iterator.remove();
+                picked.add(candidate);
+                harm.add(
+                        candidate.priority(),
+                        BigInteger.valueOf(H_DECODE_SLOT_FULL)
+                                .multiply(BigInteger.valueOf(stageWeight(candidate.phase()))));
+                release = release.plus(candidate.releasedCapacity());
+            }
+            if (release.runningRequests() < requiredRunning)
+                return PreemptionSelection.fail("insufficient_lower_priority_candidates");
+        }
+        int index = 0;
+        while (index < candidates.size() && release.requests() < requiredRequests) {
+            var candidate = candidates.get(index++);
+            picked.add(candidate);
+            harm.add(
+                    candidate.priority(),
+                    BigInteger.valueOf(H_DECODE_SLOT_FULL)
+                            .multiply(BigInteger.valueOf(stageWeight(candidate.phase()))));
+            release = release.plus(candidate.releasedCapacity());
+        }
+        if (release.requests() < requiredRequests)
+            return PreemptionSelection.fail("insufficient_lower_priority_candidates");
+        return new PreemptionSelection(picked, harm.build(), release, null);
     }
 
     private static Capacity deficit(
@@ -179,6 +219,22 @@ public final class DecodePreemptionPlanner {
                 request.getHardKvTokens(),
                 request.getExpectedKvTokens(),
                 release);
+    }
+
+    private static long stageWeight(DecodeTaskPhase stage) {
+        return switch (stage) {
+            case LOCAL_RESERVED -> MASTER_QUEUED_STAGE_WEIGHT;
+            case ACCEPTED_NOT_RUNNING -> ACCEPTED_STAGE_WEIGHT;
+            case RUNNING -> RUNNING_STAGE_WEIGHT;
+        };
+    }
+
+    private static long lengthWasteCost(long kvTokens) {
+        return Math.max(1L, Math.round(Math.sqrt((double) kvBucket(kvTokens))));
+    }
+
+    private static long kvBucket(long kvTokens) {
+        return Math.ceilDiv(Math.max(0L, kvTokens), KV_TOKENS_PER_COST_BUCKET);
     }
 
     private static Selection cheaper(Selection first, Selection second) {
@@ -221,11 +277,23 @@ public final class DecodePreemptionPlanner {
             PreemptionSelection kv,
             List<DecodeRequestView> candidates) {
         var required = deficit(request, capacity, ep, Capacity.NONE);
-        double slotPressure =
-                (double) required.requests() / Math.max(1L, capacity.maxEngineRequests());
+        double requestPressure =
+                capacity.hasRequestLimit()
+                        ? (double) required.requests() / Math.max(1L, capacity.maxEngineRequests())
+                        : 0.0;
+        double runningPressure =
+                capacity.hasRunningStreamLimit()
+                        ? (double) required.runningRequests()
+                                / Math.max(1L, capacity.maxRunningStreamSize())
+                        : 0.0;
+        double slotPressure = Math.max(requestPressure, runningPressure);
         double kvPressure =
-                (double) required.kvTokens()
-                        / Math.max(1L, capacity.kvBudget(ep.selection().usage().totalKvTokens()));
+                capacity.hasKvLimit() && ep.selection().usage().totalKvTokens() > 0L
+                        ? (double) required.kvTokens()
+                                / Math.max(
+                                        1L,
+                                        capacity.kvBudget(ep.selection().usage().totalKvTokens()))
+                        : 0.0;
         var first = kvPressure >= slotPressure ? kv : slots;
         if (!first.ok()) return first;
         Set<String> excluded = new java.util.HashSet<>(first.requestsToPreempt().size());
@@ -254,12 +322,22 @@ public final class DecodePreemptionPlanner {
     private static List<DecodeRequestView> candidates(ResourceSnapshot ep, int incomingPriority) {
         List<DecodeRequestView> candidates = new ArrayList<>();
         for (var entry : ep.requests().values()) {
-            boolean matches = entry.phase().requiresEngineCancel();
-            if (matches
+            if (entry.phase().requiresEngineCancel()
                     && PriorityNormalizer.hasPriority(entry.priority())
-                    && entry.priority() < incomingPriority) candidates.add(entry);
+                    && entry.priority() < incomingPriority) {
+                candidates.add(entry);
+            }
         }
         return candidates;
+    }
+
+    private static long priorityWeight(int priority) {
+        int rank =
+                Math.clamp(
+                        (priority - PRIORITY_RANK_BASE) / PRIORITY_POINTS_PER_RANK,
+                        MIN_PRIORITY_RANK,
+                        MAX_PRIORITY_RANK);
+        return LongMath.pow(COST_RADIX, rank);
     }
 
     /**
@@ -313,16 +391,13 @@ public final class DecodePreemptionPlanner {
     }
 
     /**
-     * Exact, overflow-free priority harm of an preemption plan.
+     * Exact, overflow-free priority harm of a preemption plan.
      *
-     * <p>Each valid priority (1-100) owns an independent bucket. Plans compare
-     * buckets from priority 100 down to 1, so any positive harm at a higher
-     * priority is worse than an arbitrary amount of harm at every lower
-     * priority. The value in a bucket retains the existing case/stage/length
-     * weighting; {@link BigInteger} prevents a large request selected for preemption set from wrapping.
+     * <p>Each valid priority (1-100) holds an independent bucket. Plans compare buckets from
+     * priority 100 down to 1, so any positive harm at a higher priority is worse than any amount
+     * of harm at lower priorities.
      */
-    public static final class PriorityHarmProfile implements Comparable<PriorityHarmProfile> {
-
+    static final class PriorityHarmProfile implements Comparable<PriorityHarmProfile> {
         private static final PriorityHarmProfile EMPTY =
                 new PriorityHarmProfile(new BigInteger[PriorityNormalizer.MAX_PRIORITY + 1]);
 
@@ -332,58 +407,6 @@ public final class DecodePreemptionPlanner {
             this.harmByPriority = harmByPriority;
         }
 
-        public static PriorityHarmProfile empty() {
-            return EMPTY;
-        }
-
-        public static Builder builder() {
-            return new Builder();
-        }
-
-        /**
-         * Add two profiles without losing precision.
-         */
-        public PriorityHarmProfile plus(PriorityHarmProfile other) {
-            BigInteger[] sum = new BigInteger[PriorityNormalizer.MAX_PRIORITY + 1];
-            for (int priority = PriorityNormalizer.MIN_PRIORITY;
-                    priority <= PriorityNormalizer.MAX_PRIORITY;
-                    priority++) {
-                BigInteger left = harmByPriority[priority];
-                BigInteger right = other.harmByPriority[priority];
-                if (left != null || right != null) {
-                    sum[priority] = valueOrZero(left).add(valueOrZero(right));
-                }
-            }
-            return new PriorityHarmProfile(sum);
-        }
-
-        /**
-         * Diagnostic scalar derived from exact weighted harm; plan ordering stays lexicographic.
-         */
-        public long totalCost() {
-            BigInteger cost = BigInteger.ZERO;
-            BigInteger maximum = BigInteger.valueOf(Long.MAX_VALUE);
-            for (int priority = PriorityNormalizer.MIN_PRIORITY;
-                    priority <= PriorityNormalizer.MAX_PRIORITY;
-                    priority++) {
-                if (harmByPriority[priority] != null) {
-                    cost =
-                            cost.add(
-                                    harmByPriority[priority].multiply(
-                                            BigInteger.valueOf(PriorityCostFunction.f(priority))));
-                    if (cost.compareTo(maximum) >= 0) {
-                        return Long.MAX_VALUE;
-                    }
-                }
-            }
-            return cost.longValueExact();
-        }
-
-        /**
-         * Smaller harm is preferable. The highest exact priority at which two
-         * plans differ decides the result; lower-priority buckets are considered
-         * only when every higher-priority bucket is equal.
-         */
         @Override
         public int compareTo(PriorityHarmProfile other) {
             for (int priority = PriorityNormalizer.MAX_PRIORITY;
@@ -410,6 +433,50 @@ public final class DecodePreemptionPlanner {
             return Arrays.hashCode(harmByPriority);
         }
 
+        static PriorityHarmProfile empty() {
+            return EMPTY;
+        }
+
+        static Builder builder() {
+            return new Builder();
+        }
+
+        PriorityHarmProfile plus(PriorityHarmProfile other) {
+            BigInteger[] sum = new BigInteger[PriorityNormalizer.MAX_PRIORITY + 1];
+            for (int priority = PriorityNormalizer.MIN_PRIORITY;
+                    priority <= PriorityNormalizer.MAX_PRIORITY;
+                    priority++) {
+                BigInteger left = harmByPriority[priority];
+                BigInteger right = other.harmByPriority[priority];
+                if (left != null || right != null) {
+                    sum[priority] = valueOrZero(left).add(valueOrZero(right));
+                }
+            }
+            return new PriorityHarmProfile(sum);
+        }
+
+        /**
+         * Diagnostic scalar derived from exact weighted harm; plan ordering stays lexicographic.
+         */
+        long totalCost() {
+            BigInteger cost = BigInteger.ZERO;
+            BigInteger maximum = BigInteger.valueOf(Long.MAX_VALUE);
+            for (int priority = PriorityNormalizer.MIN_PRIORITY;
+                    priority <= PriorityNormalizer.MAX_PRIORITY;
+                    priority++) {
+                if (harmByPriority[priority] != null) {
+                    cost =
+                            cost.add(
+                                    harmByPriority[priority].multiply(
+                                            BigInteger.valueOf(priorityWeight(priority))));
+                    if (cost.compareTo(maximum) >= 0) {
+                        return Long.MAX_VALUE;
+                    }
+                }
+            }
+            return cost.longValueExact();
+        }
+
         private static BigInteger valueOrZero(BigInteger value) {
             return value == null ? BigInteger.ZERO : value;
         }
@@ -417,14 +484,14 @@ public final class DecodePreemptionPlanner {
         /**
          * Mutable accumulator used only while one immutable plan is built.
          */
-        public static final class Builder {
+        static final class Builder {
 
             private final BigInteger[] harmByPriority =
                     new BigInteger[PriorityNormalizer.MAX_PRIORITY + 1];
 
             private Builder() {}
 
-            public Builder add(int priority, BigInteger harm) {
+            Builder add(int priority, BigInteger harm) {
                 checkArgument(
                         PriorityNormalizer.isValid(priority),
                         "priority must be in ["
@@ -442,7 +509,7 @@ public final class DecodePreemptionPlanner {
                 return this;
             }
 
-            public PriorityHarmProfile build() {
+            PriorityHarmProfile build() {
                 return new PriorityHarmProfile(
                         Arrays.copyOf(harmByPriority, harmByPriority.length));
             }
@@ -450,91 +517,15 @@ public final class DecodePreemptionPlanner {
     }
 
     /**
-     * Case, stage and length costs. Scalar priority cost is diagnostic;
-     * {@link PriorityHarmProfile} enforces exact priority ordering.
+     * One snapshot's capacity decision and its optional preemption plan.
      */
-    public static final class PriorityCostFunction {
-        private static final int MIN_PRIORITY_RANK = 0;
-        private static final int MAX_PRIORITY_RANK = 4;
-        private static final int PRIORITY_RANK_BASE = 30;
-        private static final int PRIORITY_POINTS_PER_RANK = 10;
-        private static final long COST_RADIX = 1_024L;
-        private static final long KV_TOKENS_PER_COST_BUCKET = 1_024L;
-        private static final long MASTER_QUEUED_STAGE_WEIGHT = 1L;
-        private static final long ENGINE_MAY_HAVE_SEEN_STAGE_WEIGHT = 4L;
-        private static final long ACCEPTED_STAGE_WEIGHT = 16L;
-        private static final long RUNNING_STAGE_WEIGHT = 64L;
-
-        // h(case) cross-type weights (design doc 7.6). A combined slot+KV plan
-        // sums its already-weighted parts and is never multiplied again.
-        /**
-         * h(DECODE_SLOT_FULL): frees concurrency, may affect D admission.
-         */
-        public static final long H_DECODE_SLOT_FULL = 4L;
-
-        /**
-         * h(DECODE_KV_FULL): KV-sensitive, released KV needs confirmation.
-         */
-        public static final long H_DECODE_KV_FULL = 8L;
-
-        private PriorityCostFunction() {}
-
-        /**
-         * Single-value requestToPreempt cost: 1024^rank.
-         */
-        public static long f(int priority) {
-            return LongMath.pow(COST_RADIX, rank(priority));
-        }
-
-        /**
-         * Rank 0..4 of a normalized priority (30..70), clamped for safety.
-         */
-        public static int rank(int priority) {
-            return Math.clamp(
-                    (priority - PRIORITY_RANK_BASE) / PRIORITY_POINTS_PER_RANK,
-                    MIN_PRIORITY_RANK,
-                    MAX_PRIORITY_RANK);
-        }
-
-        /**
-         * Stage multiplier g(stage) (design doc 11.4/12.5): deeper stages are
-         * exponentially more expensive to evict.
-         */
-        public static long g(DecodeTaskPhase stage) {
-            return switch (stage) {
-                case LOCAL_RESERVED, MASTER_QUEUED_NOT_DISPATCHED -> MASTER_QUEUED_STAGE_WEIGHT;
-                case ENGINE_MAY_HAVE_SEEN -> ENGINE_MAY_HAVE_SEEN_STAGE_WEIGHT;
-                case ACCEPTED_NOT_RUNNING -> ACCEPTED_STAGE_WEIGHT;
-                case RUNNING -> RUNNING_STAGE_WEIGHT;
-            };
-        }
-
-        /**
-         * Length waste factor for KV preemption (design doc 12.5):
-         * {@code max(1, sqrt(kvBucket))}, rounded to long — large releases sort
-         * first but must not dramatically shrink cross-priority costs.
-         */
-        public static long lengthWasteCost(long kvTokens) {
-            return Math.max(1L, Math.round(Math.sqrt((double) kvBucket(kvTokens))));
-        }
-
-        /**
-         * KV bucket of a reservation: ceil(kvTokens / 1024) (design doc 12.3).
-         */
-        public static long kvBucket(long kvTokens) {
-            return Math.ceilDiv(Math.max(0L, kvTokens), KV_TOKENS_PER_COST_BUCKET);
-        }
-    }
-
-    /**
-     * One snapshot's capacity decision and its optional single-ownership preemption.
-     */
-    public record DecodePreemptionDecision(Capacity deficit, DecodePreemptionPlan proposal) {
-        public String preemptionReason() {
-            if (deficit.requests() > 0L && deficit.hasKv()) {
+    record DecodePreemptionDecision(Capacity deficit, DecodePreemptionPlan proposal) {
+        String preemptionReason() {
+            boolean slotShortage = deficit.requests() > 0L || deficit.runningRequests() > 0L;
+            if (slotShortage && deficit.hasKv()) {
                 return DecodePreemptionPlan.CASE_SLOT_AND_KV;
             }
-            if (deficit.requests() > 0L) {
+            if (slotShortage) {
                 return DecodePreemptionPlan.CASE_SLOT;
             }
             return deficit.hasKv() ? DecodePreemptionPlan.CASE_KV : null;
@@ -542,50 +533,28 @@ public final class DecodePreemptionPlanner {
     }
 
     /**
-     * Holds the lower-priority requests selected for preemption and the capacity shortage they address.
-     * Local route withdrawal and Engine Cancel use separate plans; cancelling an engine request
-     * does not itself establish that its resources have been released.
+     * Holds the lower-priority requests selected for preemption and the capacity shortage they
+     * address; cancelling an engine request does not itself establish that its resources have been
+     * released.
      */
-    public record DecodePreemptionPlan(
+    record DecodePreemptionPlan(
             String endpointId,
             List<DecodeRequestView> requestsToPreempt,
             String preemptionReason,
             long freedKvTokens,
             long diagnosticCost) {
-        /**
-         * Concurrency slots exhausted (design doc 11).
-         */
-        public static final String CASE_SLOT = "decode_slot_full";
+        static final String CASE_SLOT = "decode_slot_full";
+        static final String CASE_KV = "decode_kv_full";
+        static final String CASE_SLOT_AND_KV = "decode_slot_and_kv_full";
 
-        /**
-         * Real KV available below the incoming hard demand (design doc 12).
-         */
-        public static final String CASE_KV = "decode_kv_full";
-
-        /**
-         * Both deficits at once (design doc 13).
-         */
-        public static final String CASE_SLOT_AND_KV = "decode_slot_and_kv_full";
-
-        public DecodePreemptionPlan {
+        DecodePreemptionPlan {
             requestsToPreempt = List.copyOf(requestsToPreempt);
-            boolean hasLocal =
-                    requestsToPreempt.stream()
-                            .anyMatch(
-                                    requestToPreempt -> requestToPreempt.phase().isMasterQueued());
-            boolean hasCancel =
-                    requestsToPreempt.stream()
-                            .anyMatch(
-                                    requestToPreempt ->
-                                            requestToPreempt.phase().requiresEngineCancel());
             checkArgument(
-                    !hasLocal || !hasCancel,
-                    "decode proposal cannot mix Master-local and Engine-Cancel victims");
-        }
-
-        public boolean requiresEngineCancel() {
-            return !requestsToPreempt.isEmpty()
-                    && requestsToPreempt.get(0).phase().requiresEngineCancel();
+                    requestsToPreempt.stream()
+                            .allMatch(
+                                    requestToPreempt ->
+                                            requestToPreempt.phase().requiresEngineCancel()),
+                    "decode proposal requires engine-cancel requests");
         }
     }
 }

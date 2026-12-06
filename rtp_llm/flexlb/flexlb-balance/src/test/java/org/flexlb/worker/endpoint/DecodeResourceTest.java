@@ -2,7 +2,6 @@ package org.flexlb.worker.endpoint;
 
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.DecodeEndpoint.RequestRegistration;
-import org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint.RegistrationStatus;
 import org.flexlb.worker.status.TaskInfo;
 import org.flexlb.worker.status.TaskPhase;
@@ -192,8 +191,16 @@ class DecodeResourceTest {
         var endpoint = endpoint(notifier);
         var notifications = new AtomicInteger();
         notifier.addListener(key -> notifications.incrementAndGet());
-        report(endpoint, Map.of(), Map.of());
-        assertEquals(1, notifications.get());
+        var tighter = new WorkerStatusResponse();
+        tighter.setTotalKvCacheTokens(10000L);
+        tighter.setAvailableKvCacheTokens(5000L);
+        tighter.setRunningTaskInfo(Map.of("r1", task("r1", TaskPhase.RUNNING)));
+        EndpointTestSupport.applyStatus(endpoint, tighter).run();
+        assertEquals(0, notifications.get(), "tightening KV must not notify capacity");
+        report(endpoint, Map.of("r1", task("r1", TaskPhase.RUNNING)), Map.of());
+        assertEquals(1, notifications.get(), "loosening KV must publish one capacity notification");
+        report(endpoint, Map.of("r1", task("r1", TaskPhase.RUNNING)), Map.of());
+        assertEquals(1, notifications.get(), "unchanged heartbeat must not notify again");
     }
 
     @Test
@@ -246,7 +253,9 @@ class DecodeResourceTest {
 
     private static DecodeEndpoint endpoint(CapacityNotifier notifier) {
         var status = EndpointTestSupport.workerStatus(RoleType.DECODE, "127.0.0.1", 8000, 8001);
-        var endpoint = new DecodeEndpoint(status, notifier);
+        var endpoint =
+                new DecodeEndpoint(
+                        status, new DecodeResources.AdmissionCapacity(0L, 100L, 0L), notifier);
         report(endpoint, Map.of(), Map.of());
         return endpoint;
     }
@@ -262,14 +271,7 @@ class DecodeResourceTest {
     }
 
     private static RequestRegistration reserve(DecodeEndpoint endpoint, String id) {
-        var result =
-                endpoint.tryRegisterSelection(
-                        id,
-                        endpoint.selectionSnapshot(),
-                        100,
-                        200,
-                        50,
-                        new AdmissionCapacity(0, 100));
+        var result = endpoint.tryRegisterSelection(id, endpoint.selectionSnapshot(), 100, 200, 50);
         assertEquals(RegistrationStatus.REGISTERED, result.status());
         return result.value();
     }

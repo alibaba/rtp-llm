@@ -1,5 +1,6 @@
 package org.flexlb.worker.endpoint;
 
+import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.routing.RoutingConfig;
 import org.flexlb.worker.endpoint.DecodeEndpoint.RequestRegistration;
 import org.flexlb.worker.status.DecodeTaskPhase;
@@ -38,8 +39,8 @@ public final class DecodeResources {
             java.util.Objects.requireNonNull(kind, "kind");
             java.util.Objects.requireNonNull(reservation, "reservation");
             checkArgument(
-                    kind == Kind.TERMINAL || errorCode == 0L,
-                    "only a terminal Decode request status may carry an error code");
+                    kind == Kind.FINISHED || errorCode == 0L,
+                    "only a finished Decode request status may carry an error code");
         }
 
         public static DecodeRequestStatus confirmed(
@@ -47,14 +48,14 @@ public final class DecodeResources {
             return new DecodeRequestStatus(Kind.CONFIRMED, reservation, events, 0L);
         }
 
-        public static DecodeRequestStatus terminal(
+        public static DecodeRequestStatus finished(
                 RequestRegistration reservation, WorkerEventSink events, long errorCode) {
-            return new DecodeRequestStatus(Kind.TERMINAL, reservation, events, errorCode);
+            return new DecodeRequestStatus(Kind.FINISHED, reservation, events, errorCode);
         }
 
         public enum Kind {
             CONFIRMED,
-            TERMINAL
+            FINISHED
         }
     }
 
@@ -69,7 +70,8 @@ public final class DecodeResources {
     }
 
     /**
-     * Freezes endpoint identity, observed load and registered capacity for Decode selection.
+     * Freezes one active Decode request's priority, KV demand, execution phase, and exact
+     * reservation for preemption planning.
      */
     public record DecodeRequestView(
             String requestId,
@@ -78,23 +80,47 @@ public final class DecodeResources {
             long expectedKvTokens,
             DecodeTaskPhase phase,
             RequestRegistration reservation) {
-        public Capacity placementRelease() {
-            return new Capacity(1L, kvTokens, expectedKvTokens);
+        public Capacity releasedCapacity() {
+            long runningRequests =
+                    phase == DecodeTaskPhase.RUNNING || phase == DecodeTaskPhase.LOCAL_RESERVED
+                            ? 1L
+                            : 0L;
+            return new Capacity(1L, runningRequests, kvTokens, expectedKvTokens);
         }
     }
 
     /**
-     * Computes request and KV deficits against configured limits, accounting for exact releases.
-     * A zero request limit is unlimited; the KV limit is expressed as a percentage.
+     * Computes request, running-stream, and KV deficits against configured limits, accounting for
+     * exact releases. Zero (normalized from {@code -1}) disables a dimension.
      */
-    public record AdmissionCapacity(long maxEngineRequests, long maxKvUsagePercent) {
-
+    public record AdmissionCapacity(
+            long maxEngineRequests, long maxKvUsagePercent, long maxRunningStreamSize) {
         public AdmissionCapacity {
             checkArgument(
-                    maxEngineRequests >= 0L
-                            && maxKvUsagePercent > 0L
+                    maxEngineRequests >= -1L
+                            && maxRunningStreamSize >= -1L
+                            && maxKvUsagePercent >= -1L
                             && maxKvUsagePercent <= RoutingConfig.PERCENTAGE_SCALE,
                     "Decode admission limits are outside their domain");
+            if (maxEngineRequests < 0L) maxEngineRequests = 0L;
+            if (maxKvUsagePercent < 0L) maxKvUsagePercent = 0L;
+            if (maxRunningStreamSize < 0L) maxRunningStreamSize = 0L;
+        }
+
+        public static AdmissionCapacity fromConfig(FlexlbConfig config) {
+            var availability = config.getRouter().getRoles().getDecode().getAvailability();
+            return new AdmissionCapacity(
+                    availability.getMaxEngineRequests() == null
+                            ? 0L
+                            : availability.getMaxEngineRequests(),
+                    availability.getMaxKvUsagePercent(),
+                    availability.getMaxRunningStreamSize() == null
+                            ? 0L
+                            : availability.getMaxRunningStreamSize());
+        }
+
+        public long effectiveMaxRunningSize() {
+            return maxRunningStreamSize > 0L ? maxRunningStreamSize : maxEngineRequests;
         }
 
         /**
@@ -109,15 +135,28 @@ public final class DecodeResources {
                     hardKvTokens >= 0L && expectedKvTokens >= hardKvTokens,
                     "Decode demand must satisfy expected >= hard >= 0");
             long requests =
-                    maxEngineRequests == 0L
+                    !hasRequestLimit()
                             ? 0L
                             : shortfall(
                                     Math.max(0L, usage.occupiedRequests - release.requests),
                                     1L,
                                     maxEngineRequests,
                                     0L);
-            if (usage.totalKvTokens == 0L) {
-                return requests == 0L ? Capacity.NONE : new Capacity(requests, 0L, 0L);
+            long runningRequests =
+                    !hasRunningStreamLimit()
+                            ? 0L
+                            : shortfall(
+                                    Math.max(
+                                            0L,
+                                            usage.occupiedRunningRequests
+                                                    - release.runningRequests),
+                                    1L,
+                                    maxRunningStreamSize,
+                                    0L);
+            if (!hasKvLimit() || usage.totalKvTokens == 0L) {
+                return requests == 0L && runningRequests == 0L
+                        ? Capacity.NONE
+                        : new Capacity(requests, runningRequests, 0L, 0L);
             }
             long hard =
                     shortfall(
@@ -131,16 +170,30 @@ public final class DecodeResources {
                             expectedKvTokens,
                             kvBudget(usage.totalKvTokens),
                             0L);
-            return requests == 0L && hard == 0L && expected == 0L
+            return requests == 0L && runningRequests == 0L && hard == 0L && expected == 0L
                     ? Capacity.NONE
-                    : new Capacity(requests, hard, expected);
+                    : new Capacity(requests, runningRequests, hard, expected);
+        }
+
+        public boolean hasRequestLimit() {
+            return maxEngineRequests > 0L;
+        }
+
+        public boolean hasRunningStreamLimit() {
+            return maxRunningStreamSize > 0L;
+        }
+
+        public boolean hasKvLimit() {
+            return maxKvUsagePercent > 0L;
         }
 
         /**
-         * Integer arithmetic never rounds the configured KV budget up.
+         * Integer arithmetic never rounds the configured KV budget up. Returns
+         * {@link Long#MAX_VALUE} when KV admission limits are disabled.
          */
         public long kvBudget(long totalKv) {
             checkArgument(totalKv >= 0L, "negative KV capacity");
+            if (!hasKvLimit()) return Long.MAX_VALUE;
             return totalKv / 100L * maxKvUsagePercent + totalKv % 100L * maxKvUsagePercent / 100L;
         }
 
@@ -155,10 +208,12 @@ public final class DecodeResources {
     }
 
     /**
-     * Describes occupied requests and KV tokens used by Decode admission checks; all quantities are nonnegative.
+     * Describes occupied requests, running streams, and KV tokens used by Decode admission checks;
+     * all quantities are nonnegative.
      */
     public record CapacityUsage(
             long occupiedRequests,
+            long occupiedRunningRequests,
             long totalKvTokens,
             long availableKvTokens,
             long hardReservedKvTokens,
@@ -166,6 +221,7 @@ public final class DecodeResources {
         public CapacityUsage {
             checkArgument(
                     occupiedRequests >= 0L
+                            && occupiedRunningRequests >= 0L
                             && totalKvTokens >= 0L
                             && availableKvTokens >= 0L
                             && hardReservedKvTokens >= 0L
@@ -175,27 +231,33 @@ public final class DecodeResources {
     }
 
     /**
-     * Request slots and KV token amounts used for occupancy, release estimates and capacity gaps.
-     * Each dimension is nonnegative; hard and expected gaps are independent.
+     * Request slots, running-stream slots, and KV token amounts used for occupancy, release
+     * estimates and capacity gaps. Each dimension is nonnegative; hard and expected gaps are
+     * independent.
      */
-    public record Capacity(long requests, long hardKvTokens, long expectedKvTokens) {
-        public static final Capacity NONE = new Capacity(0L, 0L, 0L);
+    public record Capacity(
+            long requests, long runningRequests, long hardKvTokens, long expectedKvTokens) {
+        public static final Capacity NONE = new Capacity(0L, 0L, 0L, 0L);
 
         public Capacity {
             checkArgument(
-                    requests >= 0L && hardKvTokens >= 0L && expectedKvTokens >= 0L,
+                    requests >= 0L
+                            && runningRequests >= 0L
+                            && hardKvTokens >= 0L
+                            && expectedKvTokens >= 0L,
                     "Decode capacity must be non-negative");
         }
 
         public Capacity plus(Capacity other) {
             return new Capacity(
                     saturatedAdd(requests, other.requests),
+                    saturatedAdd(runningRequests, other.runningRequests),
                     saturatedAdd(hardKvTokens, other.hardKvTokens),
                     saturatedAdd(expectedKvTokens, other.expectedKvTokens));
         }
 
         public boolean isZero() {
-            return requests == 0L && !hasKv();
+            return requests == 0L && runningRequests == 0L && !hasKv();
         }
 
         public boolean hasKv() {

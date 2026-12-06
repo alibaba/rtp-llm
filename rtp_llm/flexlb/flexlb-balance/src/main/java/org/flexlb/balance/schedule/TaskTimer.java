@@ -3,7 +3,7 @@ package org.flexlb.balance.schedule;
 import java.util.concurrent.Future;
 
 /**
- * Schedules a one-shot task; cancellation does not settle a request or release resources.
+ * Schedules a one-shot task; cancellation does not end a request or release resources.
  */
 @FunctionalInterface
 public interface TaskTimer {

@@ -152,8 +152,6 @@ final class ReplayWorker implements AutoCloseable {
         return done == null ? snapshot(false) : done;
     }
 
-    State await(long timeoutMillis) throws Exception { return completion.get(timeoutMillis, TimeUnit.MILLISECONDS); }
-
     private void offer(Item item) {
         if (stopped) return;
         if (!queue.offer(item)) {

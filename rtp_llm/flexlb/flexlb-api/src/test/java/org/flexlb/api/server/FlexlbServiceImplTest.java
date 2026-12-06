@@ -11,9 +11,9 @@ import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.request.Request;
 import org.flexlb.balance.request.Response;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.CancelReason;
 import org.flexlb.balance.schedule.RequestContext;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.master.MasterStatusService;
@@ -61,9 +61,9 @@ class FlexlbServiceImplTest {
     private final java.util.concurrent.ScheduledExecutorService deadlineTimer =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
 
-    private AbstractRequestScheduler requestScheduler;
+    private RequestLifecycle requestScheduler;
 
-    private final AbstractRequestScheduler requestState = mock(AbstractRequestScheduler.class);
+    private final RequestLifecycle requestState = mock(RequestLifecycle.class);
 
     private MasterStatusService masterStatusService;
     private ApiMetricsReporter serviceMetricsReporter;
@@ -79,7 +79,7 @@ class FlexlbServiceImplTest {
     void setUp() {
         org.flexlb.balance.trace.FlexlbTrace.configure(
                 io.opentelemetry.api.OpenTelemetry.noop(), "");
-        requestScheduler = mock(AbstractRequestScheduler.class);
+        requestScheduler = mock(RequestLifecycle.class);
         masterStatusService = mock(MasterStatusService.class);
         serviceMetricsReporter = mock(ApiMetricsReporter.class);
         grpcForwarder = mock(FlexlbGrpcForwarder.class);
@@ -155,7 +155,7 @@ class FlexlbServiceImplTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
@@ -183,7 +183,7 @@ class FlexlbServiceImplTest {
         assertEquals(200, resp.getCode());
         ArgumentCaptor<RequestContext> contextCaptor =
                 ArgumentCaptor.forClass(RequestContext.class);
-        verify(requestScheduler).submit(contextCaptor.capture());
+        verify(requestScheduler).register(contextCaptor.capture(), any(), any(Runnable.class));
         org.junit.jupiter.api.Assertions.assertSame(
                 requestConfig, contextCaptor.getValue().getConfig());
         assertEquals(
@@ -199,11 +199,12 @@ class FlexlbServiceImplTest {
     void testSchedule_clientCancellationReleasesSchedulerOwnedRequest() {
         when(masterStatusService.isNeedConsistency()).thenReturn(false);
         CompletableFuture<Response> pendingRoute = new CompletableFuture<>();
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenAnswer(
                         call -> {
                             org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(
                                     call.getArgument(0, RequestContext.class), requestState);
+                            call.getArgument(2, Runnable.class).run();
                             return pendingRoute;
                         });
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -237,11 +238,12 @@ class FlexlbServiceImplTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void transportCancelAfterResponseClaimSettlesExactOwnerOnce(boolean observerThrows) {
         CompletableFuture<Response> pending = new CompletableFuture<>();
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenAnswer(
                         call -> {
                             org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(
                                     call.getArgument(0, RequestContext.class), requestState);
+                            call.getArgument(2, Runnable.class).run();
                             return pending;
                         });
         var observer = mock(io.grpc.stub.ServerCallStreamObserver.class);
@@ -318,18 +320,19 @@ class FlexlbServiceImplTest {
                 .forwardCompensatingCancelToMaster(
                         any(), org.mockito.ArgumentMatchers.eq("master:7001"), any());
         verify(observer, never()).onNext(any());
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
     void testSchedule_alreadyCancelledContextCannotRaceAheadOfRegistration() {
         when(masterStatusService.isNeedConsistency()).thenReturn(false);
         CompletableFuture<Response> pendingRoute = new CompletableFuture<>();
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenAnswer(
                         call -> {
                             org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(
                                     call.getArgument(0, RequestContext.class), requestState);
+                            call.getArgument(2, Runnable.class).run();
                             return pendingRoute;
                         });
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -346,7 +349,8 @@ class FlexlbServiceImplTest {
                                 observer));
 
         var inOrder = inOrder(requestScheduler, requestState);
-        inOrder.verify(requestScheduler).submit(any(RequestContext.class));
+        inOrder.verify(requestScheduler)
+                .register(any(RequestContext.class), any(), any(Runnable.class));
         inOrder.verify(requestState)
                 .cancel(
                         org.mockito.ArgumentMatchers.argThat(
@@ -365,7 +369,7 @@ class FlexlbServiceImplTest {
             response.setSuccess(true);
             response.setCode(200);
             response.setEnqueuedByMaster(expected);
-            when(requestScheduler.submit(any(RequestContext.class)))
+            when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                     .thenReturn(CompletableFuture.completedFuture(response));
 
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -391,7 +395,7 @@ class FlexlbServiceImplTest {
                 Response.error(
                         StrategyErrorType.PRIORITY_ADMISSION_REJECTED,
                         AdmissionRejectReason.SAME_PRIORITY_AHEAD);
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
@@ -428,22 +432,27 @@ class FlexlbServiceImplTest {
             response.setSuccess(true);
             response.setCode(200);
         }
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenAnswer(
                         invocation -> {
                             RequestContext ctx = invocation.getArgument(0);
-                            ctx.setSchedulingDiagnostics(
-                                    java.util.Map.of(
-                                            "cause", "decode engine slots exhausted",
-                                            "prefill",
-                                                    java.util.Map.of(
-                                                            "queueDepth",
-                                                            8,
-                                                            "higherPriorityCount",
-                                                            3),
-                                            "decode",
-                                                    java.util.Map.of(
-                                                            "engineLoad", 4, "kvAvailable", 512)));
+                            org.flexlb.balance.schedule.SchedulerTestServices
+                                    .setSchedulingDiagnostics(
+                                            ctx,
+                                            java.util.Map.of(
+                                                    "cause", "decode engine slots exhausted",
+                                                    "prefill",
+                                                            java.util.Map.of(
+                                                                    "queueDepth",
+                                                                    8,
+                                                                    "higherPriorityCount",
+                                                                    3),
+                                                    "decode",
+                                                            java.util.Map.of(
+                                                                    "engineLoad",
+                                                                    4,
+                                                                    "kvAvailable",
+                                                                    512)));
                             return CompletableFuture.completedFuture(response);
                         });
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -506,7 +515,7 @@ class FlexlbServiceImplTest {
 
         // Then
         verify(grpcForwarder).forwardScheduleToMaster(request);
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
 
         ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> captor =
                 ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
@@ -536,7 +545,7 @@ class FlexlbServiceImplTest {
         assertTimeoutPreemptively(Duration.ofSeconds(1), () -> service.schedule(request, observer));
 
         verifyNoInteractions(observer);
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
 
         FlexlbScheduleProtocol.FlexlbScheduleResponsePB response =
                 FlexlbScheduleProtocol.FlexlbScheduleResponsePB.newBuilder()
@@ -554,7 +563,7 @@ class FlexlbServiceImplTest {
 
         verify(observer, times(1)).onNext(response);
         verify(observer, times(1)).onCompleted();
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -591,7 +600,7 @@ class FlexlbServiceImplTest {
 
         verify(observer, times(1)).onNext(response);
         verify(observer, times(1)).onCompleted();
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -619,7 +628,7 @@ class FlexlbServiceImplTest {
         assertEquals(
                 StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED.getErrorCode(),
                 response.getValue().getCode());
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -694,7 +703,7 @@ class FlexlbServiceImplTest {
         assertEquals(
                 FlexlbScheduleProtocol.CancelReasonPB.CANCEL_REASON_CLIENT_CANCELLED,
                 cancel.getValue().getReason());
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
         verify(observer, times(1)).onNext(any());
         verify(observer, never()).onCompleted();
     }
@@ -712,7 +721,7 @@ class FlexlbServiceImplTest {
         Response localResponse = new Response();
         localResponse.setSuccess(true);
         localResponse.setCode(200);
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(localResponse));
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
@@ -728,7 +737,7 @@ class FlexlbServiceImplTest {
 
         // Then
         verify(grpcForwarder).forwardScheduleToMaster(request);
-        verify(requestScheduler).submit(any(RequestContext.class));
+        verify(requestScheduler).register(any(RequestContext.class), any(), any(Runnable.class));
 
         ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> captor =
                 ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
@@ -834,7 +843,7 @@ class FlexlbServiceImplTest {
                                 FlexlbGrpcForwarder.MasterForwardResult.failed(
                                         Status.CANCELLED.asRuntimeException(), "10.0.0.2:7001")));
 
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
         verify(grpcForwarder).forwardScheduleToMaster(request);
         verifyNoMoreInteractions(grpcForwarder);
         ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> captor =
@@ -862,7 +871,7 @@ class FlexlbServiceImplTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(any()))
+        when(requestScheduler.register(any(), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         service.schedule(
@@ -872,7 +881,7 @@ class FlexlbServiceImplTest {
                 mock(StreamObserver.class));
 
         verify(grpcForwarder, never()).forwardCancelToMaster(any());
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -885,11 +894,12 @@ class FlexlbServiceImplTest {
         Response success = new Response();
         success.setSuccess(true);
         success.setCode(200);
-        when(requestScheduler.submit(any())).thenReturn(CompletableFuture.completedFuture(success));
+        when(requestScheduler.register(any(), any(), any(Runnable.class)))
+                .thenReturn(CompletableFuture.completedFuture(success));
         var inbound =
                 Context.current()
                         .withDeadlineAfter(5, java.util.concurrent.TimeUnit.SECONDS, deadlineTimer);
-        when(requestScheduler.submit(any()))
+        when(requestScheduler.register(any(), any(), any(Runnable.class)))
                 .thenAnswer(
                         invocation -> {
                             assertSame(inbound.getDeadline(), Context.current().getDeadline());
@@ -907,7 +917,7 @@ class FlexlbServiceImplTest {
                     FlexlbGrpcForwarder.MasterForwardResult.forwarded(
                             nodeRejected(), "old:7001")); // Complete outside the original Context.
             ArgumentCaptor<RequestContext> ctx = ArgumentCaptor.forClass(RequestContext.class);
-            verify(requestScheduler).submit(ctx.capture());
+            verify(requestScheduler).register(ctx.capture(), any(), any(Runnable.class));
             assertEquals("81", ctx.getValue().getRequestId());
             verify(grpcForwarder, times(1)).forwardScheduleToMaster(any());
             verify(grpcForwarder, never()).forwardCancelToMaster(any());
@@ -934,7 +944,7 @@ class FlexlbServiceImplTest {
         inbound.cancel(null);
         pending.complete(
                 FlexlbGrpcForwarder.MasterForwardResult.forwarded(nodeRejected(), "old:7001"));
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
@@ -966,7 +976,7 @@ class FlexlbServiceImplTest {
                     response.getValue().getCode());
             assertEquals("old:7001", response.getValue().getRealMasterHost());
         }
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
         verify(grpcForwarder, times(2)).forwardScheduleToMaster(any());
         verifyNoMoreInteractions(grpcForwarder);
     }
@@ -980,7 +990,7 @@ class FlexlbServiceImplTest {
                 new CompletableFuture<>();
         when(grpcForwarder.forwardScheduleToMaster(any())).thenReturn(stage);
         CompletableFuture<Response> local = new CompletableFuture<>();
-        when(requestScheduler.submit(any())).thenReturn(local);
+        when(requestScheduler.register(any(), any(), any(Runnable.class))).thenReturn(local);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
         service.schedule(
@@ -994,7 +1004,7 @@ class FlexlbServiceImplTest {
         assertTrue(stage.complete(rejection));
         assertFalse(stage.complete(rejection));
         verify(grpcForwarder, times(1)).forwardScheduleToMaster(any());
-        verify(requestScheduler, times(1)).submit(any());
+        verify(requestScheduler, times(1)).register(any(), any(), any(Runnable.class));
         verifyNoInteractions(observer);
         Response success = new Response();
         success.setSuccess(true);
@@ -1027,7 +1037,7 @@ class FlexlbServiceImplTest {
                                             .setRequestId(87)
                                             .build(),
                                     observer));
-            verify(requestScheduler, never()).submit(any());
+            verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
             ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> result =
                     ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
             verify(observer).onNext(result.capture());
@@ -1190,14 +1200,14 @@ class FlexlbServiceImplTest {
                             FlexlbGrpcForwarder.MasterForwardResult.failed(error, "old:7001")));
         }
         verifyNoInteractions(grpcForwarder);
-        verify(requestScheduler, never()).submit(any());
+        verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
     }
 
     @Test
     void testSchedule_exceptionHandling() {
         // Given: route throws exception
         when(masterStatusService.isNeedConsistency()).thenReturn(false);
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("test error")));
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
@@ -1345,7 +1355,7 @@ class FlexlbServiceImplTest {
                                     io.opentelemetry.api.common.AttributeKey.longKey(
                                             "flexlb.schedule.code")));
             assertTrue(data.getEvents().isEmpty());
-            verify(requestScheduler, never()).submit(any());
+            verify(requestScheduler, never()).register(any(), any(), any(Runnable.class));
         }
     }
 
@@ -1380,11 +1390,12 @@ class FlexlbServiceImplTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(any(RequestContext.class)))
+        when(requestScheduler.register(any(RequestContext.class), any(), any(Runnable.class)))
                 .thenAnswer(
                         call -> {
                             org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(
                                     call.getArgument(0, RequestContext.class), requestState);
+                            call.getArgument(2, Runnable.class).run();
                             return CompletableFuture.completedFuture(response);
                         });
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
@@ -1419,7 +1430,7 @@ class FlexlbServiceImplTest {
         response.setCode(200);
 
         ArgumentCaptor<RequestContext> ctxCaptor = ArgumentCaptor.forClass(RequestContext.class);
-        when(requestScheduler.submit(ctxCaptor.capture()))
+        when(requestScheduler.register(ctxCaptor.capture(), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
@@ -1447,7 +1458,7 @@ class FlexlbServiceImplTest {
         assertEquals(2048L, capturedRequest.getSeqLen());
         assertEquals(Request.DEFAULT_GENERATE_TIMEOUT_MS, capturedRequest.getGenerateTimeout());
         assertEquals(
-                capturedCtx.getTiming().startedAtMs() + 60_000L,
+                capturedCtx.telemetry().timing().startedAtMs() + 60_000L,
                 capturedCtx.getRequestExpiresAtMs());
     }
 
@@ -1468,7 +1479,7 @@ class FlexlbServiceImplTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(context.capture()))
+        when(requestScheduler.register(context.capture(), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         service.schedule(
@@ -1480,7 +1491,9 @@ class FlexlbServiceImplTest {
                 mock(StreamObserver.class));
 
         RequestContext captured = context.getValue();
-        assertEquals(captured.getTiming().startedAtMs() + 7777L, captured.getRequestExpiresAtMs());
+        assertEquals(
+                captured.telemetry().timing().startedAtMs() + 7777L,
+                captured.getRequestExpiresAtMs());
     }
 
     @Test
@@ -1500,7 +1513,7 @@ class FlexlbServiceImplTest {
         Response response = new Response();
         response.setSuccess(true);
         response.setCode(200);
-        when(requestScheduler.submit(context.capture()))
+        when(requestScheduler.register(context.capture(), any(), any(Runnable.class)))
                 .thenReturn(CompletableFuture.completedFuture(response));
 
         service.schedule(
@@ -1512,7 +1525,7 @@ class FlexlbServiceImplTest {
                 mock(StreamObserver.class));
 
         assertEquals(
-                context.getValue().getTiming().startedAtMs() + 60_000L,
+                context.getValue().telemetry().timing().startedAtMs() + 60_000L,
                 context.getValue().getRequestExpiresAtMs());
     }
 
@@ -1536,6 +1549,37 @@ class FlexlbServiceImplTest {
                 ArgumentCaptor.forClass(FlexlbScheduleProtocol.GetRequestStateResponsePB.class);
         verify(observer).onNext(captor.capture());
         assertFalse(captor.getValue().getFound());
+    }
+
+    @Test
+    void unrecognizedRequestPhaseRejectedWithInvalidArgument() {
+        var stateRequest =
+                FlexlbScheduleProtocol.GetRequestStateRequestPB.newBuilder()
+                        .setRequestId(12345L)
+                        .setPhaseValue(999)
+                        .build();
+        StreamObserver<FlexlbScheduleProtocol.GetRequestStateResponsePB> stateObserver =
+                mock(StreamObserver.class);
+        service.getRequestState(stateRequest, stateObserver);
+        ArgumentCaptor<Throwable> stateError = ArgumentCaptor.forClass(Throwable.class);
+        verify(stateObserver).onError(stateError.capture());
+        assertEquals(
+                Status.Code.INVALID_ARGUMENT,
+                Status.fromThrowable(stateError.getValue()).getCode());
+
+        var cancelRequest =
+                FlexlbScheduleProtocol.FlexlbCancelRequestPB.newBuilder()
+                        .setRequestId(12345L)
+                        .setPhaseValue(999)
+                        .build();
+        StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> cancelObserver =
+                mock(StreamObserver.class);
+        service.cancel(cancelRequest, cancelObserver);
+        ArgumentCaptor<Throwable> cancelError = ArgumentCaptor.forClass(Throwable.class);
+        verify(cancelObserver).onError(cancelError.capture());
+        assertEquals(
+                Status.Code.INVALID_ARGUMENT,
+                Status.fromThrowable(cancelError.getValue()).getCode());
     }
 
     private void createService() {
@@ -1573,19 +1617,22 @@ class FlexlbServiceImplTest {
                             .startSpan();
             var traceContext = io.opentelemetry.context.Context.root().with(span);
             CompletableFuture<Response> local = new CompletableFuture<>();
-            when(requestScheduler.submit(any()))
+            when(requestScheduler.register(any(), any(), any(Runnable.class)))
                     .thenAnswer(
                             inv -> {
                                 RequestContext ctx = inv.getArgument(0);
                                 long now = System.nanoTime();
                                 org.springframework.test.util.ReflectionTestUtils.setField(
-                                        ctx,
+                                        ctx.telemetry(),
                                         "timing",
-                                        ctx.getTiming().withStartedNanos(now - 40_000_000L));
+                                        ctx.telemetry()
+                                                .timing()
+                                                .withStartedNanos(now - 40_000_000L));
                                 org.springframework.test.util.ReflectionTestUtils.setField(
-                                        ctx,
+                                        ctx.telemetry(),
                                         "timing",
-                                        ctx.getTiming()
+                                        ctx.telemetry()
+                                                .timing()
                                                 .withRouteCommitStartedNanos(now - 30_000_000L));
                                 return local;
                             });
@@ -1639,7 +1686,8 @@ class FlexlbServiceImplTest {
             CompletableFuture.runAsync(
                             () -> {
                                 if (forwarded) {
-                                    verify(requestScheduler, never()).submit(any());
+                                    verify(requestScheduler, never())
+                                            .register(any(), any(), any(Runnable.class));
                                     remote.complete(
                                             FlexlbGrpcForwarder.MasterForwardResult.forwarded(
                                                     wire.build(), "10.0.0.2:7001"));

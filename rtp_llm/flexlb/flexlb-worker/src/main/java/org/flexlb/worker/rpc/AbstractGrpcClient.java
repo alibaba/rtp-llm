@@ -8,7 +8,6 @@ import org.flexlb.util.metrics.GrpcReporter;
 import org.flexlb.util.network.GrpcCallTrace;
 import org.flexlb.worker.rpc.protocol.MultimodalRpcServiceGrpc;
 import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
-import org.flexlb.worker.status.WorkerHost;
 import org.springframework.scheduling.annotation.Scheduled;
 
 import javax.annotation.PreDestroy;

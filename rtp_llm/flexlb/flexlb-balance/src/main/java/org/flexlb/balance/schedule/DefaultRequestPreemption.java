@@ -7,14 +7,15 @@ import org.flexlb.balance.strategy.RoleSelection;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.scheduler.PreemptionConfig;
 import org.flexlb.config.scheduler.PreemptionStage;
+import org.flexlb.util.Failures;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.DecodeResources;
-import org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity;
 import org.flexlb.worker.endpoint.DecodeResources.DecodeRequestView;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -36,7 +37,6 @@ final class DefaultRequestPreemption implements RequestPreemption {
     private final RequestRepository requests;
     private final RequestSchedulerReporter reporter;
     private final DecodePreemptionPlanner selectionPolicy;
-    private final AdmissionCapacity capacity;
     private final PreemptionConfig preemption;
 
     private final int limit;
@@ -53,11 +53,9 @@ final class DefaultRequestPreemption implements RequestPreemption {
             RequestRepository requests,
             RequestSchedulerReporter reporter,
             ConfigService config,
-            AdmissionCapacity capacity,
             DecodePreemptionPlanner selectionPolicy) {
         this.requests = requests;
         this.reporter = reporter;
-        this.capacity = capacity;
         this.selectionPolicy = selectionPolicy;
         var settings = config.loadBalanceConfig();
         this.preemption =
@@ -93,8 +91,7 @@ final class DefaultRequestPreemption implements RequestPreemption {
                         request.getPriority(),
                         request.getRequestExpiresAtMs(),
                         request.getRequest().getHardKvTokens(),
-                        request.getRequest().getExpectedKvTokens(),
-                        capacity);
+                        request.getRequest().getExpectedKvTokens());
         var preemptionWait = new DecodePreemptionWait(endpoint, resourceWait);
         synchronized (this) {
             if (stopped
@@ -102,12 +99,15 @@ final class DefaultRequestPreemption implements RequestPreemption {
                     || decodePreemptionWaits.containsKey(selection)) return false;
             decodePreemptionWaits.put(selection, preemptionWait);
         }
+        boolean installed = false;
         try {
             if (!request.bindResourceWait(selection, resourceWait)
                     || !endpoint.registerResourceWait(resourceWait)) {
-                request.clearResourceWait(resourceWait);
-                endpoint.removeResourceWait(resourceWait);
-                return true;
+                Throwable cleanup =
+                        Failures.run(null, () -> request.clearResourceWait(resourceWait));
+                cleanup = Failures.run(cleanup, () -> endpoint.removeResourceWait(resourceWait));
+                Failures.rethrow(cleanup, "decode preemption wait cleanup failed");
+                return false;
             }
             resourceWait.result().whenComplete((resource, failure) -> wakeup.run());
             endpoint.tryAcquire(resourceWait);
@@ -116,41 +116,48 @@ final class DefaultRequestPreemption implements RequestPreemption {
                 for (var selected : proposal.requestsToPreempt()) {
                     if (!endpoint.isResourceWaitEffective(resourceWait, System.currentTimeMillis())
                             || admissionStopped()) break;
-                    var victim = requests.findActive(selected.requestId());
-                    if (victim == null) continue;
-                    var route = victim.snapshot().route();
+                    var targetRequest = requests.findActive(selected.requestId());
+                    if (targetRequest == null) continue;
+                    var route = targetRequest.committedRoute();
                     if (route == null
                             || route.decodeEndpoint() != endpoint
                             || route.decodeRegistration() != selected.reservation()) continue;
-                    victim.getRequestScheduler().cancel(victim, CancelReason.PRIORITY_PREEMPTED);
+                    var owner = requests.ownerOf(targetRequest);
+                    if (owner != null) owner.cancel(targetRequest, CancelReason.PRIORITY_PREEMPTED);
                     endpoint.tryAcquire(resourceWait);
                     if (resourceWait.isDone()) break;
                 }
             }
+            installed = true;
             return true;
         } catch (RuntimeException | Error failure) {
-            request.clearResourceWait(resourceWait);
-            endpoint.removeResourceWait(resourceWait);
+            Throwable cleanup = Failures.run(null, () -> request.clearResourceWait(resourceWait));
+            cleanup = Failures.run(cleanup, () -> endpoint.removeResourceWait(resourceWait));
+            Failures.append(failure, cleanup);
             throw failure;
         } finally {
             synchronized (this) {
-                preemptionWait.checkAndDeliverTask =
-                        new Work(
-                                selection,
-                                () ->
-                                        checkWaitAndDeliverResult(
-                                                selection, preemptionWait, resultHandler),
-                                resourceWait::isDone);
-                version++;
+                if (installed) {
+                    preemptionWait.checkAndDeliverTask =
+                            new Work(
+                                    selection,
+                                    () ->
+                                            checkWaitAndDeliverResult(
+                                                    selection, preemptionWait, resultHandler),
+                                    resourceWait::isDone);
+                    version++;
+                } else {
+                    decodePreemptionWaits.remove(selection, preemptionWait);
+                }
             }
-            wakeup.run();
+            if (installed) wakeup.run();
         }
     }
 
     @Override
     public synchronized List<Work> pendingWork() {
         if (decodePreemptionWaits.isEmpty()) return List.of();
-        var tasks = new java.util.ArrayList<Work>();
+        var tasks = new ArrayList<Work>();
         for (var preemptionWait : decodePreemptionWaits.values()) {
             if (preemptionWait.checkAndDeliverTask != null) {
                 tasks.add(preemptionWait.checkAndDeliverTask);
@@ -263,21 +270,23 @@ final class DefaultRequestPreemption implements RequestPreemption {
      */
     private DecodePreemptionPlan planDecodePreemption(
             Request request, SchedulingMetadata metadata, DecodeEndpoint selectedEndpoint) {
-        DecodeResources.ResourceSnapshot selected = selectedEndpoint.resourceSnapshot();
         if (!selectedEndpoint.acceptsNewRequests()) {
             return null;
         }
+        DecodeResources.ResourceSnapshot selected = selectedEndpoint.resourceSnapshot();
         Map<String, String> failures = new HashMap<>();
         var decision =
                 selectionPolicy.planDecode(
-                        request, metadata.priority(), capacity, selected, preemption, failures);
+                        request,
+                        metadata.priority(),
+                        selectedEndpoint.admissionCapacity(),
+                        selected,
+                        preemption,
+                        failures);
         if (decision.deficit().isZero()) {
             return null;
         }
         DecodePreemptionPlan proposal = decision.proposal();
-        if (proposal != null) {
-            validateProposal(proposal, selected, request.getRequestId(), metadata.priority());
-        }
         if (proposal == null) {
             reportPreemptionPlan(
                     metadata.priority(),
@@ -285,7 +294,7 @@ final class DefaultRequestPreemption implements RequestPreemption {
                     decision.preemptionReason(),
                     "infeasible");
             Logger.debug(
-                    "[decode-capacity] Decode eviction infeasible:"
+                    "[decode-capacity] Decode preemption infeasible:"
                             + " request_id={} priority={} worker={} reasons={}",
                     request.getRequestId(),
                     metadata.priority(),
@@ -293,6 +302,7 @@ final class DefaultRequestPreemption implements RequestPreemption {
                     failures);
             return null;
         }
+        validateProposal(proposal, selected, request.getRequestId(), metadata.priority());
         reportPreemptionPlan(
                 metadata.priority(),
                 request.getRequestId(),
@@ -302,44 +312,13 @@ final class DefaultRequestPreemption implements RequestPreemption {
     }
 
     /**
-     * Validate that the policy selected lower-priority requests from the supplied snapshot.
-     */
-    private void validateProposal(
-            DecodePreemptionPlan proposal,
-            DecodeResources.ResourceSnapshot snapshot,
-            String incomingId,
-            int incomingPriority) {
-        checkArgument(
-                Objects.equals(proposal.endpointId(), snapshot.selection().address()),
-                "preemption proposal must target the selected endpoint");
-        checkArgument(
-                !proposal.requestsToPreempt().isEmpty(), "preemption proposal requires victims");
-        Set<String> ids = new LinkedHashSet<>();
-        for (DecodeRequestView requestToPreempt : proposal.requestsToPreempt()) {
-            checkArgument(
-                    requestToPreempt.equals(snapshot.requests().get(requestToPreempt.requestId())),
-                    "preemption victim must match the supplied snapshot");
-            checkArgument(
-                    !java.util.Objects.equals(requestToPreempt.requestId(), incomingId)
-                            && ids.add(requestToPreempt.requestId())
-                            && requestToPreempt.reservation() != null
-                            && PriorityNormalizer.hasPriority(requestToPreempt.priority())
-                            && requestToPreempt.priority() < incomingPriority,
-                    "preemption victim identity or priority is invalid");
-            checkArgument(
-                    preemption.allows(PreemptionStage.DECODE_ENGINE_OWNED),
-                    "preemption victim stage is disabled");
-        }
-    }
-
-    /**
-     * Reports plan outcomes without owning the reservation transaction.
+     * Reports plan outcomes.
      */
     private void reportPreemptionPlan(
             int priority, String requestId, String preemptionReason, String outcome) {
         report(
                 requestId,
-                "eviction plan",
+                "preemption plan",
                 () -> reporter.reportPreemptionPlan(priority, preemptionReason, outcome));
     }
 
@@ -355,13 +334,42 @@ final class DefaultRequestPreemption implements RequestPreemption {
         }
     }
 
+    /**
+     * Validate that the policy selected lower-priority requests from the supplied snapshot.
+     */
+    private void validateProposal(
+            DecodePreemptionPlan proposal,
+            DecodeResources.ResourceSnapshot snapshot,
+            String incomingId,
+            int incomingPriority) {
+        checkArgument(
+                Objects.equals(proposal.endpointId(), snapshot.selection().address()),
+                "preemption proposal must target the selected endpoint");
+        checkArgument(
+                !proposal.requestsToPreempt().isEmpty(),
+                "preemption proposal requires requests to preempt");
+        Set<String> ids = new LinkedHashSet<>();
+        for (DecodeRequestView requestToPreempt : proposal.requestsToPreempt()) {
+            checkArgument(
+                    requestToPreempt.equals(snapshot.requests().get(requestToPreempt.requestId())),
+                    "request to preempt must match the supplied snapshot");
+            checkArgument(
+                    !Objects.equals(requestToPreempt.requestId(), incomingId)
+                            && ids.add(requestToPreempt.requestId())
+                            && requestToPreempt.reservation() != null
+                            && PriorityNormalizer.hasPriority(requestToPreempt.priority())
+                            && requestToPreempt.priority() < incomingPriority,
+                    "request to preempt identity or priority is invalid");
+        }
+    }
+
     private static void recordDecodePlanObservability(
             RequestContext ctx, DecodePreemptionPlan proposal) {
         long totalCost = proposal.diagnosticCost();
-        ctx.recordPreemptionStatistics(totalCost, proposal.requestsToPreempt().size());
+        ctx.telemetry().recordPreemptionStatistics(totalCost, proposal.requestsToPreempt().size());
         Logger.debug(
                 "[decode-capacity] decode cancellation selected: request_id={} priority={} case={} "
-                        + "victims={} total_cost={} estimated_kv={} worker={}",
+                        + "requests_to_preempt={} total_cost={} estimated_kv={} worker={}",
                 ctx.getRequestId(),
                 ctx.getPriority(),
                 proposal.preemptionReason(),

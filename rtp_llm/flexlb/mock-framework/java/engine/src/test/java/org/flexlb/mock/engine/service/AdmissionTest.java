@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class AdmissionTest {
     @Test void bothRolesUseTheSuppliedSchedulerWithoutABackend() throws Exception {
-        var compute = ComputeModel.fromJson(new ObjectMapper().readTree("{\"forward\":{\"expression\":\"1\"}}"));
+        var compute = ComputeModel.fromJson(new ObjectMapper().readTree("{\"forward\":{\"expression\":\"1\"}}"), java.util.Map.of());
         for (var role : List.of(Role.prefill, Role.decode)) {
             var created = new AtomicReference<RejectingScheduler>();
             var lock = new Object();

@@ -67,7 +67,7 @@ class DirectRequestLifetimeRaceTest {
                         mock(VitStrategy.class),
                         org.mockito.Mockito.mock(EncoderStrategy.class),
                         model);
-        var requests =
+        var scheduler =
                 org.flexlb.balance.schedule.SchedulerTestSupport.create(
                         service,
                         mock(DeliveryMetricsReporter.class),
@@ -76,6 +76,8 @@ class DirectRequestLifetimeRaceTest {
                         router,
                         org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
                         new CapacityNotifier());
+        var requests = SchedulerTestServices.lifecycle(scheduler);
+        var tracker = SchedulerTestServices.executionTracker(requests);
         try {
             var context = RequestProtocolTestSupport.context(config, 101L);
             var prefill = mock(PrefillEndpoint.class);
@@ -145,15 +147,16 @@ class DirectRequestLifetimeRaceTest {
                                 if (!cancellationInjected.compareAndSet(false, true)) {
                                     return invocation.callRealMethod();
                                 }
+                                Object result = invocation.callRealMethod();
                                 RequestContext requestContext =
-                                        requests.repository.findActive("101");
+                                        SchedulerTestSupport.repository(requests).findActive("101");
                                 if (reason != CancelReason.DEADLINE_EXCEEDED) {
                                     requests.cancel("101", reason);
                                 }
                                 RequestProtocolTestSupport.expireInactiveRequest(
                                         requests,
                                         requestContext,
-                                        requestContext.snapshot().inactivityExpiresAtMs());
+                                        requestContext.deadlines().inactivity().atMs());
                                 assertTrue(
                                         java.util.EnumSet.of(
                                                         RequestState.State.CANCELLED,
@@ -166,19 +169,13 @@ class DirectRequestLifetimeRaceTest {
                                                                         requests)
                                                                 .getRequestState("101")
                                                                 .state()));
-                                Object result = invocation.callRealMethod();
                                 cleanupProcessed.set(true);
                                 return result;
                             })
-                    .when(requests)
-                    .syncDeadlineTimers(org.mockito.ArgumentMatchers.isA(RequestContext.class));
+                    .when(tracker)
+                    .onRouteCommitted(org.mockito.ArgumentMatchers.isA(RequestContext.class));
 
-            var returned =
-                    SchedulerTestServices.entry(
-                                    (AbstractRequestScheduler)
-                                            org.flexlb.balance.schedule.SchedulerTestServices
-                                                    .scheduler(requests))
-                            .submit(context);
+            var returned = SchedulerTestServices.entry(scheduler).submit(context);
             assertSame(context.getFuture(), returned);
             var response = returned.get(2L, TimeUnit.SECONDS);
             SchedulerTestSupport.awaitRequestWork(SchedulerTestSupport.runtime(requests));

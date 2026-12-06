@@ -32,15 +32,18 @@ class ServerScheduleLatencyRecorderTest {
         ServerScheduleLatencyRecorder recorder = new ServerScheduleLatencyRecorder();
         long end = System.nanoTime();
         RequestContext context = new RequestContext(org.flexlb.mock.TestFlexlbConfigs.create());
-        context.recordGrpcArrival(0L, end - TimeUnit.MILLISECONDS.toNanos(20));
+        context.telemetry().recordGrpcArrival(0L, end - TimeUnit.MILLISECONDS.toNanos(20));
         org.springframework.test.util.ReflectionTestUtils.setField(
-                context,
+                context.telemetry(),
                 "timing",
-                context.getTiming().withStartedNanos(end - TimeUnit.MILLISECONDS.toNanos(18)));
+                context.telemetry()
+                        .timing()
+                        .withStartedNanos(end - TimeUnit.MILLISECONDS.toNanos(18)));
         org.springframework.test.util.ReflectionTestUtils.setField(
-                context,
+                context.telemetry(),
                 "timing",
-                context.getTiming()
+                context.telemetry()
+                        .timing()
                         .withRouteCommitStartedNanos(end - TimeUnit.MILLISECONDS.toNanos(15)));
 
         recorder.recordArrival(end - TimeUnit.SECONDS.toNanos(1));
@@ -159,17 +162,20 @@ class ServerScheduleLatencyRecorderTest {
     private static RequestContext contextWithRoute(
             long end, long routeWaitMs, SchedulingMetadata metadata) {
         var context = new RequestContext(new org.flexlb.config.FlexlbConfig());
-        context.recordGrpcArrival(0L, end - TimeUnit.MILLISECONDS.toNanos(routeWaitMs + 10));
+        context.telemetry()
+                .recordGrpcArrival(0L, end - TimeUnit.MILLISECONDS.toNanos(routeWaitMs + 10));
         context.setSchedulingMetadata(metadata);
         org.springframework.test.util.ReflectionTestUtils.setField(
-                context,
+                context.telemetry(),
                 "timing",
-                context.getTiming()
+                context.telemetry()
+                        .timing()
                         .withStartedNanos(end - TimeUnit.MILLISECONDS.toNanos(routeWaitMs + 8)));
         org.springframework.test.util.ReflectionTestUtils.setField(
-                context,
+                context.telemetry(),
                 "timing",
-                context.getTiming()
+                context.telemetry()
+                        .timing()
                         .withRouteCommitStartedNanos(
                                 end - TimeUnit.MILLISECONDS.toNanos(routeWaitMs + 5)));
         return context;

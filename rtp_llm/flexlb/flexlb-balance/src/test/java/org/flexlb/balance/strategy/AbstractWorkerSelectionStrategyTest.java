@@ -161,6 +161,88 @@ class AbstractWorkerSelectionStrategyTest {
         assertEquals(0, calls.get());
     }
 
+    @Test
+    void repeatedConflictOnSameCandidateDefersItToTryOtherCandidates() {
+        var hot = mock(WorkerEndpoint.class);
+        var calm = mock(WorkerEndpoint.class);
+        var source = List.of(hot, calm);
+        var hotCalls = new AtomicInteger();
+        var calmCalls = new AtomicInteger();
+        var result =
+                (new CandidateLoopStrategy() {
+                            public WorkerEndpoint candidate(WorkerEndpoint selected) {
+                                return selected;
+                            }
+
+                            public WorkerEndpoint.Registration<RoleSelection> register(
+                                    RequestContext context,
+                                    RoleType role,
+                                    String group,
+                                    WorkerEndpoint selected) {
+                                if (selected == hot) {
+                                    hotCalls.incrementAndGet();
+                                    return WorkerEndpoint.Registration.rejected(
+                                            WorkerEndpoint.RegistrationStatus.VERSION_CONFLICT);
+                                }
+                                calmCalls.incrementAndGet();
+                                return new WorkerEndpoint.Registration<>(
+                                        WorkerEndpoint.RegistrationStatus.REGISTERED, registered);
+                            }
+                        })
+                        .selectCandidates(
+                                null,
+                                scope,
+                                new AbstractWorkerSelectionStrategy.RegistrationCandidates<>(
+                                        source),
+                                list -> SelectionResult.success(list.getFirst()));
+        assertSame(registered, result.value());
+        assertEquals(2, hotCalls.get());
+        assertEquals(1, calmCalls.get());
+        assertEquals(2, source.size());
+    }
+
+    @Test
+    void deferredCandidateIsRetriedWhenRemainingCandidatesAreFull() {
+        var hot = mock(WorkerEndpoint.class);
+        var full = mock(WorkerEndpoint.class);
+        var hotCalls = new AtomicInteger();
+        var fullCalls = new AtomicInteger();
+        var result =
+                (new CandidateLoopStrategy() {
+                            public WorkerEndpoint candidate(WorkerEndpoint selected) {
+                                return selected;
+                            }
+
+                            public WorkerEndpoint.Registration<RoleSelection> register(
+                                    RequestContext context,
+                                    RoleType role,
+                                    String group,
+                                    WorkerEndpoint selected) {
+                                if (selected == hot) {
+                                    return hotCalls.incrementAndGet() <= 2
+                                            ? WorkerEndpoint.Registration.rejected(
+                                                    WorkerEndpoint.RegistrationStatus
+                                                            .VERSION_CONFLICT)
+                                            : new WorkerEndpoint.Registration<>(
+                                                    WorkerEndpoint.RegistrationStatus.REGISTERED,
+                                                    registered);
+                                }
+                                fullCalls.incrementAndGet();
+                                return WorkerEndpoint.Registration.rejected(
+                                        WorkerEndpoint.RegistrationStatus.CAPACITY_FULL);
+                            }
+                        })
+                        .selectCandidates(
+                                null,
+                                scope,
+                                new AbstractWorkerSelectionStrategy.RegistrationCandidates<>(
+                                        List.of(hot, full)),
+                                list -> SelectionResult.success(list.getFirst()));
+        assertSame(registered, result.value());
+        assertEquals(3, hotCalls.get());
+        assertEquals(1, fullCalls.get());
+    }
+
     /**
      * Exercises the shared candidate loop without constructing a full role selection.
      */

@@ -132,9 +132,9 @@ class EndpointRegistryRoleTest {
         var route = mock(org.flexlb.balance.schedule.RequestRoute.class);
         var context = mock(org.flexlb.balance.schedule.RequestContext.class);
         Mockito.when(route.requestId()).thenReturn("encoder-orphan");
-        Mockito.when(route.ctx()).thenReturn(context);
-        Mockito.when(context.getRequestScheduler())
-                .thenReturn(mock(org.flexlb.balance.schedule.AbstractRequestScheduler.class));
+        org.flexlb.balance.schedule.SchedulerTestSupport.associateRoute(route, context);
+        org.flexlb.balance.schedule.SchedulerTestSupport.bindOwner(
+                context, mock(org.flexlb.balance.schedule.RequestLifecycle.class));
         assertTrue(EndpointTestSupport.commitEncoder(endpoint, route, 1, 20L));
 
         registry.evictExpiredOrphans(Long.MAX_VALUE, ignored -> false);
@@ -290,7 +290,6 @@ class EndpointRegistryRoleTest {
 
         DecodeEndpoint.SelectionSnapshot after = decodeRoutingSnapshot(registry, null).getFirst();
         assertNotSame(before, after, "topology is an independent routing-cache generation");
-        assertSame(before.workerStatus(), after.workerStatus());
         assertEquals(before.admissionVersion(), after.admissionVersion());
         assertEquals(address, after.address());
         assertEquals("group-b", after.topology().group());

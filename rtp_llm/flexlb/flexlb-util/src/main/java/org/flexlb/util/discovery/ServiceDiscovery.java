@@ -36,10 +36,6 @@ public interface ServiceDiscovery {
      */
     void listen(DiscoveryEndpoint endpoint, ServiceHostListener listener);
 
-    default void listen(String address, ServiceHostListener listener) {
-        throw new UnsupportedOperationException("address-only discovery is not supported");
-    }
-
     /**
      * Stop all listeners
      */

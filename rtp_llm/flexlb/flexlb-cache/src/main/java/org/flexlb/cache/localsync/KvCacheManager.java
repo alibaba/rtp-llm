@@ -5,9 +5,9 @@ import org.flexlb.cache.DiffResult;
 import org.flexlb.cache.metrics.CacheMetricsReporter;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.util.metrics.SafeFlexMonitor;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.rpc.EngineCacheInvalidator;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 

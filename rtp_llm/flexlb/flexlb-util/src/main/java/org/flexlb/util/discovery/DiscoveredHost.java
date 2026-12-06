@@ -36,8 +36,4 @@ public final class DiscoveredHost {
     public static DiscoveredHost of(String ip, int port, String site) {
         return new DiscoveredHost(ip, port, site);
     }
-
-    public static DiscoveredHost of(String ip, int port, String site, String deploymentName) {
-        return new DiscoveredHost(ip, port, site, deploymentName);
-    }
 }

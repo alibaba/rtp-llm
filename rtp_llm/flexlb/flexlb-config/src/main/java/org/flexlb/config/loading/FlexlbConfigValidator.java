@@ -18,6 +18,7 @@ import org.flexlb.config.routing.RoutingConfig.PrefillConfig;
 import org.flexlb.config.routing.TrafficPolicyConfig;
 import org.flexlb.config.scheduler.PreemptionConfig;
 import org.flexlb.config.scheduler.PreemptionStage;
+import org.flexlb.config.scheduler.PrefillDispatchConfig;
 import org.flexlb.config.scheduler.QueueOrderingConfig;
 import org.flexlb.config.scheduler.RequestLifecycleConfig;
 import org.flexlb.config.scheduler.SchedulerConfig;
@@ -237,6 +238,7 @@ public final class FlexlbConfigValidator {
                     "scheduler.ordering.priority.preemption",
                     "is supported only with PRIORITY");
         }
+        validatePrefillDispatch(queue.getPrefillDispatch());
     }
 
     private static void range(long value, long minimum, long maximum, String field) {
@@ -251,6 +253,38 @@ public final class FlexlbConfigValidator {
                 Double.isFinite(value) && value >= minimum && value <= maximum,
                 field,
                 "must be finite and in [" + minimum + ", " + maximum + "]");
+    }
+
+    private static void validatePrefillDispatch(PrefillDispatchConfig dispatch) {
+        String path = "scheduler.prefillDispatch";
+        require(dispatch != null, path, "is required for QUEUE");
+        require(dispatch.getPolicy() != null, path + ".policy", "is required");
+        require(dispatch.getQueueOrder() != null, path + ".queueOrder", "is required");
+        positive(dispatch.getDecisionBatchSize(), path + ".decisionBatchSize");
+        long assignmentTtlMs = dispatch.getAssignmentTtlMs();
+        require(
+                assignmentTtlMs == -1L || assignmentTtlMs > 0L,
+                path + ".assignmentTtlMs",
+                "must be -1 (disabled) or greater than zero");
+        var smooth = dispatch.getSmooth();
+        require(smooth != null, path + ".smooth", "is required");
+        if (smooth.getBatchTokens() != null) {
+            positive(smooth.getBatchTokens(), path + ".smooth.batchTokens");
+        }
+        range(smooth.getSafetyFloorRatio(), 0.0, 1.0, path + ".smooth.safetyFloorRatio");
+        range(smooth.getLeadTimeRatio(), 0.0, 1.0, path + ".smooth.leadTimeRatio");
+        nonNegative(smooth.getMinLeadTimeMs(), path + ".smooth.minLeadTimeMs");
+        require(
+                Double.isFinite(smooth.getEwmaAlpha())
+                        && smooth.getEwmaAlpha() > 0.0
+                        && smooth.getEwmaAlpha() <= 1.0,
+                path + ".smooth.ewmaAlpha",
+                "must be finite and in (0.0, 1.0]");
+        positive(smooth.getMaxWaitingRequests(), path + ".smooth.maxWaitingRequests");
+    }
+
+    private static void nonNegative(long value, String field) {
+        require(value >= 0, field, "must be non-negative");
     }
 
     private static void validateRouting(RoutingConfig routing) {
@@ -270,6 +304,11 @@ public final class FlexlbConfigValidator {
         positive(
                 prefill.getAdmission().getMaxInflightRequests(),
                 "router.roles.prefill.admission.maxInflightRequests");
+        if (prefill.getAdmission().getMaxPendingComputeTokens() != null) {
+            positive(
+                    prefill.getAdmission().getMaxPendingComputeTokens(),
+                    "router.roles.prefill.admission.maxPendingComputeTokens");
+        }
         range(prefill.getRemoteDiscount(), 0, 1, "router.roles.prefill.remoteDiscount");
         try {
             new org.flexlb.util.formula.PrefillTimePredictor(
@@ -308,21 +347,35 @@ public final class FlexlbConfigValidator {
         DecodeAvailabilityConfig decodeAvailability =
                 routing.getRoles().getDecode().getAvailability();
         require(decodeAvailability != null, "router.roles.decode.availability", "is required");
-        if (costFormula.requiresMaxRunningSize()) {
+        long maxKvUsagePercent = decodeAvailability.getMaxKvUsagePercent();
+        require(
+                maxKvUsagePercent == -1L
+                        || (maxKvUsagePercent >= 1L
+                                && maxKvUsagePercent <= RoutingConfig.PERCENTAGE_SCALE),
+                "router.roles.decode.availability.maxKvUsagePercent",
+                "must be -1 or in [1, " + (long) RoutingConfig.PERCENTAGE_SCALE + "]");
+        Long maxEngineRequests = decodeAvailability.getMaxEngineRequests();
+        if (maxEngineRequests != null) {
             require(
-                    decodeAvailability.getMaxEngineRequests() != null,
+                    maxEngineRequests == -1L || maxEngineRequests > 0L,
                     "router.roles.decode.availability.maxEngineRequests",
-                    "is required when costEstimator.expression uses max_running_size");
+                    "must be -1 or > 0");
         }
-        range(
-                decodeAvailability.getMaxKvUsagePercent(),
-                1,
-                RoutingConfig.PERCENTAGE_SCALE,
-                "router.roles.decode.availability.maxKvUsagePercent");
-        if (decodeAvailability.getMaxEngineRequests() != null) {
-            positive(
-                    decodeAvailability.getMaxEngineRequests(),
-                    "router.roles.decode.availability.maxEngineRequests");
+        Long maxRunningStreamSize = decodeAvailability.getMaxRunningStreamSize();
+        if (maxRunningStreamSize != null) {
+            require(
+                    maxRunningStreamSize == -1L || maxRunningStreamSize > 0L,
+                    "router.roles.decode.availability.maxRunningStreamSize",
+                    "must be -1 or > 0");
+        }
+        if (costFormula.requiresMaxRunningSize()) {
+            boolean hasRunningLimit =
+                    (maxRunningStreamSize != null && maxRunningStreamSize > 0L)
+                            || (maxEngineRequests != null && maxEngineRequests > 0L);
+            require(
+                    hasRunningLimit,
+                    "router.roles.decode.availability.maxRunningStreamSize",
+                    "or maxEngineRequests must be positive when costEstimator.expression uses max_running_size");
         }
         if (routing.getGroupSelector() != null) {
             TrafficPolicyConfig.validate(routing.getGroupSelector());
@@ -416,10 +469,6 @@ public final class FlexlbConfigValidator {
                 "cacheMatching.localStandby",
                 "is required for KVCM");
         validateLocalStandby(kvcm.getLocalStandby());
-    }
-
-    private static void nonNegative(long value, String field) {
-        require(value >= 0, field, "must be non-negative");
     }
 
     private static void validateLocalStandby(LocalStandbyConfig localStandby) {

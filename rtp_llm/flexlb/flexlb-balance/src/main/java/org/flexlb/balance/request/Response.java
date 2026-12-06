@@ -8,8 +8,6 @@ import org.flexlb.worker.endpoint.AdmissionRejectReason;
 import org.flexlb.worker.endpoint.StrategyErrorType;
 import org.flexlb.worker.status.ServerStatus;
 
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -54,38 +52,6 @@ public class Response {
 
     @JsonProperty("admission_reject_reason")
     private AdmissionRejectReason admissionRejectReason = AdmissionRejectReason.UNSPECIFIED;
-
-    /**
-     * Deep-copy all response data, preserving null collections and entries.
-     */
-    public static Response copyOf(Response source) {
-        if (source == null) {
-            return null;
-        }
-        Response copy = new Response();
-        if (source.serverStatus != null) {
-            copy.serverStatus = new ArrayList<>(source.serverStatus.size());
-            for (ServerStatus status : source.serverStatus) {
-                copy.serverStatus.add(ServerStatus.copyOf(status));
-            }
-        }
-        copy.success = source.success;
-        copy.code = source.code;
-        copy.errorMessage = source.errorMessage;
-        copy.realMasterHost = source.realMasterHost;
-        copy.queueLength = source.queueLength;
-        copy.enqueuedByMaster = source.enqueuedByMaster;
-        copy.requiresGenerateInput = source.requiresGenerateInput;
-        if (source.workerSummary != null) {
-            copy.workerSummary = new LinkedHashMap<>();
-            source.workerSummary.forEach(
-                    (role, summary) ->
-                            copy.workerSummary.put(role, WorkerRoleSummary.copyOf(summary)));
-        }
-        copy.ready = source.ready;
-        copy.admissionRejectReason = source.admissionRejectReason;
-        return copy;
-    }
 
     public static Response buildErrorResponse(StrategyErrorType errorType, String message) {
         return error(
@@ -162,16 +128,5 @@ public class Response {
         private int discovered;
         private int alive;
         private long maxQueueTokens;
-
-        public static WorkerRoleSummary copyOf(WorkerRoleSummary source) {
-            if (source == null) {
-                return null;
-            }
-            WorkerRoleSummary copy = new WorkerRoleSummary();
-            copy.discovered = source.discovered;
-            copy.alive = source.alive;
-            copy.maxQueueTokens = source.maxQueueTokens;
-            return copy;
-        }
     }
 }

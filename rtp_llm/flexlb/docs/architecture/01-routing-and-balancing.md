@@ -5,8 +5,8 @@ Endpoint 不接收完整调度请求，也不构造调度响应：Decode 容量�
 优先级和容量限制，返回同一次持锁检查的快照、缺口及容量原因；DecodeStrategy 将原因映射为
 调度错误。Cache 的选路后更新只接收请求 ID、block size、缓存键和选中的 Worker。
 
-`RequestRoutingService` 接收本地请求，负责 VIT 单独选址、已有 VIT 选择复核和成功后的缓存反馈；
-普通请求交给 Scheduler。API 负责协议转换和响应交付。
+`RequestRoutingService` 位于 `balance.schedule`，接收本地请求，负责 VIT 单独选址、已有 VIT 选择复核、提交前取消转发和成功后的缓存反馈；
+普通请求交给 Scheduler。`balance.request` 仅保存 `Request` / `Response` 等纯数据。API 负责协议转换和响应交付。
 
 `RequestRouteSelector` 按角色调用各策略的 `selectAndRegister(context, group)`，入口由 `AbstractWorkerSelectionStrategy` 声明。
 PDFUSION 走 Prefill 策略的融合入口，复用同一套 Prefill 排名与登记逻辑。
@@ -55,15 +55,15 @@ ViT 代际读取 Endpoint 绑定的 WorkerStatus，内部选址不再构造成�
 
 ## 数据归属
 
-| 粒度           | 类型                              | 保存的信息                                                                                     |
-| -------------- | --------------------------------- | ---------------------------------------------------------------------------------------------- |
-| 单角色事实     | `RoleSelection`                   | Endpoint、选中时的拓扑、本请求命中量                                                           |
-| Prefill 事实   | `RoleSelection`                   | 本请求预计工作量、精确 Prefill 登记                                                            |
-| Decode 事实    | `RoleSelection`                   | 精确 Decode 登记                                                                               |
-| 单次多角色结果 | `RequestRoute`                    | Context、冻结 requestId、有序 RoleSelection 引用；同时作为队列和回调的精确身份，不复制角色字段 |
-| 生命周期       | `RequestContext`                  | 引用 RequestRoute，记录发布、交付、取消和清理事实                                              |
-| 选址凭据       | `RequestContext.SelectionAttempt` | 只读的请求引用和选址编号；状态只由 RequestContext 持有                                         |
-| 外部响应       | `Response` / `ServerStatus`       | 按需从 RequestRoute 生成独立协议对象                                                           |
+| 粒度           | 类型                              | 保存的信息                                                                  |
+| -------------- | --------------------------------- | --------------------------------------------------------------------------- |
+| 单角色事实     | `RoleSelection`                   | Endpoint、选中时的拓扑、本请求命中量                                        |
+| Prefill 事实   | `RoleSelection`                   | 本请求预计工作量、精确 Prefill 登记                                         |
+| Decode 事实    | `RoleSelection`                   | 精确 Decode 登记                                                            |
+| 单次多角色结果 | `RequestRoute`                    | 冻结 requestId、config 与有序 RoleSelection 引用；不反向持有 RequestContext |
+| 生命周期       | `RequestContext`                  | 引用 RequestRoute，记录发布、交付、取消和清理事实                           |
+| 选址凭据       | `RequestContext.SelectionAttempt` | 只读的请求引用和选址编号；状态只由 RequestContext 持有                      |
+| 外部响应       | `Response` / `ServerStatus`       | 按需从 RequestRoute 生成独立协议对象                                        |
 
 Selector 用方法内的角色列表收集已登记结果，失败时撤销其中的登记；列表不进入等待队列，也不构造 SelectionAttempt 中间对象。
 不存在对外暴露的 RequestRoute.Builder；ViT 服务只返回自己的 RoleSelection，不能修改整个组合。
@@ -81,7 +81,7 @@ Endpoint 不持有完整路由；事件接收入口由 Scheduler 创建并捕获
 规划直接使用 Prefill 登记中的不可变输入，不再另建规划缓存、加锁初始化或重复构造输入。
 RequestContext 同时持有请求输入、遥测和生命周期事实，不再有 RequestData 或 ContextResult 容器。
 选址开始时分配递增编号，回调同时核对请求对象和编号；完成后清除活动编号，旧回调不能完成下一次选址。
-Snapshot 在读取时生成，仅是不可变视图；请求不维护另一份完整状态副本。
+状态视图（`RequestState`）在读取时由当前阶段投影生成，请求不维护另一份完整状态副本。
 同 ID 的重选使用新的执行身份，旧回调只能释放旧记录。
 
 ## Prefill / PDFusion 策略
@@ -90,7 +90,7 @@ PrefillTimePredictor.computeTokens 统计输入 tokens 减去可复用缓存 tok
 PrefillSelectionStrategy 抽象基类负责缓存估计、原子登记和重试，具体实现为
 CostBasedPrefillStrategy：按当前工作量加本请求 compute tokens 评分，可选 cacheAffinity 优先缓存命中，
 满载时允许退到其他可接纳节点。
-准入检查 admission.maxInflightRequests，compute tokens 是排序依据，不再是可配置容量上限。
+准入检查 `admission.maxInflightRequests` 与可选的 `admission.maxPendingComputeTokens`（均由 `PrefillEndpoint` 持锁强校验）；compute tokens 同时用于评分排序与平滑下发控速。
 
 缓存匹配来自 CacheAwareService；本地命中按全量折算，远端增量按 remoteDiscount 折算。
 登记失败会尝试其他候选，版本冲突会重新读取快照。全部候选容量不足时由全局队列等待唤醒。
@@ -99,6 +99,7 @@ CostBasedPrefillStrategy：按当前工作量加本请求 compute tokens 评分�
 
 `RequestRouteSelector` 根据 Endpoint 容量判断 READY、BUSY、IMPOSSIBLE；
 `DecodeStrategy` 只用配置的成本公式比较同组候选，平分时轮转。
+`router.roles.decode.availability` 支持独立配置 `maxEngineRequests`、`maxKvUsagePercent` 与 `maxRunningStreamSize`（任一维度设 `-1` 表示关闭该维准入校验）；当 `maxRunningStreamSize > 0` 时，成本公式变量 `max_running_size` 取 `maxRunningStreamSize`（否则取 `maxEngineRequests`），`running_size` 取运行中与本地未确认预留请求数（`occupiedRunningRequests`）。
 DIRECT 和 QUEUE 的选点准入均计入本地尚未发送的登记，避免同时向低负载节点集中承诺容量。
 BUSY 节点仍可作为阻塞原因或抢占候选，但登记不成功就不会返回成功路由。
 静态容量不足返回终态拒绝；临时容量不足由 Scheduler 决定等待或抢占。
@@ -129,29 +130,28 @@ Follower 转发 `Schedule`、`Cancel` 和 `GetRequestState` 时携带原请求�
 
 ## 发布、失败和清理
 
-DIRECT 的 `selectAndPublish` 在一次调用内开始选路、执行策略并结束本轮选路。
-QUEUE 自行开始选路，等待抢占结果时可以保留本轮选路，稍后继续执行。
-两者复用基类的选路执行、路由提交和资源回滚逻辑。
+DIRECT 的 `selectAndPublish` 在一次调用内开始选路门控、执行策略并结束本轮选路。
+QUEUE 自行开始选路门控，等待抢占结果时可以保留本轮选路，稍后继续执行。
+两者自行调用 `RequestRouteSelector` 执行选址，并通过 `RequestLifecycle` 的对称生命周期接口（`tryBeginSelection`、`commitRoute`、`endSelection`）完成尝试门控、原子路由提交与未提交回滚。
 Prefill 提交选择时取得的请求登记，不进入第二层请求队列。
 Decode 复用选择时的登记，不再登记第二份容量。
-Direct/Encoder 的路由与投递在同一个 Context 快照中接收；投递前的预测或代际校验失败只回滚本轮资源，
-不再提前发布 Context.route 后再通过 discardRoute 撤销。
+Direct/Encoder 的路由与投递在同一个 Context 中原子提交；投递前的预测或代际校验失败只回滚本轮资源，
+不再提前发布路由后再撤销。
 
-登记存在不代表已经提交。Direct 和 Queue 均在本次选址中完成资源提交，随后直接准备路由响应，
-不等待 RouteDelivered 或独立发送器回报。提交前失败由本轮回滚，提交后由请求生命周期清理；
-选址期间到达的取消和完成反馈在选址收尾后处理。
+登记存在不代表已经提交。Direct 和 Queue 均在本次选址中完成资源提交，随后由 `ResponseDispatcher` 直接派发路由响应，
+不等待独立发送器回报。提交前失败由本轮回滚，提交后由 `RouteExecutionTracker` 推进清理；
+选址确认登记到提交完成之间早到的 Worker 事件先缓存在 `Pending` 中并在 `tryCommitRoute` 原子回放，选址期间到达的取消在选址收尾后处理。
 P/D 均只有选择登记入口；提交缺少精确登记时拒绝发布，不补建记录。
 策略只返回候选；共同 Selector 确认登记成功后才返回 P/D 选择结果，没有策略调用登记器的反向回调。
 
-QUEUE 容量不足时保留普通队列成员，Endpoint 通知或固定周期触发下一轮检查；
-没有 role/group 等待域、逐请求重试索引或通知版本号。
+QUEUE 容量不足时保留主队列成员，按 `WaitScope` 在 `OrderedRequestQueue` 内分组停泊，由 `QueuedRequestScheduler` 委托 `ScopeThrottleTable` 维护每范围轻量槽位预算节流（解耦总预算与单拍并发上限 `wakeCap = min(plannerCount, 8)`），在真实容量释放、节点下线快速失败或周期检查到期时按槽并行放行，遇满即刻将 `budget` 归零急刹，避免无关分组或无变化心跳惊群。
 DIRECT 对版本冲突或未交付代际失效使用有限重试，不进入长期等待队列。
-QueuedRequestScheduler 对可抢占的 Decode 容量阻塞调用 RequestPreemption。
+QueuedRequestScheduler 对 Decode 容量阻塞（包括 Stage-1 `choosePrefill` 校验、发车 `selectRoute` 与 `resumeSelection`）经统一 `handleBlocked` 入口判断优先级保护与抢占条件，满足时调用 `RequestPreemption`（Decode 不存在软计划撤回阶段）。
 DefaultRequestPreemption 使用具体 DecodePreemptionPlanner 计算低优先级请求组合，先登记资源等待，再执行普通取消。
 DecodeEndpoint.ResourceWait 的 Future 完成后，结果处理与普通选路共用有界规划线程池。
 RequestRouteSelector 接收已取得的 RoleSelection，继续选择其余角色，失败时回滚全部登记。
 未提交 P/D 选择的抢占及角色策略生成计划仍是实施方案中的待完成项，当前默认执行器只处理已交付 Decode。
 取消、超时及发送结果未知的资源规则见 [队列调度](02-queue-scheduling.md) 和 [资源管理](03-resource-management.md)。
 
-RequestRoute 只保存已选角色和精确登记。RequestContext 直接保存结束状态、原因和说明；响应选择引用 ResponseCompletionExecutor.Registration，执行登记同时作为精确响应身份。查询按 Context 快照生成 RequestState，清理完成后保留同一种摘要；摘要不提供回到完整路由的导航接口。
+RequestRoute 只保存 requestId、生命周期配置、已选角色和精确登记。RequestContext 通过单一互斥的 `Stage`（`Pending` / `ActiveExecution` / `Archived`）保存生命周期状态、结束原因和说明，响应通过 `ResponseDispatcher` 锁外派发。查询按 Context 当前阶段投影生成 RequestState，清理完成后保留同一种摘要；摘要不提供回到完整路由的导航接口。
 RoleSelection 从 Endpoint 获取角色，资源登记与 compute tokens 直接保存在同一个对象中。

@@ -2,12 +2,12 @@
 
 ## 请求记录和容量
 
-WorkerStatus 保存远端实例的身份、代际和状态；Endpoint 保存这一代实例的本地请求记录和容量。
+WorkerStatus 保存远端实例的身份、代际和状态；Endpoint 保存这一代实例的本地请求记录和容量。`WorkerStatusProvider` 位于 `worker.endpoint`（由 `EndpointRegistry` 实现），`WorkerHost` 位于 `worker.rpc`，保持 `status → endpoint` 与 `status → rpc` 单向依赖。
 EndpointRegistry 按角色和地址管理实例。RoleSelection 保存单个角色的选择和精确登记，
 RequestRoute 组合本次选择的全部角色。旧代际回调不能修改同地址新实例的请求。
 
 请求清理由 Scheduler 集中决定：Context 只保存提交、结束、远端释放确认和清理进度；
-RoleSelection 不执行回滚或释放。尚未交接的选择失败由选址流程回滚，交接后的请求由
+RoleSelection 仅通过 `rollback()` 转发到 `SelectionRollback.rollbackSelection` 供选址失败与抢占回滚使用。尚未交接的选择失败由选址流程回滚，交接后的请求由
 Scheduler 统一清理。已提交的 Prefill/Decode 等待远端释放确认；长期无活动进入取消流程，
 不提前释放容量。应用层定时触发 Endpoint TTL 清理，使用 RequestRepository 判断请求身份是否仍保留。
 Endpoint 仅淘汰已过期且身份不再保留的记录。
@@ -72,8 +72,9 @@ Decode 关闭先清除本地请求记录，再逐个通知请求和容量变化�
 ## Prefill
 
 PrefillEndpoint.RequestRegistration 保存 requestId、computeTokens、事件接收入口和 REGISTERED/COMMITTED 状态；另保留请求顺序号，用于 Endpoint 关闭后的重试通知排序。
-登记时预留 compute tokens，confirmSelection 同时关联该登记的事件接收入口并提交；完成、回滚或清理时移除精确记录并扣减工作量。
-本地请求按登记值计数，不根据经过时间衰减，也不学习执行耗时。
+登记时预留 compute tokens，confirmSelection 同时关联该登记的事件接收入口并提交；完成、回滚或清理时移除精确记录并扣减工作量，未提交 `rollbackSelection` 移除预留后同样在锁外触发容量通知。
+`addPlannedLoad` 要求非空 `requestId` 并在 `!acceptsNewRequests()` 时返回 `PlannedLoad.NONE`；返回的 `PrefillEndpoint.PlannedLoad` 为单向凭据（仅携带 `endpointGenerationId` 身份约束，不反向持有 Endpoint 引用），由调用方通过 `prefill.releasePlannedLoad(token)` 校验代际后幂等释放或在 `tryRegisterLocked` 内自动软转硬，节点关闭（`removeRequestsOnClose`）时统一清空全部 `plannedLoads`。
+本地请求按登记值计数，不根据经过时间衰减，也不学习执行耗时。running batch 经过时间出现非连续回退时仅失效 `selectionSnapshotCache`，不发送多余容量通知。
 
 上报的未知运行请求按 inputLength 减有效 prefixLength 统计 compute tokens。
 缺少输入长度或任务明细时以 Long.MAX_VALUE 表示未知工作量，不伪造 token 容量。
@@ -83,7 +84,10 @@ PrefillEndpoint.RequestRegistration 保存 requestId、computeTokens、事件接
 
 ## Decode
 
-DecodeEndpoint 保存本地请求记录，并按完整 worker 上报统计引擎占用。
+DecodeEndpoint 保存本地请求记录，并按完整 worker 上报统计引擎真实占用（`committed + unconfirmed`，不维护软规划负载），是 Decode 多维准入上限（`AdmissionCapacity(maxEngineRequests, maxKvUsagePercent, maxRunningStreamSize)`，任一维度设为 `-1` 即归一化为 `0` 关闭该维检查；通过 `admissionCapacity()` 与缓存的 `SelectionSnapshot.admissionCapacity()` 暴露，不再在 `SchedulerConfiguration` 重复声明 Bean 或经由 `DecodeStrategy`/`DefaultRequestPreemption` 透传）及真实容量判断的唯一事实源（提供 `resourceSnapshot()`、`selectionSnapshot()` 与原子硬登记 `tryRegisterSelection`）。
+`CapacityUsage` 同时记录总占用请求数（`occupiedRequests`）与运行中/本地未确认预留请求数（`occupiedRunningRequests`）；当 `maxRunningStreamSize > 0` 发生缺口时，`DecodePreemptionPlanner` 仅选取 `runningRequests() > 0`（`RUNNING`/`LOCAL_RESERVED`）的请求，跳过 `ACCEPTED_NOT_RUNNING`。
+Decode 各路径口径完全统一：选址评分（`DecodeStrategy.chooseBest`）、只读分组检查（`DecodeStrategy.checkAvailableGroups`）、抢占规划（`DefaultRequestPreemption` 读取 `resourceSnapshot()`）、抢占等待接管（`tryAcquire`）与硬登记（`tryRegisterSelection`）均直接评估真实 `CapacityUsage`，无软负载双口径冲突。
+`DecodeEndpoint` 在心跳更新时分离状态变更与容量放宽：任意观测字段变化即递增 `admissionVersion` 保持 `selectionSnapshot()` 新鲜（快照不再冗余携带 `workerStatus`），仅在本地记录释放或已启用维度出现真实容量放宽（已启用 `maxEngineRequests` 请求数下降、已启用 `maxRunningStreamSize` 运行数下降、或已启用 `maxKvUsagePercent` 时可用/总 KV 增加）时才通知 `capacityNotifier`，KV 持续收紧或已禁用维度波动均不触发误唤醒。`EncoderEndpoint` 同样仅在本地记录变更或上报请求数下降时通知容量变化，忽略请求数增加及纯 `uncachedTokens` 波动。未提交 `rollbackSelection` 移除有效预留后在锁外通知容量变化；`tryAcquire` 在将新预留交付给已失效等待时立即回滚并只通知一次容量变化。
 tryRegisterSelection 在同一次持锁期间核对选址快照、请求名额和 KV 容量，成功即预留；
 后续路由提交不再领取临时派发许可。调用方持有原始 DecodeEndpoint.RequestRegistration 对象，
 释放时比较对象身份，旧回调不能释放同 ID 的新记录，不再维护预留编号。
@@ -99,7 +103,7 @@ tryRegisterSelection 在同一次持锁期间核对选址快照、请求名额�
 引擎实际可用 KV 以 worker 上报为准，不把 inputLength 当作取消释放的物理 KV。
 
 Endpoint 的 ResourceWait 保存等待优先级、截止时间及撤销标志，不查询请求内部状态。
-等待记录只保存端点身份标识和创建时的拓扑，不反向持有 Endpoint；有效性由 Endpoint 检查。
+等待记录只保存端点身份标识和创建时的拓扑，不反向持有 Endpoint；有效性由 Endpoint 检查。`DecodeEndpoint` 同步维护不可变 `activeResourceWaits` 易失快照并暴露无锁 `allowsPriority(priority, nowMs)`，供 `DecodeStrategy`（`selectAndRegister` / `checkAvailableGroups` / `hasOtherAvailableGroup`）及 `QueuedRequestScheduler.handleBlocked` 无锁跳过被高优抢占保护的 Decode；取消或结束移除等待时在锁外触发容量通知唤醒被优先级保护挡住的低优等待者。
 Endpoint 在锁外交付等待结果；结果已结束而无法交付的新登记，由该 Endpoint 立即回滚。
 请求放弃等待、取消或结束时，RequestContext 立即撤销保护；抢占组件随后移除登记并处理等待结果。
 撤销不在 Context 锁内完成 Future，已取得但未被接收的登记仍由抢占结果处理路径回滚。
@@ -109,7 +113,7 @@ Endpoint 在锁外交付等待结果；结果已结束而无法交付的新登�
 远端允许释放的证据与本地记录已经移除是不同事实。Endpoint 中查不到 requestId，不能单独证明某次旧尝试已经结清。
 结束流程先处理停止、deadline 和已就绪的完成通知，再释放资源。
 成功路径不再回到清理循环顶部推进通知，也不推迟已经具备条件的本地完成。
-保留最多三次实际失败尝试，等待远端证据时退出，由后续事件推进。准确资源身份保证重复释放不重复改变容量或发布通知。
+单次清理推进按当前远端证据释放可释放的本地登记；若尚未具备归档条件或释放出现瞬态异常，则记录错误、刷新 deadline 并等待后续事件或关闭流程再次推进。准确资源身份保证重复释放不重复改变容量或发布通知。
 
 ## Encoder 与监控
 

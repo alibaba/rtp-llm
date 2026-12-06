@@ -565,10 +565,6 @@ public final class EndpointTrace {
             this.syncCycleId = cycle;
         }
 
-        public Stage failureStage() {
-            return firstFailureStage.get();
-        }
-
         public void record(Stage point) {
             record(point, (Throwable) null);
         }

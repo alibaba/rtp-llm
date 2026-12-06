@@ -178,10 +178,8 @@ UniConfig / Nacos 的 v5 部分更新示例：
   抢占配置位于 priority.preemption，仅启用优先级时允许。
 - `router.roles.prefill`：remoteDiscount=0.2 为共同缓存折扣。
   selection.type=COST_BASED 保留普通 cacheAffinity 与 costExpression（默认 computeTokens）。
-  admission.maxInflightRequests=128，统计本地与 Engine 未覆盖请求。
-  没有计算量硬上限或缓存亲和计算量上限；Encoder 仍使用 maxRequests。
-- `router.roles.decode.costEstimator.expression` 默认 running_size，对齐目标 commit；
-  显式 kvcache_used_ratio 保留 KV 使用率排序。组选择、可用性和 KV 约束保持独立。
+  admission.maxInflightRequests=128，统计本地与 Engine 未覆盖请求；可选 `admission.maxPendingComputeTokens` 限制单机待算 computeTokens 上限。Encoder 仍使用 maxRequests。
+- `router.roles.decode`：`availability` 支持 `maxEngineRequests`、`maxKvUsagePercent` 与可选 `maxRunningStreamSize`（任一维度设 `-1` 关闭该维准入限制）；`costEstimator.expression` 默认 running_size，对齐目标 commit，当 `maxRunningStreamSize > 0` 时公式中的 `max_running_size` 取 `maxRunningStreamSize`（否则取 `maxEngineRequests`），`running_size` 统计运行中与本地未确认预留请求；显式 kvcache_used_ratio 保留 KV 使用率排序。组选择、可用性和 KV 约束保持独立。
   COST_BASED 的计算量评分不是时间，不能用于可见性期限。可见性采用单请求毫秒估计，
   未知工作量不生成预测期限，详情见调度文档。
 - `workerRegistry`：worker health 与 cache-status 刷新策略。

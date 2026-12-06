@@ -2,7 +2,6 @@ package org.flexlb.balance.schedule;
 
 import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
-import org.flexlb.balance.queue.CapacityWaitQueue;
 import org.flexlb.balance.queue.OrderedRequestQueue;
 import org.flexlb.balance.queue.SchedulingQueue;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
@@ -10,7 +9,6 @@ import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.CapacityNotifier;
-import org.flexlb.worker.endpoint.WorkerAdmissionCapacity;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -62,50 +60,52 @@ class SchedulerExecutionTest {
     }
 
     @Test
-    void capacityWaiterCannotUseAnOldSlotWhenItWasNotScheduled() {
+    void capacityWaiterWakesOnMatchingNotificationAndConsumesReadyFlag() {
         var lifecycle = owner();
         var scheduler = (QueuedRequestScheduler) SchedulerTestServices.scheduler(lifecycle);
         ReflectionTestUtils.setField(scheduler, "plannerCount", 1);
-        var waiting =
-                (CapacityWaitQueue) ReflectionTestUtils.getField(scheduler, "waitingRequests");
+
         var executing = (Map<?, ?>) ReflectionTestUtils.getField(scheduler, "executing");
         var checksToSchedule = new ArrayList<RequestPreemption.Work>();
         var first = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 99020L);
         var waiter = RequestProtocolTestSupport.context(SchedulingTestConfig.newConfig(), 99021L);
         var worker = CapacityKey.exact(RoleType.PREFILL, "g", "worker-a");
-        var endpoint = endpoint();
+        var endpoint = mock(WorkerEndpoint.class);
+        var status = createDiscovered(RoleType.PREFILL, "g", "127.0.0.1", 8080, 8081, null);
+        when(endpoint.getStatus()).thenReturn(status);
+        when(endpoint.ipPort()).thenReturn(status.getLogicalIpPort());
+        when(endpoint.acceptsNewRequests()).thenReturn(true);
         var notifications =
                 (CapacityNotifier) ReflectionTestUtils.getField(scheduler, "capacityNotifier");
-        var router = mock(RequestRouteSelector.class);
-        ReflectionTestUtils.setField(scheduler, "router", router);
-        when(router.requestCapacity(endpoint))
-                .thenReturn(
-                        new WorkerAdmissionCapacity(worker, 1L, 1L, 1L),
-                        new WorkerAdmissionCapacity(worker, 1L, 2L, 0L),
-                        new WorkerAdmissionCapacity(worker, 1L, 3L, 1L));
+        ReflectionTestUtils.setField(scheduler, "router", mock(RequestRouteSelector.class));
         try {
-            // Drive the planner directly without a periodic probe changing the capacity.
             RequestProtocolTestSupport.submitForManualPlacement(lifecycle, first);
             RequestProtocolTestSupport.submitForManualPlacement(lifecycle, waiter);
             scheduler.scheduleRequest(first);
             scheduler.scheduleRequest(waiter);
-            waiting.park(waiter, worker);
-            notifications.notifyChanged(endpoint);
+            ReflectionTestUtils.invokeMethod(
+                    scheduler,
+                    "applySelectionResultLocked",
+                    waiter,
+                    org.flexlb.balance.strategy.SelectionResult.blocked(worker),
+                    0L,
+                    false,
+                    null);
 
             ReflectionTestUtils.invokeMethod(scheduler, "chooseTasks", false, checksToSchedule);
             assertEquals(Set.of(first), executing.keySet(), "the FIFO head takes the only planner");
 
-            notifications.notifyChanged(endpoint);
             scheduler.removeRequest(first);
             executing.remove(first);
-            List<?> next =
+            List<?> stillPaused =
                     ReflectionTestUtils.invokeMethod(
                             scheduler, "chooseTasks", false, checksToSchedule);
-            assertEquals(List.of(), next, "an unused retry slot must not survive its withdrawal");
+            assertEquals(
+                    List.of(), stillPaused, "parked waiter must not spin without notification");
 
             notifications.notifyChanged(endpoint);
             ReflectionTestUtils.invokeMethod(scheduler, "chooseTasks", false, checksToSchedule);
-            assertEquals(Set.of(waiter), executing.keySet(), "fresh capacity lets the waiter run");
+            assertEquals(Set.of(waiter), executing.keySet(), "matching notification wakes waiter");
         } finally {
             SchedulerTestSupport.shutdown(SchedulerTestSupport.runtime(lifecycle));
         }
@@ -197,7 +197,7 @@ class SchedulerExecutionTest {
         org.mockito.Mockito.verify(queue, org.mockito.Mockito.atLeastOnce()).drain();
     }
 
-    private static AbstractRequestScheduler owner() {
+    private static RequestLifecycle owner() {
         return SchedulerTestSupport.create(
                 SchedulingTestConfig.configService(SchedulingTestConfig.newConfig()),
                 mock(DeliveryMetricsReporter.class),

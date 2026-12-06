@@ -3,15 +3,15 @@ package org.flexlb.balance.schedule;
 import java.util.function.Function;
 
 /**
- * Captures before/after observations for state-transition assertions without production event wrappers.
+ * Captures before/after request state views for transition assertions.
  */
 public final class RequestChangeAssertions {
     private RequestChangeAssertions() {}
 
     public static Update record(
-            RequestContext request, Function<RequestContext, RequestContext.Snapshot> change) {
+            RequestContext request, Function<RequestContext, RequestState> change) {
         synchronized (request) {
-            var before = request.snapshot();
+            var before = request.toRequestState();
             var after = change.apply(request);
             return new Update(
                     after == null
@@ -28,6 +28,5 @@ public final class RequestChangeAssertions {
         STALE
     }
 
-    public record Update(
-            UpdateKind kind, RequestContext.Snapshot before, RequestContext.Snapshot after) {}
+    public record Update(UpdateKind kind, RequestState before, RequestState after) {}
 }

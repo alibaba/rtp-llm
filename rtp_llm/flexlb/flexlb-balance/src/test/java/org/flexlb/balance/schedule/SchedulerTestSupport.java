@@ -2,44 +2,56 @@ package org.flexlb.balance.schedule;
 
 import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
+import org.flexlb.balance.queue.OrderedRequestQueue;
 import org.flexlb.balance.queue.SchedulingQueue;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
 import org.flexlb.balance.schedule.RequestContext.SelectionAttempt;
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.Registration;
 import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.balance.strategy.SelectionResult;
 import org.flexlb.config.ConfigService;
+import org.flexlb.config.FlexlbConfig;
+import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.CapacityNotifier;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
+import org.flexlb.worker.endpoint.StrategyErrorType;
 import org.flexlb.worker.rpc.EngineGrpcClient;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.StampedLock;
+import java.util.function.Supplier;
 
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 /**
  * Builds real request owners and shared facilities; contains no request state machine.
  */
 public final class SchedulerTestSupport {
-    private static final Map<AbstractRequestScheduler, RequestRepository> mockRepositories =
+    private static final Map<RequestLifecycle, RequestRepository> mockRepositories =
             new WeakHashMap<>();
+    private static final Map<RequestRepository, Boolean> knownRepositories = new WeakHashMap<>();
     private static final Map<PrefillEndpoint, RequestRepository> endpointRepositories =
             java.util.Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<RequestContext, RequestLifecycle> testOwners =
+            java.util.Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<RequestRoute, RequestContext> testRouteContexts =
+            java.util.Collections.synchronizedMap(new WeakHashMap<>());
 
-    public static AbstractRequestScheduler createStartedScheduler(
-            AbstractRequestScheduler lifecycle,
-            org.flexlb.config.FlexlbConfig config,
+    public static RequestScheduler createStartedScheduler(
+            RequestLifecycle lifecycle,
+            FlexlbConfig config,
             RequestRouteSelector router,
-            org.flexlb.balance.schedule.RequestPreemption preemption,
+            RequestPreemption preemption,
             CapacityNotifier availability,
             SchedulingQueue queue) {
         var scheduler =
@@ -49,13 +61,6 @@ public final class SchedulerTestSupport {
         return scheduler;
     }
 
-    public static AbstractRequestScheduler lifecycle(RequestScheduler scheduler) {
-        return (AbstractRequestScheduler) scheduler;
-    }
-
-    /**
-     * Empty Decode ownership uses typed domain results, including in tests without a real ledger.
-     */
     public static DecodeEndpoint mockDecodeEndpoint() {
         return RequestProtocolTestSupport.decodeEndpoint();
     }
@@ -65,129 +70,151 @@ public final class SchedulerTestSupport {
     }
 
     public static void bindEndpointOwner(PrefillEndpoint endpoint, RequestRoute route) {
-        if (route.ctx() == null) {
-            var context = mock(RequestContext.class);
-            when(route.ctx()).thenReturn(context);
+        var context = contextOf(route);
+        if (context == null) {
+            context = mock(RequestContext.class);
+            associateRoute(route, context);
             var repository = endpointRepositories.get(endpoint);
             var active = repository == null ? null : repository.findActive(route.requestId());
-            var owner = active == null ? null : active.getRequestScheduler();
-
-            when(context.getRequestScheduler())
-                    .thenReturn(owner == null ? mock(AbstractRequestScheduler.class) : owner);
-        } else if (route.ctx().getRequestScheduler() == null) {
+            var owner = active == null ? null : repository.ownerOf(active);
+            bindOwner(context, owner == null ? mock(RequestLifecycle.class) : owner);
+        } else if (ownerOf(context) == null) {
             var repository = endpointRepositories.get(endpoint);
             var active = repository == null ? null : repository.findActive(route.requestId());
-            var owner = active == null ? null : active.getRequestScheduler();
-            bindOwner(route.ctx(), owner == null ? mock(AbstractRequestScheduler.class) : owner);
+            var owner = active == null ? null : repository.ownerOf(active);
+            bindOwner(context, owner == null ? mock(RequestLifecycle.class) : owner);
         }
-        var context = route.ctx();
-        var owner = context.getRequestScheduler();
-        if (owner.repository == null) {
-            var snapshot = context.snapshot();
-            if (snapshot == null || org.mockito.Mockito.mockingDetails(snapshot).isMock()) {
-                var facts = snapshot == null ? mock(RequestContext.Snapshot.class) : snapshot;
-                when(context.snapshot()).thenReturn(facts);
-                when(facts.route()).thenReturn(route);
+        var owner = ownerOf(context);
+        if (repository(owner) == null || !context.isRegistered()) {
+            if (org.mockito.Mockito.mockingDetails(context).isMock()) {
+                when(context.committedRoute()).thenReturn(route);
                 when(context.getConfig()).thenReturn(SchedulingTestConfig.newConfig());
-            } else if (snapshot.requestId() == null) {
+            } else {
                 long now = System.currentTimeMillis();
                 RequestProtocolTestSupport.register(
                         context,
                         route.requestId(),
                         now,
-                        route.ctx().getRequestExpiresAtMs(),
+                        context.getRequestExpiresAtMs(),
                         context.getConfig().getRequestLifecycle().getInactivityTimeoutMs(),
-                        org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
-                var placement = (SelectionAttempt) context.beginRouteSelection();
-                synchronized (context) {
-                    context.registerSelectedRoute(placement, route);
+                        StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+                var placement = context.beginRouteSelection();
+                if (placement != null) {
                     context.tryCommitRoute(
                             placement,
                             route,
-                            SchedulerTestSupport.responseCandidate(
-                                    context, RequestContext.ResponseKind.ACK),
                             now,
-                            0L);
+                            0L,
+                            StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
                 }
-                org.flexlb.balance.schedule.RequestChangeAssertions.record(
-                        context,
-                        observedRequest ->
-                                observedRequest.finishSelectionWithoutCommit(placement, null, now));
             }
         }
     }
 
-    public static void bindOwner(RequestContext context, AbstractRequestScheduler owner) {
-        if (org.flexlb.balance.schedule.SchedulerTestSupport.runtime(owner) == null) {
-            var runtime = mock(SchedulerTestServices.class);
-            var service = mock(ConfigService.class);
-            when(service.loadBalanceConfig()).thenReturn(SchedulingTestConfig.newConfig());
+    public static RequestContext contextOf(RequestRoute route) {
+        return route == null ? null : testRouteContexts.get(route);
+    }
 
-            org.flexlb.balance.schedule.SchedulerTestServices.setDependency(
-                    runtime, "deliveryReporter", mock(DeliveryMetricsReporter.class));
-            org.flexlb.balance.schedule.SchedulerTestServices.bind(owner, runtime);
+    public static void associateRoute(RequestRoute route, RequestContext context) {
+        if (route != null && context != null) testRouteContexts.put(route, context);
+    }
+
+    public static void bindOwner(RequestContext context, RequestLifecycle owner) {
+        if (context != null && owner != null) {
+            testOwners.put(context, owner);
         }
-        if (context.getRequestScheduler() == null) {
-            // Minimal fixtures may bind an owner without registering a runnable request.
-            ReflectionTestUtils.setField(context, "requestScheduler", owner);
+    }
+
+    public static RequestLifecycle ownerOf(RequestContext context) {
+        if (context == null) return null;
+        synchronized (knownRepositories) {
+            for (var repo : knownRepositories.keySet()) {
+                var found = repo.ownerOf(context);
+                if (found != null) return found;
+            }
         }
+        var owner = testOwners.get(context);
+        if (owner != null) return owner;
+        synchronized (mockRepositories) {
+            for (var entry : mockRepositories.entrySet()) {
+                var found = entry.getValue().ownerOf(context);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    public static synchronized RequestRepository repository(RequestLifecycle owner) {
+        if (owner == null) return null;
+        var repo = (RequestRepository) ReflectionTestUtils.getField(owner, "repository");
+        if (repo != null) {
+            synchronized (knownRepositories) {
+                knownRepositories.put(repo, Boolean.TRUE);
+            }
+            return repo;
+        }
+        return mockRepositories.computeIfAbsent(owner, SchedulerTestSupport::mockRepository);
+    }
+
+    public static synchronized RequestRepository repository(RequestScheduler owner) {
+        return repository(lifecycle(owner));
+    }
+
+    public static RequestLifecycle lifecycle(RequestScheduler scheduler) {
+        return SchedulerTestServices.lifecycle(scheduler);
+    }
+
+    public static RequestLifecycle lifecycle(RequestLifecycle lifecycle) {
+        return lifecycle;
+    }
+
+    public static void stubOwner(
+            RequestRepository repository, RequestContext context, RequestLifecycle owner) {
+        when(repository.ownerOf(context)).thenReturn(owner);
+        when(repository.isOwnedBy(context, owner)).thenReturn(true);
     }
 
     public static void awaitRequestWork(SchedulerTestServices runtime) {
-        var owner = runtime.scheduling();
-        if (Boolean.TRUE.equals(
-                ((ThreadLocal<?>) ReflectionTestUtils.getField(owner, "executingRequestWork"))
-                        .get())) {
-            // Race hooks cannot wait for their own request work.
-            var lock =
-                    (java.util.concurrent.locks.StampedLock)
-                            ReflectionTestUtils.getField(owner, "requestWorkLock");
-            long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        var tracker = runtime.executionTracker();
+        if (isThreadFlagActive(tracker, "executingWork")) {
+            var lock = (StampedLock) ReflectionTestUtils.getField(tracker, "workLock");
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (System.nanoTime() < until) {
                 if (lock.getReadLockCount() == 1) return;
-                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                LockSupport.parkNanos(1_000_000L);
             }
             throw new AssertionError("other request work did not drain while running a race hook");
         }
-        if (owner instanceof DirectRequestScheduler direct && !direct.isExecutingRequestWork()) {
+        var sched = runtime.registeredScheduler();
+        if (sched instanceof DirectRequestScheduler direct
+                && !isThreadFlagActive(direct, "selecting")) {
             org.junit.jupiter.api.Assertions.assertTrue(
-                    direct.awaitStopped(
-                            System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)));
+                    direct.awaitStopped(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         }
-        owner.awaitRequestWork();
+        tracker.awaitWork();
     }
 
-    public static java.util.concurrent.ScheduledThreadPoolExecutor cleanupExecutor(
-            SchedulerTestServices runtime) {
-        return (java.util.concurrent.ScheduledThreadPoolExecutor)
+    public static ScheduledThreadPoolExecutor cleanupExecutor(SchedulerTestServices runtime) {
+        return (ScheduledThreadPoolExecutor)
                 ReflectionTestUtils.getField(runtime, "cleanupTimerExecutor");
     }
 
-    public static org.flexlb.balance.schedule.DefaultRequestPreemption routePreemption(
-            AbstractRequestScheduler owner) {
+    public static DefaultRequestPreemption routePreemption(RequestLifecycle owner) {
         var config = mock(ConfigService.class);
         when(config.loadBalanceConfig()).thenReturn(SchedulingTestConfig.newConfig());
-        return new org.flexlb.balance.schedule.DefaultRequestPreemption(
+        return new DefaultRequestPreemption(
                 repository(owner),
                 mock(RequestSchedulerReporter.class),
                 config,
-                (org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity)
-                        org.flexlb.balance.schedule.DeliveryTestSupport.getField(
-                                runtime(owner).dispatcher, "decodeAdmissionCapacity"),
-                new org.flexlb.balance.schedule.DecodePreemptionPlanner());
-    }
-
-    public static synchronized RequestRepository repository(AbstractRequestScheduler owner) {
-        if (owner == null) {
-            return null;
-        }
-        return owner.repository != null
-                ? owner.repository
-                : mockRepositories.computeIfAbsent(owner, SchedulerTestSupport::mockRepository);
+                new DecodePreemptionPlanner());
     }
 
     public static SchedulerTestServices runtime(Object owner) {
         return SchedulerTestServices.forOwner(owner);
+    }
+
+    public static DefaultRequestPreemption routePreemption(RequestScheduler owner) {
+        return routePreemption(lifecycle(owner));
     }
 
     public static EngineRequestCanceller dispatcher() {
@@ -198,29 +225,23 @@ public final class SchedulerTestSupport {
         return runtime.dispatcher;
     }
 
-    /**
-     * State/protocol fixtures have no running placement loop.
-     */
-    public static AbstractRequestScheduler create(
+    public static RequestLifecycle create(
             ConfigService config,
             DeliveryMetricsReporter batches,
             RequestSchedulerReporter requests,
             TheoryCacheHitReporter trace) {
-        return create(
+        return createLifecycle(
                 config,
                 batches,
                 requests,
                 trace,
                 mock(RequestRouteSelector.class),
-                org.flexlb.balance.schedule.RequestPreemptionTestSupport.mock(),
+                RequestPreemptionTestSupport.mock(),
                 new CapacityNotifier(),
                 false);
     }
 
-    /**
-     * Construct all placement dependencies together and let the runtime own their shutdown.
-     */
-    public static AbstractRequestScheduler create(
+    public static RequestScheduler create(
             ConfigService config,
             DeliveryMetricsReporter batches,
             RequestSchedulerReporter requests,
@@ -228,10 +249,13 @@ public final class SchedulerTestSupport {
             RequestRouteSelector router,
             RequestPreemption eviction,
             CapacityNotifier availability) {
-        return create(config, batches, requests, trace, router, eviction, availability, true);
+        var lc =
+                createLifecycle(
+                        config, batches, requests, trace, router, eviction, availability, true);
+        return SchedulerTestServices.scheduler(lc);
     }
 
-    public static AbstractRequestScheduler create(
+    public static RequestScheduler create(
             SchedulerTestServices runtime,
             ConfigService config,
             DeliveryMetricsReporter batches,
@@ -239,68 +263,106 @@ public final class SchedulerTestSupport {
             RequestRouteSelector router,
             RequestPreemption eviction,
             CapacityNotifier availability) {
-        return create(runtime, config, batches, trace, router, eviction, availability, true);
+        return createScheduler(
+                runtime, config, batches, trace, router, eviction, availability, true);
     }
 
     public static SelectionAttempt claim(
-            AbstractRequestScheduler scheduler,
-            String id,
-            java.util.concurrent.CompletableFuture<?> future) {
-        var context = scheduler.repository.findActive(id);
+            RequestLifecycle lifecycle, String id, CompletableFuture<?> future) {
+        var context = repository(lifecycle).findActive(id);
         return context != null && context.getFuture() == future
-                ? scheduler.tryBeginRouteSelection(context)
+                ? lifecycle.tryBeginSelection(context)
                 : null;
     }
 
-    static boolean isAdmissionOpen(AbstractRequestScheduler scheduler, RequestContext context) {
+    public static SelectionAttempt claim(
+            RequestScheduler scheduler, String id, CompletableFuture<?> future) {
+        return claim(lifecycle(scheduler), id, future);
+    }
+
+    static boolean isAdmissionOpen(RequestLifecycle lifecycle, RequestContext context) {
         synchronized (context) {
-            return !repository(scheduler).isClosed()
-                    && repository(scheduler).isCurrent(context)
-                    && context.getRequestScheduler() == scheduler
-                    && context.snapshot().phase() == RequestContext.Phase.OPEN
-                    && context.snapshot().cancellationReason() == null;
+            return !repository(lifecycle).isClosed()
+                    && repository(lifecycle).isOwnedBy(context, lifecycle)
+                    && context.isOpenForPlanning();
         }
     }
 
-    static SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey> selectAndPublish(
-            AbstractRequestScheduler scheduler,
-            RequestContext context,
-            java.util.function.Supplier<
-                            SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey>>
-                    selection) {
-        if (scheduler instanceof DirectRequestScheduler direct)
-            return direct.selectAndPublish(context, selection);
-        var attempt = scheduler.tryBeginRouteSelection(context);
-        return attempt == null
-                ? SelectionResult.closed()
-                : scheduler.executeRouteSelection(attempt, selection);
+    static boolean isAdmissionOpen(RequestScheduler scheduler, RequestContext context) {
+        return isAdmissionOpen(lifecycle(scheduler), context);
     }
 
-    static SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey> selectAndPublish(
-            AbstractRequestScheduler scheduler,
+    static SelectionResult<RequestRoute, CapacityKey> selectAndPublish(
+            RequestScheduler scheduler,
+            RequestContext context,
+            Supplier<SelectionResult<RequestRoute, CapacityKey>> selection) {
+        if (scheduler instanceof DirectRequestScheduler direct) {
+            return direct.selectAndPublish(context, selection);
+        }
+        return selectAndPublish(lifecycle(scheduler), context, selection);
+    }
+
+    static SelectionResult<RequestRoute, CapacityKey> selectAndPublish(
+            RequestLifecycle lifecycle,
+            RequestContext context,
+            Supplier<SelectionResult<RequestRoute, CapacityKey>> selection) {
+        if (SchedulerTestServices.scheduler(lifecycle) instanceof DirectRequestScheduler direct) {
+            return direct.selectAndPublish(context, selection);
+        }
+        var attempt = lifecycle.tryBeginSelection(context);
+        return attempt == null
+                ? SelectionResult.closed()
+                : selectAndPublish(lifecycle, attempt, selection);
+    }
+
+    static SelectionResult<RequestRoute, CapacityKey> selectAndPublish(
+            RequestScheduler scheduler,
             SelectionAttempt routing,
-            java.util.function.Supplier<
-                            SelectionResult<RequestRoute, org.flexlb.worker.endpoint.CapacityKey>>
-                    selection) {
-        return scheduler.executeRouteSelection(routing, selection);
+            Supplier<SelectionResult<RequestRoute, CapacityKey>> selection) {
+        return selectAndPublish(lifecycle(scheduler), routing, selection);
+    }
+
+    static SelectionResult<RequestRoute, CapacityKey> selectAndPublish(
+            RequestLifecycle lifecycle,
+            SelectionAttempt routing,
+            Supplier<SelectionResult<RequestRoute, CapacityKey>> selection) {
+        var context = routing.requestContext();
+        try {
+            var selected = java.util.Objects.requireNonNull(selection.get(), "routing result");
+            context.recordRoutingDiagnostics(routing, selected.diagnostics());
+            if (selected.status() != SelectionResult.Status.SUCCESS) {
+                if (context.isResponseDone() || !context.canPublishRoute(routing)) {
+                    return SelectionResult.closed();
+                }
+                return selected;
+            }
+            var route = selected.value();
+            var commit = lifecycle.commitRoute(routing, route);
+            return switch (commit.status()) {
+                case COMMITTED -> SelectionResult.success(route);
+                case RETRY -> SelectionResult.retry(commit.failure());
+                case REJECTED -> SelectionResult.rejected(commit.failure());
+                case CLOSED -> SelectionResult.closed();
+            };
+        } finally {
+            lifecycle.endSelection(routing);
+        }
     }
 
     static void startScheduling(RequestScheduler scheduler) {
         scheduler.start();
     }
 
-    static AbstractRequestScheduler spyLifecycle(RequestScheduler scheduler) {
-        return (AbstractRequestScheduler) scheduler;
+    static RequestLifecycle spyLifecycle(RequestScheduler scheduler) {
+        return lifecycle(scheduler);
     }
 
     static ShutdownResult shutdown(SchedulerTestServices runtime) {
         return runtime.shutdown(ShutdownMode.IMMEDIATE, Duration.ZERO);
     }
 
-    static AbstractRequestScheduler initializedScheduler(SchedulerTestServices runtime) {
-        synchronized (ReflectionTestUtils.getField(runtime, "schedulerLock")) {
-            return (AbstractRequestScheduler) ReflectionTestUtils.getField(runtime, "scheduler");
-        }
+    static RequestScheduler initializedScheduler(SchedulerTestServices runtime) {
+        return runtime.registeredScheduler();
     }
 
     static void closeRequestWork(SchedulerTestServices runtime) {
@@ -309,85 +371,63 @@ public final class SchedulerTestSupport {
     }
 
     static ExpirationTimer timer(SchedulerTestServices runtime) {
-        return (ExpirationTimer) ReflectionTestUtils.getField(runtime, "timer");
+        return runtime.deadlines();
     }
 
     static void closeRequestExecutors(SchedulerTestServices runtime) {
         Throwable failure =
-                org.flexlb.util.Failures.run(null, runtime.scheduling()::awaitRequestWork);
+                org.flexlb.util.Failures.run(null, runtime.executionTracker()::awaitWork);
         failure = org.flexlb.util.Failures.run(failure, runtime.dispatcher::awaitStops);
         failure = org.flexlb.util.Failures.run(failure, runtime.tasks::close);
-        failure = org.flexlb.util.Failures.run(failure, responseCompletions(runtime)::close);
+        failure = org.flexlb.util.Failures.run(failure, runtime.responseDispatcher()::close);
         failure = org.flexlb.util.Failures.run(failure, runtime::closeTimers);
         org.flexlb.util.Failures.rethrow(failure, "fixture execution resources failed to close");
     }
 
-    static ResponseCompletionExecutor responseCompletions(SchedulerTestServices runtime) {
-        return (ResponseCompletionExecutor)
-                ReflectionTestUtils.getField(runtime, "responseCompletions");
+    static ResponseDispatcher responseDispatcher(SchedulerTestServices runtime) {
+        return runtime.responseDispatcher();
     }
 
     static Stage stage(RequestContext context) {
-        var state = context.snapshot();
-        if (state.phase() == RequestContext.Phase.CLOSED) {
-            return Stage.FINISHED;
-        }
-        if (state.phase() == RequestContext.Phase.ENDING) {
-            return Stage.FINALIZING;
-        }
-        if (state.committedRoute() != null) {
-            return state.responseForFuture() != null || state.decodeAccepted()
-                    ? Stage.RESULT_PENDING
-                    : Stage.DELIVERING;
-        }
-        if (state.selectionId() != 0L) {
-            return Stage.ROUTING;
-        }
-        return state.route() == null ? Stage.QUEUED : Stage.READY_TO_DELIVER;
+        var phase = context.phase();
+        if (phase == RequestContext.Phase.CLOSED) return Stage.FINISHED;
+        if (phase == RequestContext.Phase.ENDING) return Stage.FINALIZING;
+        if (context.committedRoute() != null) return Stage.DELIVERING;
+        if (context.currentSelectionAttempt() != null) return Stage.ROUTING;
+        return Stage.QUEUED;
     }
 
     static CancelReason cancellationReason(RequestContext context) {
-        var facts = context.snapshot().cancellationReason();
-        return facts;
+        return context.cancellationReason();
     }
 
     static RequestRoute delivery(RequestContext context) {
-        return context.snapshot().committedRoute();
+        return context.committedRoute();
     }
 
     static boolean isOpen(RequestContext context) {
-        var facts = context.snapshot();
-        return facts.phase() == RequestContext.Phase.OPEN
-                && facts.cancellationReason() == null
-                && !context.getFuture().isDone();
+        return context.isOpenForPlanning() && !context.isResponseDone();
     }
 
     static EngineGrpcClient engineClient(Object owner) {
         return (EngineGrpcClient)
-                org.flexlb.balance.schedule.DeliveryTestSupport.getField(
-                        runtime(owner).dispatcher, "grpcClient");
+                DeliveryTestSupport.getField(runtime(owner).dispatcher, "grpcClient");
     }
 
     static Throwable failure(Object owner) {
-        return (Throwable)
-                org.flexlb.balance.schedule.SchedulerTestServices.failure(runtime(owner));
+        return SchedulerTestServices.failure(runtime(owner));
     }
 
-    static RequestState requestRecordForArchive(
-            AbstractRequestScheduler owner, RequestState state) {
-        var archived = repository(owner).findTerminal(state.requestId(), RequestPhase.GENERATION);
+    static RequestState requestRecordForArchive(RequestLifecycle owner, RequestState state) {
+        var archived = repository(owner).findArchived(state.requestId(), RequestPhase.GENERATION);
         return archived == null ? state : archived;
     }
 
-    static ResponseCompletionExecutor.Registration responseCandidate(
-            RequestContext context, RequestContext.ResponseKind kind) {
-        var registration = org.mockito.Mockito.mock(ResponseCompletionExecutor.Registration.class);
-        org.mockito.Mockito.when(registration.requestContext()).thenReturn(context);
-        org.mockito.Mockito.when(registration.responseKind()).thenReturn(kind);
-        return registration;
+    static RequestState requestRecordForArchive(RequestScheduler owner, RequestState state) {
+        return requestRecordForArchive(lifecycle(owner), state);
     }
 
-    static AbstractRequestScheduler create(
+    static RequestLifecycle createLifecycle(
             ConfigService config,
             DeliveryMetricsReporter batches,
             RequestSchedulerReporter requests,
@@ -403,50 +443,23 @@ public final class SchedulerTestSupport {
                                 mock(EndpointRegistry.class),
                                 batches,
                                 requests,
-                                SchedulerTestSupport.dispatcher(),
+                                dispatcher(),
                                 config,
                                 mock(EngineGrpcClient.class)));
-        return create(
-                runtime, config, batches, trace, router, eviction, availability, startPlacement);
+        var scheduler =
+                createScheduler(
+                        runtime,
+                        config,
+                        batches,
+                        trace,
+                        router,
+                        eviction,
+                        availability,
+                        startPlacement);
+        return lifecycle(scheduler);
     }
 
-    static Registration responsePublication(ResponseCompletionExecutor executor) {
-        return responseRegistration(
-                executor,
-                new Object(),
-                new ResponseCompletionExecutor.RequestFuture((kind, response, failure) -> false),
-                () -> true);
-    }
-
-    static Registration responseRegistration(
-            ResponseCompletionExecutor executor,
-            Object lock,
-            ResponseCompletionExecutor.RequestFuture future,
-            java.util.function.BooleanSupplier selected) {
-        var context = lock instanceof RequestContext request ? request : mock(RequestContext.class);
-        var snapshot = mock(RequestContext.Snapshot.class);
-        var registration =
-                new Registration(executor, context, future, RequestContext.ResponseKind.ACK);
-        org.mockito.Mockito.doReturn(snapshot).when(context).snapshot();
-        org.mockito.Mockito.when(snapshot.responseForFuture())
-                .thenAnswer(call -> selected.getAsBoolean() ? registration : null);
-        return registration;
-    }
-
-    private static RequestRepository mockRepository(AbstractRequestScheduler owner) {
-        var repository = mock(RequestRepository.class);
-        when(repository.findActive(org.mockito.ArgumentMatchers.anyString()))
-                .thenAnswer(
-                        call -> {
-                            var context = mock(RequestContext.class);
-
-                            when(context.getRequestScheduler()).thenReturn(owner);
-                            return context;
-                        });
-        return repository;
-    }
-
-    private static AbstractRequestScheduler create(
+    private static RequestScheduler createScheduler(
             SchedulerTestServices runtime,
             ConfigService config,
             DeliveryMetricsReporter batches,
@@ -455,44 +468,76 @@ public final class SchedulerTestSupport {
             RequestPreemption eviction,
             CapacityNotifier availability,
             boolean startPlacement) {
-        var snapshot = config.loadBalanceConfig();
-        var capacity = new SchedulerConfiguration().decodeAdmissionCapacity(config);
-        var dependencies = runtime.newLifecycle(snapshot, capacity, trace);
-        RequestScheduler owner =
-                snapshot.isQueue()
-                        ? mock(
-                                QueuedRequestScheduler.class,
-                                withSettings()
-                                        .useConstructor(
-                                                SchedulerTestServices.constructorArguments(
-                                                        snapshot,
-                                                        router,
-                                                        eviction,
-                                                        dependencies,
-                                                        availability,
-                                                        new SchedulerConfiguration()
-                                                                .schedulingQueue(config)))
-                                        .defaultAnswer(CALLS_REAL_METHODS))
-                        : mock(
-                                DirectRequestScheduler.class,
-                                withSettings()
-                                        .useConstructor(
-                                                SchedulerTestServices.constructorArguments(
-                                                        router, dependencies))
-                                        .defaultAnswer(CALLS_REAL_METHODS));
-        runtime.registerScheduler(owner);
-        if (startPlacement || owner instanceof DirectRequestScheduler) {
-            owner.start();
+        var settings = config.loadBalanceConfig();
+        var lifecycle =
+                spy(
+                        runtime.newLifecycle(
+                                settings,
+                                org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity
+                                        .fromConfig(settings),
+                                trace));
+        synchronized (knownRepositories) {
+            knownRepositories.put(runtime.requests(), Boolean.TRUE);
         }
-        return (AbstractRequestScheduler) owner;
+        SchedulerTestServices.bind(lifecycle, runtime);
+        RequestScheduler scheduler;
+        if (settings.isQueue()) {
+            scheduler =
+                    mock(
+                            QueuedRequestScheduler.class,
+                            org.mockito.Mockito.withSettings()
+                                    .useConstructor(
+                                            settings,
+                                            lifecycle,
+                                            runtime.requests(),
+                                            router,
+                                            eviction,
+                                            availability,
+                                            new OrderedRequestQueue(settings.isPriorityOrdering()))
+                                    .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        } else {
+            scheduler =
+                    mock(
+                            DirectRequestScheduler.class,
+                            org.mockito.Mockito.withSettings()
+                                    .useConstructor(router, lifecycle)
+                                    .defaultAnswer(org.mockito.Mockito.CALLS_REAL_METHODS));
+        }
+        SchedulerTestServices.bind(scheduler, lifecycle, runtime);
+        runtime.registerScheduler(scheduler);
+        if (startPlacement || scheduler instanceof DirectRequestScheduler) scheduler.start();
+        return scheduler;
+    }
+
+    private static boolean isThreadFlagActive(Object target, String field) {
+        @SuppressWarnings("unchecked")
+        var flag = (ThreadLocal<Boolean>) ReflectionTestUtils.getField(target, field);
+        return flag != null && Boolean.TRUE.equals(flag.get());
+    }
+
+    private static RequestRepository mockRepository(RequestLifecycle owner) {
+        var repository = mock(RequestRepository.class);
+        when(repository.findActive(org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(
+                        call -> {
+                            var context = mock(RequestContext.class);
+                            bindOwner(context, owner);
+                            return context;
+                        });
+        when(repository.ownerOf(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> ownerOf(call.getArgument(0)));
+        when(repository.isOwnedBy(
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> ownerOf(call.getArgument(0)) == call.getArgument(1));
+        return repository;
     }
 
     enum Stage {
         QUEUED,
         ROUTING,
         READY_TO_DELIVER,
-        DELIVERING,
         RESULT_PENDING,
+        DELIVERING,
         FINALIZING,
         FINISHED
     }

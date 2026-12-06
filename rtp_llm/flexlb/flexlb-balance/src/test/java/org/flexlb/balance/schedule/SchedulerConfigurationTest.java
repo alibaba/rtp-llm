@@ -9,10 +9,9 @@ class SchedulerConfigurationTest {
      * Receives the lazily assembled scheduler to verify Spring resolves the shared request entry point.
      */
     static class RequestConsumer {
-        final AbstractRequestScheduler entry;
+        final RequestLifecycle entry;
 
-        RequestConsumer(
-                @org.springframework.context.annotation.Lazy AbstractRequestScheduler entry) {
+        RequestConsumer(@org.springframework.context.annotation.Lazy RequestLifecycle entry) {
             this.entry = entry;
         }
     }

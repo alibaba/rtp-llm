@@ -1,6 +1,5 @@
 package org.flexlb.balance.schedule;
 
-import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
 import org.flexlb.balance.queue.OrderedRequestQueue;
 import org.flexlb.balance.queue.SchedulingQueue;
@@ -13,7 +12,6 @@ import org.flexlb.balance.strategy.VitStrategy;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.worker.endpoint.CapacityNotifier;
-import org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -84,9 +82,30 @@ public class SchedulerConfiguration {
 
     @Lazy
     @Bean(destroyMethod = "")
-    public ResponseCompletionExecutor responseCompletions(ConfigService config) {
-        return new ResponseCompletionExecutor(
+    public ResponseDispatcher responseDispatcher(ConfigService config) {
+        return new ResponseDispatcher(
                 config.loadBalanceConfig().getInternalRuntime().getResponseCompletionThreads());
+    }
+
+    @Lazy
+    @Bean
+    public RouteExecutionTracker routeExecutionTracker(
+            RequestRepository requests,
+            ExpirationTimer deadlines,
+            EngineRequestCanceller engineRequestCanceller,
+            @Qualifier("requestWorkExecutor") ExecutorService requestWork) {
+        return new RouteExecutionTracker(requests, deadlines, engineRequestCanceller, requestWork);
+    }
+
+    @Lazy
+    @Bean
+    public RequestLifecycle requestLifecycle(
+            RequestRepository requests,
+            ExpirationTimer deadlines,
+            ResponseDispatcher responses,
+            RouteExecutionTracker executionTracker,
+            TheoryCacheHitReporter cacheTrace) {
+        return new RequestLifecycle(requests, deadlines, responses, executionTracker, cacheTrace);
     }
 
     @Bean
@@ -103,9 +122,8 @@ public class SchedulerConfiguration {
     @Bean
     @Lazy
     @ConditionalOnMissingBean(DecodeStrategy.class)
-    public DecodeStrategy decodeStrategy(
-            ConfigService config, AdmissionCapacity capacity, EndpointRegistry endpoints) {
-        return new DecodeStrategy(config, capacity, endpoints);
+    public DecodeStrategy decodeStrategy(ConfigService config, EndpointRegistry endpoints) {
+        return new DecodeStrategy(config, endpoints);
     }
 
     @Bean
@@ -116,62 +134,21 @@ public class SchedulerConfiguration {
         return new VitStrategy(cacheManager, endpoints);
     }
 
-    @Bean
-    public AdmissionCapacity decodeAdmissionCapacity(ConfigService configService) {
-        var availability =
-                configService
-                        .loadBalanceConfig()
-                        .getRouter()
-                        .getRoles()
-                        .getDecode()
-                        .getAvailability();
-        return new AdmissionCapacity(
-                availability.getMaxEngineRequests() == null
-                        ? 0L
-                        : availability.getMaxEngineRequests(),
-                availability.getMaxKvUsagePercent());
-    }
-
     @Bean(initMethod = "start", destroyMethod = "")
     @ConditionalOnMissingBean(RequestScheduler.class)
-    public AbstractRequestScheduler requestScheduler(
+    public RequestScheduler requestScheduler(
             @Lazy RequestRouteSelector router,
             @Lazy RequestPreemption preemption,
             CapacityNotifier availability,
             RequestRepository requests,
-            @Qualifier("requestWorkExecutor") ExecutorService requestWork,
-            ExpirationTimer deadlines,
-            EngineRequestCanceller engineRequestCanceller,
-            ResponseCompletionExecutor responseCompletions,
-            DeliveryMetricsReporter deliveryReporter,
-            TheoryCacheHitReporter cacheTrace,
+            RequestLifecycle lifecycle,
             ConfigService configService,
             @Lazy SchedulingQueue queue) {
         FlexlbConfig config = configService.loadBalanceConfig();
-        if (config.isQueue()) {
-            return new QueuedRequestScheduler(
-                    config,
-                    router,
-                    preemption,
-                    requests,
-                    requestWork,
-                    deadlines,
-                    engineRequestCanceller,
-                    responseCompletions,
-                    deliveryReporter,
-                    cacheTrace,
-                    availability,
-                    queue);
-        }
-        return new DirectRequestScheduler(
-                router,
-                requests,
-                requestWork,
-                deadlines,
-                engineRequestCanceller,
-                responseCompletions,
-                deliveryReporter,
-                cacheTrace);
+        return config.isQueue()
+                ? new QueuedRequestScheduler(
+                        config, lifecycle, requests, router, preemption, availability, queue)
+                : new DirectRequestScheduler(router, lifecycle);
     }
 
     @Bean
@@ -187,10 +164,9 @@ public class SchedulerConfiguration {
     RequestPreemption requestPreemption(
             RequestRepository requests,
             RequestSchedulerReporter reporter,
-            ConfigService configService,
-            AdmissionCapacity capacity) {
+            ConfigService configService) {
         return new DefaultRequestPreemption(
-                requests, reporter, configService, capacity, new DecodePreemptionPlanner());
+                requests, reporter, configService, new DecodePreemptionPlanner());
     }
 
     static java.util.concurrent.ScheduledThreadPoolExecutor newTimerExecutor(

@@ -11,6 +11,7 @@ import org.flexlb.worker.cache.DynamicCacheIntervalService;
 import org.flexlb.worker.cache.WorkerCaches;
 import org.flexlb.worker.endpoint.EndpointRegistry;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
+import org.flexlb.worker.rpc.WorkerHost;
 import org.flexlb.worker.rpc.WorkerStatusRpcClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

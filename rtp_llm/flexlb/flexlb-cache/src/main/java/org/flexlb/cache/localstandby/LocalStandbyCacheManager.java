@@ -7,8 +7,8 @@ import org.flexlb.config.cache.CacheMatchConfiguration;
 import org.flexlb.config.cache.LocalStandbyConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.config.service.ServiceRoute;
+import org.flexlb.worker.endpoint.WorkerStatusProvider;
 import org.flexlb.worker.status.WorkerStatus;
-import org.flexlb.worker.status.WorkerStatusProvider;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 

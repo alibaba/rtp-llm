@@ -7,7 +7,6 @@ import org.flexlb.balance.strategy.RoleSelection;
 import org.flexlb.balance.strategy.SelectionResult;
 import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.DecodeEndpoint;
-import org.flexlb.worker.endpoint.DecodeResources;
 import org.flexlb.worker.endpoint.EncoderEndpoint;
 import org.flexlb.worker.endpoint.PrefillEndpoint;
 import org.flexlb.worker.endpoint.WorkerEndpoint;
@@ -109,8 +108,8 @@ public final class SelectionTestSupport {
     }
 
     /**
-     * Register fixture work against the endpoint observation, with no request-count limit.
-     * KV demand must still fit the full reported capacity.
+     * Register fixture work against the endpoint observation using the endpoint's configured
+     * admission capacity.
      */
     public static WorkerEndpoint.Registration<DecodeEndpoint.RequestRegistration>
             registerQueuedDecode(
@@ -120,12 +119,7 @@ public final class SelectionTestSupport {
                     long expectedKv,
                     int priority) {
         return endpoint.tryRegisterSelection(
-                id,
-                endpoint.selectionSnapshot(),
-                hardKv,
-                expectedKv,
-                priority,
-                new DecodeResources.AdmissionCapacity(0L, 100L));
+                id, endpoint.selectionSnapshot(), hardKv, expectedKv, priority);
     }
 
     public static WorkerEndpoint.Registration<PrefillEndpoint.RequestRegistration> registerPrefill(

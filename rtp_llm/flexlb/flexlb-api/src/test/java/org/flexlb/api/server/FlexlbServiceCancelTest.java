@@ -6,8 +6,8 @@ import org.flexlb.api.ServerScheduleLatencyRecorder;
 import org.flexlb.api.metrics.ApiMetricsReporter;
 import org.flexlb.api.protocol.FlexlbScheduleProtocol;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
-import org.flexlb.balance.schedule.AbstractRequestScheduler;
 import org.flexlb.balance.schedule.CancelReason;
+import org.flexlb.balance.schedule.RequestLifecycle;
 import org.flexlb.balance.schedule.RequestState;
 import org.flexlb.config.ConfigService;
 import org.flexlb.master.MasterStatusService;
@@ -36,15 +36,15 @@ import static org.mockito.Mockito.when;
  */
 class FlexlbServiceCancelTest {
 
-    private AbstractRequestScheduler requestScheduler;
-    private final AbstractRequestScheduler requestState = mock(AbstractRequestScheduler.class);
+    private RequestLifecycle requestScheduler;
+    private final RequestLifecycle requestState = mock(RequestLifecycle.class);
     private MasterStatusService consistencyService;
     private FlexlbGrpcForwarder forwarder;
     private FlexlbServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        requestScheduler = mock(AbstractRequestScheduler.class);
+        requestScheduler = mock(RequestLifecycle.class);
         consistencyService = mock(MasterStatusService.class);
         forwarder = mock(FlexlbGrpcForwarder.class);
         service =

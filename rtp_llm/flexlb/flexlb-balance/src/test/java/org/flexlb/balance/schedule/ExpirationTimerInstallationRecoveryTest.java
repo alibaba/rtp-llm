@@ -1,6 +1,5 @@
 package org.flexlb.balance.schedule;
 
-import org.flexlb.balance.schedule.ResponseCompletionExecutor.RequestFuture;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,8 +47,8 @@ class ExpirationTimerInstallationRecoveryTest {
     @EnumSource(ExpirationTimer.Kind.class)
     void rejectedInstallationRetriesOnlyTheFailedKindWithItsExactToken(ExpirationTimer.Kind kind) {
         try (var f = new Fixture()) {
-            var before = f.context.snapshot();
-            var plan = before.deadlines();
+            var plan = f.context.deadlines();
+            var beforeState = f.context.toRequestState();
             var count = new AtomicInteger();
             var rejected = new ArrayList<Runnable>();
             var failure = new RejectedExecutionException("first schedule rejected");
@@ -69,9 +68,10 @@ class ExpirationTimerInstallationRecoveryTest {
                             RejectedExecutionException.class,
                             () -> f.timer.update(f.context, plan)));
             assertEquals(
-                    before,
-                    f.context.snapshot(),
+                    beforeState,
+                    f.context.toRequestState(),
                     "a failed installation cannot alter domain facts");
+            assertSame(plan, f.context.deadlines());
             assertEquals(0, ReflectionTestUtils.getField(f.timer, "registrations"));
             var handles =
                     new java.util.EnumMap<ExpirationTimer.Kind, Object>(ExpirationTimer.Kind.class);
@@ -85,10 +85,9 @@ class ExpirationTimerInstallationRecoveryTest {
                     assertSame(handles.get(each), f.handle(each));
                 }
                 assertSame(plan.token(each), ReflectionTestUtils.getField(f.handle(each), "token"));
-                assertEquals(before.deadlines().token(each).atMs(), plan.token(each).atMs());
             }
             assertNotSame(handles.get(kind), f.handle(kind));
-            assertEquals(before, f.context.snapshot());
+            assertEquals(beforeState, f.context.toRequestState());
             rejected.getFirst().run();
             verify(f.owner, never()).onDeadline(any(), anyLong());
             f.clock.set(plan.token(kind).atMs());
@@ -104,7 +103,7 @@ class ExpirationTimerInstallationRecoveryTest {
     @org.junit.jupiter.api.Test
     void missingTimerHandleLeavesTheExactDeadlineRetryable() {
         try (var f = new Fixture()) {
-            var token = f.context.snapshot().deadlines().request();
+            var token = f.context.deadlines().request();
             var plan = new ExpirationTimer.Plan(1L, token, null, null);
             org.mockito.Mockito.doReturn(null)
                     .doCallRealMethod()
@@ -126,7 +125,7 @@ class ExpirationTimerInstallationRecoveryTest {
             boolean firstAttemptRejected) throws Exception {
         try (var f = new Fixture();
                 var caller = Executors.newSingleThreadExecutor()) {
-            var token = f.context.snapshot().deadlines().request();
+            var token = f.context.deadlines().request();
             var plan = new ExpirationTimer.Plan(1L, token, null, null);
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
@@ -166,8 +165,7 @@ class ExpirationTimerInstallationRecoveryTest {
     @Test
     void newerDomainRevisionCannotBeOverwrittenByRetryingTheFailedPlan() {
         try (var f = new Fixture()) {
-            var before = f.context.snapshot();
-            var old = before.deadlines();
+            var old = f.context.deadlines();
             var attempts = new AtomicInteger();
             doAnswer(
                             call -> {
@@ -179,12 +177,12 @@ class ExpirationTimerInstallationRecoveryTest {
                     .when(f.executor)
                     .schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
             assertThrows(RejectedExecutionException.class, () -> f.timer.update(f.context, old));
-            org.flexlb.balance.schedule.RequestChangeAssertions.record(
-                    f.context,
-                    observedRequest ->
-                            observedRequest.recordDeadline(
-                                    old.request(), old.request().atMs() - 1L, null));
-            var newer = f.context.snapshot().deadlines();
+            f.context.recordSchedulingTimeout(
+                    old.request(),
+                    old.request().atMs() - 1L,
+                    null,
+                    org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
+            var newer = f.context.deadlines();
             assertTrue(newer.revision() > old.revision());
             assertNotSame(old.request(), newer.request());
             assertEquals(old.request().atMs(), newer.request().atMs());
@@ -195,15 +193,15 @@ class ExpirationTimerInstallationRecoveryTest {
             assertSame(newer.request(), ReflectionTestUtils.getField(installed, "token"));
             assertEquals(4, attempts.get());
             assertEquals(0, ReflectionTestUtils.getField(f.timer, "registrations"));
-            assertNull(f.context.snapshot().endState());
-            assertNull(f.context.snapshot().cancellationReason());
+            assertEquals(RequestContext.Phase.OPEN, f.context.phase());
+            assertNull(f.context.cancellationReason());
         }
     }
 
     @Test
     void failedCallbackAfterAnEarlyFireCannotBeReinstalled() {
         try (var f = new Fixture()) {
-            var token = f.context.snapshot().deadlines().request();
+            var token = f.context.deadlines().request();
             var plan = new ExpirationTimer.Plan(1L, token, null, null);
             var failure = new IllegalStateException("already claimed callback failed");
             doThrow(failure).when(f.owner).onDeadline(same(token), anyLong());
@@ -230,7 +228,7 @@ class ExpirationTimerInstallationRecoveryTest {
      */
     private static final class Fixture implements AutoCloseable {
         final RequestContext context;
-        final AbstractRequestScheduler owner = mock(AbstractRequestScheduler.class);
+        final RequestLifecycle owner = mock(RequestLifecycle.class);
         final AtomicLong clock = new AtomicLong(1002L);
         final ExpirationTimer timer;
         final ScheduledThreadPoolExecutor executor = spy(new ScheduledThreadPoolExecutor(1));
@@ -243,14 +241,10 @@ class ExpirationTimerInstallationRecoveryTest {
             context.setSchedulingMetadata(
                     org.flexlb.balance.schedule.SchedulingMetadata.of(50, null, 100_000L, 50));
             context.register(
-                    owner,
-                    new RequestFuture((kind, response, failure) -> false),
+                    RequestProtocolTestSupport.newTestFuture(),
                     1000L,
                     10_000L,
                     org.flexlb.worker.endpoint.StrategyErrorType.SCHEDULING_DEADLINE_EXCEEDED);
-            ReflectionTestUtils.setField(context, "prefillCompletedAtMs", 1001L);
-            ReflectionTestUtils.setField(context, "visibilityAtMs", 3000L);
-            ReflectionTestUtils.invokeMethod(context, "refreshState", 1002L);
             // Exercise the timer mechanism with all three independent kinds, regardless of request
             // phase.
             ReflectionTestUtils.setField(
@@ -260,6 +254,7 @@ class ExpirationTimerInstallationRecoveryTest {
                             .schedule(context, 100_000L, 3000L, 11_000L));
             var repository = mock(RequestRepository.class);
             when(repository.isCurrent(context)).thenReturn(true);
+            when(repository.ownerOf(context)).thenReturn(owner);
             timer =
                     new ExpirationTimer(
                             repository,

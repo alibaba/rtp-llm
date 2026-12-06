@@ -17,7 +17,7 @@ import java.util.function.Supplier;
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 @Data
-public class DiscoverySettings {
+public class DiscoverySettings implements DiscoveryClientPolicy {
 
     public static final String DEFAULT_DASHSCOPE_BASE_URL = "http://127.0.0.1:8880";
 
@@ -46,26 +46,31 @@ public class DiscoverySettings {
         this.runtimeConfigSupplier = Objects.requireNonNull(runtimeConfigSupplier);
     }
 
+    @Override
     @JsonIgnore
     public int getConnectTimeoutMs() {
         return runtimeConfig().getConnectTimeoutMs();
     }
 
+    @Override
     @JsonIgnore
     public int getReadTimeoutMs() {
         return runtimeConfig().getReadTimeoutMs();
     }
 
+    @Override
     @JsonIgnore
     public long getPollIntervalMs() {
         return runtimeConfig().getPollIntervalMs();
     }
 
+    @Override
     @JsonIgnore
     public int getMaxIdleConnections() {
         return runtimeConfig().getMaxIdleConnections();
     }
 
+    @Override
     @JsonIgnore
     public long getKeepAliveDurationMs() {
         return runtimeConfig().getKeepAliveDurationMs();

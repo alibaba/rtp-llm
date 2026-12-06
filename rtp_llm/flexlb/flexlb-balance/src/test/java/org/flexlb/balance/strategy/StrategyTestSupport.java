@@ -242,7 +242,7 @@ final class StrategyTestSupport {
                 org.flexlb.worker.endpoint.DecodeResources.AdmissionCapacity capacity) {
             this.registry = registry;
             this.capacity = capacity;
-            policy = new DecodeStrategy(config, capacity, registry);
+            policy = new DecodeStrategy(config, registry);
             configuration = config.loadBalanceConfig();
         }
 
