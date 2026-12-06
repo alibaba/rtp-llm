@@ -1,5 +1,8 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include <atomic>
+
 #include "autil/EnvUtil.h"
+#include "autil/StringUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "kmonitor/client/KMonitorFactory.h"
 #include "kmonitor/client/KMonitorWorker.h"
@@ -1167,12 +1170,16 @@ void RtpLLMDiskCacheMetrics::report(const kmonitor::MetricsTags*           tags,
 
 namespace {
 
-bool kmonitorTransportDeferred = false;
+std::atomic<bool> kmonitorTransportDeferred{false};
 
 bool deferKmonitorTransportForScr() {
-    const auto phase   = autil::EnvUtil::getEnv("SCR_PHASE", "");
-    const bool enabled = autil::EnvUtil::getEnv("RTPLLM_ENABLE_SCR", false);
-    return enabled && (phase == "checkpoint" || phase == "restore");
+    const auto phase = autil::EnvUtil::getEnv("SCR_PHASE", "");
+    // Match Python lifecycle.template_phase_active(), including "on".
+    auto enabled = autil::EnvUtil::getEnv("RTPLLM_ENABLE_SCR", "");
+    autil::StringUtil::trim(enabled);
+    autil::StringUtil::toLowerCase(enabled);
+    return (enabled == "1" || enabled == "true" || enabled == "yes" || enabled == "on")
+           && (phase == "checkpoint" || phase == "restore");
 }
 
 void fillKmonitorConfig(kmonitor::MetricsConfig& metricsConfig, const KmonParam& param) {
@@ -1194,6 +1201,12 @@ void fillKmonitorConfig(kmonitor::MetricsConfig& metricsConfig, const KmonParam&
 }
 
 }  // namespace
+
+bool kmonitorReportsDeferredForScr() {
+    // Startup sets this before constructing reporters. Release publishes the
+    // updated config before any periodic reporter can register or emit metrics.
+    return kmonitorTransportDeferred.load(std::memory_order_acquire);
+}
 
 bool initKmonitorFactory() {
     KmonParam param;
@@ -1238,6 +1251,7 @@ bool initKmonitorFactory() {
 void stopKmonitorFactory() {
     stopKmonServiceStatus();
     kmonitor::KMonitorFactory::Shutdown();
+    kmonitorTransportDeferred = false;
 }
 
 bool resumeKmonitorAfterScr() {

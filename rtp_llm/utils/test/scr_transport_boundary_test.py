@@ -1,4 +1,4 @@
-"""Select loopback automatically only for a single-Pod SCR template."""
+"""Verify the production transport addresses for normal, local and multi-node SCR."""
 
 import os
 import unittest
@@ -12,10 +12,11 @@ from rtp_llm.distribute.distributed_server import (
     get_dp_addrs_from_world_info,
 )
 from rtp_llm.distribute.worker_info import WorkerInfo
+from rtp_llm.utils import scr_vip
 
 
 class ScrTransportBoundaryTest(unittest.TestCase):
-    def test_automatic_loopback_covers_tcpstore_nccl_and_rank_registration(self):
+    def test_scr_addresses_cover_tcpstore_nccl_and_rank_registration(self):
         for enabled, phase, local_size, rank in product(
             ("0", "1"), ("normal", "checkpoint", "restore"), (1, 2), (0, 1)
         ):
@@ -27,7 +28,13 @@ class ScrTransportBoundaryTest(unittest.TestCase):
                 pc = configs.parallelism_config
                 pc.world_size, pc.local_world_size = 2, local_size
                 pc.world_rank, pc.local_rank = rank, rank % local_size
-                active = enabled == "1" and phase != "normal" and local_size == 2
+                active = enabled == "1" and phase != "normal"
+                loopback = active and local_size == 2
+                multi_node = active and local_size == 1
+                node_addresses = {
+                    0: ("192.0.2.10", "192.0.2.30"),
+                    1: ("192.0.2.11", "192.0.2.31"),
+                }
                 env = {
                     "RTPLLM_ENABLE_SCR": enabled,
                     "SCR_PHASE": phase,
@@ -35,14 +42,25 @@ class ScrTransportBoundaryTest(unittest.TestCase):
                     "NCCL_IB_HCA": "mlx5_0",
                     "GLOO_SOCKET_IFNAME": "eth0",
                 }
-                with patch.dict(os.environ, env, clear=True), patch(
-                    "rtp_llm.distribute.distributed_server.get_master",
-                    return_value=("192.0.2.10", "19000"),
-                ), patch("rtp_llm.distribute.distributed_server.TCPStore") as store:
+                if multi_node:
+                    env["RANK_SIZE"] = "2"
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(
+                        scr_vip, "read_node_addresses", return_value=node_addresses
+                    ),
+                    patch.object(scr_vip, "validate_device") as device,
+                    patch(
+                        "rtp_llm.distribute.distributed_server.get_master",
+                        return_value=("192.0.2.10", "19000"),
+                    ),
+                    patch("rtp_llm.distribute.distributed_server.TCPStore") as store,
+                ):
                     server = DistributedServer(configs, wait_for_workers=False)
                     server.regist()
-                    master_ip = "127.0.0.1" if active else "192.0.2.10"
-                    rank_ip = "127.0.0.1" if active else "192.0.2.20"
+                    master_ip = "127.0.0.1" if loopback else "192.0.2.10"
+                    worker_ip = node_addresses[rank][0] if multi_node else "192.0.2.20"
+                    rank_ip = "127.0.0.1" if loopback else worker_ip
                     self.assertEqual(server.master_ip, master_ip)
                     nccl = server.get_nccl_comm_config()
                     self.assertEqual(nccl.nccl_ip, master_ip)
@@ -56,8 +74,17 @@ class ScrTransportBoundaryTest(unittest.TestCase):
                         f"registry_rank_address_{rank}",
                         f"{rank_ip}:{server.worker_info.server_port}",
                     )
-                    self.assertEqual(server.worker_info.ip, "192.0.2.20")
-                    self.assertEqual(dict(os.environ), env)
+                    self.assertEqual(server.worker_info.ip, worker_ip)
+                    expected_env = env.copy()
+                    if multi_node:
+                        device.assert_called_once_with(worker_ip)
+                        expected_env.update(
+                            NCCL_SOCKET_IFNAME="scr_vxlan0",
+                            GLOO_SOCKET_IFNAME="scr_vxlan0",
+                        )
+                    else:
+                        device.assert_not_called()
+                    self.assertEqual(dict(os.environ), expected_env)
 
     def test_dp_fanout_uses_loopback_only_for_single_node_templates(self):
         for nodes, enabled, phase in product(

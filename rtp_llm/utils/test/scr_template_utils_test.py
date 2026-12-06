@@ -374,16 +374,18 @@ class ScrTemplateUtilsTest(unittest.TestCase):
         self.assertEqual([call[0] for call in epsilon.calls], ["before", "cache"])
 
     def test_before_callback_uses_captured_device(self) -> None:
+        import torch
+
         epsilon = _FakeEpsilon()
         engine = SimpleNamespace(gpu_cache_tensors=lambda: [_FakeTensor(1)])
         with mock.patch.dict(os.environ, {scr.RTPLLM_ENABLE_SCR_ENV: "1"}, clear=True), mock.patch.object(
             scr.importlib, "import_module", return_value=epsilon
         ), mock.patch.object(
             scr, "_is_tensor", side_effect=lambda value: isinstance(value, _FakeTensor)
-        ), mock.patch.object(scr, "_capture_cuda_device", return_value=5), mock.patch(
-            "torch.cuda.is_available", return_value=True
-        ), mock.patch("torch.cuda._initialized", True), mock.patch(
-            "torch.cuda.synchronize"
+        ), mock.patch.object(scr, "_capture_cuda_device", return_value=5), mock.patch.object(
+            torch.cuda, "is_available", return_value=True
+        ), mock.patch.object(torch.cuda, "_initialized", True), mock.patch.object(
+            torch.cuda, "synchronize"
         ) as synchronize:
             self.assertTrue(scr.register_for_scr(engine))
             epsilon.before_callback()

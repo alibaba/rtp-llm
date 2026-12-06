@@ -19,6 +19,8 @@ from rtp_llm.config.py_config_modules import (
 )
 from rtp_llm.distribute.worker_info import WorkerInfo
 from rtp_llm.ops import NcclCommConfig, ParallelismConfig
+from rtp_llm.utils import scr_vip
+from rtp_llm.utils.gang_info import GangInfoReader, get_gang_member
 from rtp_llm.utils.scr_local_comm import local_comm_enabled, validate_local_members
 
 
@@ -149,6 +151,11 @@ def get_local_world_info(
     parallelism_config: ParallelismConfig,
 ) -> WorldInfo:
     ip = server_config.ip or socket.gethostbyname(socket.gethostname())
+    multi_node_scr = scr_vip.enabled(parallelism_config)
+    if multi_node_scr:
+        ip = scr_vip.internal_ip(
+            parallelism_config, ip, GangInfoReader.from_config(distribute_config)
+        )
     self_info = WorkerInfo(
         ip=ip,
         local_rank=parallelism_config.local_rank,
@@ -176,7 +183,7 @@ def get_local_world_info(
             + local_rank
         )
         new_member = WorkerInfo(
-            ip=socket.gethostbyname(socket.gethostname()),
+            ip=ip if multi_node_scr else socket.gethostbyname(socket.gethostname()),
             local_rank=local_rank,
             world_rank=rank,
             name=f"{distribute_config.zone_name}_rank_{rank}_{local_rank}",
@@ -192,6 +199,83 @@ def get_local_world_info(
         master=None,
         num_nodes=num_nodes,
         initialized=True,
+    )
+
+
+def get_frontend_world_info(
+    server_config: ServerConfig,
+    distribute_config: DistributeConfig,
+    parallelism_config: ParallelismConfig,
+) -> WorldInfo:
+    """Resolve only the TP leaders needed by this frontend's local workers.
+
+    A TP group can span nodes, leaving a frontend with no local TP leader.
+    Read the leaders' actual ports from the backend registry. A separated
+    frontend with this layout must use its backend's master address. The
+    temporary store is not retained for SCR.
+    """
+    current = get_world_info(server_config, distribute_config, parallelism_config)
+    pc = parallelism_config
+    if not scr_vip.enabled(pc) or pc.ffn_disaggregate_config.enable_ffn_disaggregate:
+        return current
+    present = {member.world_rank for member in current.members}
+    leaders = {rank // pc.tp_size * pc.tp_size for rank in present}
+    missing = sorted(leaders - present)
+    if not missing:
+        return current
+    # Match backend registration's total budget. The communication timeout
+    # controls each attempt, so a late leader can still register and be found.
+    budget = distribute_config.gang_timeout_min * 60
+    attempt_timeout = 3
+    if distribute_config.dist_comm_timeout is not None:
+        attempt_timeout = min(attempt_timeout, distribute_config.dist_comm_timeout)
+    deadline = time.monotonic() + budget
+    members = list(current.members)
+    # Resolve the topology first so an invalid master configuration is reported
+    # directly. The registry can take longer to start and announce its leaders.
+    master_ip, master_port = get_master(distribute_config, pc)
+    while missing:
+        try:
+            timeout = timedelta(
+                seconds=max(0.001, min(attempt_timeout, deadline - time.monotonic()))
+            )
+            store = TCPStore(
+                host_name=master_ip,
+                port=int(master_port or server_config.start_port) - 1,
+                is_master=False,
+                wait_for_workers=False,
+                timeout=timeout,
+            )
+            for rank in missing[:]:
+                address = store.get(
+                    DistributedServer.REGISTRY_RANK_ADDRESS_KEY + str(rank)
+                ).decode("utf-8")
+                ip, port = split_ip_port(address)
+                if not ip or not 0 < port < 65535:
+                    raise ValueError(
+                        f"Invalid registered TP leader address for rank {rank}: {address!r}"
+                    )
+                members.append(
+                    WorkerInfo(
+                        ip=ip,
+                        local_rank=rank % pc.local_world_size,
+                        world_rank=rank,
+                        name=f"rank_{rank}",
+                        server_port=port,
+                        worker_info_port_num=0,
+                        remote_server_port=distribute_config.remote_server_port,
+                    )
+                )
+                missing.remove(rank)
+        except (OSError, RuntimeError) as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"Timed out discovering frontend TP leaders {missing}"
+                ) from exc
+            time.sleep(min(remaining, distribute_config.gang_sleep_time))
+    return WorldInfo(
+        members, current.master, current.self, current.num_nodes, current.initialized
     )
 
 
@@ -219,6 +303,11 @@ class DistributedServer(object):
         distribute_config = py_env_configs.distribute_config
         pc = py_env_configs.parallelism_config
         ip = server_config.ip or socket.gethostbyname(socket.gethostname())
+        if scr_vip.enabled(pc):
+            ip = scr_vip.internal_ip(
+                pc, ip, GangInfoReader.from_config(distribute_config)
+            )
+            scr_vip.configure_network(pc)
         self.worker_info = WorkerInfo(
             ip=ip,
             local_rank=pc.local_rank,
@@ -689,6 +778,13 @@ def get_master(
     parallelism_config: ParallelismConfig,
 ) -> (str, str):
     port = ""
+    if scr_vip.enabled(parallelism_config):
+        gang_info = GangInfoReader.from_config(distribute_config)
+        nodes = scr_vip.topology(parallelism_config, gang_info)
+        address, port = get_master_from_json(gang_info.read())
+        if address != nodes[0]:
+            raise RuntimeError("SCR master changed after validating C2 gang info")
+        return address, port
     if parallelism_config.local_world_size < parallelism_config.world_size:
         # from config file
         if distribute_config.distribute_config_file:
@@ -720,13 +816,11 @@ def get_master(
 
 
 def get_master_from_json(gang_info_json: Dict[str, Any]) -> (str, str):
-    # here is only the fake ip
-    for name, info in gang_info_json.items():
-        if name.endswith("part0"):
-            port = info.get("port", 0)
-            port_str = str(port) if port else ""
-            return info["ip"], port_str
-    return "", ""
+    info = get_gang_member(gang_info_json, 0)
+    if info is None:
+        return "", ""
+    port = info.get("port", 0)
+    return info["ip"], str(port) if port else ""
 
 
 def get_master_from_test_env(env_str: str) -> (str, str):

@@ -497,7 +497,7 @@ def init_all_group_args(
     init_dash_sc_grpc_group_args(parser, py_env_configs.dash_sc_grpc_config)
 
 
-def setup_args() -> PyEnvConfigs:
+def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     parser = EnvArgumentParser(description="RTP LLM")
 
     # 先创建配置对象
@@ -510,6 +510,10 @@ def setup_args() -> PyEnvConfigs:
     init_all_group_args(parser, py_env_configs)
 
     # 解析参数（会自动应用所有配置绑定）
-    parsed_args = parser.parse_args()
+    parser.parse_args(args)
+    os.environ["RTPLLM_ENABLE_SCR"] = "1" if py_env_configs.server_config.enable_scr else "0"
+    os.environ["RTP_LLM_FRONTEND_METRICS_ENABLE"] = (
+        "1" if py_env_configs.server_config.frontend_metrics_enable else "0"
+    )
 
     return py_env_configs
