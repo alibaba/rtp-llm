@@ -1,5 +1,7 @@
 import unittest
 
+import grpc
+
 import rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 as pb2
 from rtp_llm.utils.grpc_client_wrapper import GrpcClientWrapper
 
@@ -126,6 +128,81 @@ class GrpcClientWrapperTest(unittest.IsolatedAsyncioTestCase):
             result["errors"],
             ["dp0:10000/world_rank=1: allocator dump response id mismatch"],
         )
+
+    async def test_insert_kv_cache_validates_and_forwards_token_ids(self):
+        client = GrpcClientWrapper(server_port=10000)
+
+        class _InsertStub:
+            def __init__(self, response=None, error=None):
+                self.response = response
+                self.error = error
+                self.requests = []
+
+            async def InsertKVCache(self, request):
+                self.requests.append(request)
+                if self.error is not None:
+                    raise self.error
+                return self.response
+
+        async def ensure_connection():
+            return None
+
+        client._ensure_connection = ensure_connection
+        stub = _InsertStub(
+            pb2.InsertKVCacheResponsePB(
+                inserted_tokens=8,
+                inserted_blocks=2,
+                already_cached_tokens=4,
+            )
+        )
+        client.stub = stub
+
+        bad_body = await client.insert_kv_cache("not-a-dict")
+        self.assertEqual(bad_body["http_status"], 400)
+        self.assertIn("error", bad_body)
+
+        bad_bool = await client.insert_kv_cache({"token_ids": [1, True]})
+        self.assertEqual(bad_bool["http_status"], 400)
+        self.assertIn("error", bad_bool)
+
+        ok = await client.insert_kv_cache(
+            {"token_ids": [10, 20, 30, 40], "auth_token": "grpc-secret"}
+        )
+        self.assertEqual(
+            ok,
+            {
+                "status": "ok",
+                "inserted_tokens": 8,
+                "inserted_blocks": 2,
+                "already_cached_tokens": 4,
+            },
+        )
+        self.assertEqual(list(stub.requests[0].token_ids), [10, 20, 30, 40])
+        self.assertEqual(stub.requests[0].auth_token, "grpc-secret")
+
+        client.stub = _InsertStub(
+            error=grpc.aio.AioRpcError(
+                grpc.StatusCode.UNAUTHENTICATED,
+                initial_metadata=grpc.aio.Metadata(),
+                trailing_metadata=grpc.aio.Metadata(),
+                details="insertKVCache authentication failed",
+            )
+        )
+        unauth = await client.insert_kv_cache({"token_ids": [1, 2]})
+        self.assertEqual(unauth["http_status"], 401)
+        self.assertIn("authentication failed", unauth["error"])
+
+        client.stub = _InsertStub(
+            error=grpc.aio.AioRpcError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                initial_metadata=grpc.aio.Metadata(),
+                trailing_metadata=grpc.aio.Metadata(),
+                details="remote cache enabled",
+            )
+        )
+        failed = await client.insert_kv_cache({"token_ids": [1, 2]})
+        self.assertEqual(failed["http_status"], 412)
+        self.assertIn("remote cache enabled", failed["error"])
 
 
 if __name__ == "__main__":

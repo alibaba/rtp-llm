@@ -105,8 +105,8 @@ class KVCacheConfigPickleTest(TestCase):
         config.reserve_block_ratio = 9
         config.kv_cache_event_instance_group = "weighted-pools"
         state = config.__getstate__()
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
-        self.assertEqual(len(state), 86)
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
+        self.assertEqual(len(state), 88)
         self.assertEqual(state[80], config.kv_cache_pool_block_weights)
         self.assertTrue(state[79])
 
@@ -127,17 +127,37 @@ class KVCacheConfigPickleTest(TestCase):
         config.block_tree_last_tier_evict_strategy = "watermark"
         config.device_cache_evict_max_pending_bytes = 456
         state = config.__getstate__()
-        self.assertEqual(state[81:], ("watermark", 456, 3, None, 7))
+        self.assertEqual(state[81:], ("watermark", 456, 3, None, 7, False, ""))
         self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
         restored = KVCacheConfig.__new__(KVCacheConfig)
         restored.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(restored.disk_cache_staging_block_count, 16)
-        self.assertEqual(restored.__getstate__()[83:], (None, None, None))
+        self.assertEqual(restored.__getstate__()[83:], (None, None, None, False, ""))
 
         # The staging branch wrote a distinct v26 layout with 84 entries.
         staging_only = KVCacheConfig.__new__(KVCacheConfig)
         staging_only.__setstate__((state[0], 26, *state[2:81], 3, 5, 7))
-        self.assertEqual(staging_only.__getstate__()[81:], ("on_demand", 0, 3, 5, 7))
+        self.assertEqual(
+            staging_only.__getstate__()[81:], ("on_demand", 0, 3, 5, 7, False, "")
+        )
+
+    def test_synthetic_kv_cache_fields_round_trip_and_v29_defaults(self):
+        config = KVCacheConfig()
+        config.enable_synthetic_kv_cache = True
+        config.synthetic_kv_cache_auth_token = "pickle-secret"
+        state = config.__getstate__()
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
+        self.assertEqual(len(state), 88)
+        self.assertEqual(state[86:88], (True, "pickle-secret"))
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertTrue(restored.enable_synthetic_kv_cache)
+        self.assertEqual(restored.synthetic_kv_cache_auth_token, "pickle-secret")
+        self.assertEqual(restored.__getstate__(), state)
+
+        previous = KVCacheConfig.__new__(KVCacheConfig)
+        previous.__setstate__((state[0], 29, *state[2:86]))
+        self.assertFalse(previous.enable_synthetic_kv_cache)
+        self.assertEqual(previous.synthetic_kv_cache_auth_token, "")
 
     def test_version_nine_state_keeps_reclaim_and_defaults_pool_weights_empty(self):
         config = KVCacheConfig()
@@ -189,8 +209,8 @@ class KVCacheConfigPickleTest(TestCase):
                 config.kv_cache_pool_block_weights = '{"full":7,"linear":2}'
                 state = config.__getstate__()
                 v22_state = _version_twenty_two_state(config)
-                self.assertEqual(len(state), 86)
-                self.assertEqual(state[:2], ("KVCacheConfig", 29))
+                self.assertEqual(len(state), 88)
+                self.assertEqual(state[:2], ("KVCacheConfig", 30))
                 self.assertEqual(state[63:68], tuple(BASE_EVENT_FIELD_VALUES.values()))
                 self.assertIs(state[68], enable_crc)
                 self.assertEqual(state[77], 6)
@@ -208,7 +228,9 @@ class KVCacheConfigPickleTest(TestCase):
                 self.assertIs(restored.enable_crc, enable_crc)
                 self.assertEqual(restored.block_tree_task_pool_size, 6)
                 self.assertTrue(restored.enable_linear_cache_reclaim)
-                self.assertEqual(restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}')
+                self.assertEqual(
+                    restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}'
+                )
                 self.assertEqual(restored.block_tree_transfer_worker_count, 7)
                 self.assertEqual(
                     restored.host_cache_evict_max_pending_bytes, 80 * 1024 * 1024

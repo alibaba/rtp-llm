@@ -323,6 +323,18 @@ class prefill_external_FakeModelServer:
                 )
                 if self.path == "/update_scheduler_info":
                     response = {"status": "ok"}
+                elif self.path == "/insert_kv_cache":
+                    token_ids = (
+                        body["token_ids"]
+                        if "token_ids" in body and body["token_ids"]
+                        else []
+                    )
+                    response = {
+                        "status": "ok",
+                        "inserted_tokens": len(token_ids),
+                        "inserted_blocks": 1 if token_ids else 0,
+                        "already_cached_tokens": 0,
+                    }
                 else:
                     response = {"aux_info": outer._responses.pop(0)}
                 payload = json.dumps(response).encode("utf-8")

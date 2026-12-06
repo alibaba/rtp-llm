@@ -56,7 +56,7 @@ public:
     virtual void enqueue(std::shared_ptr<GenerateStream>& stream) = 0;
 
     virtual std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
-    enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs);
+                                           enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs);
     virtual std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams);
 
     virtual std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input);
@@ -74,6 +74,9 @@ public:
                                                      preRunMode                            mode) = 0;
 
     virtual KVCacheInfo getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) = 0;
+
+    virtual absl::StatusOr<InsertKVCacheResult> insertKVCache(const std::vector<int32_t>& token_ids,
+                                                              const std::string&          auth_token);
 
     virtual const ResourceContext& resourceContext() const {
         return resource_context_;

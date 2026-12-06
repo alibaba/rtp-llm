@@ -65,6 +65,9 @@ class DashScPrefillClient:
     def configure_scheduler(self, batch_size: int, mode: str = "prefill") -> None:
         self.http_client.configure_scheduler(batch_size, mode)
 
+    def insert_kv_cache(self, token_ids: Any) -> Dict[str, Any]:
+        return self.http_client.insert_kv_cache(token_ids)
+
     def wait_ready(self, timeout_seconds: float) -> None:
         import grpc
 

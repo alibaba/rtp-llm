@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
 import time
 from dataclasses import dataclass, replace
@@ -34,6 +35,9 @@ from rtp_llm.test.perf_test.plan import (
     SshResourcePlan,
     thaw,
 )
+
+SYNTHETIC_KV_CACHE_AUTH_HEADER = "X-RTP-LLM-Synthetic-KV-Cache-Token"
+SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV = "SYNTHETIC_KV_CACHE_AUTH_TOKEN"
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,20 @@ def build_engine_launch_spec(plan: ExecutionPlan) -> EngineLaunchSpec:
             **FORCED_ENGINE_ENVIRONMENT,
         }
     )
+    workload = config["workload"]
+    if plan.mode == "prefill" and (
+        bool(workload["synthetic_cache_reuse"])
+        if "synthetic_cache_reuse" in workload
+        else True
+    ):
+        auth_token = (
+            environment[SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV]
+            if SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV in environment
+            and environment[SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV]
+            else secrets.token_hex(24)
+        )
+        environment["ENABLE_SYNTHETIC_KV_CACHE"] = "1"
+        environment[SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV] = auth_token
     return EngineLaunchSpec(
         argv=argv,
         environment=environment,
@@ -117,6 +135,7 @@ class HttpPrefillClient:
         sleep: Callable[[float], None] = time.sleep,
         scheduler_attempts: int = 20,
         health_check: Optional[Callable[[], None]] = None,
+        synthetic_kv_cache_auth_token: str = "",
     ):
         if type(scheduler_attempts) is not int or scheduler_attempts <= 0:
             raise ValueError("scheduler_attempts must be a positive integer")
@@ -126,6 +145,7 @@ class HttpPrefillClient:
         self._post = post
         self._timeout_seconds = timeout_seconds
         self._health_check = health_check or (lambda: None)
+        self._synthetic_kv_cache_auth_token = synthetic_kv_cache_auth_token
 
     def configure_scheduler(self, batch_size: int, mode: str = "prefill") -> None:
         """Require an explicit acknowledgement before issuing prefill requests."""
@@ -168,6 +188,41 @@ class HttpPrefillClient:
             f"failed to configure prefill scheduler at {url} with {payload} "
             f"after {self._scheduler_attempts} attempts: {last_error}"
         )
+
+    def insert_kv_cache(self, token_ids: Any) -> Dict[str, Any]:
+        """Insert synthetic KV cache entries directly via /insert_kv_cache."""
+        ids = [int(token) for token in token_ids]
+        if not ids:
+            raise ValueError("token_ids must be non-empty")
+        url = f"{self.endpoint}/insert_kv_cache"
+        self._health_check()
+        if self._synthetic_kv_cache_auth_token:
+            response = self._post(
+                url,
+                json={"token_ids": ids},
+                headers={
+                    SYNTHETIC_KV_CACHE_AUTH_HEADER: self._synthetic_kv_cache_auth_token
+                },
+                timeout=min(self._timeout_seconds, 300),
+            )
+        else:
+            response = self._post(
+                url,
+                json={"token_ids": ids},
+                timeout=min(self._timeout_seconds, 300),
+            )
+        self._health_check()
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code}: {response.text[:500]}")
+        payload = response.json()
+        if (
+            type(payload) is not dict
+            or "status" not in payload
+            or payload["status"] != "ok"
+            or "error" in payload
+        ):
+            raise RuntimeError(f"invalid insert_kv_cache response: {payload!r}")
+        return payload
 
     @property
     def port(self) -> Optional[int]:
@@ -246,6 +301,7 @@ class MagaEngineHandle:
         tokenizer: str,
         transport: str = DEFAULT_PREFILL_TRANSPORT,
         timeout_seconds: float = DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS,
+        synthetic_kv_cache_auth_token: str = "",
     ):
         self._manager = manager
         self._checkpoint = checkpoint
@@ -258,6 +314,7 @@ class MagaEngineHandle:
             f"http://127.0.0.1:{manager.port}",
             health_check=self._assert_healthy,
             timeout_seconds=timeout_seconds,
+            synthetic_kv_cache_auth_token=synthetic_kv_cache_auth_token,
         )
         if transport == "dashsc_input_ids":
             from rtp_llm.test.perf_test.prefill.dashsc_transport import (
@@ -370,6 +427,11 @@ def create_maga_handle(
             "TORCH_CUDA_PROFILER_DIR",
         ),
     )
+    synthetic_auth_token = (
+        spec.environment[SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV]
+        if SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV in spec.environment
+        else ""
+    )
     return MagaEngineHandle(
         manager,
         checkpoint=spec.checkpoint,
@@ -381,4 +443,5 @@ def create_maga_handle(
         timeout_seconds=thaw(plan.resolved_config)["workload"].get(
             "request_timeout_seconds", DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS
         ),
+        synthetic_kv_cache_auth_token=synthetic_auth_token,
     )

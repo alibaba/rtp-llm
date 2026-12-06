@@ -137,6 +137,10 @@ public:
         use_device_malloc_block_pool_ = use_device_malloc_block_pool;
     }
 
+    void setInitFillByte(std::optional<uint8_t> init_fill_byte) {
+        init_fill_byte_ = init_fill_byte;
+    }
+
     void setSkipRemoteReusedWrite(bool skip_remote_reused_write) {
         skip_remote_reused_write_ = skip_remote_reused_write;
     }
@@ -251,6 +255,7 @@ protected:
     std::shared_ptr<CPSlotMapper>      cp_slot_mapper_;
     const kmonitor::MetricsReporterPtr metrics_reporter_             = nullptr;
     bool                               use_device_malloc_block_pool_ = false;
+    std::optional<uint8_t>             init_fill_byte_;
 
     size_t  reserve_block_num_{0};
     int64_t reserve_block_ratio_{0};

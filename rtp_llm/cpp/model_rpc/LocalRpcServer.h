@@ -90,6 +90,9 @@ public:
     grpc::Status
     UpdateSchedulerInfo(grpc::ServerContext* context, const UpdateSchedulerInfoRequestPB* request, EmptyPB* response);
 
+    grpc::Status
+    InsertKVCache(grpc::ServerContext* context, const InsertKVCacheRequestPB* request, InsertKVCacheResponsePB* response);
+
     KVCacheInfo getCacheStatusInfo(int64_t latest_cache_version, bool need_cache_keys);
 
     WorkerStatusInfo getWorkerStatusInfo(int64_t latest_finished_version);

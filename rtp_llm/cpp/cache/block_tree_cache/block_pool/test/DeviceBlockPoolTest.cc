@@ -594,4 +594,19 @@ TEST(DeviceBlockPoolTest, MallocAllocatesLowestBlockFirst) {
     EXPECT_EQ(*b3, 3);
 }
 
+TEST(DeviceBlockPoolTest, InitFillBytePrefillsBackingBuffer) {
+    auto config            = makeConfig();
+    config->init_fill_byte = static_cast<uint8_t>(0x38);
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+
+    const auto kv_bases = pool.allLayerCacheBase();
+    ASSERT_FALSE(kv_bases.empty());
+    for (const auto& tensor : kv_bases) {
+        ASSERT_TRUE(tensor.defined());
+        auto bytes = tensor.view(torch::kUInt8).to(torch::kCPU);
+        EXPECT_TRUE(torch::all(bytes == 0x38).item<bool>());
+    }
+}
+
 }  // namespace rtp_llm

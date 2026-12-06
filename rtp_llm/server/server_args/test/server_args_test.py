@@ -13,7 +13,13 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    HWKernelConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
@@ -33,8 +39,9 @@ class ScrArgumentsTest(TestCase):
             ({"RTPLLM_ENABLE_SCR": "0"}, ["--enable_scr", "1"], True),
             ({"RTPLLM_ENABLE_SCR": "1"}, ["--enable_scr", "false"], False),
         ):
-            with self.subTest(env=env, args=args), patch.dict(
-                os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True
+            with (
+                self.subTest(env=env, args=args),
+                patch.dict(os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True),
             ):
                 config = setup_args(args)
                 self.assertIs(config.server_config.enable_scr, expected)
@@ -60,10 +67,13 @@ class ScrArgumentsTest(TestCase):
                 "app.c2.io/biz-detail-ganginfo=" + json.dumps(json.dumps(rows))
             )
             for args in ([], ["--gang_annocation_path", str(path)]):
-                with self.subTest(args=args), patch.dict(
-                    os.environ,
-                    {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
-                    clear=True,
+                with (
+                    self.subTest(args=args),
+                    patch.dict(
+                        os.environ,
+                        {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
+                        clear=True,
+                    ),
                 ):
                     config = setup_args(args)
                     self.assertEqual(
@@ -3238,6 +3248,32 @@ class ResidentWeightsArgsTest(TestCase):
         ).resident_weights_config
         with self.assertRaises(ValueError):
             bad_min_gb.store_host_reserve()
+
+    def test_synthetic_kv_cache_config_requires_token_and_pickles(self):
+        import pickle
+        from unittest import mock
+
+        import rtp_llm.server.server_args.server_args as server_args_mod
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "synthetic_kv_cache_auth_token"):
+                server_args_mod.setup_args(["--enable_synthetic_kv_cache=1"])
+
+            configs = server_args_mod.setup_args(
+                [
+                    "--enable_synthetic_kv_cache=1",
+                    "--synthetic_kv_cache_auth_token=super-secret-token",
+                ]
+            )
+        kv_cfg = configs.kv_cache_config
+        self.assertTrue(kv_cfg.enable_synthetic_kv_cache)
+        self.assertEqual(kv_cfg.synthetic_kv_cache_auth_token, "super-secret-token")
+        self.assertNotIn("super-secret-token", kv_cfg.to_string())
+        self.assertIn("synthetic_kv_cache_auth_configured: 1", kv_cfg.to_string())
+
+        restored = pickle.loads(pickle.dumps(kv_cfg))
+        self.assertTrue(restored.enable_synthetic_kv_cache)
+        self.assertEqual(restored.synthetic_kv_cache_auth_token, "super-secret-token")
 
 
 if __name__ == "__main__":

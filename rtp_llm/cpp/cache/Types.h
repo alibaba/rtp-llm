@@ -193,4 +193,10 @@ struct InsertInfo {
     ReuseAccounting reuse_accounting{};
 };
 
+struct InsertKVCacheResult {
+    size_t inserted_tokens{0};
+    size_t inserted_blocks{0};
+    size_t already_cached_tokens{0};
+};
+
 }  // namespace rtp_llm

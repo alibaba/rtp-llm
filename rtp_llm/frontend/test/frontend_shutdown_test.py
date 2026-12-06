@@ -383,6 +383,7 @@ class FrontendShutdownManagerTest(unittest.TestCase):
             ("post", "/start_profile", {}),
             ("post", "/dump_torch_allocator", {}),
             ("post", "/update_scheduler_info", {}),
+            ("post", "/insert_kv_cache", {"token_ids": [1, 2, 3]}),
             ("post", "/tokenizer/encode", {"prompt": "hello"}),
             ("post", "/tokenize", {"prompt": "hello"}),
         ]
@@ -416,6 +417,7 @@ class FrontendShutdownManagerTest(unittest.TestCase):
             ("post", "/start_profile", {}),
             ("post", "/dump_torch_allocator", {}),
             ("post", "/update_scheduler_info", {}),
+            ("post", "/insert_kv_cache", {"token_ids": [1, 2, 3]}),
             ("post", "/tokenizer/encode", {"prompt": "hello"}),
             ("post", "/tokenize", {"prompt": "hello"}),
         ]
@@ -443,6 +445,127 @@ class FrontendShutdownManagerTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(app_owner.grpc_client.calls, [])
+
+    def test_insert_kv_cache_is_disabled_by_default(self):
+        app_owner = FrontendApp.__new__(FrontendApp)
+        app_owner.frontend_server = FakeFrontendServer()
+        app_owner.shutdown_manager = FrontendShutdownManager()
+        app_owner.separated_frontend = True
+        app_owner.server_config = SimpleNamespace(http_port=0)
+        app_owner.py_env_configs = SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                enable_synthetic_kv_cache=False,
+                synthetic_kv_cache_auth_token="",
+            )
+        )
+        app_owner.grpc_client = FakeGrpcClient()
+
+        response = TestClient(app_owner.create_app()).post(
+            "/insert_kv_cache", json={"token_ids": [1, 2, 3, 4]}
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(app_owner.grpc_client.calls, [])
+
+    def test_insert_kv_cache_rejects_enabled_config_without_secret(self):
+        app_owner = FrontendApp.__new__(FrontendApp)
+        app_owner.frontend_server = FakeFrontendServer()
+        app_owner.shutdown_manager = FrontendShutdownManager()
+        app_owner.separated_frontend = True
+        app_owner.server_config = SimpleNamespace(http_port=0)
+        app_owner.py_env_configs = SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                enable_synthetic_kv_cache=True,
+                synthetic_kv_cache_auth_token="",
+            )
+        )
+        app_owner.grpc_client = FakeGrpcClient()
+
+        with self.assertRaisesRegex(ValueError, "synthetic_kv_cache_auth_token"):
+            app_owner.create_app()
+
+    def test_insert_kv_cache_rejects_missing_or_wrong_auth_without_rpc(self):
+        secret = "synthetic-test-secret"
+        app_owner = FrontendApp.__new__(FrontendApp)
+        app_owner.frontend_server = FakeFrontendServer()
+        app_owner.shutdown_manager = FrontendShutdownManager()
+        app_owner.separated_frontend = True
+        app_owner.server_config = SimpleNamespace(http_port=0)
+        app_owner.py_env_configs = SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                enable_synthetic_kv_cache=True,
+                synthetic_kv_cache_auth_token=secret,
+            )
+        )
+        app_owner.grpc_client = FakeGrpcClient()
+        client = TestClient(app_owner.create_app())
+
+        missing = client.post("/insert_kv_cache", json={"token_ids": [1, 2, 3, 4]})
+        wrong = client.post(
+            "/insert_kv_cache",
+            json={"token_ids": [1, 2, 3, 4]},
+            headers={"X-RTP-LLM-Synthetic-KV-Cache-Token": "wrong-secret"},
+        )
+
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(app_owner.grpc_client.calls, [])
+        self.assertNotIn(secret, missing.text + wrong.text)
+
+    def test_insert_kv_cache_forwards_and_maps_backend_errors_to_non_200(self):
+        secret = "synthetic-test-secret"
+        headers = {"X-RTP-LLM-Synthetic-KV-Cache-Token": secret}
+        app_owner = FrontendApp.__new__(FrontendApp)
+        app_owner.frontend_server = FakeFrontendServer()
+        app_owner.shutdown_manager = FrontendShutdownManager()
+        app_owner.separated_frontend = True
+        app_owner.server_config = SimpleNamespace(http_port=0)
+        app_owner.py_env_configs = SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                enable_synthetic_kv_cache=True,
+                synthetic_kv_cache_auth_token=secret,
+            )
+        )
+        app_owner.grpc_client = FakeGrpcClient(
+            {
+                "status": "ok",
+                "inserted_tokens": 4,
+                "inserted_blocks": 1,
+                "already_cached_tokens": 0,
+            }
+        )
+        client = TestClient(app_owner.create_app())
+
+        ok = client.post(
+            "/insert_kv_cache", json={"token_ids": [1, 2, 3, 4]}, headers=headers
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["inserted_tokens"], 4)
+        self.assertEqual(
+            app_owner.grpc_client.calls,
+            [
+                (
+                    "insert_kv_cache",
+                    {"token_ids": [1, 2, 3, 4], "auth_token": secret},
+                )
+            ],
+        )
+
+        empty = client.post("/insert_kv_cache", json={"token_ids": []}, headers=headers)
+        self.assertEqual(empty.status_code, 400)
+
+        app_owner.grpc_client = FakeGrpcClient(
+            {
+                "error": "insertKVCache is not supported when remote cache is enabled",
+                "http_status": 412,
+            }
+        )
+        rejected = TestClient(app_owner.create_app()).post(
+            "/insert_kv_cache", json={"token_ids": [1, 2, 3, 4]}, headers=headers
+        )
+        self.assertEqual(rejected.status_code, 412)
+        self.assertEqual(rejected.json()["status"], "error")
+        self.assertIn("remote cache", rejected.json()["error"])
 
     def test_dump_torch_allocator_rejects_missing_or_wrong_auth_without_rpc(self):
         app_owner = FrontendApp.__new__(FrontendApp)
