@@ -374,6 +374,7 @@ class CustomChatRenderer:
     tokenizer: Optional[BaseTokenizer] = None
     think_mode: Union[bool, int] = False
     default_thinking_mode: ThinkingMode = ThinkingMode.DISABLED
+    _media_pad_id: Optional[int] = None
 
     def __init__(
         self,
@@ -895,8 +896,10 @@ class CustomChatRenderer:
         """
         if not status.request.logprobs:
             if is_streaming and decoded_string.endswith("\ufffd"):
-                return None, False
-            if not is_streaming:
+                if not is_final and status.finish_reason is None:
+                    return None, False
+                decoded_string = decoded_string.rstrip("\ufffd")
+            elif not is_streaming:
                 decoded_string = decoded_string.rstrip("\ufffd")
             return decoded_string, False
 
@@ -1529,8 +1532,7 @@ class CustomChatRenderer:
             aux_info = buffer.output.aux_info
             pending_output = buffer.delta_output_string
             if (
-                buffer.request.logprobs
-                and not pending_output
+                not pending_output
                 and len(buffer.output_ids) > len(buffer.last_output_ids)
             ):
                 decoded_string, _ = self._prepare_decoded_string_for_emit(

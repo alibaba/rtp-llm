@@ -173,6 +173,9 @@ bool CompleteTokenIds::matchEosToken(int batch_id, int token_id) {
 }
 
 bool CompleteTokenIds::matchStopWordsList(int batch_id, const std::vector<int>& stop_words) {
+    if (stop_words.empty()) {
+        return false;
+    }
     int* token_ids = data(batch_id);
     for (size_t i = start_check_seq_length_; i <= seq_length_; ++i) {
         if (stop_words.size() > i) {

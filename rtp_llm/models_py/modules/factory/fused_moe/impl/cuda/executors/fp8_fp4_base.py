@@ -20,6 +20,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.type import ExecutorType
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
+from rtp_llm.ops import ActivationType
 
 
 def split_moe_w13_gate_up(
@@ -65,10 +66,20 @@ def normalize_moe_w13_gate_up(
     )
 
 
+def _normalize_activation(activation: str | ActivationType | None) -> str:
+    if activation is None:
+        return "swiglu"
+    if type(activation) is ActivationType:
+        activation = activation.name
+    activation = activation.lower()
+    return "swiglu" if activation in ("silu", "siglu") else activation
+
+
 class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
     """Adapt an FP8/FP4 backend to the common fused-MoE executor API."""
 
     includes_shared_expert = False
+    supported_activations = ("swiglu",)
 
     def __init__(
         self,
@@ -79,6 +90,12 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
         torch.nn.Module.__init__(self)
         super().__init__(config, quant_config, weights)
         self.cfg = config
+        self.activation = _normalize_activation(config.activation_type)
+        if self.activation not in self.supported_activations:
+            raise ValueError(
+                f"{type(self).__name__} supports activations "
+                f"{self.supported_activations}, got {config.activation_type!r}"
+            )
         self.setup_weights(weights)
 
     @classmethod
@@ -88,6 +105,13 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
     @classmethod
     def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
         checker.check(config.moe_quant_method == "FP8_FP4")
+        try:
+            activation_type = config.activation_type
+        except AttributeError:
+            activation_type = "swiglu"
+        checker.check(
+            _normalize_activation(activation_type) in cls.supported_activations
+        )
 
     def setup_weights(self, weights: Dict[str, torch.Tensor]) -> None:
         raise NotImplementedError
@@ -131,9 +155,10 @@ class Fp8Fp4ExecutorBase(FusedMoeExpertExecutor, torch.nn.Module):
         apply_router_weight_on_input: bool,
         extra_expert_args: Optional[dict[str, Any]],
     ) -> CombineForwardPayload:
-        if activation.lower() not in ("silu", "siglu", "swiglu"):
+        if _normalize_activation(activation) != self.activation:
             raise ValueError(
-                f"FP8/FP4 MoE requires SiLU activation, got {activation!r}"
+                f"{type(self).__name__} was initialized with activation "
+                f"{self.activation!r}, got {activation!r}"
             )
         if expert_map is not None:
             raise ValueError("FP8/FP4 MoE does not support expert_map")

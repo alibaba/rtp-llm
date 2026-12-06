@@ -1,16 +1,50 @@
 #include <algorithm>
 #include <gtest/gtest.h>
-#include <hip/hip_runtime.h>
 #include <vector>
 
-#if !USING_ROCM
-#error "cuda_graph_prepare_fill_rocm_test must be built with --config=rocm"
+#if USING_ROCM
+#include <hip/hip_runtime.h>
+#else
+#include <cuda_runtime.h>
+#define hipSuccess cudaSuccess
+#define hipMalloc cudaMalloc
+#define hipFree cudaFree
+#define hipMemcpy cudaMemcpy
+#define hipMemcpyHostToDevice cudaMemcpyHostToDevice
+#define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
+#define hipDeviceSynchronize cudaDeviceSynchronize
 #endif
 
 #include "rtp_llm/models_py/bindings/cuda/kernels/cuda_graph_prepare.h"
 
 namespace rtp_llm {
 namespace {
+
+TEST(CudaGraphPrepareFillTest, FillsValidTokenMaskAndBatchScalar) {
+    bool*    mask  = nullptr;
+    int32_t* batch = nullptr;
+    ASSERT_EQ(hipSuccess, hipMalloc(&mask, 8 * sizeof(bool)));
+    ASSERT_EQ(hipSuccess, hipMalloc(&batch, sizeof(int32_t)));
+    CudaGraphPrepareFillParams params;
+    params.region_count      = 1;
+    params.regions[0].ptr    = batch;
+    params.regions[0].count  = 1;
+    params.regions[0].value  = 14;
+    params.valid_token_mask  = mask;
+    params.mask_count        = 8;
+    params.valid_token_count = 3;
+    invokeCudaGraphPrepareFill(params, nullptr);
+    ASSERT_EQ(hipSuccess, hipDeviceSynchronize());
+    bool    actual_mask[8];
+    int32_t actual_batch = -1;
+    ASSERT_EQ(hipSuccess, hipMemcpy(actual_mask, mask, sizeof(actual_mask), hipMemcpyDeviceToHost));
+    ASSERT_EQ(hipSuccess, hipMemcpy(&actual_batch, batch, sizeof(actual_batch), hipMemcpyDeviceToHost));
+    EXPECT_EQ(actual_batch, 14);
+    for (int i = 0; i < 8; ++i)
+        EXPECT_EQ(actual_mask[i], i < 3);
+    EXPECT_EQ(hipSuccess, hipFree(batch));
+    EXPECT_EQ(hipSuccess, hipFree(mask));
+}
 
 TEST(CudaGraphPrepareFillTest, FillsLiteralAndDeviceBasedIotaRegions) {
     std::vector<int32_t> initial(10, -1);

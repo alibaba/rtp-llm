@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <numeric>
 #include <type_traits>
 
 namespace rtp_llm {
@@ -40,6 +41,11 @@ auto constexpr ceilDiv(T numerator, U denominator) {
 
 inline size_t pad(const size_t& input, const size_t& alignment) {
     return alignment * ((input + alignment - 1) / alignment);
+}
+
+// Keep complete Q-token request rows while making their total divisible by SP.
+inline size_t padSequenceParallelRequests(size_t requests, size_t query_width, size_t sequence_parallel_size) {
+    return pad(requests, sequence_parallel_size / std::gcd(sequence_parallel_size, query_width));
 }
 
 inline size_t pad_to_multiple_of_16(const size_t& input) {

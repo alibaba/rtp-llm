@@ -10,6 +10,18 @@ from typing import Dict, List, NamedTuple, Optional
 
 import torch
 
+
+def _is_missing_libcuda_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if "libcuda.so" in str(cur):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
 try:
     cuda_ver = torch.version.cuda or ""
     _major, _minor = (int(x) for x in (cuda_ver.split(".") + ["0", "0"])[:2])
@@ -21,6 +33,10 @@ try:
         )
 except (ImportError, AttributeError, ValueError) as _e:
     logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
+except OSError as _e:
+    if not _is_missing_libcuda_error(_e):
+        raise
+    logging.warning(f"flash_mla unavailable without CUDA driver: {_e}")
 
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import (

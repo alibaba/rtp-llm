@@ -731,6 +731,12 @@ class OpenaiEndpoint(object):
         if prepopulate_str != "":
             rendered_input.rendered_prompt += prepopulate_str
             added_ids = self.tokenizer.encode(prepopulate_str)
+            media_pad_id = renderer._media_pad_id
+            if media_pad_id is not None and media_pad_id in added_ids:
+                raise FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS,
+                    "partial assistant message cannot contain media placeholder tokens",
+                )
             rendered_input.input_ids += added_ids
             if rendered_input.v41_inputs is not None:
                 rendered_input.v41_inputs = rendered_input.v41_inputs.append_text(

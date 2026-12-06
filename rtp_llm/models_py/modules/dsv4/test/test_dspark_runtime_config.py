@@ -240,6 +240,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 target_config.eplb_config.eplb_rearrange_p2p_groups = 2
                 target_config.eplb_config.eplb_metrics_snapshot_max_files = 5
                 draft_config.eplb_config = EPLBConfig()
+                target_config.moe_prefill_max_tokens_per_rank = 4096
                 target_config.capture_aux_hidden_layer_ids = None
                 draft_config.tokenizer_path = ""
                 draft_config.ckpt_path = ""
@@ -277,6 +278,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(target_config.eplb_config.eplb_mode, mode)
                 self.assertEqual(target_config.eplb_config.redundant_expert, 32)
+                self.assertEqual(result.moe_prefill_max_tokens_per_rank, 4096)
                 if should_setup_dspark:
                     setup_dspark.assert_called_once_with(
                         sp_config, target_config, draft_config

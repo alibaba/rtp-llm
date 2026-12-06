@@ -831,16 +831,18 @@ class GenerateConfig(BaseModel):
                 )
 
         # Preserve the pre-adaptive fixed-mode behavior. In particular, fixed
-        # ENABLED does not require the model to emit a begin tag.
+        # ENABLED does not require the model to emit a begin tag. Preserve any
+        # renderer-supplied end_think_token_ids (e.g. Kimi K3 XTML transition).
         end_think_token_id = generate_env_config.think_end_token_id
-        self.end_think_token_ids = (
-            [end_think_token_id] if end_think_token_id != -1 else []
-        )
-        if enable_thinking and tokenizer is not None and end_think_token_id == -1:
-            think_end_tag = normalize_think_tag(generate_env_config.think_end_tag)
-            self.end_think_token_ids = tokenizer.encode(
-                think_end_tag, add_special_tokens=False
+        if not self.end_think_token_ids:
+            self.end_think_token_ids = (
+                [end_think_token_id] if end_think_token_id != -1 else []
             )
+            if enable_thinking and tokenizer is not None and end_think_token_id == -1:
+                think_end_tag = normalize_think_tag(generate_env_config.think_end_tag)
+                self.end_think_token_ids = tokenizer.encode(
+                    think_end_tag, add_special_tokens=False
+                )
         self.in_think_mode = bool(enable_thinking)
         self.thinking_mode = (
             ThinkingMode.ENABLED if self.in_think_mode else ThinkingMode.DISABLED

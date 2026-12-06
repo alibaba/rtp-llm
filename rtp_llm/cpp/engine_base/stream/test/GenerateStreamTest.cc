@@ -3449,4 +3449,40 @@ TEST_F(GenerateStreamTest, importedPrefillMetricsAddToLocalCountersBeforeFirstOu
     EXPECT_EQ(stream->frontendContextExecuteTimeWithCacheUs(), 30);
 }
 
+TEST_F(GenerateStreamTest, MultiStopWordsTruncatesToEarliestMatchInMtpBurst) {
+    ModelConfig model_config;
+    model_config.max_seq_len                 = 32;
+    model_config.vocab_size                  = 100;
+    model_config.special_tokens.eos_token_id = 99;
+    RuntimeConfig   runtime_config;
+    ResourceContext resource_context;
+    resource_context.cache_manager = std::make_shared<KVCacheManager>(GenerateStreamBuilder().init_config());
+    resource_context.cache_manager->init();
+    auto input                              = std::make_shared<GenerateInput>();
+    input->input_ids                        = torch::tensor({1, 2}, torch::kInt32);
+    input->generate_config                  = std::make_shared<GenerateConfig>();
+    input->generate_config->max_new_tokens  = 16;
+    input->generate_config->stop_words_list = {{7}, {5}};
+    auto stream                             = std::make_shared<NormalGenerateStream>(
+        input, model_config, runtime_config, resource_context, nullptr);
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+    stream->setSPOutputBuffer(buffer);
+    StreamSpecUpdateInfo update_info{
+        .new_tokens          = torch::tensor({{4, 5, 6, 7}}, torch::kInt32),
+        .num_new_tokens      = 4,
+        .draft_tokens        = torch::Tensor(),
+        .draft_hidden_states = torch::Tensor(),
+        .draft_token_probs   = torch::Tensor(),
+    };
+    stream->specUpdate(update_info);
+    auto result = stream->nextOutput(100);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.value().generate_outputs.at(0).finished);
+    // Must truncate to earliest match {5} (seqlen 4: {1, 2, 4, 5}), not {7} (seqlen 6).
+    EXPECT_EQ(stream->completeTokenIdsVec(0), std::vector<int>({1, 2, 4, 5}));
+}
+
 }  // namespace rtp_llm

@@ -1891,3 +1891,46 @@ TEST_F(SpeculativeSamplingKernelTest, RejectionSampling_BothPointMass_Parity) {
     EXPECT_TRUE(torch::equal(acc_matrix, acc_point));
     EXPECT_TRUE((acc_matrix < num_spec + 1).any().item<bool>());
 }
+
+TEST_F(SpeculativeSamplingKernelTest, ZeroResidualMassFallsBackToMaskedTargetToken) {
+    const int batch_size    = 1;
+    const int num_spec      = 2;
+    const int vocab_size    = 64;
+    const int target_stride = 1;
+    const int allowed_token = 7;
+
+    auto draft_token_ids  = torch::full({batch_size, num_spec}, allowed_token, intCuda());
+    auto target_token_ids = torch::full({batch_size, num_spec + 1, target_stride}, allowed_token, intCuda());
+    // Grammar-masked point mass with FP32 under-normalization (0.99999994 < 1.0):
+    // uniform=0.99999999 rejects draft_id=allowed_token and relu(q - p) == 0 everywhere.
+    auto target_probs = torch::zeros({batch_size, num_spec + 1, vocab_size}, floatCuda());
+    target_probs.index_put_({0, torch::indexing::Slice(), allowed_token}, 0.99999994f);
+    auto uniform_samples  = torch::full({batch_size, num_spec + 1}, 0.99999999f, floatCuda());
+    auto do_sample        = torch::ones({batch_size}, boolCuda());
+    auto output_token_ids = torch::full({batch_size, num_spec + 1}, -1, intCuda());
+    auto output_acc_num   = torch::zeros({batch_size}, intCuda());
+
+    auto status = rtp_llm::invokeRejectionSampling<float, int>(nullptr,
+                                                               draft_token_ids.data_ptr<int>(),
+                                                               uniform_samples.data_ptr<float>(),
+                                                               target_probs.data_ptr<float>(),
+                                                               target_token_ids.data_ptr<int>(),
+                                                               target_stride,
+                                                               output_token_ids.data_ptr<int>(),
+                                                               output_acc_num.data_ptr<int>(),
+                                                               do_sample.data_ptr<bool>(),
+                                                               batch_size,
+                                                               num_spec,
+                                                               vocab_size,
+                                                               stream_,
+                                                               /*draft_probs_point_mass=*/true,
+                                                               /*target_probs_point_mass=*/false);
+    ASSERT_EQ(status, cudaSuccess);
+    cudaStreamSynchronize(stream_);
+
+    auto out_h = output_token_ids.to(torch::kCPU);
+    auto acc_h = output_acc_num.to(torch::kCPU);
+    EXPECT_EQ(acc_h[0].item<int>(), 1);
+    EXPECT_EQ(out_h[0][0].item<int>(), allowed_token);
+    EXPECT_NE(out_h[0][0].item<int>(), vocab_size - 1);
+}

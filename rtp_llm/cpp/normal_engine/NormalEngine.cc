@@ -502,11 +502,13 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
     const auto reserve_step = reserveStepForStream(stream->generateConfig()->isPrefillOnly());
     stream->setReserveStep(reserve_step);
     if (mode == preRunMode::decode_warm_up) {
+        stream->setIsFakeStream(true);
         stream->setIsContextStream(false);
         const size_t seq_size_per_block = model_config_.attn_config.tokens_per_block;
         const size_t reserved_blocks = warmUpReservedBlockCount(stream->seqLength(), reserve_step, seq_size_per_block);
         stream->fakeInitKVBlock(reserved_blocks);
     } else if (mode == preRunMode::prefill_warm_up && resource_context_.cache_manager) {
+        stream->setIsFakeStream(true);
         // Generation-prefill CUDA Graph capture needs a temporary real KV pool, while the
         // framework warmup stream deliberately does not allocate request KV
         // blocks. Keep the model-level KV tensor and per-request block table
@@ -704,7 +706,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         const bool cp_sparse_warmup = params.parallelism_config.prefill_cp_config.is_enabled()
                                       && params.model_config_.attn_config.is_sparse
                                       && params.model_config_.attn_config.use_mla;
-        if (!generation_prefill_cuda_graph_requested && !cp_sparse_warmup) {
+        if (!generation_prefill_cuda_graph_requested && !cp_sparse_warmup && !model_config_.use_page_rr_kv_cache) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
@@ -719,19 +721,20 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             return WarmUpResult({device_status.device_memory_status.available_bytes, max_consumed});
         }
 
-        // A normal prefill warmup historically has no CacheManager. Generation
-        // prefill CUDA Graph, however, needs a real KV layout and reserved dummy
-        // block 0 during construction. Capture against a minimal temporary pool so
-        // graph-owned tensors and graph-pool reservations are included in the
-        // runtime budget before the production KV pool consumes the remaining
-        // memory. Speculative/MTP models stay on their independent warmup path.
+        // Page-RR attention and generation-prefill graphs need KV backing during
+        // warmup. Use a minimal temporary pool so activation and graph storage is
+        // measured before the production KV pool consumes the remaining memory.
         auto warmup_cache_manager = createGenerationPrefillCudaGraphWarmUpCacheManager(params);
 
         const auto baseline_status    = getGpuExecStatus().device_memory_status;
         const auto baseline_allocated = cuda_graph::graphAllocatedBytes();
         const auto baseline_reserved  = cuda_graph::graphReservedBytes();
 
-        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        if (parallelism_config.pp_size > 1) {
+            executor_.reset(new PPExecutor(params, warmup_cache_manager, true));
+        } else {
+            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        }
         {
             // NormalGenerateStream snapshots ResourceContext at construction. Bind
             // the same temporary manager used by NormalExecutor so fakeInitKVBlock
@@ -1107,7 +1110,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                   &propose_params_->getEngineInitParams().model_config_ :
                                                   nullptr;
     auto               config               = CacheConfigCreator::createConfig(
-        model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+        model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config);
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);

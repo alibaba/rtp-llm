@@ -59,6 +59,42 @@ cc_test(
     tags = ["L20_CU13"],
 )
 
+cc_test(
+    name = "sequence_parallel_pad_cuda_test",
+    srcs = ["SequenceParallelPadTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda/kernels:sequence_parallel_pad",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cudart",
+        "@local_config_cuda//cuda:cuda_headers",
+    ],
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+)
+
+cc_test(
+    name = "sequence_parallel_pad_rocm_test",
+    srcs = ["SequenceParallelPadTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda/kernels:sequence_parallel_pad",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rocm_headers",
+    ],
+    target_compatible_with = select({
+        "@//:using_rocm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tags = ["rocm"],
+    exec_properties = {"gpu": "MI308X-ROCM7"},
+)
+
 py_test(
     name = "model_inputs_replay_test",
     srcs = ["model_inputs_replay_test.py"],

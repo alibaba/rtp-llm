@@ -77,5 +77,36 @@ class SymmMemConfigurationTest(unittest.TestCase):
                 rendezvous.assert_not_called()
 
 
+class SymmetricWorkspaceTest(unittest.TestCase):
+    def test_local_allocation_error_is_reported_before_rendezvous(self) -> None:
+        group = SimpleNamespace(group_name="tp0")
+        error = RuntimeError("allocation failed locally")
+        with patch.object(
+            symm_mem, "exchange_group_state", return_value=[False, True]
+        ) as exchange, patch.object(
+            symm_mem.torch_symm_mem, "rendezvous"
+        ) as rendezvous:
+            with self.assertRaisesRegex(RuntimeError, "test_allocation") as result:
+                with symm_mem.symmetric_workspace_phase(group, "test_allocation"):
+                    raise error
+                symm_mem.rendezvous_symmetric_workspace(group, "test", object())
+            self.assertIs(result.exception.__cause__, error)
+            exchange.assert_called_once_with(group, False, "symm_mem/test_allocation")
+            rendezvous.assert_not_called()
+
+    def test_failed_peer_mapping_prevents_next_rendezvous(self) -> None:
+        group = SimpleNamespace(group_name="tp0")
+        with patch.object(
+            symm_mem, "exchange_group_state", return_value=[True, False]
+        ) as exchange, patch.object(
+            symm_mem.torch_symm_mem, "rendezvous"
+        ) as rendezvous:
+            first, second = object(), object()
+            with self.assertRaisesRegex(RuntimeError, "test_rendezvous"):
+                symm_mem.rendezvous_symmetric_workspace(group, "test", first, second)
+            exchange.assert_called_once_with(group, True, "symm_mem/test_rendezvous")
+            rendezvous.assert_called_once_with(first, group=group)
+
+
 if __name__ == "__main__":
     unittest.main()

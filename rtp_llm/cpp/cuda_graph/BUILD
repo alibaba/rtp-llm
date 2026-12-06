@@ -74,6 +74,7 @@ cc_library(
     ],
     deps = [
         ":dspark_cuda_graph_budget",
+        "//rtp_llm/cpp/utils:math_utils",
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/models_py/bindings:op_defs",
     ],
@@ -105,6 +106,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:math_utils",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/models_py/bindings:op_defs",

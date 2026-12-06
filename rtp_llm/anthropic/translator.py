@@ -356,7 +356,7 @@ def translate_anthropic_request(request: AnthropicRequestType) -> ChatCompletion
         chat_template_kwargs=chat_template_kwargs,
         extra_configs=extra_configs,
         temperature=request.temperature,
-        top_p=request.top_p if request.top_p is not None else 1.0,
+        top_p=request.top_p,
         top_k=request.top_k,
         max_tokens=request.max_tokens,
         stop=list(request.stop_sequences) if request.stop_sequences else [],

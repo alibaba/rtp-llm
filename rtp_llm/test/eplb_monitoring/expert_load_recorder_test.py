@@ -419,6 +419,7 @@ class ExpertLoadRecorderTest(unittest.TestCase):
         for cls in (MegaMoeExecutor, MegaMoeSEExecutor):
             executor = object.__new__(cls)
             nn.Module.__init__(executor)
+            executor.activation = "swiglu"
             executor.config = SimpleNamespace(n_local_experts=2)
             executor.cfg = SimpleNamespace(
                 layer_id=0,

@@ -4,7 +4,7 @@ import logging
 import math
 import os
 import sys
-from typing import Any, Dict, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
@@ -36,6 +36,9 @@ from rtp_llm.ops import (
 from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
 
+if TYPE_CHECKING:
+    from rtp_llm.models.base_model import BaseModel
+
 
 class ModelFactory:
     @staticmethod
@@ -59,7 +62,7 @@ class ModelFactory:
         return model_cls.get_weight_cls()
 
     @staticmethod
-    def get_model_cls(model_type: str):
+    def get_model_cls(model_type: str) -> type["BaseModel"]:
         global _model_factory
         if not ensure_model_registered(model_type):
             raise KeyError(f"model type [{model_type}] is not registered")
@@ -103,6 +106,7 @@ class ModelFactory:
 
         model = model_cls.from_config(
             model_config=model_config,
+            runtime_config=engine_config.runtime_config,
             parallelism_config=engine_config.parallelism_config,
             hw_kernel_config=engine_config.hw_kernel_config,
             kv_cache_config=engine_config.kv_cache_config,
@@ -231,9 +235,13 @@ class ModelFactory:
                 )
 
             resident_config = engine_config.load_config.resident_weights_config
+            propose_parallelism_config = model_cls.speculative_parallelism_config(
+                engine_config.parallelism_config
+            )
             gpt_model = model_cls.from_config(
                 model_config=propose_model_config,
-                parallelism_config=engine_config.parallelism_config,
+                runtime_config=engine_config.runtime_config,
+                parallelism_config=propose_parallelism_config,
                 hw_kernel_config=propose_hw_kernel_config,
                 kv_cache_config=engine_config.kv_cache_config,
                 fmha_config=engine_config.fmha_config,
@@ -402,6 +410,8 @@ class ModelFactory:
             vit_config=vit_config,
         )
         model_cls._apply_kv_cache_config(model_config, kv_cache_config)
+        if eplb_config is not None:
+            model_config.eplb_config = eplb_config
         model_cls._post_build_model_config(model_config)
 
         # Set model metadata fields
@@ -422,10 +432,6 @@ class ModelFactory:
         model_config.render_config = (
             render_config if render_config is not None else RenderConfig()
         )
-
-        # Set eplb_config
-        if eplb_config is not None:
-            model_config.eplb_config = eplb_config
 
         logging.info("model_config: %s", model_config.to_string())
 
@@ -547,6 +553,10 @@ class ModelFactory:
             propose_model_config, engine_config.kv_cache_config
         )
         propose_model_cls._post_build_model_config(propose_model_config)
+        # Reuse the target's finalized scheduler limit for draft MoE buffers.
+        propose_model_config.moe_prefill_max_tokens_per_rank = (
+            model_config.moe_prefill_max_tokens_per_rank
+        )
 
         if sp_config.type == SpeculativeType.DSPARK:
             ModelFactory._setup_dspark_configs(

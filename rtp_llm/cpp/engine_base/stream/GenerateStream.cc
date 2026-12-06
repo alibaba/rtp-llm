@@ -1817,9 +1817,10 @@ void GenerateStream::matchStopWordsList(int batch_id) {
             && stop_words[0] == special_tokens_.eos_token_id) {
             continue;
         }
+        // Evaluate every stop word so multi-token MTP bursts truncate to the
+        // earliest matching boundary across all configured stop sequences.
         if (complete_token_ids_->matchStopWordsList(batch_id, stop_words)) {
             match = true;
-            break;
         }
     }
     if (match) {

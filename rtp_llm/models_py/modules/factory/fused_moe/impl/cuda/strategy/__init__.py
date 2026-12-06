@@ -13,6 +13,7 @@ from .fp8_fp4 import (
     CudaMegaMoeFp8SEStrategy,
     CudaMegaMoeFp8Strategy,
     CudaMegaMoeFusedStrategy,
+    CudaMegaMoeK3Strategy,
     CudaMegaMoeSEStrategy,
     CudaMegaMoeStrategy,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "CudaMegaMoeFp8SEStrategy",
     "CudaMegaMoeFp8Strategy",
     "CudaMegaMoeFusedStrategy",
+    "CudaMegaMoeK3Strategy",
     "CudaMegaMoeSEStrategy",
     "CudaMegaMoeStrategy",
     "CudaGroupedFp4Strategy",

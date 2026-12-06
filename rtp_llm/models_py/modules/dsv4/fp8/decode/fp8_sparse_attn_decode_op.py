@@ -25,6 +25,18 @@ from typing import Any, Optional
 
 import torch
 
+
+def _is_missing_libcuda_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if "libcuda.so" in str(cur):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
 _FLASH_MLA_AVAILABLE = False
 try:
     if torch.version.cuda:
@@ -40,6 +52,12 @@ try:
             _FLASH_MLA_AVAILABLE = True
 except (ImportError, AttributeError, ValueError) as e:
     logging.warning("[dsv4-fp8] flash_mla wheel unavailable (%s)", e)
+except OSError as e:
+    if not _is_missing_libcuda_error(e):
+        raise
+    logging.warning(
+        "[dsv4-fp8] flash_mla wheel unavailable without CUDA driver (%s)", e
+    )
 
 
 class SparseAttnV4DecodeFp8Op:
