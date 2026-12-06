@@ -11,10 +11,10 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.*;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
-import org.flexlb.schedule.grpc.FlexlbScheduleProtocol.*;
-import org.flexlb.schedule.grpc.FlexlbServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
+import org.flexlb.api.protocol.FlexlbScheduleProtocol.*;
+import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -25,7 +25,7 @@ class BackendRpcTransportTest {
         try (var h = new Harness()) {
             h.scheduleDelay = 30; h.tokenDelay = 40;
             var call = h.frontend.send(request(1), Duration.ofSeconds(2));
-            assertTrue(call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS) >= TimeUnit.MILLISECONDS.toNanos(60));
+            assertTrue(call.firstToken.get(2, TimeUnit.SECONDS) >= TimeUnit.MILLISECONDS.toNanos(60));
             var result = h.result(call); assertEquals(BackendRpcTransport.Outcome.success, result.outcome());
             assertEquals(3, result.outputTokens()); assertNotNull(result.ttftNanos()); assertTrue(result.elapsedNanos() >= result.ttftNanos());
             assertNotNull(result.tpotNanos());
@@ -117,7 +117,7 @@ class BackendRpcTransportTest {
             h.route = r -> r.toBuilder().setSuccess(false).setCode(429).clearLifecycle().build();
             var call = h.frontend.send(request(3), Duration.ofSeconds(2)); var result = h.result(call);
             assertEquals(BackendRpcTransport.Outcome.error, result.outcome()); assertEquals(429, result.errorCode()); assertNull(result.ttftNanos());
-            assertThrows(ExecutionException.class, () -> call.firstToken().toCompletableFuture().get());
+            assertThrows(ExecutionException.class, () -> call.firstToken.get());
             assertEquals(0, h.generates.get()); assertEquals(0, h.fetches.get());
         }
     }
@@ -188,7 +188,7 @@ class BackendRpcTransportTest {
         try (var h = new Harness()) {
             h.output = (id, response) -> response.onNext(token(id, 1, false));
             var call = h.frontend.send(request(11), Duration.ofSeconds(2));
-            long ttft = call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS); call.cancel();
+            long ttft = call.firstToken.get(2, TimeUnit.SECONDS); call.cancel();
             var result = h.result(call); assertEquals(ttft, result.ttftNanos()); assertEquals(BackendRpcTransport.Outcome.cancelled, result.outcome());
             assertTrue(h.streamCancelled.await(2, TimeUnit.SECONDS));
             assertEquals(9, Objects.requireNonNull(h.cancellations.poll(2, TimeUnit.SECONDS)).getBatchId());
@@ -210,7 +210,7 @@ class BackendRpcTransportTest {
     @Test void independentConcurrentCallsShareChannelsAndCancelOnlyTheirOwnRequest() throws Exception {
         try (var h = new Harness()) {
             h.output = (id, response) -> { response.onNext(token(id, 1, id != 13)); if (id != 13) response.onCompleted(); };
-            var held = h.frontend.send(request(13), Duration.ofSeconds(2)); held.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var held = h.frontend.send(request(13), Duration.ofSeconds(2)); held.firstToken.get(2, TimeUnit.SECONDS);
             assertThrows(IllegalArgumentException.class, () -> h.frontend.send(request(13), Duration.ofSeconds(2)));
             var others = new ArrayList<BackendRpcTransport.Call>();
             for (long id = 14; id < 34; id++) others.add(h.frontend.send(request(id), Duration.ofSeconds(2)));
@@ -222,7 +222,7 @@ class BackendRpcTransportTest {
     @Test void closeCancelsActiveCallsAndRejectsFurtherSends() throws Exception {
         try (var h = new Harness()) {
             h.output = (id, response) -> response.onNext(token(id, 1, false));
-            var call = h.frontend.send(request(34), Duration.ofSeconds(2)); call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var call = h.frontend.send(request(34), Duration.ofSeconds(2)); call.firstToken.get(2, TimeUnit.SECONDS);
             h.frontend.close(); assertEquals(BackendRpcTransport.Outcome.cancelled, h.result(call).outcome());
             assertNotNull(h.cancellations.poll(2, TimeUnit.SECONDS));
             assertThrows(IllegalStateException.class, () -> h.frontend.send(request(35), Duration.ofSeconds(2)));
@@ -233,7 +233,7 @@ class BackendRpcTransportTest {
         try (var h = new Harness()) {
             h.scheduleDelay = 40; h.output = (id, response) -> response.onNext(token(id, 1, false));
             var call = h.frontend.send(request(37), Duration.ofMillis(180));
-            call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            call.firstToken.get(2, TimeUnit.SECONDS);
             var result = h.result(call); assertEquals(BackendRpcTransport.Outcome.timeout, result.outcome());
             assertTrue(h.engineSawDeadline.get()); assertNotNull(result.ttftNanos());
             assertTrue(result.elapsedNanos() < TimeUnit.SECONDS.toNanos(1));
@@ -281,7 +281,7 @@ class BackendRpcTransportTest {
     @Test void firstTokenCallbackMayCancelImmediatelyWithoutLosingTheObservedToken() throws Exception {
         try (var h = new Harness()) {
             h.output = (id, response) -> response.onNext(token(id, 1, false));
-            var call = h.frontend.send(request(40), Duration.ofSeconds(2)); call.firstToken().thenRun(call::cancel);
+            var call = h.frontend.send(request(40), Duration.ofSeconds(2)); call.firstToken.thenRun(call::cancel);
             var result = h.result(call); assertEquals(BackendRpcTransport.Outcome.cancelled, result.outcome());
             assertEquals(1, result.outputTokens()); assertNotNull(result.ttftNanos());
         }
@@ -317,7 +317,7 @@ class BackendRpcTransportTest {
             var routes = new AtomicReference<>(List.of(first.endpoint().get("rpc"), backup.endpoint().get("rpc")));
             try (var frontend = new BackendRpcTransport(routes::get)) {
                 var call = frontend.send(request(100), Duration.ofSeconds(3));
-                call.firstToken().toCompletableFuture().get(2, TimeUnit.SECONDS);
+                call.firstToken.get(2, TimeUnit.SECONDS);
                 routes.set(List.of(first.endpoint().get("rpc")));
                 call.cancel();
                 assertEquals(outcome(call), "cancelled");

@@ -38,6 +38,10 @@ FlexLB 的开发技能统一维护在本目录下的 `skills/`，以仓库中的
 - **不同含义分开表达。** “引擎当前是否在执行”“是否占用容量”“是否收到完成反馈”
   “是否保留请求关联”是不同问题，不能用一个含糊的状态或多个难以理解的布尔组合混在一起。
   状态转换应能从相邻代码中看清条件和结果，避免为了显得抽象而增加跳转层次。
+- **校验有明确的负责位置。** 参数所属对象在入口检查；接纳状态、记录身份和容量在实际
+  提交变化的位置检查。同一次持锁调用中，包装方法不重复被调方法已经负责的检查。
+  登记、入队和交付等不同阶段之间可能发生取消或下线，提交各阶段变化前仍需核对当前状态；
+  不把这种必要复查与同一调用中的重复校验混为一谈。
 - **注释解释业务原因和约束。** 用具体对象描述保留什么、释放什么、等待什么；必要时给一个
   简短请求示例。避免用另一组抽象术语重复代码，也不要依赖修改历史才能理解当前行为。
 - **审核时逐项检查可读性。** 对新增或修改的名称、状态和方法，检查读者能否仅根据命名及
@@ -50,24 +54,24 @@ FlexLB is a high-performance, intelligent load balancer for AI model inference w
 (part of RTP-LLM). Multi-module Maven project on Java 21 / Spring Boot 2.7.18 (WebFlux
 reactive architecture).
 
-Modules: `flexlb-api` (web layer), `flexlb-common` (shared models/config), `flexlb-grpc`
-(gRPC stubs), `flexlb-sync` (core load balancing logic), `flexlb-cache` (KV cache
-management).
+Modules: `flexlb-api`, `flexlb-config`, `flexlb-balance`, `flexlb-worker`,
+`flexlb-cache`, `flexlb-master`, `flexlb-util`. Source roots match these seven business
+modules. `mock-framework/` builds its own test reactor.
 
 ## Architecture Docs
 
 架构设计文档在 [docs/architecture/](docs/architecture/00-overview.md)（稳态架构文档，
 描述当前代码长什么样；架构变了必须同步更新）：
 
-| 文档                                                                                          | 内容                                                 |
-| --------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| [00-overview](docs/architecture/00-overview.md)                                               | 模块划分、技术栈、请求主链路、核心不变量             |
-| [01-routing-and-balancing](docs/architecture/01-routing-and-balancing.md)                     | Router / LoadBalancer、角色多阶段路由、回滚、策略    |
-| [02-queue-scheduling](docs/architecture/02-queue-scheduling.md)                               | PriorityScheduler / WorkerBatcher 调度、请求生命周期 |
-| [03-resource-management](docs/architecture/03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留        |
-| [04-worker-sync-and-cache](docs/architecture/04-worker-sync-and-cache.md)                     | Worker 状态同步、KV cache 索引                       |
-| [05-lifecycle-and-consistency](docs/architecture/05-lifecycle-and-consistency.md)             | 优雅上下线 Hook、ZooKeeper 主选举                    |
-| [06-configuration-and-observability](docs/architecture/06-configuration-and-observability.md) | 环境变量配置、HTTP 端点、监控指标                    |
+| 文档                                                                                          | 内容                                                   |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [00-overview](docs/architecture/00-overview.md)                                               | 模块划分、技术栈、请求主链路、核心不变量               |
+| [01-routing-and-balancing](docs/architecture/01-routing-and-balancing.md)                     | RequestRouteSelector、角色多阶段路由、回滚与策略       |
+| [02-queue-scheduling](docs/architecture/02-queue-scheduling.md)                               | QueuedRequestScheduler / RouteDispatcher、请求生命周期 |
+| [03-resource-management](docs/architecture/03-resource-management.md)                         | EndpointRegistry、worker 可用性与本地资源预留          |
+| [04-worker-sync-and-cache](docs/architecture/04-worker-sync-and-cache.md)                     | Worker 状态同步、KV cache 索引                         |
+| [05-lifecycle-and-consistency](docs/architecture/05-lifecycle-and-consistency.md)             | 优雅上下线 Hook、ZooKeeper 主选举                      |
+| [06-configuration-and-observability](docs/architecture/06-configuration-and-observability.md) | 环境变量配置、HTTP 端点、监控指标                      |
 
 ## Build Commands
 
@@ -78,7 +82,7 @@ management).
 ./mvnw clean package -DskipTests
 
 # Build a specific module
-./mvnw clean package -pl flexlb-sync -DskipTests
+./mvnw clean package -pl flexlb-balance -DskipTests
 
 # Build a module with its dependencies
 ./mvnw clean package -pl flexlb-api -am -DskipTests
@@ -86,11 +90,14 @@ management).
 # Full build with tests
 ./mvnw clean install
 
-# Run all tests
+# Run all tests (includes selection-performance and route-performance)
 ./mvnw test
 
+# Run all FlexLB and mock-framework Java tests
+./mvnw -f mock-framework/pom.xml test -pl java/protocol,java/metrics,java/engine,java/frontend,java/master,java/zookeeper -am
+
 # Run tests for a specific module
-./mvnw test -pl flexlb-sync -am
+./mvnw test -pl flexlb-balance -am
 
 # Run a single test class
 ./mvnw test -Dtest=DefaultRouterTest
@@ -200,6 +207,7 @@ python3 tools/order_java_members.py --apply
 - 测试类结构镜像源码结构（如 `DefaultRouterTest` 对应 `DefaultRouter`）。
 - Mock 外部依赖（gRPC 客户端、cache manager、config service）。
 - 重点覆盖：路由逻辑、策略选择、错误处理、回滚行为。
+- 完整单测必须执行标准 `test` phase（`./mvnw test` / `./mvnw -f mock-framework/pom.xml test`），不得通过 `surefire:test@default-test` 跳过 `selection-performance` 和 `route-performance`。
 
 ## Important Reminders
 

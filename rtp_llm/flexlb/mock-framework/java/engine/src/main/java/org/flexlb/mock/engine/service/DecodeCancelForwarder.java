@@ -11,15 +11,26 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import org.flexlb.engine.grpc.EngineRpcService.CancelRequestPB;
-import org.flexlb.engine.grpc.EngineRpcService.CancelResponsePB;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.CancelRequestPB;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.CancelResponsePB;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
 
-/** Routes Master's Decode-owned cancel to the original Prefill owner without scanning workers. */
+/**
+ * Routes Master's Decode-owned cancel to the original Prefill owner without scanning workers.
+ */
 final class DecodeCancelForwarder implements AutoCloseable {
     private final Map<String, ManagedChannel> channels = new HashMap<>();
     private final ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor();
+
     private boolean closed;
+
+    @Override public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        calls.shutdownNow();
+        channels.values().forEach(ManagedChannel::shutdownNow);
+        channels.clear();
+    }
 
     void cancel(CancelRequestPB request, StreamObserver<CancelResponsePB> response) {
         final String target;
@@ -50,13 +61,5 @@ final class DecodeCancelForwarder implements AutoCloseable {
                 response.onCompleted();
             }));
         }
-    }
-
-    @Override public synchronized void close() {
-        if (closed) return;
-        closed = true;
-        calls.shutdownNow();
-        channels.values().forEach(ManagedChannel::shutdownNow);
-        channels.clear();
     }
 }

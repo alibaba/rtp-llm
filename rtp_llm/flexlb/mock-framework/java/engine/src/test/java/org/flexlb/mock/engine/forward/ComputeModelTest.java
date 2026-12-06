@@ -58,5 +58,5 @@ class ComputeModelTest {
         Files.writeString(Path.of("target/compute-classpath.txt"), System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")));
     }
 
-    private ComputeModel load(String value) throws Exception { return ComputeModel.fromJson(JSON.readTree(value)); }
+    private ComputeModel load(String value) throws Exception { return ComputeModel.fromJson(JSON.readTree(value), java.util.Map.of()); }
 }

@@ -209,7 +209,7 @@ class EngineLoopTest {
     private static ComputeModel compute(String expression) throws IOException {
         var config = new ObjectMapper().createObjectNode();
         config.putObject("forward").put("expression", expression);
-        return ComputeModel.fromJson(config);
+        return ComputeModel.fromJson(config, Map.of());
     }
 
     /**

@@ -11,7 +11,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
-import org.flexlb.engine.grpc.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
 import org.flexlb.mock.protocol.MultimodalProtocol;
 
 /**
@@ -25,7 +25,7 @@ final class VitPreparation implements AutoCloseable {
     private final ThreadPoolExecutor workers;
     private final HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
         .followRedirects(HttpClient.Redirect.ALWAYS).build();
-    private final Set<Task> tasks=ConcurrentHashMap.newKeySet();
+    final Set<Task> tasks=ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.atomic.AtomicInteger preparing = new java.util.concurrent.atomic.AtomicInteger();
 
     private volatile boolean closed;
@@ -73,8 +73,6 @@ final class VitPreparation implements AutoCloseable {
         if(rejected!=null) { claims.forEach(VitCache.Claim::close); throw rejected; }
         return claims;
     }
-
-    int inflight() { return tasks.size(); }
 
     private void leavePreparation() {
         metrics.events.observe("py_rtp_vit_preprocess_queue_size", preparing.decrementAndGet());

@@ -21,7 +21,7 @@ public final class RtpTestMetrics implements EngineScheduler.Factory {
         return scheduler;
     }
 
-    public String scrape() { return metrics.scrape(); }
+    public String scrape() { return org.flexlb.mock.metrics.MetricTags.scrape(metrics.collect()); }
 
     static RtpFifoScheduler fifo(Object lock, RtpConfig config, KvCacheManager cache) {
         return fifo(lock, config, cache, new TaskHistory());

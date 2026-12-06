@@ -38,7 +38,7 @@ class RtpSchedulerTest {
              var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
             var request = scheduler.enqueue(metricInput(1, maxNewTokens), listener);
             scheduler.prepareKvAndCheckTimeouts(); drain(scheduler); generate(scheduler, request);
-            var beforeMetrics = scheduler.metrics().scrape();
+            var beforeMetrics = RtpMetricsTest.scrape(scheduler.metrics());
             long before = System.nanoTime(); var work = scheduler.schedule(); long after = System.nanoTime();
             var text = completeAndCheckTpot(scheduler, work, config, beforeMetrics, before, after, 4, 1);
             assertEquals(4, RtpMetricsTest.sample(text, "rtp_llm_generate_tps", "priority=\"0\""));
@@ -58,7 +58,7 @@ class RtpSchedulerTest {
             complete(scheduler, scheduler.schedule(), config); drain(scheduler);
             var second = scheduler.enqueue(metricInput(2, 20, 7), listener);
             scheduler.prepareKvAndCheckTimeouts(); drain(scheduler); generate(scheduler, second);
-            var beforeMetrics = scheduler.metrics().scrape();
+            var beforeMetrics = RtpMetricsTest.scrape(scheduler.metrics());
             long before = System.nanoTime(); var work = scheduler.schedule(); long after = System.nanoTime();
             scheduler.abort(second, new RequestFailure(RequestFailure.Reason.CANCELLED, "cancel during forward"));
             // First stream is in Decode round 2 (two tokens), second in round 0 (three).
@@ -79,7 +79,7 @@ class RtpSchedulerTest {
              var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
             var request = scheduler.enqueue(metricInput(1, 20), new Listener());
             scheduler.prepareKvAndCheckTimeouts(); drain(scheduler); generate(scheduler, request);
-            var beforeMetrics = scheduler.metrics().scrape();
+            var beforeMetrics = RtpMetricsTest.scrape(scheduler.metrics());
             long before = System.nanoTime(); var work = scheduler.schedule(); long after = System.nanoTime();
             scheduler.abort(request, new RequestFailure(RequestFailure.Reason.CANCELLED, "cancel all"));
             if (completed) {
@@ -89,7 +89,7 @@ class RtpSchedulerTest {
                 var sample = config.compute().sampleDuration(config.role(), config.id(), work.batch());
                 scheduler.processOutputs(work, new SimulatedCompute.Outcome(SimulatedCompute.State.CANCELLED, sample, 0));
                 drain(scheduler);
-                assertFalse(scheduler.metrics().scrape().contains("rtp_llm_sp_estimate_tpot_us_count{"));
+                assertFalse(RtpMetricsTest.scrape(scheduler.metrics()).contains("rtp_llm_sp_estimate_tpot_us_count{"));
             }
         }
     }
@@ -102,7 +102,7 @@ class RtpSchedulerTest {
             scheduler.abort(request, new RequestFailure(RequestFailure.Reason.CANCELLED, "cancel before selection"));
             drain(scheduler);
             assertNull(scheduler.schedule());
-            var text = scheduler.metrics().scrape();
+            var text = RtpMetricsTest.scrape(scheduler.metrics());
             assertFalse(text.contains("rtp_llm_sp_estimate_tpot_us_count{"));
             assertFalse(text.contains("rtp_llm_gather_model_input_us_count{"));
         }
@@ -140,18 +140,18 @@ class RtpSchedulerTest {
             assertFalse(first.terminal.isDone());
             complete(scheduler, batch, config); drain(scheduler);
             assertEquals(RequestFailure.Reason.CANCELLED, first.terminal.get(1, TimeUnit.SECONDS).reason());
-            String observations = scheduler.metrics().scrape();
+            String observations = RtpMetricsTest.scrape(scheduler.metrics());
             assertEquals(2, RtpMetricsTest.mean(observations, "rtp_llm_generate_batch_size", ""));
             assertEquals(2, RtpMetricsTest.mean(observations, "rtp_llm_execute_token_size", ""));
             assertEquals(1, a.snapshot().generated()); assertEquals(2, b.snapshot().generated());
             assertEquals(new QueueSnapshot(0, 1, 0, 0), scheduler.queues());
-            assertTrue(scheduler.metrics().scrape().lines().anyMatch(line -> line.startsWith("rtp_llm_model_forward_seconds_count{")
+            assertTrue(RtpMetricsTest.scrape(scheduler.metrics()).lines().anyMatch(line -> line.startsWith("rtp_llm_model_forward_seconds_count{")
                 && line.contains("role=\"decode\"") && line.endsWith(" 1.0")));
             var next = scheduler.schedule();
             assertEquals(List.of("2"), next.batch().requests().stream().map(r -> r.id()).toList());
             complete(scheduler, next, config); drain(scheduler);
             assertNull(second.terminal.get(1, TimeUnit.SECONDS)); assertEquals(12, cache.snapshot(0, false).availableBlocks());
-            String terminalMetrics = scheduler.metrics().scrape();
+            String terminalMetrics = RtpMetricsTest.scrape(scheduler.metrics());
             for (String name : List.of("rtp_llm_latency_us", "rtp_llm_wait_latency_us", "rtp_llm_first_token_latency_us",
                     "rtp_llm_input_token_length", "rtp_llm_output_token_length", "rtp_llm_iterate_count", "rtp_llm_query_batch_size"))
                 assertTrue(terminalMetrics.contains(name + "_count{"), terminalMetrics);
@@ -478,7 +478,7 @@ class RtpSchedulerTest {
             var forward = scheduler.schedule();
             assertEquals(List.of(2L), ids(forward));
             scheduler.enqueue(input(3, false), new Listener());
-            var text = scheduler.metrics().scrape();
+            var text = RtpMetricsTest.scrape(scheduler.metrics());
             assertEquals(1, RtpMetricsTest.sample(text, "rtp_llm_scheduler_requests", "state=\"waiting\""));
             assertEquals(0, RtpMetricsTest.mean(text, "rtp_llm_wait_stream_size", ""));
             assertEquals(1, RtpMetricsTest.sample(text, "rtp_llm_wait_stream_size_count", ""));
@@ -723,7 +723,7 @@ class RtpSchedulerTest {
                 assertNull(listener.terminal.get());
                 assertEquals(6, request.snapshot().generated());
                 assertEquals(width == 1 ? 5 : 2, rounds);
-                var metrics = scheduler.metrics().scrape();
+                var metrics = RtpMetricsTest.scrape(scheduler.metrics());
                 assertEquals(0, RtpMetricsTest.mean(metrics, "rtp_llm_wait_stream_size", ""));
                 assertEquals(5, RtpMetricsTest.sample(metrics, "rtp_llm_forward_tokens_total", "kind=\"output\""));
                 assertEquals(16, cache.snapshot(0, false).freeBlocks());
@@ -869,7 +869,7 @@ class RtpSchedulerTest {
         long beforeComplete = System.nanoTime();
         complete(scheduler, work, config);
         long afterComplete = System.nanoTime();
-        var text = scheduler.metrics().scrape();
+        var text = RtpMetricsTest.scrape(scheduler.metrics());
         double tpot = eventMeanDelta(beforeMetrics, text, "rtp_llm_sp_estimate_tpot_us");
         assertTrue(tpot >= (beforeComplete - afterSchedule) / 1000.0 * streams / accepted, text);
         assertTrue(tpot <= (afterComplete - beforeSchedule) / 1000.0 * streams / accepted, text);

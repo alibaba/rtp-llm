@@ -9,9 +9,8 @@ import io.grpc.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.stream.IntStream;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.MultimodalRpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.MultimodalRpcServiceGrpc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
@@ -192,13 +191,17 @@ class VitTest {
                 var rpc=MultimodalRpcServiceGrpc.newBlockingStub(channel).withDeadlineAfter(2,TimeUnit.SECONDS);
                 rpc.asyncSubmitEmbedding(input("shared"));
                 rpc.asyncSubmitEmbedding(input("shared"));
-                assertEquals(1, node.inflight());
+                assertEquals(1, inflight(node));
                 long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
-                while (node.inflight()!=0) {
+                while (inflight(node)!=0) {
                     assertTrue(System.nanoTime()<until); Thread.sleep(5);
                 }
             } finally { channel.shutdownNow().awaitTermination(2,TimeUnit.SECONDS); }
         }
+    }
+
+    static int inflight(VitNode node) {
+        return node.service.preparation.tasks.size();
     }
 
     @Test void mergesRequestsIntoOneForwardAndReturnsOnlyMetadata() throws Exception {
@@ -362,13 +365,13 @@ class VitTest {
             try {
                 assertTrue(published.await(2,TimeUnit.SECONDS));
                 assertNotNull(cache.hash(MultimodalProtocol.key(input("first").getMultimodalInputs(0))));
-                assertEquals(1,preparation.inflight());
+                assertEquals(1,preparation.tasks.size());
                 assertEquals(Status.Code.RESOURCE_EXHAUSTED,assertThrows(StatusRuntimeException.class,
                     ()->preparation.submit(input("second"))).getStatus().getCode());
             } finally { finishPublication.countDown(); }
             notified.toCompletableFuture().get(2,TimeUnit.SECONDS); claims.forEach(VitCache.Claim::close);
             long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
-            while(preparation.inflight()!=0) { assertTrue(System.nanoTime()<until);Thread.sleep(2); }
+            while(preparation.tasks.size()!=0) { assertTrue(System.nanoTime()<until);Thread.sleep(2); }
             var next=preparation.submit(input("second"));
             next.getFirst().result().toCompletableFuture().get(2,TimeUnit.SECONDS);next.forEach(VitCache.Claim::close);
         }

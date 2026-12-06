@@ -64,10 +64,6 @@ public final class ComputeModel {
         return fromJson(spec, constants);
     }
 
-    public static ComputeModel fromJson(JsonNode node) throws IOException {
-        return fromJson(node, Map.of());
-    }
-
     public static ComputeModel fromJson(JsonNode node, Map<String, Double> constants) throws IOException {
         rejectNull(node);
         return new ComputeModel(JSON.treeToValue(node, Config.class), constants);

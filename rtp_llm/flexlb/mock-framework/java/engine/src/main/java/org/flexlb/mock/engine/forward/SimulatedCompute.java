@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 public final class SimulatedCompute implements AutoCloseable {
     private final ScheduledThreadPoolExecutor timer;
     private final ExecutorService notifications;
-    private final Set<Execution> active = ConcurrentHashMap.newKeySet();
+    final Set<Execution> active = ConcurrentHashMap.newKeySet();
     private final Object lifecycle = new Object();
 
     private boolean closed;
@@ -39,8 +39,6 @@ public final class SimulatedCompute implements AutoCloseable {
             return execution;
         }
     }
-
-    public int activeCount() { return active.size(); }
 
     @Override public void close() {
         synchronized (lifecycle) {

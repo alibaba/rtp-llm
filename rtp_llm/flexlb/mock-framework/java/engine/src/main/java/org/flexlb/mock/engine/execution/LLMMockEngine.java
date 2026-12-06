@@ -22,7 +22,7 @@ import org.flexlb.mock.protocol.ControlHttpServer;
  */
 public final class LLMMockEngine implements AutoCloseable {
     private final RtpConfig config;
-    private final KvCacheManager cacheManager;
+    final KvCacheManager cacheManager;
     private final RtpRpcService service;
     private final EngineLoop engine;
     private final EngineScheduler scheduler;
@@ -75,8 +75,6 @@ public final class LLMMockEngine implements AutoCloseable {
         if (rpc == null || rpc.isShutdown()) throw new IllegalStateException("Engine RPC stopped");
         service.checkHealthy();
     }
-
-    public KvCacheManager cacheManager() { return cacheManager; }
 
     public Map<String, Object> endpoints() {
         boolean prefill = config.role() == org.flexlb.mock.protocol.Role.prefill;

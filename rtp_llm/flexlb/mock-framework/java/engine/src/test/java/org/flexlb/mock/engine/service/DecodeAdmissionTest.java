@@ -15,8 +15,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
 import org.flexlb.mock.engine.config.RtpConfig;
 import org.flexlb.mock.engine.execution.LLMMockEngine;
 import org.flexlb.mock.engine.scheduler.LLMMockEngineTest;
@@ -39,12 +39,12 @@ class DecodeAdmissionTest {
             assertEquals(1, status.getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count()); assertEquals(0, status.getRunningTaskInfoList().stream().filter(task -> !task.getIsWaiting()).count());
             call.close(); await(() -> node.status().getAvailableKvCache() == 16 && node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 0);
             assertEquals(8100, node.status().getFinishedTaskList(0).getErrorInfo().getErrorCode());
-            assertEquals(0, node.node.cacheManager().snapshot(-1, true).keys().length);
+            assertEquals(0, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).snapshot(-1, true).keys().length);
         }
     }
 
     @Test void temporaryPressureWaitsPastOldRetryBudgetAndWakesOnRelease() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(false); var owner = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0));
             await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 1);
             assertEquals(TaskPhase.TASK_PHASE_RECEIVED, node.status().getRunningTaskInfo(0).getPhase());
@@ -54,7 +54,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void waitingDeadlineHasNative603AndCannotAllocateAfterExpiry() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(false); var owner = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 50));
             assertEquals(603, engineCode(call.error(Status.Code.DEADLINE_EXCEEDED)));
             owner.close(); Thread.sleep(100);
@@ -94,7 +94,7 @@ class DecodeAdmissionTest {
             try (var node = node(disabled); var first = new Call(node, 0); var second = new Call(node, 0)) {
                 var request = input("p", 1, 5, 0);
                 var prompt = request.getPrompt();
-                try (var lease = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(6, List.of())).lease()) {
+                try (var lease = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).prepare(6, List.of())).lease()) {
                     lease.publish(prompt.getBlockKeysList(), 5);
                 }
                 first.request.onNext(request); first.ack();
@@ -151,7 +151,7 @@ class DecodeAdmissionTest {
                 var full = new org.flexlb.mock.protocol.MultimodalProtocol.Prepared(all, spans);
                 var allKeys = org.flexlb.mock.protocol.MultimodalProtocol.computePromptKeys(full, 2, 0, 1).keys();
                 await(() -> cacheKeys(node.node).equals(Set.copyOf(promptCacheKeys.keys())));
-                try (var lease = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(8, allKeys)).lease()) {
+                try (var lease = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).prepare(8, allKeys)).lease()) {
                     assertNotNull(lease);
                     assertEquals(2, lease.reusedTokens());
                 }
@@ -207,7 +207,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void cancellingCapacityWaitCannotResurrectAnAllocationOrReportForwardWork() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(false); var owner = assertInstanceOf(Ready.class, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0)); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 1);
             call.close(); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 0);
             owner.close(); Thread.sleep(100);
@@ -225,14 +225,14 @@ class DecodeAdmissionTest {
             first.request.onNext(input("p", 1, 9, 0)); first.ack();
             waiting.request.onNext(input("p", 2, 9, 0)); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 2);
             node.node.close();
-            assertEquals(0, node.node.cacheManager().snapshot(0, false).heldBlocks());
-            assertEquals(8, node.node.cacheManager().snapshot(0, false).availableBlocks());
-            assertEquals(0, node.node.cacheManager().snapshot(-1, true).keys().length);
+            assertEquals(0, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).snapshot(0, false).heldBlocks());
+            assertEquals(8, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).snapshot(0, false).availableBlocks());
+            assertEquals(0, org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node.node).snapshot(-1, true).keys().length);
         }
     }
 
     private static Set<Long> cacheKeys(LLMMockEngine node) {
-        return new HashSet<>(Arrays.stream(node.cacheManager().snapshot(-1, true).keys()).boxed().toList());
+        return new HashSet<>(Arrays.stream(org.flexlb.mock.engine.execution.MockEngineTestSupport.cacheManager(node).snapshot(-1, true).keys()).boxed().toList());
     }
 
     private static DecodeFrame input(String client, long id, int length, int timeout) {

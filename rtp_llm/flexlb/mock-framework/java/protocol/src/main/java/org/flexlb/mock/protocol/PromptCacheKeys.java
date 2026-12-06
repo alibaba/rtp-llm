@@ -9,7 +9,9 @@ import org.flexlb.mock.protocol.grpc.MockEngineProtocol.MockDecodePromptPB;
  * boundaries, and Prefill retains one key per group of physical blocks when CP is enabled.
  */
 public final class PromptCacheKeys {
-    private final int physicalBlockSize, tokensPerKey, inputLength;
+    final int physicalBlockSize;
+    final int tokensPerKey;
+    private final int inputLength;
 
     private final List<Long> promptKeys;
 
@@ -72,10 +74,6 @@ public final class PromptCacheKeys {
         return MockDecodePromptPB.newBuilder().setInputLength(inputLength).setBlockSize(physicalBlockSize)
             .addAllBlockKeys(promptKeys).build();
     }
-
-    public int physicalBlockSize() { return physicalBlockSize; }
-
-    public int tokensPerKey() { return tokensPerKey; }
 
     public List<Long> keys() { return promptKeys; }
 

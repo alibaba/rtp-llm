@@ -7,10 +7,10 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
-import org.flexlb.engine.grpc.EngineRpcService.*;
-import org.flexlb.engine.grpc.RpcServiceGrpc;
-import org.flexlb.schedule.grpc.FlexlbScheduleProtocol.*;
-import org.flexlb.schedule.grpc.FlexlbServiceGrpc;
+import org.flexlb.worker.rpc.protocol.EngineRpcService.*;
+import org.flexlb.worker.rpc.protocol.RpcServiceGrpc;
+import org.flexlb.api.protocol.FlexlbScheduleProtocol.*;
+import org.flexlb.api.protocol.FlexlbServiceGrpc;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flexlb.mock.protocol.*;
@@ -135,11 +135,6 @@ public final class BackendRpcTransport implements AutoCloseable {
         return new PreparedCall(request, input, budget, physicalBlockSize, List.copyOf(expectedImageTokens));
     }
 
-    private synchronized ManagedChannel channel(String target) {
-        if (closed) throw new IllegalStateException("Frontend closed");
-        return channels.computeIfAbsent(target, t -> ManagedChannelBuilder.forTarget(t).usePlaintext().build());
-    }
-
     private boolean mockProtocol(String prefillAddress) {
         return mockProtocols.computeIfAbsent(prefillAddress, target -> {
             try {
@@ -151,6 +146,11 @@ public final class BackendRpcTransport implements AutoCloseable {
                 throw error;
             }
         });
+    }
+
+    private synchronized ManagedChannel channel(String target) {
+        if (closed) throw new IllegalStateException("Frontend closed");
+        return channels.computeIfAbsent(target, t -> ManagedChannelBuilder.forTarget(t).usePlaintext().build());
     }
 
     private List<Long> routingKeys(MultimodalProtocol.Prepared input, long physicalBlockSize) {
@@ -192,7 +192,7 @@ public final class BackendRpcTransport implements AutoCloseable {
 
         private final Context.CancellableContext context;
         private final CompletableFuture<Result> result = new CompletableFuture<>();
-        private final CompletableFuture<Long> firstToken = new CompletableFuture<>();
+        final CompletableFuture<Long> firstToken = new CompletableFuture<>();
         private final Instant sentAt = Instant.now();
 
         private final long started = System.nanoTime();
@@ -222,8 +222,6 @@ public final class BackendRpcTransport implements AutoCloseable {
         }
 
         public CompletionStage<Result> completion() { return result.minimalCompletionStage(); }
-
-        public CompletionStage<Long> firstToken() { return firstToken.minimalCompletionStage(); }
 
         public void cancel() { finish(Status.CANCELLED.withDescription("Frontend cancelled request"), 0, Outcome.cancelled); }
 
