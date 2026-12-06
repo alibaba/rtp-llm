@@ -547,6 +547,7 @@ py_library(
         '__init__.py',
         'model_factory.py',
         'start_server.py',
+        'start_decode_with_vit.py',
         'start_frontend_server.py',
         'start_backend_server.py',
         'start_dash_sc_server.py',

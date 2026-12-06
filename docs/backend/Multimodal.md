@@ -116,6 +116,44 @@ weights at runtime. To add a vision architecture, add a compatible export and
 forward adapter and validate it against the serving tower before adding a
 bundle.
 
+### Run the ViT zone in the Decode container
+
+Allocate two GPUs to the Decode container and run
+`rtp_llm.start_decode_with_vit` as its entry point. The launcher inherits the
+container's GPU visibility for both roles. It waits for Decode to finish
+initializing its KV cache, then launches the ViT zone with one worker process on
+each visible GPU and the C++ proxy from the ROCm wheel.
+
+```bash
+exec python -m rtp_llm.start_decode_with_vit \
+  --decode-port 31600 --vit-port 30800 --health-port 30250 \
+  --decode-args \
+    --checkpoint_path "$CHECKPOINT" --tokenizer_path "$CHECKPOINT" \
+    --model_type qwen4_exp --tp_size 2 --ep_size 2 --dp_size 1 \
+    --kv_cache_mem_mb "$DECODE_KV_CACHE_MB" \
+  --vit-args \
+    --checkpoint_path "$CHECKPOINT" --tokenizer_path "$CHECKPOINT" \
+    --model_type qwen4_exp --vit_cpp_streams 4 --mm_preprocess_max_workers 4 \
+    --use_local_preprocess true
+```
+
+Include the deployment's existing Decode options and environment for P/D routing,
+speculative decoding, and RDMA. Size Decode's KV cache to leave room on each GPU
+for the ViT weights, workspace, and embedding cache. The launcher configures
+inline gRPC for the ViT tensor transport and defaults to `split_idle` routing.
+
+Use `GET :30250/health` as the container readiness probe. It returns 200 after
+Decode and both ViT workers report ready and 503 during startup, degraded
+readiness, and shutdown. Publish the Decode and ViT endpoints from the same
+deployment instance. For this example, ViT discovery uses the external
+`30800` service port and its proxy listens for gRPC on `30801`. Use instance
+addresses reachable by the other EPD roles.
+
+On termination the launcher withdraws readiness and stops Decode before ViT so
+that in-flight image requests can finish. Set the deployment termination grace
+period to cover both services' drain budgets. `--shutdown-timeout` bounds how
+long the launcher waits for each service to stop.
+
 ### JPEG support when building outside the ROCm images
 
 The image build supplies a JPEG-enabled torchvision. For a standalone

@@ -179,6 +179,12 @@ py_test(
 )
 
 py_test(
+    name = "start_decode_with_vit_test",
+    srcs = ["start_decode_with_vit_test.py"],
+    deps = ["//rtp_llm:sdk"],
+)
+
+py_test(
     name = "start_frontend_rank_test",
     srcs = ["start_frontend_rank_test.py"],
     deps = ["//rtp_llm:testlib"],
