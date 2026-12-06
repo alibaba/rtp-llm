@@ -15,6 +15,7 @@ from safetensors.torch import save_file
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
     FP8_BLOCK_ALGOS,
+    Fp8BlockWiseQuantConfig,
     Fp8MxBlockWiseQuantConfig,
     ModelOptFp4Config,
     QuantizationConfig,
@@ -1299,7 +1300,7 @@ class ModelOptNvfp4LoaderTest(unittest.TestCase):
         )
         self.assertTrue(torch.equal(codes_row1, expected_codes))
 
-    def test_online_hybrid_fp8_single_pass_ue8m0_and_bf16_mla_kc_vc(self) -> None:
+    def test_online_hybrid_fp8_single_pass_ue8m0_and_qdq_mla_kc_vc(self) -> None:
         qcfg = ModelOptFp4Config(
             bits=4,
             group_size=16,
@@ -1423,8 +1424,8 @@ class ModelOptNvfp4LoaderTest(unittest.TestCase):
         self.assertIsInstance(q_fused, OnlineModelOptFp4HybridFp8AttnWeight)
         self.assertIsInstance(q_idx_qb, OnlineModelOptFp4HybridFp8AttnWeight)
         self.assertIsInstance(q_idx_wk, OnlineModelOptFp4HybridFp8AttnWeight)
-        self.assertIs(type(q_kc), MlaAttnAtomicWeight)
-        self.assertIs(type(q_vc), MlaAttnAtomicWeight)
+        self.assertIsInstance(q_kc, OnlineModelOptFp4HybridFp8AttnWeight)
+        self.assertIsInstance(q_vc, OnlineModelOptFp4HybridFp8AttnWeight)
         self.assertIsInstance(
             q_ffn.sub_weights[W.ffn_w13], OnlineModelOptFp4HybridFp8AttnWeight
         )
@@ -1497,20 +1498,26 @@ class ModelOptNvfp4LoaderTest(unittest.TestCase):
         ref_dn_w, ref_dn_s = _ref_fp8_block128_ue8m0(
             tensors["model.layers.0.mlp.shared_experts.down_proj.weight"]
         )
+        ref_kvb_w, ref_kvb_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.self_attn.kv_b_proj.weight"]
+        )
+        ref_kvb_dq = ref_kvb_w.float() * (
+            ref_kvb_s.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+        )
         expected_kc = transpose_slice_k(
-            [tensors["model.layers.0.self_attn.kv_b_proj.weight"]],
+            [ref_kvb_dq],
             head_num,
             nope_dim,
             v_dim,
             lora_rank,
-        )
+        ).to(torch.bfloat16)
         expected_vc = transpose_slice_v(
-            [tensors["model.layers.0.self_attn.kv_b_proj.weight"]],
+            [ref_kvb_dq],
             head_num,
             nope_dim,
             v_dim,
             lora_rank,
-        )
+        ).to(torch.bfloat16)
 
         with _temp_ckpt_database(tensors) as database:
             load_cfg = self._make_load_cfg(database, tp_size=4, tp_rank=1, ffn_tp_size=1)
@@ -1594,6 +1601,76 @@ class ModelOptNvfp4LoaderTest(unittest.TestCase):
                     self.assertEqual(loaded_vc.dtype, torch.bfloat16)
                     self.assertTrue(torch.equal(loaded_kc, expected_kc[1:2]))
                     self.assertTrue(torch.equal(loaded_vc, expected_vc[1:2]))
+
+            # Verify bit-exact parity with offline PerBlockFp8Weight (UE8M0) and
+            # generic online LoadQuantPerBlockFp8Weight on the same kv_b_proj.
+            offline_qcfg = ModelOptFp4Config.from_config(
+                {
+                    "bits": 4,
+                    "method": ModelOptFp4Config.get_method(),
+                    "group_size": 16,
+                    "is_quanted": True,
+                    "hybrid_attn_quant_method": "FP8_PER_BLOCK",
+                    "scale_fmt": "ue8m0",
+                }
+            )
+            off_kc, off_vc = (
+                ModelWeightInfo(weights=[], layer_weights=[[raw_kc, raw_vc]])
+                .to_quant_weight_info(offline_qcfg)
+                .layer_weights[0]
+            )
+            ref_kvb_exp_u8 = ((ref_kvb_s.view(torch.int32) >> 23) & 0xFF).to(
+                torch.uint8
+            )
+            off_tensors = {
+                "model.layers.0.self_attn.kv_b_proj.weight": ref_kvb_w,
+                "model.layers.0.self_attn.kv_b_proj.weight_scale": ref_kvb_exp_u8,
+            }
+            with _temp_ckpt_database(off_tensors) as off_db:
+                off_load_cfg = self._make_load_cfg(
+                    off_db, tp_size=4, tp_rank=1, ffn_tp_size=1
+                )
+                with patch(
+                    "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                    return_value=True,
+                ):
+                    off_src = DatabaseTensorSource(off_db)
+                    self.assertTrue(
+                        torch.equal(
+                            off_kc.load(off_src, 0, "cpu", off_load_cfg)[W.mla_kc],
+                            expected_kc[1:2],
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            off_vc.load(off_src, 0, "cpu", off_load_cfg)[W.mla_vc],
+                            expected_vc[1:2],
+                        )
+                    )
+
+            fp8_online_qcfg = Fp8BlockWiseQuantConfig(is_quanted=False)
+            fp8_kc, fp8_vc = (
+                ModelWeightInfo(weights=[], layer_weights=[[raw_kc, raw_vc]])
+                .to_quant_weight_info(fp8_online_qcfg)
+                .layer_weights[0]
+            )
+            with patch(
+                "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                return_value=True,
+            ):
+                src0 = DatabaseTensorSource(database)
+                self.assertTrue(
+                    torch.equal(
+                        fp8_kc.load(src0, 0, "cpu", load_cfg)[W.mla_kc],
+                        expected_kc[1:2],
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        fp8_vc.load(src0, 0, "cpu", load_cfg)[W.mla_vc],
+                        expected_vc[1:2],
+                    )
+                )
 
     def test_e8m0_scale_helpers(self) -> None:
         raw = torch.tensor([[125, 126], [127, 128]], dtype=torch.uint8).view(

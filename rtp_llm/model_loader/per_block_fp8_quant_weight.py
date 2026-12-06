@@ -1,7 +1,7 @@
 import copy
 import functools
 import os
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import torch
 
@@ -143,6 +143,33 @@ def per_block_cast_to_fp8(
         scales = scales.squeeze(0)
 
     return x_quantized.contiguous(), scales.contiguous()
+
+
+def _fp8_block_qdq_then(
+    process_fun: Callable[[List[torch.Tensor]], torch.Tensor],
+    group_size: int,
+) -> Callable[[List[torch.Tensor]], torch.Tensor]:
+    """Quantize-dequantize a 2D BF16 MLA kv_b_proj tensor with per-block FP8 before slicing."""
+
+    def _wrapped(ts: List[torch.Tensor]) -> torch.Tensor:
+        from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+            is_deep_gemm_e8m0_used,
+        )
+
+        q_w, scale = per_block_cast_to_fp8(
+            ts[0],
+            group_size,
+            use_ue8m0=is_deep_gemm_e8m0_used() and group_size == 128,
+        )
+        m, n = q_w.shape
+        s_f32 = (
+            scale.float()
+            .repeat_interleave(group_size, dim=0)
+            .repeat_interleave(group_size, dim=1)[:m, :n]
+        )
+        return process_fun([q_w.float() * s_f32])
+
+    return _wrapped
 
 
 def gemm_block_fp8_gpt_style_tp_strategy():
@@ -897,7 +924,7 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         ):
             return False
         name = src_weight_info.name
-        if name not in cls.w8a8_weight_list or name in [W.mla_kc, W.mla_vc]:
+        if name not in cls.w8a8_weight_list:
             return False
         # skip_moe normally leaves MoE w1/w2 in compute dtype so the FP8->FP4
         # mega_moe path can quantize them itself.  The FP8 mega kernel consumes
@@ -916,12 +943,19 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         src_weight_info: AtomicWeight,
         quant_config: QuantizationConfig,
         *args,
+        group_size: Optional[int] = None,
         **kwargs,
     ):
-        self.group_size = quant_config.group_size()
+        self.group_size = (
+            group_size if group_size is not None else quant_config.group_size()
+        )
         params = src_weight_info.extract_params(
             src_weight_info.__class__, src_weight_info, quant_config
         )
+        if src_weight_info.name in (W.mla_kc, W.mla_vc):
+            params["process_fun"] = _fp8_block_qdq_then(
+                params["process_fun"], self.group_size
+            )
         kernel: AtomicWeight = create_w8a8_fp8_per_block_weight(
             src_weight_info, **params
         )
@@ -956,6 +990,8 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         kernel = self.kernel._load_raw_tensor(
             tensor_source, layer_id, device, load_config
         )
+        if self.kernel.name in (W.mla_kc, W.mla_vc):
+            return kernel
 
         res = {}
         scale = None
