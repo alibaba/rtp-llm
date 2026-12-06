@@ -15,6 +15,9 @@ from rtp_llm.models.glm5 import Glm5Mtp, Glm5MtpWeight
 from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
 from rtp_llm.models_py.modules.base.cuda.indexer_op import IndexerOp
 from rtp_llm.models_py.modules.factory.attention import attn_factory
+from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
+    MtpAttentionCapabilities,
+)
 from rtp_llm.models_py.modules.offload.plan import offload_plan_signature
 from rtp_llm.utils.dsa_indexing import build_dsa_indexer_groups
 from rtp_llm.utils.model_weight import W
@@ -106,6 +109,7 @@ class Glm5MtpTest(unittest.TestCase):
         model = GenericMoeMTPModel.__new__(GenericMoeMTPModel)
         torch.nn.Module.__init__(model)
         model._mtp_indexer_share_enabled = False
+        model._mtp_frontend_native = None
         model.embed_tokens = lambda ids: torch.tensor([[2.0, 3.0], [4.0, 5.0]])
         model.pre_fc_norm_embedding = lambda x: x * 2
         model.pre_fc_norm_hidden = lambda x: x * 3
@@ -114,12 +118,11 @@ class Glm5MtpTest(unittest.TestCase):
             input_ids=torch.tensor([1, 2]),
             input_hiddens=torch.tensor([[7.0, 8.0], [9.0, 10.0]]),
             expert_token_counts=None,
+            prefill_layer_progress=None,
         )
-        fmha = {
-            "default": SimpleNamespace(
-                fmha_params=SimpleNamespace(positions_d=torch.tensor([0, 12]))
-            )
-        }
+        capabilities = MtpAttentionCapabilities()
+        capabilities.mtp_positions = torch.tensor([0, 12])
+        fmha = {"default": capabilities}
         expected = torch.tensor([[0.0, 0.0, 21.0, 24.0], [8.0, 10.0, 27.0, 30.0]])
         residual = torch.ones_like(expected)
         model._forward_decoder_layers = Mock(
@@ -241,6 +244,7 @@ class Glm5MtpTest(unittest.TestCase):
             positions_d=positions,
             kvlen_d=None,
             expanded_seq_lens=positions + 1,
+            schedule_next_n=1,
         )
         inputs = SimpleNamespace(
             is_target_verify=True,
