@@ -27,6 +27,18 @@ py_test(
 )
 
 py_test(
+    name = "torch_extension_lock_test",
+    srcs = ["torch_extension_lock_test.py"],
+    deps = ["//rtp_llm:torch_extension_lock"],
+)
+
+py_test(
+    name = "numa_test",
+    srcs = ["numa_test.py"],
+    deps = ["//rtp_llm:numa"],
+)
+
+py_test(
     name = "jit_cache_env_test",
     srcs = ["jit_cache_env_test.py"],
     deps = ["//rtp_llm:jit_cache_env", "//rtp_llm/test/utils:jit_sys_path_setup"],
@@ -313,7 +325,26 @@ py_test(
 )
 
 py_test(
+    name = "gang_info_test",
+    srcs = ["gang_info_test.py"],
+    deps = ["//rtp_llm:utils"],
+)
+
+
+py_test(
+    name = "signal_guard_test",
+    srcs = ["signal_guard_test.py"],
+    deps = ["//rtp_llm:utils"],
+)
+
+py_test(
     name = "drain_flag_test",
     srcs = ["drain_flag_test.py"],
+    deps = ["//rtp_llm:utils"],
+)
+
+py_test(
+    name = "prefill_watchdog_test",
+    srcs = ["prefill_watchdog_test.py"],
     deps = ["//rtp_llm:utils"],
 )

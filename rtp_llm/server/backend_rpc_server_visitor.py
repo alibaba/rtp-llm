@@ -394,8 +394,8 @@ class BackendRPCServerVisitor:
                         selected_vit, keys, input=input
                     )
                     if metadata is None:
-                        # A proxy without the hash RPC uses the normal embedding
-                        # route, which preserves inference without ViT cache affinity.
+                        # Legacy endpoints may lack hash acquisition. Drop cache
+                        # affinity; PD admission below still requires row hashes.
                         selected_vit = None
                         route_args.pop("selected_vit")
                 elif not vit_result.connection_failed and vit_result.error_code not in (
@@ -808,15 +808,10 @@ class BackendRPCServerVisitor:
                 vit_addrs[0], keys, input=input
             )
         if metadata is None:
-            if input.enqueued_by_master:
-                raise FtRuntimeException(
-                    ExceptionType.MM_PROCESS_ERROR,
-                    "ViT routing hashes are unavailable for the admitted request",
-                )
-            # Decode forwards non-PD requests to Prefill, which can compute the
-            # embeddings and expand the original tokens using the regular RPC.
-            input.generate_config.can_use_pd_separation = False
-            return
+            raise FtRuntimeException(
+                ExceptionType.MM_PROCESS_ERROR,
+                "ViT routing hashes are unavailable for the PD request; Prefill local decode fallback is unsupported",
+            )
         spans = []
         try:
             token_ids, full_length = multimodal_routing_tokens(
@@ -1399,15 +1394,26 @@ def create_backend_rpc_server_visitor(
     `attn_config.tokens_per_block`; produce it via `ModelFactory.create_model_config`.
     """
     from rtp_llm.config.engine_config import EngineConfig
-    from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
+    from rtp_llm.distribute.distributed_server import (
+        get_dp_addrs_from_world_info,
+        get_frontend_world_info,
+    )
 
     engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
-    addresses = get_dp_rpc_addresses(py_env_configs)
+    world_info = get_frontend_world_info(
+        server_config=py_env_configs.server_config,
+        distribute_config=py_env_configs.distribute_config,
+        parallelism_config=py_env_configs.parallelism_config,
+    )
+    addresses = get_dp_addrs_from_world_info(
+        world_info=world_info,
+        parallelism_config=engine_config.parallelism_config,
+    )
     vit_separation = None
     if py_env_configs.vit_config:
         vit_separation = py_env_configs.vit_config.vit_separation
 
-    return BackendRPCServerVisitor(
+    visitor = BackendRPCServerVisitor(
         max_seq_len=model_config.max_seq_len,
         seq_size_per_block=model_config.attn_config.tokens_per_block,
         pd_sep_config=engine_config.pd_sep_config,
@@ -1423,3 +1429,5 @@ def create_backend_rpc_server_visitor(
         mm_model_config=getattr(model_config, "mm_model_config", None),
         model_config=model_config,
     )
+
+    return visitor

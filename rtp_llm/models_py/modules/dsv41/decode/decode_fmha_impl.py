@@ -30,7 +30,7 @@ The eager path is unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -84,6 +84,9 @@ class DSv4DecodeFmhaImpl:
     in place across replays so the captured graph reads fresh values
     from stable addresses.
     """
+
+    def prepare_in_graph(self, attn_inputs: Any) -> None:
+        """BF16 metadata is ready after prepare()."""
 
     def __init__(
         self,
@@ -162,4 +165,10 @@ class DSv4DecodeFmhaImpl:
     def prepare_cuda_graph(self, attn_inputs) -> None:
         """Called by ``CudaGraphRunner::prepareInputs`` between every
         replay. Re-runs ``prepare`` to update the graph's existing buffers."""
+        try:
+            resources = self.metadata._engram_decode_tables
+        except AttributeError:
+            resources = None
+        if resources is not None:
+            resources.validate()
         self.prepare(attn_inputs, forbid_realloc=True)

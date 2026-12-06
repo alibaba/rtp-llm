@@ -4,7 +4,10 @@ from rtp_llm.server.server_args.util import str2bool
 
 
 def _positive_int(value: str) -> int:
-    parsed = int(value)
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("value must be a positive integer") from error
     if parsed <= 0:
         raise argparse.ArgumentTypeError("value must be greater than 0")
     return parsed
@@ -82,6 +85,19 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         ),
     )
     grammar_group.add_argument(
+        "--grammar_update_timeout_ms",
+        env_name="GRAMMAR_UPDATE_TIMEOUT_MS",
+        bind_to=(grammar_config, "update_timeout_ms"),
+        type=_positive_int,
+        default=10,
+        help=(
+            "Positive wall-clock budget in milliseconds for each CPU MTP grammar verification "
+            "or committed state update. Each stage counts consecutive overruns independently; "
+            "three overruns in either stage disable grammar for the rest of that stream. "
+            "non-positive values are rejected."
+        ),
+    )
+    grammar_group.add_argument(
         "--grammar_admission_queue_timeout_s",
         env_name="GRAMMAR_ADMISSION_QUEUE_TIMEOUT_S",
         bind_to=(grammar_admission_config, "queue_timeout_s"),
@@ -110,7 +126,7 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         env_name="GRAMMAR_ADMISSION_SANDBOX_PROCESS_MEMORY_LIMIT_MB",
         bind_to=(grammar_admission_config, "sandbox_process_memory_limit_mb"),
         type=int,
-        default=1024,
+        default=8192,
         help="Per-worker address-space headroom in MiB; <=0 disables the cap.",
     )
     grammar_group.add_argument(

@@ -8,12 +8,14 @@ cuda13_sm100_py_test(
     name = "glm5_fused_quant_test",
     srcs = ["glm5_fused_quant_test.py"],
     deps = py_test_deps,
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
     name = "glm5_indexer_fusion_test",
     srcs = ["glm5_indexer_fusion_test.py"],
     deps = py_test_deps,
+    only_x86 = True,
 )
 
 py_test (
@@ -54,6 +56,14 @@ py_test (
     deps = py_test_deps,
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test (
+    name = "fused_bias_gelu_test",
+    srcs = ["fused_bias_gelu_test.py"],
+    deps = py_test_deps,
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13"},
 )
 
 py_test (

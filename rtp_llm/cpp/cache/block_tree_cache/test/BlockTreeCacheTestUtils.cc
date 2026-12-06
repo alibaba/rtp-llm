@@ -225,6 +225,20 @@ BlockIdxType poolMalloc(IBlockPool& pool) {
     return block_transfer_engine_test::poolMalloc(pool);
 }
 
+std::optional<BlockIdList>
+allocateBlocksForTest(GroupSet& group_set, size_t count, Tier tier, BlockTreeRefType ref_type) {
+    auto* pool = group_set.hostOrDiskPool(tier);
+    if (!pool) {
+        return std::nullopt;
+    }
+    return pool->reserveTreeBlocks(count, ref_type);
+}
+
+BlockIdxType allocateBlockForTest(GroupSet& group_set, Tier tier, BlockTreeRefType ref_type) {
+    const auto blocks = allocateBlocksForTest(group_set, 1, tier, ref_type);
+    return blocks ? blocks->front() : NULL_BLOCK_IDX;
+}
+
 MultiNodeBlocks allocateDeviceBlocksForTest(GroupSet& group_set, size_t count) {
     MultiNodeBlocks resource(count);
     for (const auto& pool : group_set.devicePools()) {
@@ -397,7 +411,7 @@ std::shared_ptr<LoadOperation> makeLoadOperationForTest(Tier source_tier, uint64
                                        makeHostPool(1, 1),
                                        makeDiskPool(1, 1, std::make_unique<MemoryDiskBlockIO>()))};
     prepareGroupSetsForTest(groups);
-    const auto source     = groups.front()->allocateSingleBlock(source_tier, BlockTreeRefType::LOAD);
+    const auto source     = allocateBlockForTest(*groups.front(), source_tier, BlockTreeRefType::LOAD);
     auto       descriptor = source_tier == Tier::HOST ? TransferDescriptor::hostToDevice(0, source, {1}) :
                                                         TransferDescriptor::diskToDevice(0, source, {1});
     groups.front()->referenceBlocks(MultiNodeResource{0, Tier::DEVICE, {{nullptr, descriptor.target_blocks}}},
@@ -474,6 +488,15 @@ std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
         }
     }
     return groups;
+}
+
+EvictionTransferBatch chooseTransferVictimsForTest(
+    BlockTreeEvictor& evictor, size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count) {
+    const auto group_type = evictor.tree_->groupSets()[group_set_id]->groupType();
+    auto*      counters =
+        evictor.getEvictionVictimCounters(EvictionVictimTrigger::WATERMARK, source_tier, group_type, /*drop=*/false);
+    return evictor.candidatesFor(group_set_id, source_tier)
+        ->chooseTransferVictims(target_tier, max_victim_count, counters);
 }
 
 void reserveEvictionSourceForTest(BlockTreeEvictor& evictor, const TransferDescriptor& desc) {
@@ -686,11 +709,12 @@ bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
         return false;
     }
     if (force_drop) {
-        auto victim = cache.evictor_.chooseDropVictim(group_set_id, tier);
-        if (!victim) {
+        BlockTreeEvictor::DropBatchContext context;
+        auto                               task = cache.evictor_.chooseDropTask(group_set_id, tier, context);
+        if (!task) {
             return false;
         }
-        cache.evictor_.runDropTask(std::move(*victim));
+        cache.evictor_.runDropTask(std::move(*task));
         return true;
     }
     return cache.evictor_.batchEvictLocked(group_set_id, tier, /*max_victim_count=*/1);
@@ -706,8 +730,9 @@ int BlockTreeCacheTestPeer::dropBlocksForTest(BlockTreeCache& cache, size_t num_
     for (size_t attempt = 0; attempt < num_blocks; ++attempt) {
         bool evicted = false;
         for (const GroupSetPtr& group_set : cache.tree_->groupSets()) {
-            if (auto victim = cache.evictor_.chooseDropVictim(group_set->groupSetId(), tier)) {
-                cache.evictor_.runDropTask(std::move(*victim));
+            BlockTreeEvictor::DropBatchContext context;
+            if (auto task = cache.evictor_.chooseDropTask(group_set->groupSetId(), tier, context)) {
+                cache.evictor_.runDropTask(std::move(*task));
                 evicted = true;
                 break;
             }

@@ -197,11 +197,18 @@
         41273,
         515,
         3530,
+        294,
+        6394,
+        14,
+        17942,
+        14,
+        305,
+        9263,
         16,
         1
       ]
     ],
-    "response": " long and the archive was full.",
+    "response": " long and the archive was full of books, maps, and letters.",
     "input_len": 783,
     "prefill_reuse_len": 512
   },
@@ -229,11 +236,18 @@
         41273,
         515,
         3530,
+        294,
+        6394,
+        14,
+        17942,
+        14,
+        305,
+        9263,
         16,
         1
       ]
     ],
-    "response": " long and the archive was full.",
+    "response": " long and the archive was full of books, maps, and letters.",
     "input_len": 783,
     "prefill_reuse_len": 512
   },

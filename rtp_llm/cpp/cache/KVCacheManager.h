@@ -56,6 +56,9 @@ public:
 
     // 初始化和配置相关
     bool init();
+    bool prepare();
+    bool startServices();
+    void updateRuntimeEndpoints(const RuntimeConfig& runtime_config, const std::string& pod_ip);
     bool initialized() const {
         return coordinator_manager_ != nullptr;
     }
@@ -128,6 +131,28 @@ public:
         int layer_id, const std::string& group_tag, int block_id, int partition_count, int partition_id) const;
 
     GroupedCacheLayerLayout allLayerCacheBase() const;
+    // SCR: every owning GPU KV allocation, including speculative caches, must be
+    // registered with the checkpoint so a restore rebinds the captured device memory.
+    std::vector<torch::Tensor> gpuCacheTensors() const {
+        std::vector<torch::Tensor> tensors;
+        if (!coordinator_manager_) {
+            return tensors;
+        }
+        const auto layout = coordinator_manager_->allLayerCacheBase();
+        for (const auto& group_config : layout.topology().groups()) {
+            for (const auto& buffer : layout.group(group_config.tag).layers()) {
+                // Pinned-host groups (CacheMemoryPlacement::HOST_PINNED) are not
+                // device state; registering them would make the checkpoint
+                // consumer reject the whole KV hint.
+                for (const auto* tensor : {&buffer.kv_addr, &buffer.kv_scale_addr}) {
+                    if (tensor->defined() && tensor->is_cuda()) {
+                        tensors.push_back(*tensor);
+                    }
+                }
+            }
+        }
+        return tensors;
+    }
 
     // for main model; grouped layout preserves layers that own multiple cache groups
     GroupedCacheLayerLayout getMainModelGroupedCacheLayerLayout() const;
@@ -155,6 +180,9 @@ public:
     size_t      availableTokensNum() const;
     size_t      totalBlocksNum() const;
     size_t      maxAvailableTokensNum() const;
+    int         maxWarmupInputTokens(int max_input_tokens, int reserve_step) const {
+        return coordinator_manager_->maxWarmupInputTokens(max_input_tokens, reserve_step);
+    }
     KVCacheInfo getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const;
 
     // 系统资源管理
@@ -261,9 +289,9 @@ private:
     std::shared_ptr<LinearReplayRetirementQueue> linear_replay_retirement_;
 
     const kmonitor::MetricsReporterPtr metrics_reporter_;
-    const KVCacheConfig                kv_cache_config_;
+    KVCacheConfig                      kv_cache_config_;
     const ParallelismConfig            parallelism_config_;
-    const RuntimeConfig                runtime_config_;
+    RuntimeConfig                      runtime_config_;
     const SpeculativeExecutionConfig   sp_config_;
     const PDSepConfig                  pd_sep_config_;
     const CacheStoreConfig             cache_store_config_;

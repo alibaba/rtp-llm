@@ -15,6 +15,7 @@ def models_py_test(name, src, gpu = "", gpus = 1, deps = [], data = [], args = [
         deps = [
             testlib,
             "//rtp_llm/models_py/test:test_runner",
+            "//rtp_llm/test/utils:hang_watchdog",
         ] + deps,
         data = data,
         env = test_env,

@@ -41,7 +41,7 @@ class EngineConfigTest(TestCase):
                 rpc_server_port=13010,
             ),
         ]
-        return SimpleNamespace(members=members)
+        return SimpleNamespace(members=members, num_nodes=2)
 
     def test_update_worker_addrs_formats_by_role_and_orders_by_rank(self):
         legacy = ["127.0.0.1:12000:12100", "127.0.0.2:12010:12110"]
@@ -64,6 +64,7 @@ class EngineConfigTest(TestCase):
     def test_update_worker_addrs_rejects_p2p_port_outside_worker_block(self):
         runtime_config = RuntimeConfig()
         world_info = SimpleNamespace(
+            num_nodes=1,
             members=[
                 SimpleNamespace(
                     world_rank=0,
@@ -88,6 +89,7 @@ class EngineConfigTest(TestCase):
     def test_update_worker_addrs_rejects_p2p_port_conflict(self):
         runtime_config = RuntimeConfig()
         world_info = SimpleNamespace(
+            num_nodes=1,
             members=[
                 SimpleNamespace(
                     world_rank=0,
@@ -110,6 +112,7 @@ class EngineConfigTest(TestCase):
     def test_update_worker_addrs_rejects_duplicate_p2p_port_on_same_ip(self):
         runtime_config = RuntimeConfig()
         world_info = SimpleNamespace(
+            num_nodes=1,
             members=[
                 SimpleNamespace(
                     world_rank=0,
