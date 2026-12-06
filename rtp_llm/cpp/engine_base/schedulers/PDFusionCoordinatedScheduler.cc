@@ -383,7 +383,8 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
             std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - stream->schedulerEnqueueTimeUs()));
     }
     if (local_rl_pause_requested_ && waiting_streams_.empty() && loading_cache_streams_.empty()
-        && running_streams_.empty() && pending_decode_streams_.empty() && new_streams_.empty()) {
+        && running_streams_.empty() && pending_decode_streams_.empty() && new_streams_.empty()
+        && !late_multimodal_future_.valid()) {
         state.rl_pause_ready = 1;
     }
     return state;

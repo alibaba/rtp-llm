@@ -2185,7 +2185,7 @@ class Qwen4ExpModel(Qwen35Model):
             can_defer = defer_residual and isinstance(
                 decoder_layer, Qwen4ExpDecoderLayer
             )
-            if can_defer and defer_m11_residual:
+            if can_defer:
                 # Hooks and overridden forwards must see the materialized stream.
                 can_defer = (
                     type(decoder_layer) is Qwen4ExpDecoderLayer

@@ -403,6 +403,18 @@ void NormalEngine::initScheduler() {
     if (cadence_config.usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode)) {
         const char* allow_coord_async_env = std::getenv("PDFUSION_COORD_ALLOW_ASYNC");
         const bool  allow_coord_async     = allow_coord_async_env && allow_coord_async_env[0] == '1';
+        if (allow_coord_async) {
+            const char*       coord_backend_env = std::getenv("PDFUSION_COORD_BACKEND");
+            const bool        multi_host        = parallelism_config.local_world_size < parallelism_config.world_size;
+            const std::string coord_backend     = coord_backend_env
+                                                      ? std::string(coord_backend_env)
+                                                      : (multi_host ? std::string("nccl") : std::string("socket"));
+            RTP_LLM_CHECK_WITH_INFO(
+                coord_backend != "nccl",
+                "PDFUSION_COORD_ALLOW_ASYNC=1 is incompatible with PDFUSION_COORD_BACKEND=nccl "
+                "(side-stream NCCL AllGather deadlocks against full-SM persistent kernels); "
+                "set PDFUSION_COORD_BACKEND=gloo or disable PDFUSION_COORD_ALLOW_ASYNC");
+        }
         RTP_LLM_CHECK_WITH_INFO(
             pd_sep_config.role_type == RoleType::PDFUSION && parallelism_config.tp_size == 1
                 && isPDFusionCadenceRankCount(parallelism_config.dp_size)

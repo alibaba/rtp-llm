@@ -332,7 +332,8 @@ void PDFusionScheduleCoordinator::validate(const Packet& msg, int rank, int64_t 
     const auto& s = msg.state;
     if (s.ready_prefill < 0 || s.ready_decode < 0 || s.input_tokens < 0 || s.oldest_ready_us < 0
         || s.decode_unserved_us < 0 || s.waiting < 0 || s.loading < 0 || s.kv_available < 0 || s.last_model_us < 0
-        || s.last_model_us > 600000000 || (s.stopped != 0 && s.stopped != 1)) {
+        || s.last_model_us > 600000000 || (s.stopped != 0 && s.stopped != 1)
+        || (s.rl_pause_ready != 0 && s.rl_pause_ready != 1)) {
         fail("invalid prepared state");
     }
 }

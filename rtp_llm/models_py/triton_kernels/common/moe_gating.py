@@ -154,7 +154,7 @@ def _FusedLinearSigmoidGateScaleAdd_kernel(
     stride_out_t,
     BLOCK_H: tl.constexpr,
 ):
-    tid = tl.program_id(axis=0)
+    tid = tl.program_id(axis=0).to(tl.int64)
     h_offsets = tl.arange(0, BLOCK_H)
     mask = h_offsets < H
 

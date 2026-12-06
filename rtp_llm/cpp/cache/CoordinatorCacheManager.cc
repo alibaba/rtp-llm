@@ -673,7 +673,7 @@ int CoordinatorCacheManager::estimateReuseLength(const CompleteTokenIdsPtr& comp
     }
     CacheKeysType match_keys;
     match_keys.reserve(static_cast<size_t>(desired_blocks));
-    int64_t rolling_hash = 0;
+    int64_t rolling_hash = config_.cache_key_hash_seed;
     auto*   token_ids    = complete_token_ids->data(0);
     for (int index = 0; index < desired_blocks; ++index) {
         const int pos       = index * block_tokens;
