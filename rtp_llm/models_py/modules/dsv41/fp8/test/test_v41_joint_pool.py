@@ -271,7 +271,7 @@ class JointPoolCudaTest(unittest.TestCase):
             global_sizes=tuple(counts),
             global_starts=tuple(starts),
             device_offsets=torch.tensor(starts, dtype=torch.int64, device="cuda"),
-            publish=lambda result: result,
+            publish=lambda result, allocations: result,
         )
 
     def oracle(self, attn, main, index, host):

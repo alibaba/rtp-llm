@@ -27,6 +27,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.utils.expert_load_monitor import (
     ExpertLoadContext,
     expert_load_for_layer,
@@ -188,6 +189,7 @@ def _model():
             n_layers=40,
             ep_size=4,
             window_size=128,
+            swa_replay_tokens=128,
             dim=5120,
             hc_mult=4,
             n_hash_layers=0,
@@ -652,7 +654,7 @@ class CedCreationTest(_SingleThreadTest):
                         )
                     self.assertIsNotNone(plan)
                     cache.get_layer_cache.assert_called_once_with(
-                        21, _CED.DECODER_SWA_KV
+                        20, _CED.DECODER_SWA_KV
                     )
                     self.assertEqual(plan.context.swa_replay_start, length - 128)
                     self.assertEqual(
@@ -1801,17 +1803,25 @@ class CedHostLayoutTest(_SingleThreadTest):
 
 
 class V41KVWorkspaceTest(_SingleThreadTest):
+
+    def combine_views(self, shared, globals_by_req, swa):
+        return _KV_WORKSPACE.combine_kv(
+            shared,
+            _KV_WORKSPACE.GlobalRows(globals_by_req),
+            _KV_WORKSPACE.SwaRowViews(swa),
+        )
+
     def test_same_global_reuses_buffer_and_only_updates_swa(self):
         shared = {}
         global_kv = torch.arange(15).reshape(5, 3).bfloat16()
         original = global_kv.clone()
         swa = torch.full((4, 3), -1.0, dtype=global_kv.dtype)
-        output = _KV_WORKSPACE.combine_kv(shared, [(global_kv, None)], [swa])
+        output = self.combine_views(shared, [(global_kv, None)], [swa])
         pointer = output.data_ptr()
         self.assertNotEqual(pointer, global_kv.data_ptr())
         for value in (7.0, -3.0, 11.0):
             swa.fill_(value)
-            updated = _KV_WORKSPACE.combine_kv(shared, [(global_kv, None)], [swa])
+            updated = self.combine_views(shared, [(global_kv, None)], [swa])
             self.assertIs(updated, output)
             self.assertEqual(updated.data_ptr(), pointer)
             self.assertTrue(torch.equal(updated[:5], original))
@@ -1822,7 +1832,7 @@ class V41KVWorkspaceTest(_SingleThreadTest):
         shared = {}
         global_kv = torch.full((5, 3), 2.0, dtype=torch.bfloat16)
         swa = torch.full((4, 3), -1.0, dtype=global_kv.dtype)
-        output = _KV_WORKSPACE.combine_kv(shared, [(global_kv, None)], [swa])
+        output = self.combine_views(shared, [(global_kv, None)], [swa])
         source_ref, output_ref = weakref.ref(global_kv), weakref.ref(output)
         del global_kv, output
         self.assertIsNotNone(source_ref())
@@ -1830,7 +1840,7 @@ class V41KVWorkspaceTest(_SingleThreadTest):
 
         new_global = torch.full((5, 3), 19.0, dtype=torch.bfloat16)
         swa.fill_(7.0)
-        output = _KV_WORKSPACE.combine_kv(shared, [(new_global, None)], [swa])
+        output = self.combine_views(shared, [(new_global, None)], [swa])
         self.assertIsNone(source_ref())
         self.assertIsNone(output_ref())
         self.assertTrue(torch.equal(output, torch.cat((new_global, swa))))
@@ -1840,7 +1850,7 @@ class V41KVWorkspaceTest(_SingleThreadTest):
         shared = {}
         global_kv = torch.arange(15).reshape(5, 3).bfloat16()
         original = global_kv.clone()
-        output = _KV_WORKSPACE.combine_kv(
+        output = self.combine_views(
             shared, [(global_kv, None)], [torch.zeros(4, 3, dtype=global_kv.dtype)]
         )
         for rows in (2, 7):
@@ -1849,7 +1859,7 @@ class V41KVWorkspaceTest(_SingleThreadTest):
                 del output
                 self.assertIsNotNone(output_ref())
                 swa = torch.full((rows, 3), -rows, dtype=global_kv.dtype)
-                output = _KV_WORKSPACE.combine_kv(shared, [(global_kv, None)], [swa])
+                output = self.combine_views(shared, [(global_kv, None)], [swa])
                 self.assertIsNone(output_ref())
                 self.assertEqual(output.shape, (5 + rows, 3))
                 self.assertTrue(torch.equal(output, torch.cat((original, swa))))
@@ -1862,10 +1872,13 @@ class V41KVWorkspaceTest(_SingleThreadTest):
                     i: types.SimpleNamespace(kv_source_layer_id=1) for i in (1, 2)
                 }
                 global_kv = torch.ones(5, 3, dtype=torch.bfloat16)
-                shared = {"layers": layers, "global": {1: [(global_kv, None)]}}
-                output = _KV_WORKSPACE.combine_kv(
+                shared = {
+                    "layers": layers,
+                    "global": {1: IndexerKeySource("dense", [(global_kv, None)])},
+                }
+                output = self.combine_views(
                     shared,
-                    shared["global"][1],
+                    shared["global"][1].keys,
                     [torch.zeros(4, 3, dtype=global_kv.dtype)],
                 )
                 source_ref, output_ref = weakref.ref(global_kv), weakref.ref(output)
@@ -2018,7 +2031,9 @@ class CedCandidatePublicationTest(_SingleThreadTest):
         reqs = torch.zeros(193, dtype=torch.long)
         outputs = []
         for rows in (None, (130, 170), ()):
-            shared = {"global": {20: [(torch.empty(257, 2), keys)]}}
+            shared = {
+                "global": {20: IndexerKeySource("dense", [(torch.empty(257, 2), keys)])}
+            }
             if rows is not None:
                 shared["ced_candidate_rows"] = rows
             owner = types.SimpleNamespace(
@@ -2130,6 +2145,7 @@ class CedCandidatePublicationTest(_SingleThreadTest):
                 logging=logging,
                 host_swa_tables={},
                 layer_calls=[layer(i) for i in range(40)],
+                pending_post=None,
                 use_prefill_fast_path=False,
                 routing_metadata=None,
                 routing_kwargs={},
@@ -2198,42 +2214,6 @@ def _l20_common(ctx, freqs):
 
 
 class CedRouterProjectionTest(_SingleThreadTest):
-    def test_native_route_uses_original_peer_rows_and_invalid_padding(self):
-        plan, _ = _plan(129, 0, torch.arange(1, 129))
-        plan.exchange.receive_sizes = (1, 0, 1, 0)
-        plan.indexer_groups = (
-            (torch.tensor([2]), torch.tensor([5])),
-            (torch.tensor([0]), torch.tensor([9])),
-        )
-        x = torch.tensor([[13.0], [17.0], [19.0]])
-        physical = torch.tensor([[31]], dtype=torch.int32)
-        count = torch.tensor([1], dtype=torch.int32)
-        ffn = types.SimpleNamespace(
-            gate=types.SimpleNamespace(topk=1),
-            eplb_layer=types.SimpleNamespace(
-                logical_to_physical=physical, logical_count=count
-            ),
-        )
-
-        def native(full, gate, owner, *, to_physical_map, logical_count):
-            self.assertIs(gate, ffn.gate)
-            self.assertIs(to_physical_map, physical)
-            self.assertIs(logical_count, count)
-            self.assertEqual(full.shape[0], plan.original_context.chunk_length)
-            ids = (owner * 100 + torch.arange(full.shape[0]))[:, None]
-            return full, ids
-
-        name = "rtp_llm.models_py.modules.dsv41.moe.mega_gate"
-        with mock.patch.dict(
-            sys.modules, {name: types.SimpleNamespace(mega_gate=native)}
-        ):
-            with plan.original_native_routing(ffn):
-                weights, ids = ffn._ced_native_routing(x)
-        torch.testing.assert_close(weights, torch.tensor([[13.0], [0.0], [19.0]]))
-        torch.testing.assert_close(ids, torch.tensor([[209], [-1], [5]]))
-        with self.assertRaises(AttributeError):
-            _ = ffn._ced_native_routing
-
     @staticmethod
     def _ffn(gate, rows_per_chunk=16384, enabled=True):
         return types.SimpleNamespace(
@@ -2878,47 +2858,42 @@ class CedEncoderSplitTest(_SingleThreadTest):
                 self.assertIsNone(workspace._attention_metadata)
                 self.assertNotIn("prefill_index_plan", shared)
 
-    def test_early_admission_waits_before_reading_peer_vote(self):
-        for accepted in (True, False):
-            with self.subTest(accepted=accepted):
-                plan, _ = _plan(129, 0, torch.arange(1, 129))
-                references = ((32, 32768, True),)
-                ready = torch.ones((), dtype=torch.int32)
-
-                def complete():
-                    ready.fill_(accepted)
-
-                work = mock.Mock()
-                work.wait.side_effect = complete
-                plan._early_admission = (ready, work, references)
-                self.assertEqual(
-                    plan.prepare_early_indexer(None, None, None),
-                    references if accepted else None,
-                )
-                work.wait.assert_called_once_with()
-                self.assertIsNone(plan._early_admission)
-                self.assertEqual(plan.early_indexer_fallback, not accepted)
-
-    def test_split_minimum_counts_fresh_rows_before_model_checks_or_uploads(self):
-        for fresh in (129, 16384, 32768, 65535):
-            for prefix in (0, 131072):
-                plan, _ = _plan(
-                    fresh,
-                    0,
-                    torch.arange(fresh - 128, fresh),
-                    prefix,
-                    candidate_publication=True,
-                )
-                with mock.patch.object(
-                    plan,
-                    "_prepare_router_projection",
-                    side_effect=AssertionError("short prefill prepared maps"),
-                ):
-                    # No model interface or mHC capability may be consulted.
-                    self.assertFalse(plan.can_split_l20(object()))
-                self.assertIsNone(plan._router_groups)
-                with plan.candidate_publication(shared := {}):
-                    self.assertIn("ced_candidate_rows", shared)
+    def test_small_batches_can_split_l20(self):
+        block = types.SimpleNamespace(
+            forward_prefill_ced_l20=mock.Mock(),
+            attn=types.SimpleNamespace(
+                _prefill_produce=mock.Mock(), _prefill_query=mock.Mock()
+            ),
+            attn_hc=types.SimpleNamespace(pre_mix_out=None),
+            ffn_hc=object(),
+            ffn_norm=object(),
+            ffn=types.SimpleNamespace(
+                gate=types.SimpleNamespace(_project_scores=F.linear),
+                _should_chunk=mock.Mock(return_value=False),
+            ),
+        )
+        model = types.SimpleNamespace(layers=[None] * 20 + [block])
+        supports_mhc = types.SimpleNamespace(
+            can_preserve_compact_mhc=mock.Mock(return_value=True)
+        )
+        with mock.patch.dict(
+            sys.modules,
+            {"rtp_llm.models_py.modules.dsv41.hc.v41_mega_mhc": supports_mhc},
+        ):
+            for fresh in (129, 16384, 32768, 65535):
+                with self.subTest(fresh=fresh):
+                    plan, _ = _plan(
+                        fresh,
+                        0,
+                        torch.arange(fresh - 128, fresh),
+                        131072,
+                        candidate_publication=True,
+                    )
+                    with mock.patch.object(
+                        plan, "_prepare_router_projection"
+                    ) as prepare:
+                        self.assertTrue(plan.can_split_l20(model))
+                        prepare.assert_called_once_with(block.ffn)
 
     def test_unavailable_split_interface_retains_stage0_plan(self):
         supports_mhc = mock.Mock(return_value=True)
@@ -3114,6 +3089,7 @@ class CedEncoderSplitTest(_SingleThreadTest):
             logging=logging,
             host_swa_tables={},
             layer_calls=[layer(i) for i in range(40)],
+            pending_post=None,
             use_prefill_fast_path=False,
             routing_metadata=None,
             routing_kwargs={},
@@ -3226,7 +3202,9 @@ class CedEncoderSplitTest(_SingleThreadTest):
         end, swstart = prefix + length, prefix - 127
         global_kv = torch.full((end, 2), 11.0)
         swa = torch.arange(swstart, end).float()[:, None].expand(-1, 2).clone()
-        owner._shared_attention["global"] = {20: [(global_kv, None)]}
+        owner._shared_attention["global"] = {
+            20: IndexerKeySource("dense", _KV_WORKSPACE.GlobalRows([(global_kv, None)]))
+        }
         owner._select_indices = mock.Mock(
             return_value=torch.tensor([[0, -1]], dtype=torch.int32).expand(32, -1)
         )
@@ -3234,7 +3212,12 @@ class CedEncoderSplitTest(_SingleThreadTest):
         weights = torch.empty(32, 1)
         # The CPU fixture takes the eager index plan with no normalized input.
         owner._prefill_query(
-            None, common, qkv, [swa], [swstart], indexer_weights=weights
+            None,
+            common,
+            qkv,
+            _KV_WORKSPACE.SwaRowViews([swa]),
+            [swstart],
+            indexer_weights=weights,
         )
         self.assertIs(
             owner._select_indices.call_args.kwargs["indexer_weights"], weights
@@ -3303,7 +3286,6 @@ class CedEncoderSplitTest(_SingleThreadTest):
                 and n.name == "forward_prefill_ced_l20"
             )
         )
-        ns["_prefill_fast_norm"] = lambda norm, x: norm(x)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(root), "exec"), ns)
 
         def hc(previous):
@@ -3369,7 +3351,9 @@ class CedEncoderSplitTest(_SingleThreadTest):
             events = []
             global_state = object()
             attn = types.SimpleNamespace(
-                _shared_attention={"global": {20: global_state}},
+                _shared_attention={
+                    "global": {20: IndexerKeySource("dense", global_state)}
+                },
                 _cp_ctx=plan.original_context,
                 index_weights=torch.ones(1, 3, dtype=torch.bfloat16),
                 freqs_cis=freqs,
@@ -3378,12 +3362,21 @@ class CedEncoderSplitTest(_SingleThreadTest):
                 _clear_compressor_pool_context=lambda: events.append("clear"),
             )
 
-            def produce(x, positions, quant):
+            def produce(x, positions, *, l20_plan, l20_query_x):
                 events.append("producer")
                 self.assertEqual(x.shape[0], 256)
                 self.assertIs(attn._cp_ctx, plan.original_context)
+                self.assertIs(l20_plan, plan)
+                torch.testing.assert_close(l20_query_x, expected_norm[rows])
                 self.assertTrue(torch.equal(x, expected_norm))
-                return common, QKV(x.clone(), None, fullkv), [fullkv], [0], None
+                start = l20_plan.context.swa_replay_start
+                return (
+                    plan.l20_query_metadata(common, freqs),
+                    QKV(x[rows], None, fullkv[start:]),
+                    [fullkv[start:]],
+                    [start],
+                    None,
+                )
 
             def query(x, meta, qkv, swa, starts, *, indexer_weights):
                 events.append("query")
@@ -3393,13 +3386,14 @@ class CedEncoderSplitTest(_SingleThreadTest):
                 self.assertTrue(torch.equal(meta.freqs_cis, common.freqs_cis[rows]))
                 self.assertIs(meta.workspace, common.workspace)
                 self.assertIs(meta.prefix_lengths, common.prefix_lengths)
-                self.assertIsNone(meta.cp_ctx.swa_replay_start)
+                self.assertEqual(meta.cp_ctx.swa_replay_start, 896)
                 self.assertIs(attn._cp_ctx, meta.cp_ctx)
                 self.assertTrue(torch.equal(a.pre_mix_out, original_mix[rows]))
                 self.assertIsNone(f.pre_mix_out)
-                self.assertIs(qkv.kv_full, fullkv)
-                self.assertIs(swa[0], fullkv)
-                self.assertIs(attn._shared_attention["global"][20], global_state)
+                torch.testing.assert_close(qkv.kv_full, fullkv[-128:])
+                torch.testing.assert_close(swa[0], fullkv[-128:])
+                self.assertEqual(starts, [896])
+                self.assertIs(attn._shared_attention["global"][20].keys, global_state)
                 self.assertEqual(
                     attn._shared_attention["ced_indexer_projection"],
                     plan.project_indexer_weights,
@@ -3436,6 +3430,8 @@ class CedEncoderSplitTest(_SingleThreadTest):
                 ffn_hc=f,
                 attn_norm=norm,
                 ffn_norm=norm,
+                _prefill_attn_norm=norm,
+                _prefill_ffn_norm=norm,
                 _prefill_fast_hc_impls=lambda: (a.pre, f.pre, a.post, f.post),
                 _try_mega_mhc=mock.Mock(return_value=None),
                 _sync_after_first_cp_prefill_attention=lambda: None,
@@ -3491,75 +3487,6 @@ class CedEncoderSplitTest(_SingleThreadTest):
                     ).bfloat16(),
                 )
             )
-
-    def test_l20_veto_keeps_stage0_prepared_megamoe(self):
-        path = Path(_CED.__file__).parent.parent / "block.py"
-        block_class = next(
-            n
-            for n in ast.parse(path.read_text()).body
-            if isinstance(n, ast.ClassDef) and n.name == "Block"
-        )
-        method = next(
-            n
-            for n in block_class.body
-            if isinstance(n, ast.FunctionDef) and n.name == "forward_prefill_ced_l20"
-        )
-        x, ids, positions = object(), object(), object()
-        ffn, attn = mock.Mock(), mock.Mock()
-        attn.can_fuse_prefill_attn_norm_input_quant.return_value = False
-        attn._prefill_produce.return_value = (None,) * 5
-        plan = mock.Mock(early_indexer=True, early_indexer_fallback=False)
-        plan.original_context.chunk_length = 256
-        plan.candidate_publication.return_value = nullcontext()
-
-        def veto(*args):
-            plan.early_indexer_fallback = True
-
-        plan.prepare_early_indexer.side_effect = veto
-        hc_pre = mock.Mock(return_value=(x, None, None))
-        hc_post = mock.Mock(return_value=x)
-        block = types.SimpleNamespace(
-            attn=attn,
-            attn_norm=mock.Mock(),
-            ffn=ffn,
-            _prefill_fast_hc_impls=lambda: (hc_pre, hc_pre, hc_post, hc_post),
-            _try_mega_mhc=mock.Mock(return_value=(x, x, None, None)),
-            _sync_after_first_cp_prefill_attention=mock.Mock(),
-        )
-        scope = dict(
-            Optional=Optional,
-            ExpertLoadContext=ExpertLoadContext,
-            MoE=type(ffn),
-            nullcontext=nullcontext,
-            _prefill_fast_norm=lambda norm, value: value,
-        )
-        exec(
-            compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
-            scope,
-        )
-        with mock.patch.dict(
-            sys.modules,
-            {
-                "rtp_llm.models_py.modules.dsv41.fp8.attention": types.SimpleNamespace(
-                    bind_attn_cache=lambda *args, **kwargs: nullcontext()
-                )
-            },
-        ):
-            result = scope["forward_prefill_ced_l20"](
-                block, x, ids, positions, plan, None
-            )
-        prepared = ffn.prepare_mhc_inputs.return_value
-        block._try_mega_mhc.assert_called_once_with(
-            attn._prefill_query.return_value,
-            x,
-            None,
-            None,
-            original_tokens=None,
-            moe_inputs=prepared,
-        )
-        ffn.assert_called_once_with(x, ids, expert_load=None, mhc_inputs=prepared)
-        plan.compact_l20.assert_not_called()
-        self.assertEqual(result, (x, ids))
 
 
 class BoundedSwaConsumerTest(_SingleThreadTest):
@@ -3671,7 +3598,9 @@ class BoundedSwaConsumerTest(_SingleThreadTest):
             .expand(ctx.chunk_length, -1)
             .clone()
         )
-        owner._shared_attention["global"] = {20: [(global_kv, None)]}
+        owner._shared_attention["global"] = {
+            20: IndexerKeySource("dense", _KV_WORKSPACE.GlobalRows([(global_kv, None)]))
+        }
         # L20's cached plan is stale once the SWA domain changes at L21.
         owner._shared_attention["prefill_chunk_meta"] = object()
         owner._shared_attention["prefill_index_plan"] = object()
@@ -3704,6 +3633,54 @@ class BoundedSwaConsumerTest(_SingleThreadTest):
             )
         # Writer receives compact KV and slices both original/compacted slots.
         self.assertIs(owner._prefill_write_swa_fp8_paged.call_args.args[1], qkv.kv_full)
+
+    def test_l20_projects_only_the_ragged_replay_tail_and_writes_full_source(self):
+        owner = _swa_owner(True)
+        owner.layer_id = 20
+        owner.is_kv_source = True
+        owner.freqs_cis = object()
+        lengths = [65, 385, 129]
+        prefixes = [511, 1024, 16384]
+        starts = [0, 251, 0]
+        full = torch.arange(sum(lengths) * 2).reshape(-1, 2)
+        retained = torch.cat((full[:65], full[316:450], full[450:]))
+        ctx = types.SimpleNamespace(
+            swa_replay_starts_host=tuple(starts),
+            input_lengths_global_host=tuple(lengths),
+            prefix_lengths_host=tuple(prefixes),
+        )
+        Meta = namedtuple(
+            "Meta", "cp_on cp_ctx input_lengths prefix_lengths batch_size swa_meta"
+        )
+        full_common = Meta(
+            False, None, torch.tensor(lengths), torch.tensor(prefixes), 3, object()
+        )
+        compact_common = full_common._replace(cp_ctx=ctx, swa_meta=None)
+        plan = types.SimpleNamespace(
+            l20_query_metadata=mock.Mock(return_value=compact_common),
+        )
+        qkv = types.SimpleNamespace(kv_full=retained)
+        owner._prefill_common_setup = mock.Mock(return_value=full_common)
+        owner._prefill_compute_qkv = mock.Mock(return_value=qkv)
+        owner._produce_global = mock.Mock()
+
+        common, _, buffers, positions, _ = owner._prefill_produce(
+            full, object(), l20_plan=plan, l20_query_x=retained
+        )
+        self.assertIs(common, compact_common)
+        owner._prefill_compute_qkv.assert_called_once_with(retained, compact_common)
+        write, values = owner._prefill_write_swa_fp8_paged.call_args.args
+        self.assertIs(write.cp_ctx, ctx)
+        self.assertIs(write.swa_meta, full_common.swa_meta)
+        self.assertIs(values, retained)
+        self.assertIs(owner._produce_global.call_args.args[0], full)
+        self.assertIs(
+            owner._produce_global.call_args.args[4], full_common.input_lengths
+        )
+        self.assertEqual(positions, [511, 1275, 16384])
+        for actual, expected in zip(buffers, (full[:65], full[316:450], full[450:])):
+            torch.testing.assert_close(actual, expected)
+        owner._swa_prefill_concat.assert_not_called()
 
     def test_noncompacted_bounded_path_never_reads_decoder_prefix_cache(self):
         for length in (128, 256):
@@ -3754,7 +3731,12 @@ class BoundedSwaConsumerTest(_SingleThreadTest):
         globals_by_req = [(torch.zeros(639, 2), None), (torch.zeros(1280, 2), None)]
         requests = torch.tensor([1, 0, 1, 0])
         offsets, sizes, origins = owner._prefill_chunk_meta(
-            globals_by_req, swa, starts, requests, full.device, common=common
+            _KV_WORKSPACE.GlobalRows(globals_by_req),
+            swa,
+            starts,
+            requests,
+            full.device,
+            common=common,
         )
         self.assertEqual(offsets.flatten().tolist(), [767, 0, 767, 0])
         self.assertEqual(sizes.flatten().tolist(), [1280, 639, 1280, 639])
@@ -3835,7 +3817,7 @@ def _exercise_transport(rank, device, group):
         model.layers[20].ffn_hc.pre_mix_out = pre_mix[rows]
         global_kv = object()
         shared = {
-            "global": {20: global_kv},
+            "global": {20: IndexerKeySource("dense", global_kv)},
             "topk": {20: topk[rows]},
             "candidates": candidates[rows] if candidates is not None else None,
         }
@@ -3881,7 +3863,7 @@ def _exercise_transport(rank, device, group):
             torch.testing.assert_close(
                 value, _compact_oracle(full, selected, rank), rtol=0, atol=0
             )
-        assert shared["global"][20] is global_kv
+        assert shared["global"][20].keys is global_kv
         assert not any(key in shared for key in _CED._DERIVED_KEYS)
         assert shared["ced_indexer_projection"].__self__ is plan
         selected_device = selected.to(device)
@@ -3987,7 +3969,7 @@ def _exercise_l20_transport(rank, device, group):
         freqs = torch.complex(positions.float(), -positions.float())[:, None]
         global_kv, global_keys = object(), object()
         shared = {
-            "global": {20: [(global_kv, global_keys)]},
+            "global": {20: IndexerKeySource("dense", [(global_kv, global_keys)])},
             "topk": {},
             "candidates": None,
         }
@@ -4013,7 +3995,7 @@ def _exercise_l20_transport(rank, device, group):
             atol=0,
         )
         assert block.ffn_hc.pre_mix_out is None
-        assert shared["global"][20][0] == (global_kv, global_keys)
+        assert shared["global"][20].keys[0] == (global_kv, global_keys)
         assert not any(key in shared for key in _CED._DERIVED_KEYS)
         common = _l20_common(plan.original_context, freqs[rows])
         freqs_table = freqs.new_zeros((prefix + freqs.shape[0], 1))
@@ -4022,7 +4004,7 @@ def _exercise_l20_transport(rank, device, group):
         torch.testing.assert_close(
             query.freqs_cis, _compact_oracle(freqs, selected, rank), rtol=0, atol=0
         )
-        assert query.cp_ctx.swa_replay_start is None
+        assert query.cp_ctx.swa_replay_start == length - 128
         assert plan.context.swa_replay_start == length - 128
         assert query.prefix_lengths is common.prefix_lengths
         assert query.seqlen_full == length

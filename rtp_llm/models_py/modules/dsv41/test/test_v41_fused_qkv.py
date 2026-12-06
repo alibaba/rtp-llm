@@ -159,6 +159,24 @@ class V41FusedQKVCPUTest(unittest.TestCase):
         self.assertFalse(is_supported(None, None, None, _Q))
         self.assertIsNone(try_project_qr_kv(None, None, None, _Q, _EPS))
 
+    def test_replaced_qb_and_indexer_drop_their_group32_capability(self):
+        from rtp_llm.models_py.modules.dsv41.fp8.attention import AttentionFP8
+        from rtp_llm.models_py.modules.dsv41.utils import FP8Projection, V41MXFP8Linear
+
+        attention = AttentionFP8.__new__(AttentionFP8)
+        torch.nn.Module.__init__(attention)
+        native = V41MXFP8Linear.__new__(V41MXFP8Linear)
+        torch.nn.Module.__init__(native)
+        attention.wq_b = attention.index_wq = native
+        attention._qb_projection = attention._index_q_projection = FP8Projection(
+            native, native
+        )
+        self.assertIs(attention.group32_qb, native)
+        self.assertIs(attention.group32_index_q, native)
+        attention.wq_b = attention.index_wq = torch.nn.Identity()
+        self.assertIsNone(attention.group32_qb)
+        self.assertIsNone(attention.group32_index_q)
+
     def test_attention_fixture_without_merged_field_falls_back(self):
         from rtp_llm.models_py.modules.dsv41.fp8.attention import AttentionFP8
 

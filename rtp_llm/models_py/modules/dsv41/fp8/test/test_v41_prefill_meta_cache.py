@@ -32,6 +32,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from rtp_llm.models_py.modules.dsv41.attn_type import DECODER_SWA_KV, SWA_KV
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention import AttentionFP8  # noqa: E402
 from rtp_llm.models_py.modules.dsv41.fp8.attention import bind_attn_cache
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (  # noqa: E402
@@ -256,7 +257,11 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         layers = {9: future, 3: SimpleNamespace(), 1: SimpleNamespace()}
         shared = {
             "layers": layers,
-            "global": {None: object(), 2: object(), 7: object()},
+            "global": {
+                None: IndexerKeySource("dense", object()),
+                2: IndexerKeySource("dense", object()),
+                7: IndexerKeySource("dense", object()),
+            },
             "topk": {4: object(), 7: object()},
             "candidates": object(),
             "prefill_chunk_meta": object(),
@@ -282,7 +287,7 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         events = []
         global_rows = torch.ones(3, 8)
         reference = weakref.ref(global_rows)
-        shared = {"global": {2: [(global_rows, object())]}}
+        shared = {"global": {2: IndexerKeySource("dense", [(global_rows, object())])}}
 
         def wait(kind):
             # Pending producers still depend on the same metadata/storage
@@ -343,13 +348,13 @@ class V41PrefillMetaCacheTest(unittest.TestCase):
         }
         shared = {
             "layers": layers,
-            "global": {2: torch.ones(2)},
+            "global": {2: IndexerKeySource("dense", torch.ones(2))},
             "topk": {2: torch.ones(2)},
             "candidates": torch.ones(2),
             "prefill_chunk_meta": torch.ones(2),
         }
         shared["prefill_index_plan"] = (shared["topk"][2], torch.ones(2))
-        global_ref = weakref.ref(shared["global"][2])
+        global_ref = weakref.ref(shared["global"][2].keys)
         topk_ref = weakref.ref(shared["topk"][2])
         candidate_ref = weakref.ref(shared["candidates"])
 
@@ -815,8 +820,8 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                 layers = [_make_attn(0 if i == 0 else 1, i, shared) for i in range(40)]
                 mapping = [{} for _ in layers]
                 for i, attn in enumerate(layers):
-                    attn.swa_bounded_replay = i >= 21
-                    region = DECODER_SWA_KV if i >= 21 else SWA_KV
+                    attn.swa_bounded_replay = i >= 20
+                    region = DECODER_SWA_KV if i >= 20 else SWA_KV
                     mapping[i][region] = ids.index(region)
                 cache = _tagged_cache(
                     group_tags=regions, layer_region_to_group_id=mapping
@@ -860,10 +865,11 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                             region: host[ids.index(region)] for region in ids
                         },
                         workspace=None,
+                        stop_layer=21,
                         **_inputs(),
                     )
                     self.assertEqual(
-                        {region for _, region in calls}, {SWA_KV, DECODER_SWA_KV}
+                        calls, [(0, SWA_KV), (1, SWA_KV), (20, DECODER_SWA_KV)]
                     )
                     calls.clear()
                     build_and_propagate_prefill_meta_fp8(
@@ -880,6 +886,27 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                         **_inputs(),
                     )
                     self.assertEqual(calls, [(21, DECODER_SWA_KV)])
+                    retained = layers[21]._prefill_meta_shared
+                    layers[-1]._set_prefill_meta_shared(None)
+                    layers[-1].compress_ratio = 2
+                    calls.clear()
+                    build_and_propagate_prefill_meta_fp8(
+                        model,
+                        torch.zeros(8, 1),
+                        0,
+                        cache,
+                        tables,
+                        first_layer=21,
+                        host_swa_tables={
+                            region: host[ids.index(region)] for region in ids
+                        },
+                        workspace=None,
+                        fill_missing=True,
+                        **_inputs(),
+                    )
+                    self.assertEqual(calls, [(39, DECODER_SWA_KV)])
+                    self.assertIs(layers[21]._prefill_meta_shared, retained)
+                    self.assertIsNotNone(layers[-1]._prefill_meta_shared)
 
     def test_write_only_requires_compressed_bounded_consumer(self):
         for ratio in (0, 1, 2):
@@ -918,7 +945,7 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                 layers = [_make_attn(0 if i == 0 else 1, i, shared) for i in range(40)]
                 mapping = [{} for _ in layers]
                 for i in range(40):
-                    mapping[i][SWA_KV if i < 21 else DECODER_SWA_KV] = int(i >= 21)
+                    mapping[i][SWA_KV if i < 20 else DECODER_SWA_KV] = int(i >= 20)
                 cache = _tagged_cache(
                     group_tags=(SWA_KV, DECODER_SWA_KV),
                     layer_region_to_group_id=mapping,
@@ -939,7 +966,7 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                     prefix_lengths_host=(1000,),
                 )
                 for a in layers:
-                    a.swa_bounded_replay = a.layer_id >= 21
+                    a.swa_bounded_replay = a.layer_id >= 20
                     a._cp_ctx = cp
                 model = SimpleNamespace(
                     layers=[SimpleNamespace(attn=a) for a in layers]
@@ -970,9 +997,14 @@ class V41SwaWriteReuseDispatchTest(unittest.TestCase):
                         cache,
                         tables,
                         workspace=object(),
+                        stop_layer=21,
                         **_inputs(),
                     )
                     self.assertEqual(set(previous), {SWA_KV, DECODER_SWA_KV})
+                    self.assertEqual(calls[-1], (20, None))
+                    self.assertEqual(
+                        previous[DECODER_SWA_KV].slot_mapping.tolist(), [1]
+                    )
                     self.assertFalse(hasattr(previous[DECODER_SWA_KV], "workspace"))
                     new_cp = SimpleNamespace(**vars(cp))
                     if changed == "table":
@@ -1154,10 +1186,14 @@ class V41CedMetadataPrologueTest(unittest.TestCase):
             _fwd_dbg=SimpleNamespace(enabled=lambda: False),
             CEDPlan=SimpleNamespace(create=events.create),
             v4=SimpleNamespace(
-                fp8_kv_cache=True, swa_bounded_replay=True, layers=[None] * 40
+                fp8_kv_cache=True,
+                swa_bounded_replay=True,
+                args=SimpleNamespace(swa_replay_tokens=4),
+                layers=[None] * 40,
             ),
             cp_ctx=SimpleNamespace(
                 first_position_host=0,
+                input_lengths_global_host=(8,),
                 prefix_lengths=torch.tensor([0]),
                 req_id_per_token=torch.zeros(8, dtype=torch.int32),
             ),

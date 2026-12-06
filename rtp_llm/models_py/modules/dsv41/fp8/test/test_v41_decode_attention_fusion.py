@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from rtp_llm.models_py.modules.dsv4.fp8.decode import paged_topk_translator
 from rtp_llm.models_py.modules.dsv41.attn_type import CSA_KV, HCA_KV
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer as indexer
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_indexer import _fp4_rows_torch
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8, rope_only
 
@@ -108,7 +109,7 @@ def _fixture(device, ratio, candidate=False):
     )
     owner = 20 if ratio == 1 else 2
     packed = indexer.DecodeIndexerKeys(pool, table, capacity, logical)
-    state = {"global": {owner: packed}, "topk": {}}
+    state = {"global": {owner: IndexerKeySource("decode_paged", packed)}, "topk": {}}
     angles = torch.rand(2048, 32, device=device) * 6.28
     attn = SimpleNamespace(
         is_index_source=True,
@@ -121,6 +122,7 @@ def _fixture(device, ratio, candidate=False):
         index_topk=512,
         rope_head_dim=64,
         index_wq=torch.randn(4096, 16, device=device, dtype=torch.bfloat16) * 0.125,
+        group32_index_q=None,
         index_weights=torch.randn(32, 8, device=device, dtype=torch.bfloat16),
         freqs_cis=torch.polar(torch.ones_like(angles), angles),
         v41_config={
@@ -193,7 +195,10 @@ def _reference(attn, packed, x, qr, positions, candidates=None):
         packed.capacity,
         packed.logical_entries_per_block,
     )
-    old._shared_attention = {"global": {attn.kv_source_layer_id: keys}, "topk": {}}
+    old._shared_attention = {
+        "global": {attn.kv_source_layer_id: IndexerKeySource("dense", keys)},
+        "topk": {},
+    }
     if candidates is not None:
         old._shared_attention["candidates"] = candidates.clone()
     result = _select(old, x, qr, positions)
@@ -210,7 +215,9 @@ class V41DecodeAttentionFusionCPU(unittest.TestCase):
                 attn, packed, x, qr, positions = _fixture("cpu", ratio)
                 # A later index source must still use the KV owner's cache.
                 attn.layer_id += 4
-                attn._shared_attention["global"][attn.layer_id] = object()
+                attn._shared_attention["global"][attn.layer_id] = IndexerKeySource(
+                    "dense", object()
+                )
                 with patch.object(
                     indexer, "score_decode_indexer", side_effect=_recorded_paged_score
                 ) as scorer:

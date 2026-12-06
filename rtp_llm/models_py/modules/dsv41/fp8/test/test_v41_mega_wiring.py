@@ -535,6 +535,7 @@ class DSparkMegaWiringTest(unittest.TestCase):
         from rtp_llm.models_py.model_desc import (
             deepseek_v41_base_dspark_model as dspark,
         )
+        from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8
         from rtp_llm.models_py.modules.dsv41.fp8.test.test_v41_mega_attention import (
             _state,
         )
@@ -571,6 +572,9 @@ class DSparkMegaWiringTest(unittest.TestCase):
                     _get_fp8_decode_op=Mock(return_value=legacy),
                     _project_output=Mock(return_value=output),
                     _prefill_output_all_reduce=Mock(),
+                )
+                attn.project_dspark_output = (
+                    AttentionV41FP8.project_dspark_output.__get__(attn)
                 )
                 model = SimpleNamespace(
                     _swa_cache_bound=lambda *args: nullcontext((attn, 32, pool)),

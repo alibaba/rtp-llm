@@ -51,6 +51,44 @@ class PrefillPoolsHostTest(unittest.TestCase):
                 attempt.assert_called_once()
                 self.assertIs(actual, result)
 
+    def test_fallback_publishes_backing_storage_for_each_request_view(self):
+        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_fp4_triton as codec
+        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_joint_pool as joint
+
+        device = torch.device("cuda:0")
+        pool = SimpleNamespace(device=device, dtype=torch.uint8)
+        lengths = SimpleNamespace(
+            shape=(2,), dtype=torch.int64, device=device, stride=lambda axis: 1
+        )
+        attn = Mock(compress_ratio=1)
+        attn._cp_ctx = SimpleNamespace(cp_size=2, kv_cache_sharded=True)
+        global_kv = torch.empty((512, 4), dtype=torch.bfloat16)
+        quant = torch.empty((512, 64), dtype=torch.int8)
+        scale = torch.empty(512, dtype=torch.int32)
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+            patch.object(joint, "try_gather", return_value=None),
+            patch.object(pools, "_group_row_metadata", return_value=(None, None)),
+            patch.object(codec, "gather_indexer_k_fp4", return_value=(quant, scale)),
+            patch.object(codec, "gather_k_cache_bytes_fp4", return_value=quant),
+            patch.object(codec, "dequantize_k_cache_bytes_fp4", return_value=global_kv),
+        ):
+            rows = pools.try_gather_prefill_pools(attn, pool, pool, (1, 3), lengths)
+        self.assertIsNone(rows.workspace)
+        for actual, backing in zip(
+            rows.stream_tensors, (global_kv, quant, scale), strict=True
+        ):
+            self.assertIs(actual, backing)
+        for (keys, indexer), count in zip(rows, (1, 3), strict=True):
+            self.assertEqual(keys.shape[0], count)
+            for view, backing in zip(
+                (keys, indexer.quant, indexer.scale), rows.stream_tensors
+            ):
+                self.assertEqual(
+                    view.untyped_storage().data_ptr(),
+                    backing.untyped_storage().data_ptr(),
+                )
+
     def test_budget_boundary_preserves_whole_requests(self):
         limit = pools._MAX_ROWS
         self.assertLessEqual(limit * pools._BYTES_PER_ROW, pools._MAX_TEMP_BYTES)
@@ -97,6 +135,7 @@ class PrefillPoolsHostTest(unittest.TestCase):
             return (
                 SimpleNamespace(
                     _cp_ctx=SimpleNamespace(cp_size=4, kv_cache_sharded=True),
+                    _kv_cache=None,
                     compress_ratio=1,
                 ),
                 SimpleNamespace(device=torch.device("cuda:0"), dtype=torch.uint8),
@@ -267,6 +306,7 @@ class PrefillPoolsCudaTest(unittest.TestCase):
 
         attn = SimpleNamespace(
             _cp_ctx=SimpleNamespace(cp_size=4, kv_cache_sharded=True),
+            _kv_cache=None,
             compress_ratio=ratio,
             _global_region=lambda: 1,
             _slots=lambda region, positions, requests: torch.where(

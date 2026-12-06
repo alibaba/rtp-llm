@@ -12,7 +12,10 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
+
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 import torch.nn.functional as F
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "rtp_llm.models_py.modules.dsv41.fp8"
@@ -39,6 +42,7 @@ def functions():
         and n.name in ("_produce_global", "_write_states", "_begin_forward")
     ]
     scope = dict(
+        IndexerKeySource=IndexerKeySource,
         os=os,
         torch=torch,
         F=F,
@@ -258,6 +262,11 @@ class ProducerMetadataCPU(unittest.TestCase):
         from dataclasses import replace
 
         for bad in (
+            None,
+            list(layouts),
+            (layouts[0], None, layouts[2]),
+            (layouts[0], replace(layouts[1], table=None), layouts[2]),
+            (layouts[0], replace(layouts[1], table=table.to_sparse()), layouts[2]),
             layouts[:2],
             (replace(layouts[0], entries_per_block=63), *layouts[1:]),
             (replace(layouts[0], owner_tokens_per_block=64), *layouts[1:]),
@@ -404,6 +413,36 @@ class ProducerMetadataCPU(unittest.TestCase):
                     int(((pos[start:end] + 1) % ratio == 0).sum()),
                 )
             self.assertIsNone(metadata._raw_plan(cp, ratio, ranges=((0, 136),)))
+
+    def test_host_shape_never_iterates_device_metadata(self):
+        class DeviceRows:
+            def __iter__(self):
+                raise AssertionError("host plan read device row counts")
+
+            def __len__(self):
+                raise AssertionError("host plan inspected device row counts")
+
+        # Scalar tensors inside a host container must not be compared or
+        # converted to Python values either. The meta device has no backing data.
+        device_counts = torch.empty(2, dtype=torch.int64, device="meta")
+        for lengths, prefixes in (
+            (DeviceRows(), (1, 2)),
+            ([12, 32], DeviceRows()),
+            (device_counts, (1, 2)),
+            ([12, 32], [0, device_counts[0]]),
+        ):
+            self.assertFalse(
+                metadata.raw_tile_geometry_supported(lengths, prefixes, 2, 1, 0, 128)
+            )
+            cp = SimpleNamespace(
+                cp_size=1,
+                input_lengths_global_host=lengths,
+                prefix_lengths_host=prefixes,
+            )
+            self.assertIsNone(metadata._raw_plan(cp, 2))
+        self.assertTrue(
+            metadata.raw_tile_geometry_supported([12, 32], (1, 2), 2, 1, 0, 128)
+        )
 
     def test_raw_gates_cpu_metadata_and_budget_before_allocation(self):
         cp, pos, req, starts, lengths = inputs([0, 1], [129, 257])

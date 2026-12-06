@@ -23,7 +23,7 @@ from rtp_llm.config.grammar_tokenizer_info import (
     build_model_grammar_tokenizer_info_json,
 )
 from rtp_llm.config.log_config import get_log_path
-from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.config.py_config_modules import PyEnvConfigs, active_draft_tokens_per_cycle
 from rtp_llm.config.response_format import normalize_think_tag
 from rtp_llm.dash_sc.inference.grammar_validator import GrammarValidator
 from rtp_llm.dash_sc.inference.servicer import (
@@ -681,6 +681,9 @@ class DashScApp:
                 model_config = ModelFactory.create_model_config(
                     model_args=self.py_env_configs.model_args,
                     lora_config=self.py_env_configs.lora_config,
+                    gen_num_per_cycle=active_draft_tokens_per_cycle(
+                        self.py_env_configs.sp_config
+                    ),
                     kv_cache_config=self.py_env_configs.kv_cache_config,
                     profiling_debug_logging_config=self.py_env_configs.profiling_debug_logging_config,
                     generate_env_config=self.py_env_configs.generate_env_config,

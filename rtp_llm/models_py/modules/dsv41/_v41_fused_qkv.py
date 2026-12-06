@@ -56,10 +56,10 @@ def strided_q_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float):
     return output
 
 
-def is_supported(linear, x, q_norm, q_rank) -> bool:
+def is_supported(linear: V41MXFP8Linear | None, x, q_norm, q_rank) -> bool:
     """Metadata-only gate; unsupported inputs retain the two original linears."""
     return (
-        isinstance(linear, V41MXFP8Linear)
+        linear is not None
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim in (2, 3)
@@ -75,7 +75,14 @@ def is_supported(linear, x, q_norm, q_rank) -> bool:
     )
 
 
-def try_project_qr_kv(linear, x, q_norm, q_rank: int, eps: float, quantized_input=None):
+def try_project_qr_kv(
+    linear: V41MXFP8Linear | None,
+    x,
+    q_norm,
+    q_rank: int,
+    eps: float,
+    quantized_input=None,
+):
     """Return normalized Q LoRA and raw KV, or None for the old path."""
     if not is_supported(linear, x, q_norm, q_rank):
         return None

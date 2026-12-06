@@ -28,6 +28,8 @@ def fixture():
     attn = SimpleNamespace(
         wq_b=main,
         index_wq=index,
+        group32_qb=main,
+        group32_index_q=index,
         n_heads=64,
         n_groups=8,
         is_index_source=True,

@@ -70,6 +70,8 @@ def _bf16_ulp_distance(actual: torch.Tensor, expected: torch.Tensor) -> torch.Te
 
 
 class V41NormQuantHostTest(unittest.TestCase):
+
+    @patch.object(torch.version, "hip", None)
     def test_blackwell_gate_is_cached_by_device_and_cpu_never_queries(self):
         candidate._device_supported.cache_clear()
         self.addCleanup(candidate._device_supported.cache_clear)
@@ -94,6 +96,19 @@ class V41NormQuantHostTest(unittest.TestCase):
                 candidate.rmsnorm_group32_quant(torch.empty(1, 5120), torch.empty(5120))
             )
             self.assertFalse(candidate.warmup("cpu"))
+
+    def test_hip_device_never_queries_cuda(self):
+        candidate._device_supported.cache_clear()
+        self.addCleanup(candidate._device_supported.cache_clear)
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=AssertionError("CUDA query"),
+            ),
+        ):
+            self.assertFalse(candidate._device_supported(torch.device("cuda")))
 
     def test_warmup_refuses_capture_before_allocating(self):
         with patch.object(
@@ -172,6 +187,22 @@ class V41NormQuantTest(unittest.TestCase):
                 weight = torch.ones(5120, device="cuda", dtype=torch.bfloat16)
                 for mode in ("legacy", "v2", "auto"):
                     self.check(x, weight, mode=mode)
+
+    def test_norm_only_matches_fused_inplace_at_l20_threshold(self):
+        x = torch.randn(32768, 5120, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(5120, device="cuda", dtype=torch.bfloat16)
+        for mode in ("legacy", "v2"):
+            with self.subTest(mode=mode):
+                fused = x.clone()
+                candidate.rmsnorm_group32_quant(x, w, quant_kernel=mode, out_norm=fused)
+                actual = x.clone()
+                with patch.object(
+                    candidate._v41_norm_quant_kernel,
+                    "_do_compile",
+                    side_effect=AssertionError("cold compile"),
+                ):
+                    self.assertIs(candidate.rmsnorm_inplace(actual, w, 1e-6), actual)
+                self.assertBytesEqual((actual,), (fused,), "L20 BF16 norm")
 
     def test_shapes_modes_and_padding(self):
         for m in [0, 1, 32, 33, 819, 820, 1021, 1664, 4096, 8192, 32768]:

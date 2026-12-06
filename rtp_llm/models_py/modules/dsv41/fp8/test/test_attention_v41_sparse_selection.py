@@ -9,6 +9,7 @@ from unittest.mock import patch
 import torch
 
 from rtp_llm.models_py.modules.dsv41.fp8 import attention_v41 as attention
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 
 
 class SparseSelectionIntegrationCPU(unittest.TestCase):
@@ -101,7 +102,7 @@ class SparseSelectionIntegrationCPU(unittest.TestCase):
     def test_candidate_source_republication_drops_previous_plans(self):
         old_candidates = torch.ones(2, 128, dtype=torch.int32)
         shared = {
-            "global": {20: [(None, torch.empty(17, 128))]},
+            "global": {20: IndexerKeySource("dense", [(None, torch.empty(17, 128))])},
             "candidates": old_candidates,
             "prefill_sparse_plans": [old_candidates, {"old": object()}, 100],
             "prefill_candidate_mask": object(),
@@ -147,16 +148,19 @@ class SparseSelectionIntegrationCPU(unittest.TestCase):
         candidates[:, 2] = 1  # duplicate input must not duplicate logical tokens
         shared = {
             "global": {
-                20: [
-                    (
-                        None,
-                        attention.prefill_indexer.PrefillIndexerKeys(
-                            torch.zeros(n, 64, dtype=torch.int8),
-                            torch.zeros(n, dtype=torch.int32),
-                        ),
-                    )
-                    for n in lengths
-                ]
+                20: IndexerKeySource(
+                    "prefill_fp4",
+                    [
+                        (
+                            None,
+                            attention.prefill_indexer.PrefillIndexerKeys(
+                                torch.zeros(n, 64, dtype=torch.int8),
+                                torch.zeros(n, dtype=torch.int32),
+                            ),
+                        )
+                        for n in lengths
+                    ],
+                )
             },
             "candidates": candidates,
         }
@@ -329,7 +333,9 @@ class SparseSelectionIntegrationCPU(unittest.TestCase):
             torch.zeros(count, dtype=torch.int32),
         )
         shared = {
-            "global": {20: [(None, keys) for _ in slices]},
+            "global": {
+                20: IndexerKeySource("prefill_fp4", [(None, keys) for _ in slices])
+            },
             "candidates": torch.zeros(rows, 128, dtype=torch.int32),
         }
         attn = SimpleNamespace(

@@ -10,6 +10,7 @@ mock per-layer KV cache before wiring into RTP-LLM's GptModelBase.
 import copy
 import os
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Dict, List, Optional, Sequence
 
 import torch
@@ -25,6 +26,7 @@ from rtp_llm.models_py.modules.dsv41.bounded_replay import (
 )
 from rtp_llm.models_py.modules.dsv41.cp import CPContext, build_cp_context
 from rtp_llm.models_py.modules.dsv41.hc import build_hc_head
+from rtp_llm.models_py.modules.dsv41.prefill_layer_plan import PrefillLayerPlan
 from rtp_llm.models_py.utils.expert_load_monitor import expert_load_for_layer
 
 
@@ -43,6 +45,7 @@ class V4Args:
     o_groups: int = 8
     o_lora_rank: int = 1024
     window_size: int = 128
+    swa_replay_tokens: int = 129
     compress_ratios: List[int] = field(
         default_factory=lambda: [0, 0] + [4, 128] * 20 + [4, 0]
     )
@@ -182,15 +185,28 @@ def _build_block(
     commit_only: bool = False,
     shared_attention: Optional[Dict] = None,
 ) -> Block:
-    return Block(
+    block = Block(
         **_block_kwargs(layer_id, args, layer_weights, commit_only=commit_only),
         v41_config=args.v41_config,
         shared_attention=shared_attention,
     )
+    block._supports_prefill_transitions = True
+    return block
 
 
 class V4Transformer(nn.Module):
     """Standalone V4 forward. No TP/EP/PP sharding (world_size=1)."""
+
+    @cached_property
+    def prefill_layer_plan(self) -> Optional[PrefillLayerPlan]:
+        # Engram and delayed mHC predecessor links are attached after layer creation.
+        if not self.fp8_kv_cache or len(self.layers) != len(self.native_blocks):
+            return None
+        if any(
+            layer is not block for layer, block in zip(self.layers, self.native_blocks)
+        ):
+            return None
+        return PrefillLayerPlan.build(self.native_blocks)
 
     def __init__(self, args: V4Args, mw):
         """``mw`` is the framework's ``ModelWeights`` (with ``.global_weights``
@@ -201,7 +217,6 @@ class V4Transformer(nn.Module):
         super().__init__()
         self.args = args
         self._engram_lookup_prefetch = None
-        self._dsv41_prefill_post_boundaries = None
         self.max_seq_len = args.max_seq_len
         self.hc_mult = args.hc_mult
         self.commit_only = bool(getattr(args, "commit_only", False))
@@ -224,18 +239,17 @@ class V4Transformer(nn.Module):
 
         gw = mw.global_weights
         shared_attention = {}
-        self.layers = nn.ModuleList(
-            [
-                _build_block(
-                    i,
-                    args,
-                    layer_weights=mw.weights[i],
-                    commit_only=self.commit_only,
-                    shared_attention=shared_attention,
-                )
-                for i in range(args.n_layers)
-            ]
+        self.native_blocks = tuple(
+            _build_block(
+                i,
+                args,
+                layer_weights=mw.weights[i],
+                commit_only=self.commit_only,
+                shared_attention=shared_attention,
+            )
+            for i in range(args.n_layers)
         )
+        self.layers = nn.ModuleList(self.native_blocks)
         if args.v41_config is not None and not self.commit_only:
             from rtp_llm.models_py.modules.dsv41.hc.v41_mega_mhc import prepare_mega_mhc
 

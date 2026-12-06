@@ -102,7 +102,7 @@ class BackendManager(object):
         )
         self._engine_config = engine_config
         self._world_info = world_info
-        # Build main model_config
+        # Resolve the draft budget before building the model's cache descriptors.
         model_config = ModelFactory.create_model_config(
             model_args=self.py_env_configs.model_args,
             lora_config=self.py_env_configs.lora_config,
@@ -114,6 +114,7 @@ class BackendManager(object):
             render_config=self.py_env_configs.render_config,
             eplb_config=self.py_env_configs.eplb_config,
             vit_config=self.py_env_configs.vit_config,
+            gen_num_per_cycle=engine_config.active_draft_tokens_per_cycle,
         )
         # Let engine_config finalize based on model_config (e.g. scheduler config)
         ModelFactory.update_engine_config_from_model_config(

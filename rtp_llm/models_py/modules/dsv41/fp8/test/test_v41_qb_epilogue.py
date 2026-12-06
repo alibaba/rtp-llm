@@ -8,6 +8,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.fp8._v41_decode_indexer import (
     prepare_indexer_q_and_weights,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8._v41_merged_qb import MergedQB
 from rtp_llm.models_py.modules.dsv41.fp8.test.test_v41_merged_qb import fixture, linear
 from rtp_llm.utils.model_weight import W
@@ -117,7 +118,10 @@ class QBEpilogueTest(unittest.TestCase):
                 candidates[:,:96] = torch.arange(96, device="cuda", dtype=torch.int32)
                 attn._shared_attention["candidates"] = candidates
             elif mode == "nonpaged":
-                attn._shared_attention["global"][20] = torch.randn(2,768,128,device="cuda",dtype=torch.float32)
+                attn._shared_attention["global"][20] = IndexerKeySource(
+                    "dense",
+                    torch.randn(2, 768, 128, device="cuda", dtype=torch.float32),
+                )
             expected = AttentionV41FP8._select_indices_decode(attn,x,qr,positions)
             attn._shared_attention.pop("decode_sparse_plan", None)
             actual = AttentionV41FP8._select_indices_decode(

@@ -57,6 +57,7 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
         }
         inputs = SimpleNamespace(
             is_target_verify=True,
+            is_packed_target_verify=False,
             input_lengths=torch.full((batch,), width),
             prefix_lengths=torch.arange(batch, dtype=torch.int32, device=device) * 3
             + 1,
@@ -98,6 +99,9 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
         meta = impl.metadata
         self.assertEqual(meta.slot_mapping_compressed, {})
         self.assertEqual(set(meta.pool_block_tables), set(specs))
+        self.assertIsNot(
+            meta.sched_meta_cache, meta.decoder_swa_metadata.sched_meta_cache
+        )
         impl.prepare_cuda_graph(inputs, valid_request_count=1)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -121,11 +125,12 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
             )
             for table in tables:
                 table.add_(1)
-            count = live_requests
             if i % 2:
                 count = impl.cuda_graph_valid_request_count_device
                 count.fill_(live_requests)
-            impl.prepare_cuda_graph(inputs, valid_request_count=count)
+                impl.prepare_cuda_graph(inputs, valid_request_count_device=count)
+            else:
+                impl.prepare_cuda_graph(inputs, valid_request_count=live_requests)
             graph.replay()
             self.assertEqual(meta.valid_requests.data_ptr(), validity_ptr)
             torch.testing.assert_close(
@@ -230,7 +235,7 @@ class AttentionV41CudaGraphTest(unittest.TestCase):
             attn._produce_global_decode(x, positions, req, starts)
             topk = attn._select_indices_decode(x, qr, positions)
             return (
-                attn._shared_attention["global"][2].clone(),
+                attn._shared_attention["global"][2].keys.clone(),
                 topk.clone(),
                 attn._shared_attention["candidates"].clone(),
             )

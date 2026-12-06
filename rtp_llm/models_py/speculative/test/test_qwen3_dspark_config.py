@@ -52,6 +52,7 @@ class Qwen3DSparkConfigTest(unittest.TestCase):
                     gen_num_per_cycle=gamma,
                     sp_dspark_mask_token_id=-1,
                     sp_dspark_sample_from_anchor=False,
+                    sp_dspark_verify_budget=-1.0,
                 )
                 target = SimpleNamespace(
                     num_layers=60, capture_aux_hidden_layer_ids=None

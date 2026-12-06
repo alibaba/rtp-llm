@@ -1,6 +1,7 @@
 """Per-forward sparse-attention workspace with an immutable global prefix."""
 
 from functools import lru_cache
+from typing import Literal, NamedTuple
 
 import torch
 
@@ -73,6 +74,24 @@ class SwaRows:
     def __getitem__(self, index):
         return self._request_views()[index]
 
+    @property
+    def stream_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (self.flat,)
+
+
+class SwaRowViews(tuple[torch.Tensor, ...]):
+    """Separate request views with no shared matrix for a fused refresh."""
+
+    flat: None = None
+
+    @property
+    def stream_tensors(self) -> tuple[torch.Tensor, ...]:
+        return self
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        return tuple(row.shape[0] for row in self)
+
 
 def split_swa_rows(flat, sizes, *, row_starts=None):
     """Describe contiguous-width CUDA storage without splitting every request."""
@@ -89,7 +108,7 @@ def split_swa_rows(flat, sizes, *, row_starts=None):
     ):
         return SwaRows(flat, sizes, row_starts)
     descriptor = SwaRows(flat, sizes, row_starts)
-    return list(descriptor)
+    return SwaRowViews(descriptor)
 
 
 def _row_geometry(swa):
@@ -104,23 +123,46 @@ def _row_geometry(swa):
     )
 
 
-class PreparedGlobalRows(tuple):
-    """Immutable producer results owning their interleaved destination plan."""
+class GlobalRows(tuple):
+    """Per-request global and indexer rows with an optional direct-output plan."""
 
-    def __new__(cls, values, workspace, index_allocations=None):
+    workspace: "PreparedGlobalWorkspace | None"
+    _allocations: tuple[torch.Tensor, ...] | None
+
+    def __new__(cls, values, workspace=None, allocations=None):
         result = super().__new__(cls, values)
         result.workspace = workspace
-        result.record_tensors = (
-            (
-                workspace.output,
-                workspace.device_offsets,
-                workspace.refresh_layout,
-                *index_allocations,
-            )
-            if index_allocations is not None
-            else None
-        )
+        if allocations is not None:
+            allocations = tuple(allocations)
+            if workspace is not None:
+                allocations = (
+                    workspace.output,
+                    workspace.device_offsets,
+                    workspace.refresh_layout,
+                    *allocations,
+                )
+        result._allocations = allocations
         return result
+
+    @property
+    def stream_tensors(self) -> tuple[torch.Tensor, ...]:
+        if self._allocations is None:
+            raise ValueError("Asynchronous global rows must declare their allocations")
+        return self._allocations
+
+
+class _CachedKV(NamedTuple):
+    sources: tuple
+    metadata: tuple | None
+    output: torch.Tensor | None
+    mode: Literal["single", "batched", "ragged"]
+
+    def matches(self, mode, sources):
+        return (
+            self.mode == mode
+            and len(self.sources) == len(sources)
+            and all(a is b for a, b in zip(self.sources, sources))
+        )
 
 
 class PreparedGlobalWorkspace:
@@ -179,7 +221,7 @@ class PreparedGlobalWorkspace:
             self.refresh_tiles,
         )
 
-    def try_layout(self, swa):
+    def try_layout(self, swa: SwaRows | SwaRowViews):
         """Select physical global offsets and matching SWA destinations together.
 
         Shorter SWA tails keep the producer's request gaps, including at CED.
@@ -188,7 +230,7 @@ class PreparedGlobalWorkspace:
         packed layout. Only geometry and a small host/device table are cached;
         no source activation survives the layer that owns it.
         """
-        if not isinstance(swa, SwaRows):
+        if swa.flat is None:
             return None
         refresh = _refresh_backend()
         if not refresh.is_supported(swa.flat):
@@ -220,7 +262,7 @@ class PreparedGlobalWorkspace:
         self._refresh_metadata = (device, host, tiles)
         return self._refresh_metadata
 
-    def publish(self, globals_by_req, index_allocations=None):
+    def publish(self, globals_by_req, allocations=None):
         """Attach aliases created by the direct producer after all its writes.
 
         The producer constructs exact aliases from global_starts/global_sizes.
@@ -230,10 +272,12 @@ class PreparedGlobalWorkspace:
         values = tuple(globals_by_req)
         if len(values) != len(self.global_sizes):
             raise ValueError("Producer globals must cover every prepared request")
-        return PreparedGlobalRows(values, self, index_allocations)
+        return GlobalRows(values, self, allocations)
 
 
-def prepare_global_workspace(swa, global_sizes, *, output_stream=None):
+def prepare_global_workspace(
+    swa: SwaRows | SwaRowViews, global_sizes, *, output_stream=None
+):
     """Reserve exact request ranges for direct producer output when supported.
 
     This is independent of batch size or equal request lengths. The caller must
@@ -243,7 +287,7 @@ def prepare_global_workspace(swa, global_sizes, *, output_stream=None):
     current producer stream after its prior work. Only the final allocation
     uses output_stream; layout uploads stay on the producer, without a new event.
     """
-    if not isinstance(swa, SwaRows) or not swa.flat.is_cuda:
+    if swa.flat is None or not swa.flat.is_cuda:
         return None
     global_sizes = tuple(global_sizes)
     if (
@@ -266,8 +310,8 @@ def _combine_swa_rows(shared, globals_by_req, swa):
     if not flat.is_cuda:
         return None
     refresh = _refresh_backend()
-    if isinstance(globals_by_req, PreparedGlobalRows):
-        plan = globals_by_req.workspace
+    plan = globals_by_req.workspace
+    if plan is not None:
         layout = plan.try_layout(swa)
         if layout is not None:
             shared.pop("prefill_kv_workspace", None)
@@ -280,19 +324,11 @@ def _combine_swa_rows(shared, globals_by_req, swa):
         return None
     geometry = _row_geometry(swa)
     cached = shared.get("prefill_kv_workspace")
-    if cached is not None:
-        previous, metadata, output = cached
-        if (
-            isinstance(previous, tuple)
-            and len(previous) == len(sources)
-            and all(a is b for a, b in zip(previous, sources))
-            and isinstance(metadata, tuple)
-            and len(metadata) == 5
-            and metadata[0] == "ragged"
-            and metadata[1] == geometry
-        ):
-            refresh.copy_rows(flat, output, metadata[2], metadata[4])
-            return output
+    if cached is not None and cached.matches("ragged", sources):
+        previous_geometry, device, _, tiles = cached.metadata
+        if previous_geometry == geometry:
+            refresh.copy_rows(flat, cached.output, device, tiles)
+            return cached.output
     if not all(
         g.is_cuda
         and g.device == flat.device
@@ -314,8 +350,7 @@ def _combine_swa_rows(shared, globals_by_req, swa):
     ):
         return None
     shared.pop("prefill_kv_workspace", None)
-    if cached is not None:
-        del cached, previous, metadata, output
+    del cached
     output = torch.cat([t for g, sw in zip(sources, swa) for t in (g, sw)])
     # Host dimensions are authoritative even in pool-free warmup. Only this
     # source-group transition uploads a small table, never each consumer layer.
@@ -327,10 +362,8 @@ def _combine_swa_rows(shared, globals_by_req, swa):
         offset += size
     host = torch.tensor(layout, dtype=torch.int64, pin_memory=True)
     device = host.to(device=flat.device, non_blocking=True)
-    shared["prefill_kv_workspace"] = (
-        sources,
-        ("ragged", geometry, device, host, tiles),
-        output,
+    shared["prefill_kv_workspace"] = _CachedKV(
+        sources, (geometry, device, host, tiles), output, "ragged"
     )
     return output
 
@@ -356,22 +389,19 @@ def _combine_batched_kv(shared, globals_by_req, swa):
     signature = None
     cached = shared.get("prefill_kv_workspace")
     if cached is not None:
-        previous_sources, metadata, output = cached
-        if (
-            isinstance(previous_sources, tuple)
-            and len(previous_sources) == len(sources)
-            and all(a is b for a, b in zip(previous_sources, sources))
-        ):
-            if metadata is None:
+        if cached.matches("batched", sources):
+            if cached.metadata is None:
                 return torch.cat([t for g, sw in zip(sources, swa) for t in (g, sw)])
             signature = _swa_layout(swa)
-            if metadata[0] == signature:
+            if cached.metadata[0] == signature:
                 # Bitwise 8-byte views avoid foreach's 320-block launch limit for
                 # the usual B32 SWA tails; no conversion or staging allocation.
-                torch._foreach_copy_(metadata[1], [sw.view(torch.int64) for sw in swa])
-                return output
+                torch._foreach_copy_(
+                    cached.metadata[1], [sw.view(torch.int64) for sw in swa]
+                )
+                return cached.output
         shared.pop("prefill_kv_workspace")
-        del cached, previous_sources, metadata, output
+        del cached
 
     tensors = [t for g, sw in zip(sources, swa) for t in (g, sw)]
     global_bytes = sum(g.numel() * g.element_size() for g in sources)
@@ -380,7 +410,7 @@ def _combine_batched_kv(shared, globals_by_req, swa):
     if global_bytes < len(sources) * 8 * 1024**2:
         # Remember only the source decision, not an output or SWA metadata.
         if sources and sources[0].is_cuda:
-            shared["prefill_kv_workspace"] = (sources, None, None)
+            shared["prefill_kv_workspace"] = _CachedKV(sources, None, None, "batched")
         return torch.cat(tensors)
     if global_bytes < sum(sw.numel() * sw.element_size() for sw in swa):
         return torch.cat(tensors)
@@ -413,11 +443,13 @@ def _combine_batched_kv(shared, globals_by_req, swa):
         offset += g.shape[0]
         views.append(output[offset : offset + sw.shape[0]].view(torch.int64))
         offset += sw.shape[0]
-    shared["prefill_kv_workspace"] = (sources, (signature, views), output)
+    shared["prefill_kv_workspace"] = _CachedKV(
+        sources, (signature, views), output, "batched"
+    )
     return output
 
 
-def combine_kv(shared, globals_by_req, swa):
+def combine_kv(shared, globals_by_req: GlobalRows, swa: SwaRows | SwaRowViews):
     """Only refresh SWA while layers share the same global tensor.
 
     The caller consumes the result on the forward stream before the next
@@ -429,7 +461,7 @@ def combine_kv(shared, globals_by_req, swa):
     owned output views and immutable global keys survive across layers; the
     current layer's SWA activation is never retained by this cache.
     """
-    if isinstance(swa, SwaRows):
+    if swa.flat is not None:
         refreshed = _combine_swa_rows(shared, globals_by_req, swa)
         if refreshed is not None:
             return refreshed
@@ -445,13 +477,12 @@ def combine_kv(shared, globals_by_req, swa):
     signature = (sw.shape, sw.dtype, sw.device)
     cached = shared.get("prefill_kv_workspace")
     if cached is not None:
-        source, previous_signature, output = cached
-        if source is g and previous_signature == signature:
-            output[g.shape[0] :].copy_(sw)
-            return output
+        if cached.matches("single", (g,)) and cached.metadata == signature:
+            cached.output[g.shape[0] :].copy_(sw)
+            return cached.output
         # Drop the old buffer before allocating a new source group's layout.
         shared.pop("prefill_kv_workspace")
-        del cached, source, output
+        del cached
     output = torch.cat((g, sw))
-    shared["prefill_kv_workspace"] = (g, signature, output)
+    shared["prefill_kv_workspace"] = _CachedKV((g,), signature, output, "single")
     return output

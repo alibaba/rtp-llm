@@ -1,6 +1,7 @@
 """Shared DSV4 utility functions used across BF16 and FP8 paths."""
 
 import weakref
+from typing import NamedTuple, Optional
 
 import torch
 from deep_gemm.utils.layout import get_mn_major_tma_aligned_packed_ue8m0_tensor
@@ -107,6 +108,15 @@ class V41MXFP8Linear(torch.nn.Module):
         return self.forward_quantized(*self._quantize_input(x), out=out)
 
 
+class FP8Projection(NamedTuple):
+    linear: torch.nn.Module
+    group32: Optional[V41MXFP8Linear]
+
+    def group32_for(self, linear: torch.nn.Module) -> Optional[V41MXFP8Linear]:
+        # The caller may have replaced its projection after model construction.
+        return self.group32 if self.linear is linear else None
+
+
 def _is_v41_fp8_scale(w: torch.Tensor, s: torch.Tensor) -> bool:
     return s.dtype == torch.float8_e8m0fnu and s.shape == (
         (w.shape[0] + 31) // 32,
@@ -114,7 +124,9 @@ def _is_v41_fp8_scale(w: torch.Tensor, s: torch.Tensor) -> bool:
     )
 
 
-def merge_v41_qkv_weights(weights, q_weight, q_scale, kv_weight, kv_scale):
+def merge_v41_qkv_weights(
+    weights, q_weight, q_scale, kv_weight, kv_scale
+) -> Optional[V41MXFP8Linear]:
     """Merge replicated projections and make checkpoint entries share storage.
 
     The separate linears remain available for fallback and prefill, but their
@@ -179,18 +191,22 @@ def _repack_v4_fp8_scale_to_int32(scale: torch.Tensor) -> torch.Tensor:
     return get_mn_major_tma_aligned_packed_ue8m0_tensor(scale_rep)
 
 
-def _v4_fp8_linear(w: torch.Tensor, s: torch.Tensor):
-    """Build a CudaFp8DeepGEMMLinear from raw V4 FP8 weight + scale tensors."""
+def build_fp8_projection(w: torch.Tensor, s: torch.Tensor) -> FP8Projection:
+    """Select the projection and its activation recipe from the checkpoint layout."""
     if _is_v41_fp8_scale(w, s):
-        return V41MXFP8Linear(w, s)
-    raw_scale = s
+        linear = V41MXFP8Linear(w, s)
+        return FP8Projection(linear, linear)
     if s.dtype == torch.float8_e8m0fnu:
         s = _repack_v4_fp8_scale_to_int32(s)
     linear = LinearFactory.create_linear_from_weights(
         {"_w": w, "_s": s}, "_w", "_s", quant_config=_V4_FP8_BLOCK_CFG
     )
     _FP8_LINEAR_REGISTRY.add(linear)
-    return linear
+    return FP8Projection(linear, None)
+
+
+def _v4_fp8_linear(w: torch.Tensor, s: torch.Tensor) -> torch.nn.Module:
+    return build_fp8_projection(w, s).linear
 
 
 def _v4_fp8_linear_from_dict(weights: dict, weight_key: str, scale_key: str):

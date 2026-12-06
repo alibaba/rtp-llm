@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -315,6 +316,8 @@ struct MtpExecutorTestConfig {
     size_t  vocab_size             = 4;
     size_t  num_layers             = 1;
     size_t  gen_num_per_cycle      = 4;
+    std::optional<double> packed_dspark_budget;
+    std::vector<int64_t>  dspark_draft_rows_by_batch;
     size_t  vocab_size_override    = 0;  // 0 means use vocab_size
     int64_t mm_position_ids_style  = 0;
     int     position_id_len_factor = 1;
@@ -1031,6 +1034,15 @@ public:
         sp_config.type                                     = test_config.sp_type;
         sp_config.gen_num_per_cycle                        = test_config.gen_num_per_cycle;
         sp_config.sp_dspark_mask_token_id                  = test_config.dspark_mask_token_id;
+        if (test_config.packed_dspark_budget) {
+            model_config.model_type                 = "deepseek_v41";
+            sp_config.model_type                    = "deepseek_v41_dspark";
+            sp_config.sp_dspark_confidence_mode     = "bounded";
+            sp_config.sp_dspark_verify_mode         = "packed";
+            sp_config.sp_dspark_verify_budget       = *test_config.packed_dspark_budget;
+            sp_config.sp_dspark_draft_rows_by_batch = test_config.dspark_draft_rows_by_batch;
+        }
+
         if (test_config.sp_type == SP_TYPE_DFLASH) {
             sp_config.sp_dspark_sample_from_anchor = false;
         }
@@ -1055,6 +1067,12 @@ public:
         params.parallelism_config.world_size                            = test_config.tp_size;
         params.profiling_debug_logging_config.enable_batch_record       = test_config.enable_batch_record;
         params.profiling_debug_logging_config.record_decode_sample_rate = test_config.record_decode_sample_rate;
+        if (!test_config.dspark_draft_rows_by_batch.empty()) {
+            const auto batch_limit = static_cast<int>(test_config.dspark_draft_rows_by_batch.size() - 1);
+            params.concurrency_config.concurrency_limit   = batch_limit;
+            params.runtime_config.max_generate_batch_size = batch_limit;
+        }
+
         if (test_config.vocab_size_override > 0) {
             params.model_config_.vocab_size = test_config.vocab_size_override;
         }
@@ -1113,6 +1131,10 @@ public:
             const auto markov_vocab_size = static_cast<int64_t>(params.model_config_.vocab_size);
             mtp_params->gpt_weights.dspark_markov_w1 = torch::zeros({markov_vocab_size, 1}, markov_options);
             mtp_params->gpt_weights.dspark_markov_w2 = torch::zeros({markov_vocab_size, 1}, markov_options);
+            if (test_config.packed_dspark_budget) {
+                mtp_params->gpt_weights.dspark_confidence_head =
+                    torch::zeros({1, params.model_config_.hidden_size + 1}, markov_options);
+            }
         }
 
         mtp_model_params->push_back(std::move(mtp_params));
@@ -5536,6 +5558,117 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_TRUE(stream->getProposeToken().empty());
     EXPECT_EQ(stream->spIterCount(), 1);
     EXPECT_EQ((std::vector<int32_t>{1, 1, 0}), stream->speculativeAcceptedTokensPerPos());
+}
+
+TEST_F(MtpExecutorTest, testDSparkFractionalFixedBudgetRequiresDraftRowTable) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id = 0;
+    config.gen_num_per_cycle    = 3;
+    config.role_type            = RoleType::DECODE;
+    config.packed_dspark_budget = 1.125;
+    try {
+        (void)createMtpExecutorComponents(config);
+        FAIL() << "expected fractional verification without draft row counts to fail";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("requires a per-batch draft row table"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnoresConfidence) {
+    constexpr int64_t batch = 2, gamma = 3, vocab = 4;
+    struct Scenario {
+        const char* name;
+        double      budget;
+        bool        first_fake;
+        bool        second_fake;
+        bool        packed;
+        RoleType    role;
+        const char* mode;
+        bool        expect_lengths;
+    };
+    const std::vector<Scenario> scenarios = {
+        {"zero", 0, true, true, true, RoleType::DECODE, "bounded", true},
+        {"uniform_not_confidence_ranked", 1, true, true, true, RoleType::DECODE, "bounded", true},
+        {"fractional", 1.125, true, true, true, RoleType::DECODE, "bounded", true},
+        {"rounds_to_full", 2.8, true, true, true, RoleType::DECODE, "bounded", true},
+        {"full_width", gamma, true, true, true, RoleType::DECODE, "bounded", false},
+        {"unconfigured", -1, true, true, true, RoleType::DECODE, "bounded", false},
+        {"fake_then_real", 1, true, false, true, RoleType::DECODE, "bounded", false},
+        {"real_then_fake", 1, false, true, true, RoleType::DECODE, "bounded", false},
+        {"dense", 1, true, true, false, RoleType::DECODE, "bounded", false},
+        {"dense_fractional", 1.125, true, true, false, RoleType::DECODE, "bounded", false},
+        {"fusion", 1, true, true, true, RoleType::PDFUSION, "bounded", false},
+        {"off", 1, true, true, true, RoleType::DECODE, "off", false},
+        {"real_off", 1, false, false, true, RoleType::DECODE, "off", false},
+        {"observe", 1, true, true, true, RoleType::DECODE, "observe", false},
+    };
+    for (const auto& scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        MtpExecutorTestConfig config;
+        config.vocab_size                = vocab;
+        config.vocab_size_override       = vocab;
+        config.sp_type                   = SP_TYPE_DSPARK;
+        config.dspark_mask_token_id      = 0;
+        config.gen_num_per_cycle         = gamma;
+        config.role_type                 = RoleType::DECODE;
+        if (scenario.budget != std::floor(scenario.budget)) {
+            config.packed_dspark_budget       = scenario.budget;
+            config.dspark_draft_rows_by_batch = {0,
+                                                 static_cast<int64_t>(std::ceil(scenario.budget)),
+                                                 static_cast<int64_t>(std::ceil(batch * scenario.budget))};
+        }
+        auto       components            = createMtpExecutorComponents(config);
+        auto&      executor              = *components.executor;
+        const auto f32                   = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+        const auto i32                   = f32.dtype(torch::kInt32);
+        executor.dspark_confidence_mode_ = scenario.mode;
+        executor.dspark_verify_budget_   = scenario.budget;
+        executor.dspark_confidence_head_ = torch::zeros({1, 2}, f32);
+        executor.dspark_packed_verify_   = scenario.packed;
+        executor.role_type_              = scenario.role;
+        std::list<GenerateStreamPtr> streams;
+        for (bool fake : {scenario.first_fake, scenario.second_fake}) {
+            auto stream = createContextStream(
+                components.model_config, components.runtime_config, components.resource_context, {0, 1});
+            stream->setIsFakeStream(fake);
+            stream->generateConfig()->do_sample = false;
+            streams.push_back(std::move(stream));
+        }
+        StreamGroups    groups(streams);
+        GptModelOutputs proposal;
+        proposal.logits = torch::tensor({0.f, 10.f, 0.f, 0.f}, f32).repeat({batch * gamma, 1});
+        // Confidence ranking would assign [2,0], whereas pure fake geometry
+        // must use [1,1] and remain independent of dummy scores/identities.
+        proposal.dspark_confidence_hidden_logits =
+            torch::tensor({60.f, 60.f, 60.f, -60.f, -60.f, -60.f}, f32).reshape({batch * gamma, 1});
+        components.fake_draft_model->setSkipInputCheck(true);
+        components.fake_draft_model->setOutputs({proposal});
+        executor.setTargetModel(std::move(components.fake_target_model));
+        executor.setDraftModel(std::move(components.fake_draft_model));
+        executor.setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
+        GptModelInputs input;
+        input.combo_tokens   = torch::zeros({batch * gamma}, i32);
+        input.input_lengths  = torch::full({batch}, gamma, i32);
+        input.prefix_lengths = torch::full({batch}, 1, i32);
+        input.is_fake_stream = scenario.first_fake || scenario.second_fake;
+        mtp::DSparkRoundState round;
+        round.anchors = torch::zeros({batch}, i32);
+        SamplerOutput draft;
+        int64_t       forward_us = 0;
+        const auto    plan       = executor.runDSparkProposal(input, groups, round, draft, forward_us);
+        const bool pure_fake = scenario.first_fake && scenario.second_fake;
+        checkTensorEqual(draft.token_ids, torch::full({batch, gamma}, pure_fake ? 0 : 1, i32));
+        ASSERT_EQ(draft.valid_draft_lengths.defined(), scenario.expect_lengths);
+        if (scenario.expect_lengths) {
+            EXPECT_TRUE(draft.valid_draft_lengths.is_cuda());
+            EXPECT_EQ(draft.valid_draft_lengths.scalar_type(), torch::kInt32);
+            EXPECT_TRUE(draft.valid_draft_lengths.is_contiguous());
+            const int64_t expected = static_cast<int64_t>(std::ceil(batch * scenario.budget));
+            EXPECT_EQ(plan.draft_budget, expected);
+            checkTensorEqual(draft.valid_draft_lengths, torch::tensor({(expected + 1) / 2, expected / 2}, i32));
+        }
+    }
 }
 
 TEST_F(MtpExecutorTest, testFakeDecodeUsesHyperConnectionInputHiddenSize) {

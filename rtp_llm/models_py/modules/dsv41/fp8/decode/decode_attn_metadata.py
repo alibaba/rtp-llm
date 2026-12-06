@@ -40,9 +40,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from rtp_llm.ops.compute_ops import PyAttentionInputs
 
 
 @dataclass
@@ -128,6 +131,7 @@ class DSv4DecodeAttnMetadataFP8:
     # Packed target rows keep a static execution shape, but real request
     # boundaries come from these lengths and decode_cu_seq_per_req.
     is_packed: bool = False
+    packed_request_capacity: int = 0
     input_lengths: Optional[torch.Tensor] = None
     # Request-major validity, shared by all S queries of a request. CUDA Graph
     # preparation rewrites every entry before every replay at a stable address.
@@ -225,6 +229,7 @@ class DSv4DecodeAttnMetadataFP8:
     # ``extra_at`` is the ``attn_type`` int for the compressed pool
     # (``CSA_KV`` / ``HCA_KV``) or ``None`` for single-pool SWA-only.
     sched_meta_cache: Dict[Tuple[int, Optional[int]], Any] = field(default_factory=dict)
+    _sched_meta_capturing: bool = False
 
     # opt_flash_mla: graph-stable per-request effective lengths fed to FlashMLA
     # sparse decode as ``topk_length`` / ``extra_topk_length``. Derived from the
@@ -279,6 +284,7 @@ def update_decoder_swa_metadata(meta, entries_per_block, *, batch_size=None):
                 SWA_KV: meta.paged_pool_tokens_per_block[region],
             },
             swa_global_slots=torch.full_like(meta.swa_global_slots, -1),
+            sched_meta_cache={},
         )
         meta.decoder_swa_metadata = child
     if batch_size is None:
@@ -334,8 +340,13 @@ def update_decoder_swa_metadata(meta, entries_per_block, *, batch_size=None):
     child.total_tokens = count
 
 
+class FlashMLAScheduleOwner(Protocol):
+    sched_meta_cache: dict[tuple[int, Optional[int]], Any]
+    _sched_meta_capturing: bool
+
+
 def get_or_build_sched_meta(
-    metadata: "DSv4DecodeAttnMetadataFP8",
+    metadata: FlashMLAScheduleOwner,
     *,
     batch_size: int,
     q_len: int,
@@ -388,13 +399,10 @@ def get_or_build_sched_meta(
         )
     except Exception:
         capturing = False
-    # On the non-capturing -> capturing transition (entry into the captured
-    # forward, after the warmup forwards), discard every warmup-built sched_meta
-    # so the schedule build is (re)captured inside the graph.
-    if capturing and not getattr(metadata, "_sched_meta_capturing", False):
+    # A schedule belongs to the capture or eager pass that built it.
+    if capturing != metadata._sched_meta_capturing:
         metadata.sched_meta_cache.clear()
-    if getattr(metadata, "_sched_meta_capturing", False) != capturing:
-        metadata._sched_meta_capturing = capturing
+    metadata._sched_meta_capturing = capturing
 
     key = (batch_size, extra_attn_type)
     sched_meta = metadata.sched_meta_cache.get(key)
@@ -683,7 +691,7 @@ def _build_position_ids_2d(
 
 
 def _build_start_pos_from_attention_inputs(
-    attention_inputs: Any,
+    attention_inputs: PyAttentionInputs,
     device: torch.device,
     max_seq_len: int,
     q_len: int,
@@ -698,56 +706,31 @@ def _build_start_pos_from_attention_inputs(
     contract; that fallback stays synchronous because its source can be a
     mutable, framework-owned pinned buffer.
     """
-    if isinstance(attention_inputs, torch.Tensor):
-        start_pos = attention_inputs
+    if attention_inputs.is_target_verify or (attention_inputs.is_prefill and q_len > 1):
+        host_positions = attention_inputs.prefix_lengths
+        mirror = attention_inputs.prefix_lengths_device
+        mirror_name = "prefix_lengths_device"
+        offset = 0
     else:
-        is_target_verify = bool(getattr(attention_inputs, "is_target_verify", False))
-        is_prefill = bool(getattr(attention_inputs, "is_prefill", False))
-        # Target verify and MTP draft-prefill CUDA graph are both multi-token
-        # decode-shaped batches.  CudaGraphRunner copies prefix_lengths for
-        # prefill graph replay but leaves sequence_lengths at capture-time
-        # sentinel values, so prefix_lengths is the only valid first-token
-        # position source for those q_len > 1 paths.
-        if is_target_verify or (is_prefill and q_len > 1):
-            try:
-                start_pos = attention_inputs.prefix_lengths
-            except AttributeError:
-                start_pos = None
-            try:
-                mirror = attention_inputs.prefix_lengths_device
-            except AttributeError:
-                mirror = None
-            mirror_name = "prefix_lengths_device"
-            mirror_offset = 0
-        else:
-            try:
-                start_pos = attention_inputs.sequence_lengths
-            except AttributeError:
-                start_pos = None
-            try:
-                mirror = attention_inputs.sequence_lengths_plus_1_device
-            except AttributeError:
-                mirror = None
-            mirror_name = "sequence_lengths_plus_1_device"
-            mirror_offset = 1
+        host_positions = attention_inputs.sequence_lengths
+        mirror = attention_inputs.sequence_lengths_plus_1_device
+        mirror_name = "sequence_lengths_plus_1_device"
+        offset = 1
 
-        mirror_on_device = (
-            torch.is_tensor(mirror)
-            and mirror.is_cuda
-            and device.type == "cuda"
-            and (device.index is None or mirror.device.index == device.index)
-            and mirror.ndim == 1
-        )
-        if mirror_on_device:
-            start_pos = mirror - mirror_offset if mirror_offset else mirror
-        elif require_device_metadata:
-            raise ValueError(f"CUDA graph decode requires device {mirror_name}")
-
-    if require_device_metadata and (
-        not isinstance(start_pos, torch.Tensor) or not start_pos.is_cuda
+    if (
+        mirror is not None
+        and mirror.is_cuda
+        and device.type == "cuda"
+        and (device.index is None or mirror.device.index == device.index)
+        and mirror.ndim == 1
     ):
-        raise ValueError("CUDA graph decode requires device start positions")
-
+        start_pos = mirror - offset if offset else mirror
+    elif require_device_metadata:
+        raise ValueError(f"CUDA graph decode requires device {mirror_name}")
+    elif host_positions is not None:
+        start_pos = host_positions
+    else:
+        raise ValueError("Decode requires start positions")
     start_pos = start_pos.to(device=device, dtype=torch.int32)
     # Cuda-graph capture/warmup can hand us sentinel prefix lengths near
     # max_seq_len. For multi-token speculative batches, clamping only the first
@@ -1089,7 +1072,7 @@ def allocate_decode_metadata_fp8(
 
 def update_decode_metadata_in_place_fp8(
     meta: "DSv4DecodeAttnMetadataFP8",
-    attention_inputs: Any,
+    attention_inputs: PyAttentionInputs,
     *,
     forbid_realloc: bool = False,
     paged_block_tables: Optional[Dict[int, torch.Tensor]] = None,
@@ -1097,7 +1080,8 @@ def update_decode_metadata_in_place_fp8(
     paged_pool_tokens_per_block: Optional[Dict[int, int]] = None,
     capture_full_width_lengths: bool = False,
     require_device_metadata: bool = False,
-    valid_request_count: Optional[int | torch.Tensor] = None,
+    valid_request_count: Optional[int] = None,
+    valid_request_count_device: Optional[torch.Tensor] = None,
 ) -> None:
     """Recompute every metadata buffer IN PLACE for new attention inputs.
 
@@ -1117,8 +1101,7 @@ def update_decode_metadata_in_place_fp8(
         attention_inputs: Framework attention inputs. Normal decode derives
             the first-token position from ``sequence_lengths``; target verify
             derives it from ``prefix_lengths`` because C++ clears
-            ``sequence_lengths`` for that path. A tensor is accepted for
-            focused metadata tests.
+            ``sequence_lengths`` for that path.
         forbid_realloc: Accepted for caller compatibility; updates are in place.
     """
     q_len = meta.q_len_per_req
@@ -1135,7 +1118,7 @@ def update_decode_metadata_in_place_fp8(
     bs = int(start_pos.shape[0])
     live_requests = bs if valid_request_count is None else valid_request_count
     if bs > meta.start_pos.numel() or (
-        not isinstance(live_requests, torch.Tensor) and not 0 <= live_requests <= bs
+        valid_request_count_device is None and not 0 <= live_requests <= bs
     ):
         raise ValueError(
             "Decode valid request count must fit the prepared/captured batch"
@@ -1149,7 +1132,8 @@ def update_decode_metadata_in_place_fp8(
         meta,
         start_pos,
         meta.max_seq_len,
-        valid_request_count=live_requests,
+        valid_request_count=valid_request_count,
+        valid_request_count_device=valid_request_count_device,
     )
 
     # opt_flash_mla: derive FlashMLA topk_length / extra_topk_length from the
@@ -1281,7 +1265,7 @@ def update_decode_metadata_in_place_fp8(
 
 
 def build_decode_metadata_fp8(
-    attention_inputs: Any,
+    attention_inputs: PyAttentionInputs,
     q_len: int,
     window_size: int,
     head_dim: int,

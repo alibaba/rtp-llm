@@ -67,7 +67,11 @@ class BoundaryCompatibilityTest(unittest.TestCase):
 
         for limit in (128, 4096, 32768, 65536, 131072, 1048576):
             for width in (1, 3, 8):
-                for flags in ({}, {"is_prefill": True}, {"is_target_verify": True}):
+                for is_prefill, is_target_verify in (
+                    (False, False),
+                    (True, False),
+                    (False, True),
+                ):
                     meta = allocate_decode_metadata_fp8(
                         4, width, 128, 128, limit, [], 0, torch.device("cuda")
                     )
@@ -79,7 +83,8 @@ class BoundaryCompatibilityTest(unittest.TestCase):
                         sequence_lengths_plus_1_device=starts + 1,
                         prefix_lengths=torch.full((4,), -999),
                         sequence_lengths=torch.full((4,), -999),
-                        **flags,
+                        is_prefill=is_prefill,
+                        is_target_verify=is_target_verify,
                     )
                     update_decode_metadata_in_place_fp8(
                         meta, inputs, require_device_metadata=True
@@ -90,7 +95,7 @@ class BoundaryCompatibilityTest(unittest.TestCase):
                     )
                     self.assertTrue(
                         torch.equal(meta.position_ids, expected.flatten()),
-                        (limit, width, flags),
+                        (limit, width, is_prefill, is_target_verify),
                     )
 
     def test_snapshot_pool_subsets_and_ragged_widths(self):
@@ -199,13 +204,6 @@ class BoundaryCompatibilityTest(unittest.TestCase):
                 original.fused_update_decode_meta_pure(ref, starts, 65536)
             fused_update_decode_meta_pure(new, starts, 65536)
 
-            def check(a, b):
-                if isinstance(a, torch.Tensor):
-                    self.assertTrue(torch.equal(a, b), (batch, width, ratios))
-                elif isinstance(a, dict):
-                    for key in a:
-                        check(a[key], b[key])
-
             keys = (
                 vars(ref)
                 if original is not None
@@ -217,7 +215,10 @@ class BoundaryCompatibilityTest(unittest.TestCase):
                 )
             )
             for key in keys:
-                check(vars(ref)[key], vars(new)[key])
+                with self.subTest(batch=batch, width=width, ratios=ratios, field=key):
+                    torch.testing.assert_close(
+                        vars(new)[key], vars(ref)[key], rtol=0, atol=0
+                    )
 
     def test_state_fallback_for_host_indices_and_float_tables(self):
         from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (
@@ -293,7 +294,12 @@ class BoundaryCompatibilityTest(unittest.TestCase):
         meta.pool_block_tables = {"a": x, "b": y}
         update_decode_metadata_in_place_fp8(
             meta,
-            torch.zeros(3, device=x.device, dtype=torch.int32),
+            SimpleNamespace(
+                is_prefill=False,
+                is_target_verify=False,
+                sequence_lengths=torch.zeros(3, device=x.device, dtype=torch.int32),
+                sequence_lengths_plus_1_device=None,
+            ),
             paged_block_tables={"a": y, "b": x},
             paged_pool_entries_per_block={"a": 2, "b": 2},
             paged_pool_tokens_per_block={"a": 2, "b": 2},

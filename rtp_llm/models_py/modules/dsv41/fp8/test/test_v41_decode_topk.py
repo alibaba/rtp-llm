@@ -8,6 +8,7 @@ import torch
 
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer as indexer
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_topk as selector
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.test.test_v41_decode_indexer import make_case
 from rtp_llm.models_py.modules.dsv41.fp8.test.test_v41_prefill_deepselect import (
     assert_equivalent as assert_prefill_equivalent,
@@ -506,7 +507,7 @@ class DecodeTopKTest(unittest.TestCase):
         for ratio in (1, 2):
             attn, _, x, qr, positions = _fixture("cuda", ratio)
             # BF16 TMA selection requires complete 512-element tiles.
-            keys = attn._shared_attention["global"][attn.kv_source_layer_id]
+            keys = attn._shared_attention["global"][attn.kv_source_layer_id].keys
             table = torch.nn.functional.pad(
                 keys.block_table,
                 (0, 1024 // keys.logical_entries_per_block - keys.block_table.shape[1]),
@@ -514,7 +515,9 @@ class DecodeTopKTest(unittest.TestCase):
             keys = indexer.DecodeIndexerKeys(
                 keys.pool, table, 1024, keys.logical_entries_per_block
             )
-            attn._shared_attention["global"][attn.kv_source_layer_id] = keys
+            attn._shared_attention["global"][attn.kv_source_layer_id] = (
+                IndexerKeySource("decode_paged", keys)
+            )
             with patch.object(
                 indexer, "score_decode_indexer", wraps=indexer.score_decode_indexer
             ) as score, patch.object(
@@ -581,8 +584,11 @@ class DecodeTopKTest(unittest.TestCase):
                 :, :pages
             ].contiguous()
             attn._shared_attention["global"][attn.kv_source_layer_id] = (
-                indexer.DecodeIndexerKeys(
-                    keys.pool, table, capacity, keys.logical_entries_per_block
+                IndexerKeySource(
+                    "decode_paged",
+                    indexer.DecodeIndexerKeys(
+                        keys.pool, table, capacity, keys.logical_entries_per_block
+                    ),
                 )
             )
             original_score = indexer.score_decode_indexer

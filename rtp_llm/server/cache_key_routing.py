@@ -1,4 +1,7 @@
-from typing import List
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    from rtp_llm.config.model_config import ModelConfig
 
 
 def route_cache_keys_for_page_rr(
@@ -14,11 +17,9 @@ def route_cache_keys_for_page_rr(
     return block_cache_keys[cp_size - 1 :: cp_size]
 
 
-def get_v41_cache_key_seed(model_config=None) -> int:
+def get_v41_cache_key_seed(model_config: Optional["ModelConfig"] = None) -> int:
     # The model owns the cache namespace; the frontend's local TP/CP is unrelated.
-    if model_config is not None:
-        return int(getattr(model_config, "cache_key_hash_seed", 0))
-    return 0
+    return model_config.cache_key_hash_seed if model_config is not None else 0
 
 
 def get_block_cache_keys(token_ids, block_size, v41_inputs=None, cache_key_seed=0):
