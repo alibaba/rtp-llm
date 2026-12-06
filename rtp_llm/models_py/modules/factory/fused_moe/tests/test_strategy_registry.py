@@ -71,6 +71,33 @@ def _config(strategy: str, quant_config=None) -> MoEConfigAdapter:
 
 
 class StrategyRegistryDiagnosticsTest(unittest.TestCase):
+    def test_prepared_fp4_registration_requires_consistent_capabilities(self):
+        from rtp_llm.config import mega_moe
+
+        for name, fused_shared in (("custom_fp4", False), ("custom_fp4_se", True)):
+            self.addCleanup(mega_moe._fp4_strategies.discard, name)
+            self.addCleanup(mega_moe._fused_shared_strategies.discard, name)
+            mega_moe.register_prepared_fp4_strategy(name, fused_shared=fused_shared)
+            mega_moe.register_prepared_fp4_strategy(name, fused_shared=fused_shared)
+            with self.assertRaisesRegex(ValueError, name):
+                mega_moe.register_prepared_fp4_strategy(
+                    name, fused_shared=not fused_shared
+                )
+            self.assertTrue(mega_moe.is_mega_moe_strategy(name))
+            self.assertTrue(mega_moe.is_fp4_mega_moe_strategy(name))
+            self.assertEqual(mega_moe.has_fused_shared_experts(name), fused_shared)
+            self.assertNotIn(name, mega_moe.MEGA_MOE_STRATEGIES)
+
+    def test_prepared_fp4_registration_rejects_builtin_fp8(self):
+        from rtp_llm.config import mega_moe
+
+        with self.assertRaisesRegex(ValueError, "mega_moe_fp8_se"):
+            mega_moe.register_prepared_fp4_strategy(
+                "mega_moe_fp8_se", fused_shared=True
+            )
+        self.assertFalse(mega_moe.is_fp4_mega_moe_strategy("mega_moe_fp8_se"))
+        self.assertTrue(mega_moe.has_fused_shared_experts("mega_moe_fp8_se"))
+
     def test_new_recipes_do_not_inspect_legacy_parallelism(self):
         for strategy_type in (
             cuda_strategies.CudaMegaMoeFp8Strategy,
@@ -429,7 +456,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
         self.assertEqual(config.local_expert_start, 27)
         self.assertEqual(config.local_expert_end, 36)
 
-    def test_fp8_fp4_strategy_rejects_redundant_experts(self):
+    def test_fp8_fp4_strategy_accepts_redundant_experts(self):
         config = SimpleNamespace(
             moe_strategy="mega_moe",
             moe_quant_method="FP8_FP4",
@@ -440,27 +467,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
 
         CudaMegaMoeStrategy.check_conditions(checker, config)
 
-        self.assertFalse(checker.all_passed())
-
-    def test_fp8_fp4_eplb_failure_explains_expert_counts(self):
-        config = SimpleNamespace(
-            moe_strategy="mega_moe",
-            moe_quant_method="FP8_FP4",
-            expert_num=64,
-            physical_expert_num=72,
-            has_redundant_experts=True,
-            ep_size=8,
-            world_size=8,
-            tp_size=1,
-        )
-
-        with self.assertRaises(ValueError) as cm:
-            StrategyRegistry().get_strategy(config)
-
-        message = str(cm.exception)
-        self.assertIn("do not support EPLB redundant experts", message)
-        self.assertIn("logical_experts=64", message)
-        self.assertIn("physical_experts=72", message)
+        self.assertTrue(checker.all_passed())
 
     def test_local_loop_rejects_non_sm100_device(self):
         config = SimpleNamespace(ep_size=1, moe_quant_method="FP8_FP4")
@@ -551,7 +558,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
 
         registry = MagicMock()
         registry.get_strategy.return_value = UnnamedStrategy()
-        config = SimpleNamespace(expert_num=8)
+        config = SimpleNamespace(expert_num=8, physical_expert_num=8)
         with patch.object(FusedMoeFactory, "_registry", registry), patch(
             "rtp_llm.models_py.modules.factory.fused_moe.factory.FusedMoe"
         ) as fused_moe:
@@ -562,6 +569,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
             "executor",
             expert_num=8,
             strategy_name="UnnamedStrategy",
+            eplb_layer=None,
         )
 
     def test_package_import_does_not_eagerly_import_deep_gemm(self):

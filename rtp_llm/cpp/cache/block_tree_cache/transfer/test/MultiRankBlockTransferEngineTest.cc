@@ -407,8 +407,8 @@ TEST(MultiRankDiskBytesTest, EvictionUsesEachRanksPhysicalStrideAndIndependentFi
             makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, payloads[rank])});
         auto group = makeTestGroupSet(0, topology, topology->groupTags(), {}, host, disk, true, payloads[rank]);
         for (size_t index = 0; index < block_count; ++index) {
-            const auto source = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-            const auto target = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT);
+            const auto source = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
+            const auto target = allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT);
             ASSERT_FALSE(isNullBlockIdx(source));
             ASSERT_FALSE(isNullBlockIdx(target));
             auto* data = static_cast<uint8_t*>(host->blockBuffer(source).addr);
@@ -1270,7 +1270,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastHostLoadCommitsDeviceResource)
     std::shared_ptr<FullGroupSet>  group        = makeBroadcastGroup("broadcast_host_load_success", host_pool);
     const BlockIdxType             device_block = prepareDeviceTarget(group);
     ASSERT_NE(device_block, NULL_BLOCK_IDX);
-    const BlockIdxType host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
 
     BlockTreeCacheConfig config;
@@ -1332,7 +1332,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastHostLoadFailureKeepsSourceReso
     std::shared_ptr<FullGroupSet>  group        = makeBroadcastGroup("broadcast_host_load_failure", host_pool);
     const BlockIdxType             device_block = prepareDeviceTarget(group);
     ASSERT_NE(device_block, NULL_BLOCK_IDX);
-    const BlockIdxType host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
 
     BlockTreeCacheConfig config;
@@ -1399,7 +1399,7 @@ TEST_F(MultiRankBlockTransferEngineTest, HostLoadRpcFailureFreezesOnlyTargetBefo
     auto       group     = makeBroadcastGroup("rpc_unknown_load", host_pool);
     const auto target    = prepareDeviceTarget(group);
     ASSERT_NE(target, NULL_BLOCK_IDX);
-    const auto source = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const auto source = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(source, NULL_BLOCK_IDX);
     auto                 device_pool = group->devicePools().front();
     BlockTreeCacheConfig config;
@@ -1520,7 +1520,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastDiskLoadUsesSingleDirectStage)
     std::shared_ptr<FullGroupSet>  group        = makeBroadcastGroup("broadcast_disk_load", host_pool, disk_pool);
     const BlockIdxType             device_block = prepareDeviceTarget(group);
     ASSERT_NE(device_block, NULL_BLOCK_IDX);
-    const BlockIdxType disk_block = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+    const BlockIdxType disk_block = allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::CACHE);
     ASSERT_NE(disk_block, NULL_BLOCK_IDX);
 
     BlockTreeCacheConfig config;
@@ -1582,7 +1582,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastEvictionSuccessCommitsTask) {
     std::shared_ptr<DiskBlockPool> disk_pool = makeDiskPool(256, 8, std::make_unique<MemoryDiskBlockIO>());
     std::shared_ptr<FullGroupSet>  full      = makeBroadcastGroup("broadcast_eviction_success", host_pool, disk_pool);
     initializeBroadcastGroups({full});
-    const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
 
     BlockTreeCacheConfig config;
@@ -1669,7 +1669,7 @@ TEST_F(MultiRankBlockTransferEngineTest, CacheShutdownWaitsForLateMultiRankEvict
         auto             disk_pool = makeDiskPool(256, kPoolSize, std::make_unique<MemoryDiskBlockIO>());
         auto             full      = makeBroadcastGroup("broadcast_eviction_late_shutdown", host_pool, disk_pool);
         initializeBroadcastGroups({full});
-        const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+        const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
         ASSERT_NE(host_block, NULL_BLOCK_IDX);
 
         BlockTreeCacheConfig config;
@@ -1855,7 +1855,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastBatchEvictionFailureOnOneRankR
     initializeBroadcastGroups({full});
     std::vector<BlockIdxType> host_blocks;
     for (size_t index = 0; index < 2; ++index) {
-        const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+        const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
         ASSERT_NE(host_block, NULL_BLOCK_IDX);
         host_blocks.push_back(host_block);
     }
@@ -2096,8 +2096,8 @@ static void mixedBroadcastLosesCompletion(bool through_dispatcher) {
     if (through_dispatcher) {
         // The coordinator now owns real target references on UNKNOWN. Use
         // allocated HOST destinations while the RPC service mocks the copies.
-        const auto first  = groups[0]->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
-        const auto second = groups[1]->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
+        const auto first  = allocateBlockForTest(*groups[0], Tier::HOST, BlockTreeRefType::EVICT);
+        const auto second = allocateBlockForTest(*groups[1], Tier::HOST, BlockTreeRefType::EVICT);
         ASSERT_NE(first, NULL_BLOCK_IDX);
         ASSERT_NE(second, NULL_BLOCK_IDX);
         task = TransferTask(

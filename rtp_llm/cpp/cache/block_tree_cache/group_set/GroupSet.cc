@@ -211,27 +211,11 @@ void GroupSet::unreferenceBlocks(const MultiNodeResource& resource, BlockTreeRef
         });
 }
 
-BlockIdxType GroupSet::allocateSingleBlock(Tier tier, BlockTreeRefType ref_type) {
-    auto blocks = allocateBlocks(1, tier, ref_type);
-    return blocks.has_value() ? blocks->front() : NULL_BLOCK_IDX;
-}
-
 IBlockPool* GroupSet::hostOrDiskPool(Tier tier) const {
     if (tier == Tier::HOST) {
         return host_pool_.get();
     }
     return tier == Tier::DISK ? disk_pool_.get() : nullptr;
-}
-
-std::optional<BlockIdList> GroupSet::allocateBlocks(size_t n, Tier tier, BlockTreeRefType ref_type) {
-    auto* pool = hostOrDiskPool(tier);
-    if (!pool)
-        return std::nullopt;
-    auto blocks = pool->malloc(n);
-    if (!blocks.has_value())
-        return std::nullopt;
-    pool->incTreeRef(*blocks, ref_type);
-    return blocks;
 }
 
 void GroupSet::unreferenceBlocks(Tier tier, const BlockIdList& blocks, BlockTreeRefType ref_type) const {

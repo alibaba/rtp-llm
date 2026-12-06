@@ -1,11 +1,12 @@
 #include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
 
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
 namespace rtp_llm {
 
-torch::Tensor TensorPbConvert::pbToTorch(const TensorPB& tensor_pb) {
+torch::Tensor TensorPbConvert::pbToTorch(const TensorPB& tensor_pb, bool pin_memory) {
     std::vector<int64_t> shape(tensor_pb.shape().begin(), tensor_pb.shape().end());
     const std::string*   payload      = nullptr;
     c10::ScalarType      scalar_type  = torch::kFloat32;
@@ -62,6 +63,11 @@ torch::Tensor TensorPbConvert::pbToTorch(const TensorPB& tensor_pb) {
         throw std::runtime_error("TensorPB payload size does not match shape and dtype.");
     }
 
+    if (pin_memory && expected_bytes > 0) {
+        auto output = torch::empty(shape, torch::TensorOptions().dtype(scalar_type).pinned_memory(true));
+        std::memcpy(output.data_ptr(), payload->data(), expected_bytes);
+        return output;
+    }
     void* data_ptr = const_cast<char*>(payload->data());
     return torch::from_blob(data_ptr, shape, torch::TensorOptions().dtype(scalar_type)).clone();
 }

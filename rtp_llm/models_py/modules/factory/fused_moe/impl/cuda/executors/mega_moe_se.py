@@ -250,7 +250,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
 
         args = (
             self.cfg.ep_size,
-            self.cfg.n_routed_experts,
+            self.cfg.physical_expert_num,
             self._mega_buf.num_max_tokens_per_rank,
             int(tokens),
             self.cfg.n_activated_experts,
@@ -267,7 +267,7 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
             self._block_m(tokens),
         )
 
-    def _run_kernel(self, y, tokens):
+    def _run_kernel(self, y, tokens, expert_load=None):
         import deep_gemm
 
         kwargs = (
@@ -279,6 +279,8 @@ class MegaMoeSEExecutor(MegaMoeExecutor):
                 )
             }
         )
+        if expert_load is not None:
+            kwargs["cumulative_local_expert_recv_stats"] = expert_load.expert_token_counts
         getattr(deep_gemm, self._kernel_name)(
             y,
             (self._mega_l1_w, self._mega_l1_sf),
@@ -298,22 +300,26 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
     """Adapter for the legacy fused kernel's separate shared-workspace ABI."""
 
     includes_shared_expert = True
-    _fp4_transform_name = "transform_weights_for_mega_moe_fused"
     _defer_jit_until_shared_weights = True
 
     @classmethod
     def check_conditions(cls, checker, config) -> None:
         super().check_conditions(checker, config)
         try:
-            import deep_gemm
+            from deep_gemm import (
+                transform_shared_expert_weights_for_mega_moe_fused,
+                transform_weights_for_mega_moe_fused,
+            )
         except ImportError:
             checker.check(False)
             return
+        checker.check(callable(transform_weights_for_mega_moe_fused))
+        checker.check(callable(transform_shared_expert_weights_for_mega_moe_fused))
 
-        checker.check(hasattr(deep_gemm, cls._fp4_transform_name))
-        checker.check(
-            hasattr(deep_gemm, "transform_shared_expert_weights_for_mega_moe_fused")
-        )
+    def _routed_transform(self):
+        import deep_gemm
+
+        return deep_gemm.transform_weights_for_mega_moe_fused
 
     def _allocate_mega_buffer(self):
         return get_or_create_mega_buf_fused(**self._buffer_kwargs())
@@ -374,7 +380,7 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
                 f"is smaller than input tokens={tokens}"
             )
 
-    def _run_kernel(self, y, tokens):
+    def _run_kernel(self, y, tokens, expert_load=None):
         import deep_gemm
 
         deep_gemm.fp8_fp4_mega_moe_fused(

@@ -54,6 +54,9 @@ public:
         return nullptr;
     }
     void         enqueue(GenerateStreamPtr&) override {}
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
     absl::Status stop() override {
         return absl::OkStatus();
     }

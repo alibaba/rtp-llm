@@ -61,6 +61,10 @@ class MlaFlashInferImplBase(MlaImplBase):
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
         self.create_params(attn_inputs)
 
+    @property
+    def mtp_positions(self) -> Optional[torch.Tensor]:
+        return self.fmha_params.positions_d if self.fmha_params is not None else None
+
     def create_params(self, attn_inputs: PyAttentionInputs):
         if self.fmha_impl is not None:
             self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()

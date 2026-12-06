@@ -46,6 +46,9 @@ GreedyOutput     sampleGreedy(const GreedyParams& params);
 torch::Tensor    sampleFromProbs(const torch::Tensor& probabilities);
 BeamSearchOutput sampleBeamSearch(BeamSearchParams params);
 void             rejectionSampling(const RejectionSamplingParams& params);
+bool             rejectionSamplingSupportsFinalize();
+void             markovSoftmaxStep(const MarkovSoftmaxStepParams& params);
+torch::Tensor    markovArgmaxStep(const MarkovArgmaxStepParams& params);
 void             mappingDraft2Target(const MappingDraft2TargetParams& params);
 void             multiMergeCopy(const MultiMergeCopyParams& params);
 }  // namespace rtp_llm
@@ -135,23 +138,33 @@ void runtimeSyncAndCheck() {
 // Events
 // ============================================================
 
+namespace {
+std::shared_ptr<torch::Event> allocateRuntimeEvent() {
 #if USING_CUDA
+    return std::make_shared<torch::Event>(torch::kCUDA);
+#else
+    return std::make_shared<torch::Event>(torch::kHIP);
+#endif
+}
+
+void recordRuntimeEvent(torch::Event& event) {
+#if USING_CUDA
+    event.record(at::cuda::getCurrentCUDAStream());
+#else
+    event.record(at::hip::getCurrentHIPStream(at::hip::current_device()));
+#endif
+}
+}  // namespace
 
 std::shared_ptr<torch::Event> runtimeCreateEvent() {
-    auto event = std::make_shared<torch::Event>(torch::kCUDA);
-    event->record(at::cuda::getCurrentCUDAStream());
+    auto event = allocateRuntimeEvent();
+    recordRuntimeEvent(*event);
     return event;
 }
 
-#else  // ROCm
-
-std::shared_ptr<torch::Event> runtimeCreateEvent() {
-    auto event = std::make_shared<torch::Event>(torch::kHIP);
-    event->record(at::hip::getCurrentHIPStream(at::hip::current_device()));
-    return event;
+std::shared_ptr<torch::Event> runtimeTryCreateEvent() {
+    return detail::tryCreateRecordedEvent(allocateRuntimeEvent, recordRuntimeEvent);
 }
-
-#endif  // USING_CUDA
 
 // ============================================================
 // CacheStore (cache_store passed explicitly from CacheStoreAsyncWriter)
@@ -668,7 +681,15 @@ void execMultiMergeCopy(const MultiMergeCopyParams& params) {
 // === Sample ops ===
 
 GreedyOutput execSampleGreedy(const GreedyParams& params) {
-    return sampleGreedy(params);
+    // Cropping padded vocabulary can leave strided rows. Penalty kernels
+    // consume dense rows, so normalize layout at the sampling boundary.
+    auto contiguous_params   = params;
+    contiguous_params.logits = params.logits.contiguous();
+    auto output              = sampleGreedy(contiguous_params);
+    if (!params.logits.is_contiguous() && !params.skip_logits_probs_restore) {
+        params.logits.copy_(contiguous_params.logits);
+    }
+    return output;
 }
 
 torch::Tensor execSampleFromProbs(const torch::Tensor& probabilities) {
@@ -681,6 +702,18 @@ BeamSearchOutput execSampleBeamSearch(BeamSearchParams params) {
 
 void execRejectionSampling(const RejectionSamplingParams& params) {
     rejectionSampling(params);
+}
+
+bool execRejectionSamplingSupportsFinalize() {
+    return rejectionSamplingSupportsFinalize();
+}
+
+void execMarkovSoftmaxStep(const MarkovSoftmaxStepParams& params) {
+    markovSoftmaxStep(params);
+}
+
+torch::Tensor execMarkovArgmaxStep(const MarkovArgmaxStepParams& params) {
+    return markovArgmaxStep(params);
 }
 
 void execMappingDraft2Target(const MappingDraft2TargetParams& params) {
@@ -780,8 +813,8 @@ std::unique_ptr<P2PWork> runP2PCallback(const torch::Tensor& tensor,
 }  // anonymous namespace
 
 void execBroadcast(const BroadcastParams& params) {
-    py::function           fn;
     py::gil_scoped_acquire gil;
+    py::function           fn;
     {
         std::lock_guard<std::mutex> lock(g_comm_mutex);
         if (g_broadcast_fn != nullptr) {
@@ -827,8 +860,8 @@ bool isCpuTpBroadcasterInitialized() {
 }
 
 AllReduceOutput execAllReduce(const AllReduceParams& params) {
-    py::function           fn;
     py::gil_scoped_acquire gil;
+    py::function           fn;
     {
         std::lock_guard<std::mutex> lock(g_comm_mutex);
         if (g_allreduce_fn != nullptr) {
@@ -910,21 +943,6 @@ void initRuntime(size_t device_id) {
     });
 
     RTP_LLM_LOG_INFO("init devices done");
-}
-
-// === MOE / EPLB ===
-
-OverallExpertStats execCreateMoeExpertStates(const ExpertStatsParams& params) {
-    OverallExpertStats states;
-    states.layer_num               = params.layer_num;
-    states.ep_size                 = params.ep_size;
-    states.log_exp_num             = params.log_exp_num;
-    states.phy_exp_num             = params.phy_exp_num;
-    states.stats_buf.log_stats_buf = torch::zeros({(int64_t)params.layer_num, (int64_t)params.log_exp_num},
-                                                  torch::TensorOptions(torch::kInt32).device(torch::kCUDA));
-    states.stats_buf.gpu_loads_buf = torch::zeros({(int64_t)params.layer_num, (int64_t)params.ep_size},
-                                                  torch::TensorOptions(torch::kInt32).device(torch::kCUDA));
-    return states;
 }
 
 // ============================================================

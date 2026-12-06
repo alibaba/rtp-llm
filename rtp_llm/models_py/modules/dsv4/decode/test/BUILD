@@ -2,6 +2,11 @@ py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
 
+_CUDA13_X86 = select({
+    "@//:using_cuda13_x86": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
 py_test(
     name = "decode_attn_metadata_test",
     srcs = ["decode_attn_metadata_test.py"],
@@ -9,6 +14,7 @@ py_test(
     tags = [
         "open_skip",
     ],
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -16,13 +22,9 @@ py_test(
     srcs = ["indexer_decode_test.py"],
     deps = py_test_deps,
     tags = [
-        "SM100_ARM_CU13",
         "open_skip",
     ],
-    exec_properties = {
-        "gpu": "SM100_ARM_CU13",
-        "gpu_count": "1",
-    },
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -32,6 +34,7 @@ py_test(
     tags = [
         "open_skip",
     ],
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -39,13 +42,9 @@ py_test(
     srcs = ["decode_metadata_in_place_test.py"],
     deps = py_test_deps,
     tags = [
-        "SM100_ARM_CU13",
         "open_skip",
     ],
-    exec_properties = {
-        "gpu": "SM100_ARM_CU13",
-        "gpu_count": "1",
-    },
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -53,13 +52,9 @@ py_test(
     srcs = ["decode_fmha_impl_test.py"],
     deps = py_test_deps,
     tags = [
-        "SM100_ARM_CU13",
         "open_skip",
     ],
-    exec_properties = {
-        "gpu": "SM100_ARM_CU13",
-        "gpu_count": "1",
-    },
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -67,13 +62,9 @@ py_test(
     srcs = ["fp8_kv_quant_decode_test.py"],
     deps = py_test_deps,
     tags = [
-        "SM100_ARM_CU13",
         "open_skip",
     ],
-    exec_properties = {
-        "gpu": "SM100_ARM_CU13",
-        "gpu_count": "1",
-    },
+    target_compatible_with = _CUDA13_X86,
 )
 
 py_test(
@@ -81,11 +72,7 @@ py_test(
     srcs = ["fp8_sparse_attn_decode_test.py"],
     deps = py_test_deps,
     tags = [
-        "SM100_ARM_CU13",
         "open_skip",
     ],
-    exec_properties = {
-        "gpu": "SM100_ARM_CU13",
-        "gpu_count": "1",
-    },
+    target_compatible_with = _CUDA13_X86,
 )

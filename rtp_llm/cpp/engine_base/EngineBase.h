@@ -10,10 +10,10 @@
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/cache/Types.h"
-#include "rtp_llm/cpp/config/EplbConfig.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/NormalCacheStore.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
 
 namespace rtp_llm {
 
@@ -61,7 +61,14 @@ public:
 
     virtual std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input);
 
+    // Construction prepares model state; the owner starts computation after runtime setup.
+    virtual absl::Status startLoop() = 0;
+
     virtual absl::Status stop() = 0;
+
+    virtual ErrorInfo checkHealth() const {
+        return ErrorInfo::OkStatus();
+    }
 
     virtual absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                                      preRunMode                            mode) = 0;
@@ -93,10 +100,8 @@ public:
         return false;
     }
 
-    virtual bool updateEplbConfig(const EPLBConfig& config) {
-        return false;
-    }
-    virtual void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) {}
+    virtual void
+    startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps, bool profile_light = false) {}
 
     std::shared_ptr<KVCacheManager> getCacheManager() const;
 

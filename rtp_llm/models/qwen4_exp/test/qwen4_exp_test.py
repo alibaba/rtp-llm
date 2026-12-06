@@ -41,6 +41,7 @@ from rtp_llm.ops import (
     ParallelismConfig,
     RoleType,
     RopeStyle,
+    TaskType,
 )
 from rtp_llm.utils.model_weight import W
 
@@ -211,6 +212,29 @@ class Qwen4ExpTest(unittest.TestCase):
             with mock.patch.object(Qwen35Moe, "load", return_value="loaded") as parent:
                 self.assertEqual(model.load(skip_python_model=True), "loaded")
             parent.assert_called_once_with(skip_python_model=True)
+
+    def test_pp_load_admits_multimodal_decode(self):
+        config = Qwen4Exp._create_config_from_json(
+            self._temp_dir.name,
+            {**self._config(), "language_model_only": False},
+        )
+        model = self._loaded_model(
+            task_type=TaskType.LANGUAGE_MODEL,
+            mm_model_config=config.mm_model_config,
+        )
+        model.parallelism_config.pp_size = 2
+        model.parallelism_config.role_type = RoleType.DECODE
+        model.hw_kernel_config = SimpleNamespace(enable_cuda_graph=False)
+        with (
+            mock.patch.object(model, "_init_custom_module", return_value=None),
+            mock.patch.object(
+                model,
+                "create_model_loader",
+                side_effect=RuntimeError("reached weight loader"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "reached weight loader"),
+        ):
+            model.load()
 
     def test_full_checkpoint_owns_all_side_regions(self):
         self.assertEqual(len(self.config.kv_cache_spec_descs), self.config.num_layers)
@@ -545,10 +569,10 @@ class Qwen4ExpTest(unittest.TestCase):
             )
             self.assertEqual(layer_type, expected, f"layer {idx}")
 
-    def _weight(self):
+    def _weight(self, parallelism_config=None):
         weight = Qwen4ExpWeight(
             model_config=self.config,
-            parallelism_config=ParallelismConfig(),
+            parallelism_config=parallelism_config or ParallelismConfig(),
             hw_kernel_config=HWKernelConfig(),
             kv_cache_config=KVCacheConfig(),
         )
@@ -602,6 +626,18 @@ class Qwen4ExpTest(unittest.TestCase):
                     "block_inject_weight.weight",
                 ):
                     self.assertIn(prefix + suffix, layer_keys)
+
+        parallelism = ParallelismConfig()
+        parallelism.pp_size = parallelism.world_size = 2
+        parallelism.pp_stage_layer_counts = [23, 25]
+        for pp_rank, expected_keys in (
+            (0, {"lm_head.weight", "model.language_model.embed_tokens.weight"}),
+            (1, global_keys),
+        ):
+            with self.subTest(pp_rank=pp_rank):
+                parallelism.pp_rank = parallelism.world_rank = pp_rank
+                stage_weights = self._weight(parallelism)._create_global_weights()
+                self.assertEqual(_ckpt_keys(stage_weights), expected_keys)
 
     def test_no_layer_norm_keys_are_requested(self):
         info = self._weight()._get_weight_info()

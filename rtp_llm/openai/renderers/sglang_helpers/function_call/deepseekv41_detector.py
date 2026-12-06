@@ -9,21 +9,11 @@ from rtp_llm.openai.renderers.sglang_helpers.function_call.deepseekv4_detector i
 
 class DeepSeekV41Detector(DeepSeekV4Detector):
     def __init__(self, encoding_module=None, thinking_mode: str = "chat"):
-        super().__init__(encoding_module, thinking_mode)
         prefix = "\uff5cDSML\uff5c "
+        super().__init__(encoding_module, thinking_mode, dsml_prefix=prefix)
         self.bot_token = f"<{prefix}calls>"
         self.eot_token = f"</{prefix}calls>"
-        self.invoke_token = f"<{prefix}invoke"
-        self.invoke_end_token = f"</{prefix}invoke>"
-        self.parameter_regex = rf'<{prefix}parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>(.*?)</{prefix}parameter>'
-        self.partial_parameter_regex = (
-            rf'<{prefix}parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>(.*)$'
-        )
         self.function_calls_regex = rf"<{prefix}calls>(.*?)</{prefix}calls>"
-        self.invoke_regex = (
-            rf'<{prefix}invoke\s+name="([^"]+)"\s*>(.*?)(</{prefix}invoke>|$)'
-        )
-        self.prefix_parameter_end_call = ["</", "\uff5cDSML\uff5c ", "parameter"]
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text or self.invoke_token in text
