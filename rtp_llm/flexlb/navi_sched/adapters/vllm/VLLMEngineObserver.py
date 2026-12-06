@@ -6912,7 +6912,6 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     delta = cache_state.apply(event_type, group_id, block_hashes)
                 self._cache_lifecycle_sequences[cache_key_type] += 1
                 sequence = self._cache_lifecycle_sequences[cache_key_type]
-                event_time_us = time.time_ns() // 1000
                 alias_delta = None
                 if cache_key_type == 0:
                     alias_delta = self._media_cache_map.update(
@@ -6929,30 +6928,35 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                         ),
                         cleared=event_type == "cleared",
                     )
-                cause_batch_id, cause_schedule_batch_id = self._cause_batch_ids(
-                    cause_request_id
-                )
-                audit = {
-                    "event_time_us": event_time_us,
-                    "sequence": sequence,
-                    "cache_key_type": cache_key_type,
-                    "event_type": event_type,
-                    "group_id": group_id,
-                    "cause": cause,
-                    "cause_request_id": cause_request_id,
-                    "cause_batch_id": cause_batch_id,
-                    "cause_schedule_batch_id": cause_schedule_batch_id,
-                    "event_hashes": self._wire_event_hashes(group_id, block_hashes),
-                    "added": self._wire_hashes(delta.added),
-                    "removed": self._wire_hashes(delta.removed),
-                    "added_full_ready": self._wire_hashes(delta.added_full_ready),
-                    "removed_full_ready": self._wire_hashes(delta.removed_full_ready),
-                    "added_tail_ready": self._wire_hashes(delta.added_tail_ready),
-                    "removed_tail_ready": self._wire_hashes(delta.removed_tail_ready),
-                }
-                self._bridge.log_cache_lifecycle_audit(
-                    json.dumps(audit, separators=(",", ":"), sort_keys=True)
-                )
+                # Audit serialization is diagnostic work, not cache publication.
+                if self._engine_stage_audit_enabled:
+                    try:
+                        cause_batch_id, cause_schedule_batch_id = self._cause_batch_ids(
+                            cause_request_id
+                        )
+                        audit = {
+                            "event_time_us": time.time_ns() // 1000,
+                            "sequence": sequence,
+                            "cache_key_type": cache_key_type,
+                            "event_type": event_type,
+                            "group_id": group_id,
+                            "cause": cause,
+                            "cause_request_id": cause_request_id,
+                            "cause_batch_id": cause_batch_id,
+                            "cause_schedule_batch_id": cause_schedule_batch_id,
+                            "event_hashes": self._wire_event_hashes(group_id, block_hashes),
+                            "added": self._wire_hashes(delta.added),
+                            "removed": self._wire_hashes(delta.removed),
+                            "added_full_ready": self._wire_hashes(delta.added_full_ready),
+                            "removed_full_ready": self._wire_hashes(delta.removed_full_ready),
+                            "added_tail_ready": self._wire_hashes(delta.added_tail_ready),
+                            "removed_tail_ready": self._wire_hashes(delta.removed_tail_ready),
+                        }
+                        self._bridge.log_cache_lifecycle_audit(
+                            json.dumps(audit, separators=(",", ":"), sort_keys=True)
+                        )
+                    except Exception:
+                        logger.exception("failed to audit vLLM block lifecycle event")
                 self._report_cache_delta(delta, alias_delta, cache_key_type)
             except Exception:
                 logger.exception("failed to process vLLM block lifecycle event")
