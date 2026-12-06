@@ -7,11 +7,14 @@ import shutil
 import subprocess
 import tempfile
 
-from .bundles import ARTIFACTS, BUNDLE_ROOT, config_digest, runtime_target
-
-MODEL_CONFIG = (
-    Path(__file__).with_name("configs") / "qwen38_flash_next_ptpc_fp8" / "config.json"
+from .bundles import (
+    ARTIFACTS,
+    BUNDLE_ROOT,
+    RELEASE_MODEL_CONFIG,
+    runtime_target,
+    vision_graph_digest,
 )
+
 BUNDLE_NAME = "qwen38_flash_next_mi308x"
 
 
@@ -27,10 +30,11 @@ def write_manifest(directory, model_config, device):
     ):
         raise ValueError("The dynamic ViT graph does not match its weight manifest")
     record = {
-        "model_types": ["qwen4_exp", "atom_qwen4_exp"],
         "embedding_class": "atom.plugin.rtpllm.models.qwen4_exp_vision_impl.Qwen4ExpImageEmbedding",
         "tower_class": "atom.models.qwen3_5_vl.Qwen3VisionTransformer",
-        "checkpoint_config_sha256": config_digest(model_config),
+        "vision_graph_sha256": vision_graph_digest(
+            json.loads(Path(model_config).read_text())
+        ),
         "dtype": "torch.bfloat16",
         "target": runtime_target(device),
         "sha256": hashes,
@@ -49,7 +53,7 @@ def main():
     if args.install:
         if args.model_config is not None or args.output is not None:
             parser.error("--install cannot be combined with --model-config or --output")
-        args.model_config = MODEL_CONFIG
+        args.model_config = RELEASE_MODEL_CONFIG
         args.output = BUNDLE_ROOT / BUNDLE_NAME
     elif args.model_config is None or args.output is None:
         parser.error("provide --install or both --model-config and --output")

@@ -96,6 +96,12 @@ py_test(
 )
 
 py_test(
+    name = "native_vit_bundle_test",
+    srcs = ["native_vit_bundle_test.py"],
+    deps = ["//rtp_llm:multimodal"],
+)
+
+py_test(
     name = "qwen35_prefix_detection_test",
     srcs = [
         "qwen35_prefix_detection_test.py",

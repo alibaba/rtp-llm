@@ -97,9 +97,13 @@ ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
 
 An MI308X ROCm deployment can include the external-weight, dynamic image
 graph, runner bridge and preprocessing extension for Qwen3.8-Flash-Next-PTPC-FP8.
-The worker matches the checkpoint configuration, ATOM tower
-class, dtype, GPU target and framework build versions. A matching deployment
-needs no artifact paths, compiler or writable Torch extension cache for ViT.
+The worker matches the vision graph configuration, ATOM embedding and tower
+classes, dtype, GPU target, and framework build versions. The vision signature
+includes the LayerNorm epsilon that ATOM reads from `text_config`. Compatible
+checkpoints share the compiled graph and bind their own ViT weights at runtime.
+Legacy manifests use the same compatibility check once their original config
+digest matches the packaged reference configuration. A matching deployment needs
+no artifact paths, compiler or writable Torch extension cache for ViT.
 With no stream count configured it uses one native lane. Set
 `--vit_cpp_streams 4` for four lanes, or `--vit_cpp_streams 0` for the standard
 scheduler. Without a matching bundle the default is the standard scheduler.

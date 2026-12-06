@@ -12,13 +12,15 @@ import torch
 from torch.export.graph_signature import InputKind
 from atom.models.qwen3_5_vl import Qwen3VisionTransformer
 
+from .bundles import vision_norm_eps
+
 
 def _new_tower(config_path):
     config = json.loads(config_path.read_text())
     with torch.device("meta"):
         return Qwen3VisionTransformer(
             SimpleNamespace(**config["vision_config"]),
-            norm_eps=config["text_config"]["rms_norm_eps"],
+            norm_eps=vision_norm_eps(config),
         )
 
 
