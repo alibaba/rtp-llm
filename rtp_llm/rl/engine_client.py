@@ -472,6 +472,8 @@ class RlEngineClient:
         if requested_logprobs not in (1, True):
             raise ValueError("RTP RL rollout requires selected-token logprobs")
         seed = params.pop("seed", params.pop("random_seed", None))
+        ignore_eos = bool(params.pop("ignore_eos", False))
+        min_new_tokens = int(params.pop("min_new_tokens", 0))
         reuse_cache = bool(params.pop("reuse_cache", True))
         return_routed_experts = bool(
             params.pop("return_routed_experts", self.enable_return_routed_experts)
@@ -502,17 +504,19 @@ class RlEngineClient:
 
         native_params = TokenSamplingParams(
             max_new_tokens=budget,
+            min_new_tokens=min(min_new_tokens, budget),
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             seed=seed,
+            ignore_eos=ignore_eos,
             logprobs=True,
             logprobs_mode="raw_logprobs",
             require_raw_logprobs=True,
             return_routed_experts=return_routed_experts,
             reuse_cache=reuse_cache,
             enable_device_cache=reuse_cache,
-            stop_token_ids=tuple(sorted(client.eos_token_ids)),
+            stop_token_ids=() if ignore_eos else tuple(sorted(client.eos_token_ids)),
         )
         native_request_id = uuid.uuid4().int & ((1 << 63) - 1)
         prompt_tokens = len(prompt_ids)
