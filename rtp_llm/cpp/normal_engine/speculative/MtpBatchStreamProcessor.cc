@@ -650,6 +650,17 @@ torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape, 
     return torch::empty(shape, options);
 }
 
+torch::Tensor uploadHandoffInput(const torch::Tensor& tensor) {
+#if USING_CUDA || USING_ROCM
+    if (tensor.defined() && tensor.device().is_cpu()) {
+        RTP_LLM_PROFILE_SCOPE("mtp.upload_handoff_input");
+        // First-round MTP inputs are copied and consumed on the execution stream.
+        return tensor.to(torch::kCUDA, /*non_blocking=*/tensor.is_pinned());
+    }
+#endif
+    return tensor;
+}
+
 torch::Tensor lastColumnAsFlat(const torch::Tensor& tensor) {
     const int64_t last_col = tensor.size(-1) - 1;
     return tensor.select(-1, last_col).reshape({-1});
@@ -2610,7 +2621,11 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
 
 void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const {
     RTP_LLM_PROFILE_SCOPE("normal_engine.mtp_batch_stream_processor.gather_hidden_states");
-    auto            all_streams = stream_groups.allStreams();
+    const auto& all_streams = stream_groups.allStreams();
+    if (all_streams.empty()) {
+        model_input.last_hidden_states = torch::Tensor();
+        return;
+    }
     c10::ScalarType dtype       = c10::ScalarType::Undefined;
     size_t          hidden_size = 0;
 
@@ -2622,12 +2637,14 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
         if (dev.defined()) {
             return dev;
         }
-        return stream->getSPOutputBuffer()->hidden_states;
+        return uploadHandoffInput(stream->getSPOutputBuffer()->hidden_states);
     };
 
+    std::vector<torch::Tensor> hidden_sources;
+    hidden_sources.reserve(all_streams.size());
     size_t all_hidden_tokens_num = 0;
-    for (auto& stream : all_streams) {
-        const auto& hidden_states = pick_hidden_states(stream);
+    for (const auto& stream : all_streams) {
+        auto hidden_states = pick_hidden_states(stream);
         RTP_LLM_CHECK(hidden_states.defined());
         RTP_LLM_CHECK(hidden_states.dim() == 2);
         if (dtype == c10::ScalarType::Undefined) {
@@ -2641,23 +2658,20 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             RTP_LLM_CHECK(hidden_size == (size_t)hidden_states.size(1));
         }
         all_hidden_tokens_num += hidden_states.size(0);
+        hidden_sources.push_back(std::move(hidden_states));
     }
 
     // copy hidden
     torch::Tensor all_hidden_states;
-    if (all_streams.size() == 0) {
-        model_input.last_hidden_states = torch::Tensor();
-        return;
-    } else if (all_streams.size() == 1) {
-        all_hidden_states = pick_hidden_states(all_streams.front());
+    if (hidden_sources.size() == 1) {
+        all_hidden_states = std::move(hidden_sources.front());
     } else {
         RTP_LLM_PROFILE_SCOPE("normal_engine.mtp_batch_stream_processor.gather_hidden_states.fused_copy");
         all_hidden_states = torch::empty({(int64_t)all_hidden_tokens_num, (int64_t)hidden_size},
                                          torch::TensorOptions().dtype(dtype).device(torch::kCUDA));
 
         bool all_sources_fused_copy_ready = true;
-        for (auto& stream : all_streams) {
-            const auto& hidden_states = pick_hidden_states(stream);
+        for (const auto& hidden_states : hidden_sources) {
             if (!hidden_states.is_cuda() || !hidden_states.is_contiguous()) {
                 all_sources_fused_copy_ready = false;
                 break;
@@ -2678,8 +2692,7 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             // Do not use execMultiMergeCopy here: its thrust::device_vector
             // metadata staging creates H2D work on this hot path. fusedCopy
             // passes copy metadata as kernel params and can be chunked.
-            for (auto& stream : all_streams) {
-                const auto& hidden_states    = pick_hidden_states(stream);
+            for (const auto& hidden_states : hidden_sources) {
                 size_t      hidden_copy_size = hidden_states.nbytes();
                 if (params.num_copies == MAX_FUSED_D2D_COPIES) {
                     flush_fused_copy();
@@ -2690,8 +2703,7 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             flush_fused_copy();
         } else {
             size_t index = 0;
-            for (auto& stream : all_streams) {
-                const auto& hidden_states = pick_hidden_states(stream);
+            for (const auto& hidden_states : hidden_sources) {
                 auto        hidden_num    = hidden_states.size(0);
                 all_hidden_states.narrow(0, index, hidden_num).copy_(hidden_states);
                 index += hidden_num;

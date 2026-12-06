@@ -948,7 +948,14 @@ public:
     spec::FastTopKSamplerOutput forward(const torch::Tensor& logits, int top_k = 1) override {
         ++forward_count_;
         checkInputs(logits);
-        return output_holder.get();
+        auto output = output_holder.get();
+#if USING_CUDA || USING_ROCM
+        // Production FastTopKSampler returns device-resident probabilities.
+        if (output.all_probs.defined() && output.all_probs.is_cpu()) {
+            output.all_probs = output.all_probs.to(torch::kCUDA);
+        }
+#endif
+        return output;
     }
 
     size_t forwardCount() const {
