@@ -4172,32 +4172,77 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         reservation = publisher.reserve(42, 2).reservation
         self.assertIsNotNone(reservation)
         producer = torch.cuda.Stream()
-        with torch.cuda.stream(producer):
+        store = _FakeEagleMooncakeStore.instances[-1]
+        put = store.put_batch
+        caller_released = threading.Event()
+        consumed_on = []
+        live_at_put = []
+
+        def observe_put(**kwargs):
+            if not caller_released.wait(10):
+                raise RuntimeError("caller did not release capture sources")
+            live_at_put.extend(not torch.UntypedStorage._expired(ref) for ref in source_refs)
+            consumed_on.append(torch.cuda.current_stream())
+            return put(**kwargs)
+
+        with patch.object(store, "put_batch", observe_put), torch.cuda.stream(producer):
             # Real GPU work and a D2H copy precede the publisher's producer event.
             packed = torch.arange(6, dtype=torch.float16, device="cuda").reshape(2, 3)
             lengths = torch.empty(1, dtype=torch.int32, pin_memory=True)
             lengths.copy_(
                 torch.tensor([2], dtype=torch.int32, device="cuda"), non_blocking=True
             )
+            ids = torch.tensor([7, 8], dtype=torch.int32, device="cuda")
+            source_refs = [t.untyped_storage()._weak_ref() for t in (packed, ids, lengths)]
+            for ref in source_refs:
+                self.addCleanup(torch.UntypedStorage._free_weak_ref, ref)
             self.assertTrue(
                 publisher.submit(
                     packed,
-                    torch.tensor([7, 8]),
+                    ids,
                     lengths,
                     torch.tensor([42]),
                     2,
                     "async lengths",
                 )
             )
-        del packed, lengths
-        gc.collect()
-        self.assertTrue(publisher.drain())
-        store = _FakeEagleMooncakeStore.instances[-1]
+            del packed, ids, lengths
+            caller_released.set()
+            self.assertTrue(publisher.drain())
+        self.assertEqual(live_at_put, [True, True, True])
+        self.assertTrue(all(torch.UntypedStorage._expired(ref) for ref in source_refs))
+        self.assertEqual(len(consumed_on), 1)
+        self.assertNotEqual(consumed_on[0], producer)
         self.assertEqual(len(store.puts), 1)
         self.assertEqual(store.puts[0]["hidden_states"].tolist(), [[0, 1], [3, 4]])
         self.assertEqual(store.puts[0]["last_hidden_states"].tolist(), [[2], [5]])
         self.assertEqual(store.puts[0]["input_ids"].tolist(), [7, 8])
         self.assertEqual(publisher.inflight_samples, 1)
+        self.consumeCapture(publisher)
+
+    def test_capture_cpu_payload_waits_for_async_pinned_lengths(self) -> None:
+        publisher = self.capturePublisher()
+        self.addCleanup(publisher.close)
+        reservation = publisher.reserve(42, 2).reservation
+        self.assertIsNotNone(reservation)
+        packed = torch.arange(6, dtype=torch.float16).reshape(2, 3)
+        ids = torch.tensor([7, 8])
+        requests = torch.tensor([42])
+        lengths = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        # The CPU payload carries no device index; the test publisher is configured for device 0.
+        device = 1 if torch.cuda.device_count() > 1 else 0
+        with torch.cuda.device(device):
+            copy_stream, submit_stream = torch.cuda.Stream(), torch.cuda.Stream()
+            with torch.cuda.stream(copy_stream):
+                source = torch.full((1,), 2, dtype=torch.int32, device="cuda")
+                torch.cuda._sleep(100_000_000)
+                lengths.copy_(source, non_blocking=True)
+            with torch.cuda.stream(submit_stream):
+                submit_stream.wait_stream(copy_stream)
+                self.assertTrue(publisher.submit(packed, ids, lengths, requests, 2, "CPU payload"))
+        self.assertTrue(publisher.drain())
+        puts = _FakeEagleMooncakeStore.instances[-1].puts
+        self.assertEqual([item["input_ids"].tolist() for item in puts], [[7, 8]])
         self.consumeCapture(publisher)
 
     def test_capture_error_field_keeps_canonical_lm_head_response(self) -> None:
@@ -4472,7 +4517,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
 
         class UnformattableDistError(torch.distributed.DistError):
             def __str__(self):
-                fatal_before_format.append(publisher.fatal)
+                fatal_before_format.append(publisher.fatal_state)
                 raise ValueError("diagnostic formatting failed")
 
         original_flush = _FakeEagleMooncakeStore.flush
@@ -4490,6 +4535,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         self.addCleanup(torch.UntypedStorage._free_weak_ref, storage_ref)
         with patch.object(_FakeEagleMooncakeStore, "flush", fatal_completion):
             try:
+                self.assertEqual(publisher.fatal_state, (False, ""))
                 reservation = publisher.reserve(1, 1).reservation
                 self.assertIsNotNone(reservation)
                 self.assertTrue(
@@ -4504,8 +4550,9 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 )
                 del packed
                 self.assertTrue(publisher.drain())
-                self.assertTrue(publisher.fatal)
-                self.assertEqual(fatal_before_format, [True])
+                final_state = (True, "unable to format asynchronous publisher error")
+                self.assertEqual(fatal_before_format, [(True, "capture failed")])
+                self.assertEqual(publisher.fatal_state, final_state)
                 self.assertIn("unable to format asynchronous publisher error", publisher.diagnostic)
                 diagnostic = publisher.diagnostic
                 self.assertEqual(store.put_attempts, 1)
@@ -4518,7 +4565,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 self.assertEqual(publisher.inflight_bytes, 48)
             finally:
                 publisher.close()
-        self.assertTrue(publisher.fatal)
+        self.assertEqual(publisher.fatal_state, final_state)
         self.assertEqual(publisher.diagnostic, diagnostic)
         self.assertEqual(store.call_sequence, calls)
         self.assertEqual(store.keys, keys)
@@ -4628,6 +4675,51 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     failure=1,
                     store_failure=1,
                 )
+
+    def test_capture_task_tls_finalizer_can_read_quota(self) -> None:
+        # A self-deadlock in the C++ mutex holds the GIL, so a Python thread
+        # timeout inside the same interpreter cannot bound this regression.
+        child_flag = "RTP_TEST_CAPTURE_TLS_FINALIZER_CHILD"
+        if child_flag not in os.environ:
+            child = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), f"{type(self).__name__}.{self._testMethodName}"],
+                env={**os.environ, child_flag: "1", "PYTHONPATH": os.pathsep.join(sys.path)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+            return
+
+        from torch.overrides import TorchFunctionMode
+
+        for during_close in (False, True):
+            with self.subTest(during_close=during_close):
+                publisher = self.capturePublisher(poll_interval_ms=60000)
+                self.addCleanup(publisher.close)
+                observed = []
+
+                class InspectQuota(TorchFunctionMode):
+                    def __torch_function__(self, func, types, args=(), kwargs=None):
+                        return func(*args, **(kwargs or {}))
+
+                    def __del__(self):
+                        observed.append((publisher.inflight_samples, publisher.inflight_bytes))
+
+                with InspectQuota():
+                    self.submitCapture(publisher)
+                # Only the published task's captured TLS still owns the object.
+                self.assertEqual(observed, [])
+                self.assertEqual(publisher.inflight_samples, 1)
+                if during_close:
+                    # Make keys disappear only in the post-join flush so it is
+                    # the shutdown thread, not the last worker poll, that retires them.
+                    store = _FakeEagleMooncakeStore.instances[-1]
+                    with patch.object(store, "flush", side_effect=store.consume):
+                        publisher.close()
+                else:
+                    self.consumeCapture(publisher)
+                self.assertEqual(observed, [(0, 0)])
 
     def test_capture_concurrent_close_does_not_hold_gil_while_joining(self) -> None:
         entered = threading.Event()

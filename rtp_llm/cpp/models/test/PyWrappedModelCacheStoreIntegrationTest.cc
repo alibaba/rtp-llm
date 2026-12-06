@@ -2245,6 +2245,10 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
         .def_property_readonly("inflight_samples", &Publisher::inflightSamples)
         .def_property_readonly("inflight_bytes", &Publisher::inflightBytes)
         .def_property_readonly("diagnostic", &Publisher::diagnostic)
+        .def_property_readonly("fatal_state", [](const Publisher& publisher) {
+            const auto state = publisher.fatalState();
+            return py::make_tuple(state.failed, state.message);
+        })
         .def_property_readonly("fatal", [](const Publisher& publisher) { return publisher.fatalState().failed; });
     py::class_<rtp_llm::test::CaptureAtenProbe>(m, "CaptureAtenProbe")
         .def(py::init<>())

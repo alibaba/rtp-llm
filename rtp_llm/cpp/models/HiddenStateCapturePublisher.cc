@@ -635,10 +635,18 @@ HiddenStateCaptureStats HiddenStateCapturePublisher::stats() const {
 }
 
 HiddenStateCaptureFatalState HiddenStateCapturePublisher::fatalState() const {
+    if (!fatal_failed_.load(std::memory_order_acquire)) {
+        return {};
+    }
     std::lock_guard<std::mutex> lock(error_mutex_);
-    auto                        state = fatal_state_;
-    state.failed                      = fatal_failed_.load(std::memory_order_acquire);
-    return state;
+    if (!fatal_message_.empty()) {
+        try {
+            return {true, fatal_message_};
+        } catch (const std::bad_alloc&) {
+            // A detailed snapshot is best-effort even if latching its text succeeded.
+        }
+    }
+    return {true, fatal_fallback_};
 }
 
 std::string HiddenStateCapturePublisher::diagnostic() const {
@@ -663,14 +671,13 @@ void HiddenStateCapturePublisher::latchFatal(const char* error_message) noexcept
     // original failure is an allocator failure. Diagnostics are best-effort.
     capture_enabled_.store(false, std::memory_order_release);
     fatal_failed_.store(true, std::memory_order_release);
-    if (!error_message) {
+    if (!error_message || !*error_message) {
         return;  // Latch before formatting; the first diagnostic is filled in afterwards.
     }
     try {
         std::lock_guard<std::mutex> lock(error_mutex_);
-        if (!fatal_state_.failed) {
-            fatal_state_.message = error_message;
-            fatal_state_.failed  = true;
+        if (fatal_message_.empty()) {
+            fatal_message_ = error_message;
         }
     } catch (...) {}
 }
@@ -811,7 +818,7 @@ bool HiddenStateCapturePublisher::observeAsyncErrors(FailureStage failure_stage,
         }
     }
     if (!py::isinstance<py::list>(result)) {
-        throw std::runtime_error("EagleMooncakeStore.take_async_errors() must return a list");
+        throw std::runtime_error("take_async_errors() must return a list");
     }
 
     const auto errors = result.cast<py::list>();
@@ -878,7 +885,7 @@ bool HiddenStateCapturePublisher::completeFailure(const std::string& error_messa
     }
     // Latch before diagnostics/metrics allocate, especially on allocator failure.
     if (failure_disposition == FailureDisposition::FATAL) {
-        latchFatal(error_message.empty() ? "TorchSpec hidden-state publisher failed" : error_message.c_str());
+        latchFatal(error_message.c_str());
     }
 
     recordFailure(failure_stage, failure_disposition);
@@ -1709,19 +1716,24 @@ bool HiddenStateCapturePublisher::trySubmit(torch::Tensor        packed_hidden_s
             return false;
         }
 #if USING_CUDA || USING_ROCM
-        if (!task->packed.device().is_cpu()) {
+        if (!task->packed.device().is_cpu() || pinned_lengths) {
             phase = SubmitPhase::PRODUCER_EVENT;
-            c10::DeviceGuard            guard(task->packed.device());
-            c10::impl::VirtualGuardImpl impl(task->packed.device().type());
-            task->producer_stream = impl.getStream(task->packed.device());
-            task->ready           = runtimeTryCreateEvent();
+            c10::OptionalDeviceGuard guard;
+            if (!task->packed.device().is_cpu()) {
+                guard.reset_device(task->packed.device());
+                c10::impl::VirtualGuardImpl impl(task->packed.device().type());
+                task->producer_stream = impl.getStream(task->packed.device());
+            }
+            // Pinned lengths can have a D2H pending on the submitter's current
+            // stream even when all store payloads are on CPU.
+            task->ready = runtimeTryCreateEvent();
             if (!task->ready) {
                 return false;
             }
             phase = SubmitPhase::OTHER;
         }
 #else
-        if (!task->packed.device().is_cpu()) {
+        if (!task->packed.device().is_cpu() || pinned_lengths) {
             return false;
         }
 #endif
@@ -1954,9 +1966,13 @@ bool HiddenStateCapturePublisher::pollSourceKeys(void (*before_first_key_copy)()
                     return true;
                 }
                 if (releasable) {
+                    // The last task can destroy Python-owned dispatch TLS. Let it
+                    // go after unlocking so a finalizer can inspect the publisher.
+                    std::shared_ptr<PublishTask> retired_task;
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     const auto                  entry = reservations_.find(candidate.id);
                     if (entry != reservations_.end() && entry->second.generation == candidate.generation) {
+                        retired_task = std::move(entry->second.task);
                         releaseReservation(entry);
                     }
                 }
@@ -2060,6 +2076,10 @@ void HiddenStateCapturePublisher::processTask(const std::shared_ptr<PublishTask>
         if (task->ready && !task->local_fenced) {
 #if USING_CUDA || USING_ROCM
             if (isCaptureRuntimeDevice(task->ready->device_type())) {
+                c10::OptionalDeviceGuard producer_guard;
+                if (task->packed.device().is_cpu()) {
+                    producer_guard.reset_device(c10::Device(task->ready->device_type(), task->ready->device_index()));
+                }
                 checkDeviceOperation(task->ready->device_index(), DeviceRuntimeOperation::EVENT_WAIT, [&] {
 #if USING_CUDA
                     return cudaEventSynchronize(static_cast<cudaEvent_t>(task->ready->eventId()));
@@ -2277,22 +2297,13 @@ void HiddenStateCapturePublisher::flushAndClose() noexcept {
     std::lock_guard<std::mutex> close_lock(close_mutex_);
     const bool fatal_at_shutdown = fatal_failed_.load(std::memory_order_acquire);
     try {
-        auto stop_worker = [this] {
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                stopping_ = true;
-            }
-            state_changed_.notify_all();
-            if (worker_.joinable()) {
-                worker_.join();
-            }
-        };
-
-        if (Py_IsInitialized() && PyGILState_Check()) {
-            py::gil_scoped_release release;
-            stop_worker();
-        } else {
-            stop_worker();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            stopping_ = true;
+        }
+        state_changed_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
         }
 
         capture_enabled_.store(false, std::memory_order_release);
@@ -2423,9 +2434,11 @@ void HiddenStateCapturePublisher::flushAndClose() noexcept {
                                   "drained=%d",
                                   drained);
             } else {
+                // Drop any last task/TLS references with the GIL, outside state_mutex_.
+                decltype(reservations_) retired;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
-                    reservations_.clear();
+                    retired.swap(reservations_);
                     reserved_bytes_  = 0;
                     reserved_tokens_ = 0;
                 }

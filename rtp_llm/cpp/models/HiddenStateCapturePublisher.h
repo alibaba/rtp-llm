@@ -89,10 +89,16 @@ public:
     // Every request needs a live, unsubmitted reservation, including TP1/direct
     // callers. A stale reservation drops submission, not the synchronized model
     // capture bit or canonical response.
+    // On refusal before handoff, reservations remain cancellable by the caller.
+    // A queue drop also returns false, but transfers ownership to the worker
+    // for fencing; cancellation cannot release those submitted reservations.
     // CPU IDs are snapshotted. Device tensors and pinned lengths are strongly
     // retained, not cloned; callers must not mutate/reuse them while pending.
-    // Pinned lengths may be an outstanding D2H destination: only the worker
-    // reads them, after fencing the producer event. No Python/store wait here.
+    // If pinned lengths are a pending D2H destination, the submitter's current
+    // stream on the packed device must be ordered after that copy. For a CPU
+    // payload, make the D2H source device current and order its current stream
+    // after the copy. Only the worker waits on the event and reads the lengths;
+    // submission does not wait for Python or the store.
     bool trySubmit(torch::Tensor        packed_hidden_states,
                    const torch::Tensor& input_ids,
                    const torch::Tensor& input_lengths,
@@ -230,7 +236,9 @@ private:
     std::atomic<uint64_t> batch_sequence_{0};
 
     mutable std::mutex           error_mutex_;
-    HiddenStateCaptureFatalState fatal_state_;
+    // Construct before worker startup; only snapshot readers copy this fallback.
+    const std::string            fatal_fallback_{"capture failed"};
+    std::string                  fatal_message_;
     // Sticky hard stop: unknown tasks/store stay owned until post-join quarantine;
     // fatal is never evidence of a completed PUT, drain, or local fence.
     std::atomic<bool>            fatal_failed_{false};
