@@ -115,6 +115,13 @@ def register_server_config_template_hook(py_env_configs: Any) -> None:
 # mutated here. Checkpoint versus restore is chosen by the controller/platform.
 
 
+def _epsilon_external_dir(epsilon: Any) -> Any:
+    try:
+        return epsilon._EXTERNAL_DIR
+    except AttributeError:
+        return ""
+
+
 def epsilon_backend_mode(epsilon: Any | None = None) -> str:
     """Describe a loaded provider without importing it or guessing its path.
 
@@ -128,7 +135,7 @@ def epsilon_backend_mode(epsilon: Any | None = None) -> str:
         epsilon = sys.modules.get("epsilon")
     if epsilon is None:
         return "not-loaded"
-    if getattr(epsilon, "_EXTERNAL_DIR", ""):
+    if _epsilon_external_dir(epsilon):
         return "external-shim"
     return "wheel-native"
 
@@ -170,15 +177,17 @@ def _load_epsilon() -> Any | None:
         return None
     try:
         epsilon = importlib.import_module("epsilon")
-        external_dir = str(getattr(epsilon, "_EXTERNAL_DIR", "") or "")
+        external_dir = str(_epsilon_external_dir(epsilon) or "")
+        try:
+            wrapper_path = epsilon.__file__
+        except AttributeError:
+            wrapper_path = ""
         effective_impl = (
-            os.path.join(external_dir, "__init__.py")
-            if external_dir
-            else getattr(epsilon, "__file__", "")
+            os.path.join(external_dir, "__init__.py") if external_dir else wrapper_path
         )
         LOGGER.info(
             "sCR Epsilon loaded wrapper=%s effective_impl=%s backend_mode=%s",
-            getattr(epsilon, "__file__", ""),
+            wrapper_path,
             effective_impl,
             epsilon_backend_mode(epsilon),
         )
@@ -319,7 +328,13 @@ class _EngineRegistration:
 
 _registration_lock = threading.Lock()
 _engine_registrations: dict[int, _EngineRegistration] = {}
-_scr_prepare_local = threading.local()
+
+
+class _ScrPrepareLocal(threading.local):
+    skip_next: bool = False
+
+
+_scr_prepare_local = _ScrPrepareLocal()
 
 
 def _callable_accepts(function: Any, parameter: str) -> bool | None:
@@ -402,20 +417,29 @@ def _checkpoint_timeout_options(
         supported = _callable_accepts(checkpoint, parameter)
         if supported is None:
             if capabilities is None:
-                capabilities = getattr(epsilon, "capabilities", None)
+                try:
+                    capabilities = epsilon.capabilities
+                except AttributeError:
+                    capabilities = None
                 try:
                     capabilities = capabilities() if callable(capabilities) else capabilities
                 except Exception as exc:
                     LOGGER.warning("sCR Epsilon capability query failed: %s", exc)
                     capabilities = {}
-                if not isinstance(capabilities, Mapping):
-                    capabilities = {}
-            supported = bool(
-                capabilities.get(
-                    f"supports_{parameter}",
-                    getattr(epsilon, f"SUPPORTS_{parameter.upper()}", False),
+                match capabilities:
+                    case Mapping():
+                        pass
+                    case _:
+                        capabilities = {}
+            try:
+                legacy_flag = (
+                    epsilon.SUPPORTS_TIMEOUT
+                    if parameter == "timeout"
+                    else epsilon.SUPPORTS_INACTIVITY_TIMEOUT
                 )
-            )
+            except AttributeError:
+                legacy_flag = False
+            supported = bool(capabilities.get(f"supports_{parameter}", legacy_flag))
         if supported:
             options[parameter] = value
         else:
@@ -425,24 +449,25 @@ def _checkpoint_timeout_options(
 
 def _call_result(function: Callable[..., Any], *args: Any, **kwargs: Any) -> int | None:
     result = function(*args, **kwargs)
-    if result is None:
-        return None
-    if isinstance(result, bool):
-        raise EpsilonProtocolError(
-            f"Epsilon returned boolean result {result!r}; expected integer status"
-        )
-    if isinstance(result, Mapping):
-        for key in ("errno", "code", "result", "status"):
-            if key in result:
-                try:
-                    return int(result[key])
-                except (TypeError, ValueError) as exc:
-                    raise EpsilonProtocolError(
-                        f"Epsilon returned non-integer {key}={result[key]!r}"
-                    ) from exc
-        raise EpsilonProtocolError(
-            f"Epsilon returned an unclassifiable mapping: {result!r}"
-        )
+    match result:
+        case None:
+            return None
+        case bool():
+            raise EpsilonProtocolError(
+                f"Epsilon returned boolean result {result!r}; expected integer status"
+            )
+        case Mapping():
+            for key in ("errno", "code", "result", "status"):
+                if key in result:
+                    try:
+                        return int(result[key])
+                    except (TypeError, ValueError) as exc:
+                        raise EpsilonProtocolError(
+                            f"Epsilon returned non-integer {key}={result[key]!r}"
+                        ) from exc
+            raise EpsilonProtocolError(
+                f"Epsilon returned an unclassifiable mapping: {result!r}"
+            )
     try:
         return int(result)
     except (TypeError, ValueError):
@@ -501,7 +526,7 @@ def _make_cuda_synchronize(device: Any | None) -> Callable[[], None]:
         # snapstart_checkpoint. Avoid doing the same CUDA synchronization twice
         # after the arrival path's result-bearing prepare step; a provider
         # callback running on another thread still synchronizes.
-        if getattr(_scr_prepare_local, "skip_next", False):
+        if _scr_prepare_local.skip_next:
             _scr_prepare_local.skip_next = False
             return
         try:
@@ -596,8 +621,14 @@ def _register_for_scr_once(
     try:
         tensors = _engine_kv_cache_tensors(engine)
         kv_bytes = sum(int(tensor.nbytes) for tensor in tensors)
-        if tensors and callable(getattr(epsilon, "register_kv_caches", None)):
-            cache_result = _call_result(epsilon.register_kv_caches, list(tensors))
+        register_kv_caches = None
+        if tensors:
+            try:
+                register_kv_caches = epsilon.register_kv_caches
+            except AttributeError:
+                pass
+        if callable(register_kv_caches):
+            cache_result = _call_result(register_kv_caches, list(tensors))
             ok = ok and cache_result in (None, 0)
         elif not tensors:
             LOGGER.warning("sCR active but no non-empty KV-cache tensors were found")
@@ -614,26 +645,29 @@ def _register_for_scr_once(
             # A lazy KV-cache retry must not append another callback to the
             # external shim's process-global callback list.
             hook_result = 0
-        elif hasattr(epsilon, "register_before_checkpoint_func"):
-            captured_device = _capture_cuda_device()
-            # If CUDA has not exposed a current device yet, local_rank is the
-            # launcher-provided device index and is safer than allowing the
-            # native callback thread to default to device 0.
-            if captured_device is None and local_rank is not None:
-                captured_device = int(local_rank)
-            before_callback = _make_cuda_synchronize(captured_device)
-            hook_result = _call_result(
-                epsilon.register_before_checkpoint_func, before_callback
-            )
-            if hook_result in (None, 0):
-                with _registration_lock:
-                    entry.before_checkpoint_hook = True
-            ok = ok and hook_result in (None, 0)
         else:
-            LOGGER.warning(
-                "sCR active but Epsilon before-checkpoint hook is unavailable"
-            )
-            ok = False
+            try:
+                register_before_checkpoint = epsilon.register_before_checkpoint_func
+            except AttributeError:
+                LOGGER.warning(
+                    "sCR active but Epsilon before-checkpoint hook is unavailable"
+                )
+                ok = False
+            else:
+                captured_device = _capture_cuda_device()
+                # If CUDA has not exposed a current device yet, local_rank is the
+                # launcher-provided device index and is safer than allowing the
+                # native callback thread to default to device 0.
+                if captured_device is None and local_rank is not None:
+                    captured_device = int(local_rank)
+                before_callback = _make_cuda_synchronize(captured_device)
+                hook_result = _call_result(
+                    register_before_checkpoint, before_callback
+                )
+                if hook_result in (None, 0):
+                    with _registration_lock:
+                        entry.before_checkpoint_hook = True
+                ok = ok and hook_result in (None, 0)
     except Exception:
         # Registration is an optimization hint; generic sCR dump remains a
         # valid fallback when registration is unavailable.
@@ -733,7 +767,10 @@ def arrive_scr_checkpoint_barrier(
     epsilon = _resolve_epsilon()
     if epsilon is None:
         return _raise_if_strict("sCR Epsilon provider is unavailable or inactive")
-    checkpoint = getattr(epsilon, "snapstart_checkpoint", None)
+    try:
+        checkpoint = epsilon.snapstart_checkpoint
+    except AttributeError:
+        checkpoint = None
     if not callable(checkpoint):
         LOGGER.warning("sCR active but Epsilon snapshot barrier is unavailable")
         return _raise_if_strict("sCR snapshot barrier API is unavailable")
@@ -875,5 +912,4 @@ def _reset_for_test() -> None:
     _scr_barrier_return_time = None
     with _registration_lock:
         _engine_registrations.clear()
-    if hasattr(_scr_prepare_local, "skip_next"):
-        del _scr_prepare_local.skip_next
+    _scr_prepare_local.skip_next = False

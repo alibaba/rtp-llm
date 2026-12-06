@@ -27,6 +27,14 @@ class _FakeTensor:
         return self._numel
 
 
+def _is_fake_tensor(value: object) -> bool:
+    match value:
+        case _FakeTensor():
+            return True
+        case _:
+            return False
+
+
 class _FakeEpsilon:
     def __init__(self, snap_enabled: bool = True) -> None:
         self.snap_enabled = snap_enabled
@@ -254,7 +262,7 @@ class ScrTemplateUtilsTest(unittest.TestCase):
         ), mock.patch.object(
             scr, "_load_epsilon", return_value=epsilon
         ), mock.patch.object(
-            scr, "_is_tensor", side_effect=lambda value: isinstance(value, _FakeTensor)
+            scr, "_is_tensor", side_effect=_is_fake_tensor
         ), mock.patch.object(
             scr, "_capture_cuda_device", return_value=None
         ), self.assertLogs(
@@ -293,7 +301,7 @@ class ScrTemplateUtilsTest(unittest.TestCase):
                 ), mock.patch.object(
                     scr,
                     "_is_tensor",
-                    side_effect=lambda value: isinstance(value, _FakeTensor),
+                    side_effect=_is_fake_tensor,
                 ), self.assertLogs(
                     scr.LOGGER, level="ERROR"
                 ):
@@ -343,7 +351,7 @@ class ScrTemplateUtilsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {scr.RTPLLM_ENABLE_SCR_ENV: "1"}, clear=True), mock.patch.object(
             scr.importlib, "import_module", return_value=epsilon
         ), mock.patch.object(
-            scr, "_is_tensor", side_effect=lambda value: isinstance(value, _FakeTensor)
+            scr, "_is_tensor", side_effect=_is_fake_tensor
         ):
             self.assertFalse(scr.register_for_scr(engine))
             allocations.append(_FakeTensor(123))
@@ -368,7 +376,7 @@ class ScrTemplateUtilsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {scr.RTPLLM_ENABLE_SCR_ENV: "1"}, clear=True), mock.patch.object(
             scr.importlib, "import_module", return_value=epsilon
         ), mock.patch.object(
-            scr, "_is_tensor", side_effect=lambda value: isinstance(value, _FakeTensor)
+            scr, "_is_tensor", side_effect=_is_fake_tensor
         ), mock.patch.object(scr, "_capture_cuda_device", return_value=5), mock.patch.object(
             torch.cuda, "is_available", return_value=True
         ), mock.patch.object(torch.cuda, "is_initialized", return_value=True), mock.patch.object(

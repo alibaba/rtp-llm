@@ -34,9 +34,11 @@ def read_node_addresses(
 ) -> dict[int, tuple[str, str]]:
     if local_world_size <= 0 or world_size % local_world_size:
         raise ValueError("SCR VIP requires equally sized nodes")
-    rows = gang_info.read()
-    if not isinstance(rows, dict):
-        raise ValueError("SCR gang info must be an object")
+    match gang_info.read():
+        case dict() as rows:
+            pass
+        case _:
+            raise ValueError("SCR gang info must be an object")
     nodes: dict[int, tuple[str, str]] = {}
     vips: set[str] = set()
     node_count = world_size // local_world_size

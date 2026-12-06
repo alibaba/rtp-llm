@@ -23,13 +23,15 @@ class RestoreContextTest(unittest.TestCase):
         self.assertEqual(restored.self.ip, "127.0.0.1")
         self.assertEqual(world.self.ip, "192.0.2.10")
         self.assertIs(restored.self, restored.master)
-        for attr in (
-            "server_port",
-            "rpc_server_port",
-            "cache_store_listen_port",
-            "cache_store_rdma_listen_port",
-        ):
-            self.assertEqual(getattr(restored.self, attr), getattr(world.self, attr))
+        self.assertEqual(restored.self.server_port, world.self.server_port)
+        self.assertEqual(restored.self.rpc_server_port, world.self.rpc_server_port)
+        self.assertEqual(
+            restored.self.cache_store_listen_port, world.self.cache_store_listen_port
+        )
+        self.assertEqual(
+            restored.self.cache_store_rdma_listen_port,
+            world.self.cache_store_rdma_listen_port,
+        )
 
 
 if __name__ == "__main__":

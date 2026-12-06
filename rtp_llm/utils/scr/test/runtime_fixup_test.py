@@ -40,19 +40,20 @@ class ScrRuntimeFixupTest(unittest.TestCase):
             "rtp_llm.aios.kmonitor.python_client.kmonitor.utils.hippo_helper"
         )
         if module is not None:
-            for name in (
-                "host_ip",
-                "container_ip",
-                "role",
-                "app",
-                "group",
-                "app_workdir",
-            ):
-                context = patch.object(
-                    module.HippoHelper, name, getattr(module.HippoHelper, name)
-                )
-                context.start()
-                self.addCleanup(context.stop)
+            self.preserve_hippo_identity(module.HippoHelper)
+
+    def preserve_hippo_identity(self, helper):
+        context = patch.multiple(
+            helper,
+            host_ip=helper.host_ip,
+            container_ip=helper.container_ip,
+            role=helper.role,
+            app=helper.app,
+            group=helper.group,
+            app_workdir=helper.app_workdir,
+        )
+        context.start()
+        self.addCleanup(context.stop)
 
     def mock_restore_reader(self, *args, **kwargs):
         reader = patch.object(runtime, "_read_restore_env_file", *args, **kwargs)
@@ -379,18 +380,7 @@ class ScrRuntimeFixupTest(unittest.TestCase):
             HippoHelper,
         )
 
-        cached_names = (
-            "host_ip",
-            "container_ip",
-            "role",
-            "app",
-            "group",
-            "app_workdir",
-        )
-        for name in cached_names:
-            context = patch.object(HippoHelper, name, getattr(HippoHelper, name))
-            context.start()
-            self.addCleanup(context.stop)
+        self.preserve_hippo_identity(HippoHelper)
         lifecycle = self.lifecycle([])
         lifecycle.prepare_for_template("restore")
         with patch.dict(

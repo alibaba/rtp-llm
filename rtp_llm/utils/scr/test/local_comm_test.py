@@ -73,15 +73,12 @@ class ScrLocalCommTest(unittest.TestCase):
             validate_local_members(self.world, self.pc)
 
     def test_rejects_duplicate_or_nonlocal_ranks(self):
-        for attr, value in [
-            ("world_rank", 0),
-            ("local_rank", 0),
-            ("world_rank", 2),
-            ("local_rank", 2),
-        ]:
-            with self.subTest(attr=attr, value=value):
+        for world_rank, local_rank in ((0, 1), (1, 0), (2, 1), (1, 2)):
+            with self.subTest(world_rank=world_rank, local_rank=local_rank):
                 self.setUp()
-                setattr(self.world.members[1], attr, value)
+                member = self.world.members[1]
+                member.world_rank = world_rank
+                member.local_rank = local_rank
                 with self.assertRaises(ValueError):
                     validate_local_members(self.world, self.pc)
 

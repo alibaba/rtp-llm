@@ -90,21 +90,22 @@ def _read_restore_env_file() -> Mapping[str, str | None]:
 
 
 def _validate_environment(values: Mapping[str, str | None]) -> dict[str, str | None]:
-    if not isinstance(values, Mapping):
-        raise ValueError("restore environment provider must return a mapping")
-    result = dict(values)
+    match values:
+        case Mapping():
+            result = dict(values)
+        case _:
+            raise ValueError("restore environment provider must return a mapping")
     if result.keys() - RESTORE_ENV_KEYS:
         raise ValueError("restore environment contains unsupported keys")
     for value in result.values():
-        if value is not None and (
-            not isinstance(value, str)
-            or "\0" in value
-            or "\n" in value
-            or "\r" in value
-        ):
-            raise ValueError(
-                "restore environment values must be single-line strings or None"
-            )
+        match value:
+            case None:
+                continue
+            case str() if not any(char in value for char in "\0\n\r"):
+                continue
+        raise ValueError(
+            "restore environment values must be single-line strings or None"
+        )
     return result
 
 

@@ -84,18 +84,16 @@ class ScrVipIntegrationTest(unittest.TestCase):
     def test_serving_children_keep_their_node_world_rank(self):
         from rtp_llm import start_dash_sc_server, start_frontend_server
 
-        for launcher, entry, module_name, class_name in (
+        for launcher, entry, module_name in (
             (
                 start_frontend_server,
                 start_frontend_server.start_frontend_server,
                 "rtp_llm.frontend.frontend_app",
-                "FrontendApp",
             ),
             (
                 start_dash_sc_server,
                 start_dash_sc_server.start_dash_sc_server,
                 "rtp_llm.dash_sc",
-                "DashScApp",
             ),
         ):
             for node_start_rank in (0, 2):
@@ -113,7 +111,10 @@ class ScrVipIntegrationTest(unittest.TestCase):
                         pc.world_rank = node_start_rank
                         app_type = MagicMock()
                         module = ModuleType(module_name)
-                        setattr(module, class_name, app_type)
+                        if launcher is start_frontend_server:
+                            module.FrontendApp = app_type
+                        else:
+                            module.DashScApp = app_type
                         with patch.dict(
                             sys.modules, {module_name: module}
                         ), patch.object(
