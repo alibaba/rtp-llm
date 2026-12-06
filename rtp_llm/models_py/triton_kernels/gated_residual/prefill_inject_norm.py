@@ -29,7 +29,7 @@ def _hc_prefill_inject_norm(
         row = (tile // 4).to(tl.int64)
     else:
         group = tl.program_id(0)
-        row = tl.program_id(1)
+        row = tl.program_id(1).to(tl.int64)
     column = tl.arange(0, BLOCK)
     mask = column < HIDDEN
     offset = row * (4 * HIDDEN) + group * HIDDEN + column
@@ -74,13 +74,15 @@ def _hc_prefill_inject_norm(
         tl.store(AMAX + row * 4 + group, tl.max(absolute, 0))
 
 
-def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
+def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=True):
     hidden = sublayer.shape[-1]
     rows = x.numel() // (4 * hidden)
     residual = torch.empty_like(x)
     norm = torch.empty_like(x)
-    collect = hidden == 2560 and (
-        7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
+    collect = (
+        collect_scale
+        and hidden == 2560
+        and (7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384)
     )
     partial = (
         torch.empty(rows * 4, device=x.device, dtype=torch.float32)
@@ -118,7 +120,7 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
     return residual, norm, scale
 
 
-def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
+def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=True):
     if not (
         x.is_cuda
         and torch.version.hip is None
@@ -148,9 +150,14 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
     elif capability == (12, 0):
         if not (1 <= rows <= 32 or 4093 <= rows <= 16384):
             return None
-    elif capability == (10, 0):
-        if not (4093 <= rows <= 16384):
+    elif capability in ((10, 0), (10, 3)):
+        if collect_scale:
+            if not (4093 <= rows <= 16384):
+                return None
+        elif not (1 <= rows <= 65536):
             return None
     else:
         return None
-    return _inject_grouped_norm(x, sublayer, gates, gamma, eps)
+    return _inject_grouped_norm(
+        x, sublayer, gates, gamma, eps, collect_scale=collect_scale
+    )

@@ -245,26 +245,35 @@ class GatedResidual(nn.Module):
         sublayer_out: torch.Tensor,
         inject_weights: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if (
-            not self._has_forward_hooks()
-            and self.down_projection is not None
-            and self.down_projection.use_scaled_mm
-            and tuple(self.down_projection.weight.shape) == (320, 10240)
-        ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
-                try_inject_grouped_norm,
+        if not self._has_forward_hooks():
+            fp8_fused = (
+                self.down_projection is not None
+                and self.down_projection.use_scaled_mm
+                and tuple(self.down_projection.weight.shape) == (320, 10240)
             )
+            bf16_fused = (
+                self.down_projection is None
+                and self.hc_mult == 4
+                and self.hidden_size == 2560
+            )
+            if fp8_fused or bf16_fused:
+                from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
+                    try_inject_grouped_norm,
+                )
 
-            fused = try_inject_grouped_norm(
-                hyper_input,
-                sublayer_out,
-                inject_weights,
-                self.norm_gamma,
-                self.norm_eps,
-            )
-            if fused is not None:
-                residual, normed, scale = fused
-                return self._forward_normed(residual, normed, down_input_scale=scale)
+                fused = try_inject_grouped_norm(
+                    hyper_input,
+                    sublayer_out,
+                    inject_weights,
+                    self.norm_gamma,
+                    self.norm_eps,
+                    collect_scale=fp8_fused,
+                )
+                if fused is not None:
+                    residual, normed, scale = fused
+                    return self._forward_normed(
+                        residual, normed, down_input_scale=scale
+                    )
         return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
 
     def _forward_normed(
@@ -278,7 +287,7 @@ class GatedResidual(nn.Module):
             and normed.is_contiguous()
             and normed.dtype == merged.dtype
             and normed.device == merged.device
-            and 1 <= normed.numel() // self.hc_hidden_size <= 32
+            and 1 <= normed.numel() // self.hc_hidden_size <= 128
         ):
             from rtp_llm.models_py.triton_kernels.gated_residual.down import (
                 down_inject_epilogue,

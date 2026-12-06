@@ -104,7 +104,10 @@ def try_prepare_fused_decode(
     if not (
         batch > 0
         and all(t.device == q.device and t.is_contiguous() for t in packed)
-        and q.shape == (batch, 8, 128)
+        and q.ndim == 3
+        and q.shape[0] == batch
+        and q.shape[1] in (4, 8)
+        and q.shape[2] == 128
         and q.stride(1) == 128
         and q.stride(2) == 1
         and raw_keys.shape == (batch, 128)
@@ -140,9 +143,10 @@ def try_prepare_fused_decode(
         )
         if undo is None:
             return None
+    heads = q.shape[1]
     rotated = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     visible = torch.empty_like(lengths)
-    _prepare_fused_decode[(batch, 9)](
+    _prepare_fused_decode[(batch, heads + 1)](
         q,
         raw_keys,
         lengths,
@@ -172,6 +176,7 @@ def try_prepare_fused_decode(
         EPS=norm_eps,
         PADDED=padded,
         DRAFT_POSITION_FACTOR=position_factor if draft else 0,
+        HEADS=heads,
         num_warps=1,
     )
     if draft:

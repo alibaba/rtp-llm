@@ -139,7 +139,9 @@ def prepare_flashinfer_decode_selection(q, cache, table, *, query_len=1):
         and q.dtype == cache.dtype == torch.bfloat16
         and torch.version.hip is None
         and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3), (10, 7))
-        and q.shape[1:] == (8, 128)
+        and q.ndim == 3
+        and q.shape[1] in (4, 8)
+        and q.shape[2] == 128
         and cache.shape[1:] == (32, 128)
         and table.stride(1) == 1
         and 1 <= query_len <= 4

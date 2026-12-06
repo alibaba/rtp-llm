@@ -2112,10 +2112,11 @@ class Qwen4ExpModel(Qwen35Model):
                 and not hyper_states.requires_grad
             )
             defer_residual = defer_m11_residual or (
-                capability in ((10, 0), (12, 0))
-                and not is_cuda_graph
+                capability in ((10, 0), (10, 3), (12, 0))
                 and width == 10240
-                and 4093 <= rows <= 16384
+                and 1 <= rows <= 65536
+                and hyper_states.is_contiguous()
+                and not hyper_states.requires_grad
             )
         module_hooks = torch.nn.modules.module
         qsa_metadata_cache = {}

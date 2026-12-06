@@ -157,7 +157,7 @@ def _sparse_paged_online_split_kernel(
     FP8_CACHE: tl.constexpr,
     H_Q: tl.constexpr,
     H_KV: tl.constexpr,
-    QUERY_LEN: tl.constexpr,
+    QUERY_LEN,
     PAGE_SIZE: tl.constexpr,
     D: tl.constexpr,
     SCALE: tl.constexpr,
@@ -258,7 +258,7 @@ def _sparse_paged_online_split_kernel(
         acc = acc * alpha + tl.sum(weights[:, None] * value, axis=0)
         normalizer = normalizer * alpha + tl.sum(weights)
         maximum = next_max
-    output_row = (batch * H_Q + head) * QUERY_LEN + query
+    output_row = (batch * H_Q + head) * tl.cast(QUERY_LEN, tl.int64) + query
     if NUM_SPLITS == 1:
         out = tl.where(normalizer > 0, acc / normalizer, 0.0)
         tl.store(partial_ptr + output_row * D + rd, out.to(q_ptr.dtype.element_ty))
@@ -277,10 +277,11 @@ def _merge_sparse_paged_splits_kernel(
     D: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     HEADS: tl.constexpr,
-    QUERIES: tl.constexpr,
+    QUERIES,
     WITH_GATE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    queries64 = tl.cast(QUERIES, tl.int64)
     splits = tl.arange(0, NUM_SPLITS)
     rd = tl.arange(0, D)
     base = partial_ptr + row * NUM_SPLITS * (D + 2)
@@ -294,10 +295,10 @@ def _merge_sparse_paged_splits_kernel(
     denominator = tl.sum(sums * scale, axis=0)
     out = tl.where(denominator > 0, numerator / denominator, 0.0)
     if WITH_GATE:
-        batch = row // (HEADS * QUERIES)
-        head = (row // QUERIES) % HEADS
-        query = row % QUERIES
-        offset = ((batch * QUERIES + query) * HEADS + head) * D + rd
+        batch = row // (HEADS * queries64)
+        head = (row // queries64) % HEADS
+        query = row % queries64
+        offset = ((batch * queries64 + query) * HEADS + head) * D + rd
         gate = tl.load(gate_ptr + offset).to(tl.float32)
         sigmoid = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
         out = out.to(tl.bfloat16).to(tl.float32) * sigmoid
@@ -567,14 +568,14 @@ def sparse_paged_gqa_attn(
         splits is None
         and not _physical_locators
         and _scratch is None
-        and query_len >= 16
+        and query_len >= 4
         and head_dim == 256
         and kv_heads in (1, 2)
         and q_heads % kv_heads == 0
         and q_heads // kv_heads in (3, 6, 12)
         and selected_width == 2051
         and torch.version.hip is None
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3), (12, 0))
     ):
         from rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa import chunk_paged_gqa
 

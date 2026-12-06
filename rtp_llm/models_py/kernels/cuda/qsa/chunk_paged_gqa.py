@@ -18,17 +18,17 @@ def _resolve_chunk_slots(
     TABLE,
     LENGTHS,
     SLOTS,
-    Q: tl.constexpr,
+    Q,
+    TABLE_WIDTH,
+    PAGES,
     WIDTH: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
     PAGE: tl.constexpr,
-    PAGES: tl.constexpr,
     HAS_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK).to(tl.int64)
     count = (
         tl.minimum(tl.maximum(tl.load(SELECTED + row * ROW_WIDTH + WIDTH), 0), WIDTH)
         if HAS_COUNT
@@ -36,11 +36,14 @@ def _resolve_chunk_slots(
     )
     token = tl.load(SELECTED + row * ROW_WIDTH + cols, cols < count, other=-1)
     length = tl.load(LENGTHS + row)
-    logical = token // PAGE
+    logical = (token // PAGE).to(tl.int64)
     candidate = (
         (cols < count) & (token >= 0) & (token < length) & (logical < TABLE_WIDTH)
     )
-    physical = tl.load(TABLE + (row // Q) * TABLE_WIDTH + logical, candidate, other=0)
+    req = row // Q
+    physical = tl.load(
+        TABLE + req * tl.cast(TABLE_WIDTH, tl.int64) + logical, candidate, other=0
+    )
     valid = candidate & (physical > 0) & (physical < PAGES)
     slot = physical * PAGE + token % PAGE
     tl.store(SLOTS + row * WIDTH + cols, tl.where(valid, slot, -1), cols < WIDTH)
@@ -55,21 +58,21 @@ def _chunk_paged_gqa(
     SELECTED,
     OUT,
     GATE,
-    QS: tl.constexpr,
+    QS,
+    Q0,
+    Q1,
+    Q2,
+    CP,
+    CKV,
+    CH,
+    CT,
+    SP,
+    SKV,
+    SH,
+    ST,
     HQ: tl.constexpr,
     HKV: tl.constexpr,
     D: tl.constexpr,
-    Q0: tl.constexpr,
-    Q1: tl.constexpr,
-    Q2: tl.constexpr,
-    CP: tl.constexpr,
-    CKV: tl.constexpr,
-    CH: tl.constexpr,
-    CT: tl.constexpr,
-    SP: tl.constexpr,
-    SKV: tl.constexpr,
-    SH: tl.constexpr,
-    ST: tl.constexpr,
     PAGE: tl.constexpr,
     WIDTH: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
@@ -82,12 +85,16 @@ def _chunk_paged_gqa(
     COMPENSATE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    group = tl.program_id(1)
+    group = tl.program_id(1).to(tl.int64)
     batch, query = row // QS, row % QS
-    heads = group * HG + tl.arange(0, BM)
-    dim = tl.arange(0, D)
+    heads = (group * HG + tl.arange(0, BM)).to(tl.int64)
+    dim = tl.arange(0, D).to(tl.int64)
     q = tl.load(
-        QPTR + batch * Q0 + heads[:, None] * Q1 + query * Q2 + dim[None, :],
+        QPTR
+        + batch * tl.cast(Q0, tl.int64)
+        + heads[:, None] * tl.cast(Q1, tl.int64)
+        + query * tl.cast(Q2, tl.int64)
+        + dim[None, :],
         heads[:, None] < (group + 1) * HG,
         other=0.0,
     )
@@ -99,24 +106,32 @@ def _chunk_paged_gqa(
         if HAS_COUNT
         else WIDTH
     )
-    cols = tl.arange(0, BN)
+    cols = tl.arange(0, BN).to(tl.int64)
+    cp64 = tl.cast(CP, tl.int64)
+    ckv64 = tl.cast(CKV, tl.int64)
+    ch64 = tl.cast(CH, tl.int64)
+    ct64 = tl.cast(CT, tl.int64)
+    sp64 = tl.cast(SP, tl.int64)
+    skv64 = tl.cast(SKV, tl.int64)
+    sh64 = tl.cast(SH, tl.int64)
+    st64 = tl.cast(ST, tl.int64)
     for start in range(tl.cdiv(count, BN)):
         offset = start * BN + cols
         slot = tl.load(SLOTS + row * WIDTH + offset, offset < count, other=-1)
         valid = (offset < count) & (slot >= 0)
         physical = (slot // PAGE).to(tl.int64)
-        token = slot % PAGE
+        token = (slot % PAGE).to(tl.int64)
         address = (
             CACHE
-            + physical[:, None] * CP
-            + group * CH
-            + token[:, None] * CT
+            + physical[:, None] * cp64
+            + group * ch64
+            + token[:, None] * ct64
             + dim[None, :]
         )
         key = tl.load(address, valid[:, None], other=0.0)
         key = key.to(tl.bfloat16)
         if FP8:
-            scale_ptr = SCALE + physical * SP + group * SH + token * ST
+            scale_ptr = SCALE + physical * sp64 + group * sh64 + token * st64
             key_scale = tl.load(scale_ptr, valid, other=1.0)
         score = tl.dot(q, tl.trans(key)) * (D**-0.5 * 1.4426950408889634)
         if FP8:
@@ -128,10 +143,10 @@ def _chunk_paged_gqa(
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         alpha = tl.where(normalizer > 0, tl.exp2(maximum - safe_max), 0.0)
         prob = tl.where(valid[None, :], tl.exp2(score - safe_max[:, None]), 0.0)
-        value = tl.load(address + CKV, valid[:, None], other=0.0).to(tl.bfloat16)
+        value = tl.load(address + ckv64, valid[:, None], other=0.0).to(tl.bfloat16)
         weighted_prob = prob
         if FP8:
-            value_scale = tl.load(scale_ptr + SKV, valid, other=1.0)
+            value_scale = tl.load(scale_ptr + skv64, valid, other=1.0)
             weighted_prob = prob * value_scale[None, :]
         hi = weighted_prob.to(tl.bfloat16)
         acc = tl.dot(hi, value, acc * alpha[:, None])

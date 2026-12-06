@@ -301,15 +301,16 @@ def _prepare_fused_decode(
     VERIFY_POS_CURRENT=None,
     VERIFY_Q: tl.constexpr = 0,
     DRAFT_POSITION_FACTOR: tl.constexpr = 0,
+    HEADS: tl.constexpr = 8,
 ):
     row, head = tl.program_id(0), tl.program_id(1)
     position_row = positions + row * (DRAFT_POSITION_FACTOR or 3)
     if VERIFY_Q:
-        if head < VERIFY_Q * 8:
-            token = row * VERIFY_Q + head // 8
+        if head < VERIFY_Q * HEADS:
+            token = row * VERIFY_Q + head // HEADS
             _decode_query(
-                q + token * Q_STRIDE + (head % 8) * 128,
-                out + (row * VERIFY_Q * 8 + head) * 128,
+                q + token * Q_STRIDE + (head % HEADS) * 128,
+                out + (row * VERIFY_Q * HEADS + head) * 128,
                 q_gamma,
                 positions + token * 3,
                 inv_freq,
@@ -351,10 +352,10 @@ def _prepare_fused_decode(
                 INV_SCALE,
                 EPS,
             )
-    elif head < 8:
+    elif head < HEADS:
         _decode_query(
             q + row * Q_STRIDE + head * 128,
-            out + (row * 8 + head) * 128,
+            out + (row * HEADS + head) * 128,
             q_gamma,
             position_row,
             inv_freq,
