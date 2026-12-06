@@ -3,6 +3,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
 #include <unordered_map>
+#include <vector>
 namespace rtp_llm {
 class PDFusionCoordinatedScheduler: public PDFusionRatioScheduler {
 public:
@@ -60,6 +61,8 @@ public:
 
 private:
     bool        observeDrainMarker();
+    void        selectSyncMultimodalCandidates();
+    void        admitPreparedSyncMultimodal(const std::vector<GenerateStreamPtr>& batch);
     bool        evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                       const GenerateStreamPtr&            candidate) override;
     int64_t     extraOnflightStreams() const override;
@@ -89,7 +92,8 @@ private:
     std::unordered_map<int64_t, int64_t>         decode_last_served_us_;
     std::unordered_map<GenerateStream*, int64_t> prefill_ready_since_us_;
     // Resource-owning context requests at the start of the admission pass.
-    std::list<GenerateStreamPtr> prefill_reservations_;
-    std::list<GenerateStreamPtr> prepared_decode_, committed_;
+    std::list<GenerateStreamPtr>   prefill_reservations_;
+    std::vector<GenerateStreamPtr> prepared_sync_mm_prefill_;
+    std::list<GenerateStreamPtr>   prepared_decode_, committed_;
 };
 }  // namespace rtp_llm

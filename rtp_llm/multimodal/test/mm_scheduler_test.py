@@ -1196,5 +1196,111 @@ class BuildMultimodalOutputPbTest(TestCase):
         self.assertEqual(len(pb.multimodal_extra_input), 0)
 
 
+class Qwen35VitMicroBatchBudgetTest(TestCase):
+    def test_env_patch_and_workspace_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_mixin import (
+            Qwen3_5MoeImageEmbedding,
+        )
+
+        class _DummyQwen35(Qwen3_5MoeImageEmbedding):
+            _data_type = torch.bfloat16
+
+        dummy = _DummyQwen35.__new__(_DummyQwen35)
+        dummy.visual = SimpleNamespace(
+            patch_size=16,
+            spatial_merge_size=2,
+            config=SimpleNamespace(hidden_size=1152, intermediate_size=4304),
+        )
+        dummy.mm_processor = SimpleNamespace(
+            image_processor=SimpleNamespace(max_pixels=1024 * 1024, size={}),
+            video_processor=SimpleNamespace(
+                temporal_patch_size=2, size={"longest_edge": 73728000}
+            ),
+        )
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN35_VIT_MAX_BATCH_PATCHES", None)
+            os.environ.pop("QWEN35_VIT_MAX_BATCH_WORKSPACE_MB", None)
+            legacy = dummy.get_batch_work_budget(200)
+            self.assertEqual(legacy.input_patches, (73728000 // 2 // 256) * 200)
+
+        with patch.dict(
+            os.environ,
+            {
+                "QWEN35_VIT_MAX_BATCH_PATCHES": "160000",
+                "QWEN35_VIT_MAX_BATCH_WORKSPACE_MB": "8192",
+            },
+            clear=False,
+        ):
+            bounded = dummy.get_batch_work_budget(200)
+            self.assertEqual(bounded.input_patches, 160000)
+            self.assertEqual(bounded.output_tokens, 0)
+            self.assertEqual(bounded.estimated_workspace_bytes, 8192 * 1024 * 1024)
+            self.assertEqual(bounded.max_attention_segment, 0)
+            self.assertEqual(bounded.attention_work, 0)
+
+        with patch.dict(
+            os.environ, {"QWEN35_VIT_MAX_BATCH_PATCHES": "-1"}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                dummy.get_batch_work_budget(200)
+
+    def test_patch_budget_microbatches_videos_while_batching_images(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        budget = MMWorkEstimate(input_patches=160000)
+        fake = _FakeMMPart(work_budget=budget)
+        sched = MMScheduler(
+            fake,
+            batch_wait_ms=30,
+            max_batch_size=16,
+            max_batch_images=200,
+            max_queue_size=32,
+        )
+        try:
+            # Two large 144k-patch videos must be micro-batched 1-by-1.
+            video_items = [
+                _FakeWorkItem(
+                    mm_type=MMUrlType.VIDEO,
+                    preprocess_result=torch.tensor([float(i)]),
+                    input_patches=144320,
+                )
+                for i in range(2)
+            ]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(sched.submit_and_wait, [wi]) for wi in video_items]
+                for f in futs:
+                    f.result()
+            self.assertEqual(fake.calls, [1, 1])
+
+            # Four small 2k-patch images fit easily in one single ViT forward.
+            fake.calls.clear()
+            barrier = threading.Barrier(4)
+            image_items = [
+                _FakeWorkItem(
+                    mm_type=MMUrlType.IMAGE,
+                    preprocess_result=torch.tensor([float(i)]),
+                    input_patches=2048,
+                )
+                for i in range(4)
+            ]
+
+            def submit_after_barrier(wi):
+                barrier.wait()
+                return sched.submit_and_wait([wi])
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(submit_after_barrier, wi) for wi in image_items]
+                for f in futs:
+                    f.result()
+            self.assertEqual(sum(fake.calls), 4)
+            self.assertGreater(max(fake.calls), 1)
+        finally:
+            sched.close()
+
+
 if __name__ == "__main__":
     main()

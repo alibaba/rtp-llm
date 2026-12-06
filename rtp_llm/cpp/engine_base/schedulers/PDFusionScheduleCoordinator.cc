@@ -50,13 +50,18 @@ PDFusionCadenceConfig PDFusionCadenceConfig::fromEnv() {
         config.prefill_max_wait_ms  = read("PDFUSION_CADENCE_PREFILL_MAX_WAIT_MS", 0);
         config.min_decode_share_pct = read("PDFUSION_CADENCE_MIN_DECODE_SHARE_PCT", 25);
     }
+    config.sync_mm_prefill = read("PDFUSION_CADENCE_SYNC_MM_PREFILL", 0);
+    if (config.sync_mm_prefill) {
+        config.sync_mm_max_batch = read("PDFUSION_CADENCE_SYNC_MM_MAX_BATCH", 0);
+    }
     config.validate();
     return config;
 }
 void PDFusionCadenceConfig::validate() const {
     if ((adaptive != 0 && adaptive != 1) || decode_window < 1 || decode_window > 1000000 || low_water_pct < 1
         || low_water_pct > 100 || prefill_max_wait_ms < 0 || prefill_max_wait_ms > 600000 || min_decode_share_pct < 0
-        || min_decode_share_pct > 99) {
+        || min_decode_share_pct > 99 || (sync_mm_prefill != 0 && sync_mm_prefill != 1) || sync_mm_max_batch < 0
+        || sync_mm_max_batch > 10000) {
         fail("invalid adaptive cadence configuration");
     }
 }
@@ -88,7 +93,8 @@ int64_t PDFusionCadenceConfig::decodeSteps(const std::string& legacy_ratio) cons
 }
 bool PDFusionCadenceConfig::operator==(const PDFusionCadenceConfig& other) const {
     return adaptive == other.adaptive && decode_window == other.decode_window && low_water_pct == other.low_water_pct
-           && prefill_max_wait_ms == other.prefill_max_wait_ms && min_decode_share_pct == other.min_decode_share_pct;
+           && prefill_max_wait_ms == other.prefill_max_wait_ms && min_decode_share_pct == other.min_decode_share_pct
+           && sync_mm_prefill == other.sync_mm_prefill && sync_mm_max_batch == other.sync_mm_max_batch;
 }
 PDFusionGlobalCadence::PDFusionGlobalCadence(int64_t decode_steps, int rank_count, PDFusionCadenceConfig config):
     decode_steps_(config.adaptive ? 1 : decode_steps),

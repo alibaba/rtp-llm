@@ -26,6 +26,8 @@ enum class PDFusionPlan : int64_t {
 struct PDFusionCadenceConfig {
     int64_t                      adaptive = 0, decode_window = 64, low_water_pct = 50, prefill_max_wait_ms = 0;
     int64_t                      min_decode_share_pct = 25;
+    int64_t                      sync_mm_prefill      = 0;
+    int64_t                      sync_mm_max_batch    = 0;
     static PDFusionCadenceConfig fromEnv();
     void                         validate() const;
     bool usesCoordinator(const std::string& coord_mode, const std::string& scheduler_mode) const;

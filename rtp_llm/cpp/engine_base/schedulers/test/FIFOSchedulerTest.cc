@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -6190,6 +6191,125 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_TRUE(unaligned_stream->hasError());
     ASSERT_TRUE(unaligned_stream->isFinished());
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
+}
+
+TEST_F(FIFOSchedulerTest, testCoordinatedSyncMultimodalPrefillSkipsDecodeAndRunsSeriallyOnPrefill) {
+    CacheConfig cache_config  = makeMhaCacheConfig(1, 64, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
+    auto        cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 8192;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 8192;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 1;
+    runtime_config.fifo_scheduler_config.pdfusion_coord_group_id = "test_sync_mm_prefill";
+    PDSepConfig       pd_sep_config = makePDFusionPDSepConfig();
+    ParallelismConfig parallelism_config;
+    parallelism_config.dp_size          = 2;
+    parallelism_config.dp_rank          = 0;
+    parallelism_config.world_size       = 2;
+    parallelism_config.local_world_size = 2;
+
+    PDFusionCadenceConfig cadence_config;
+    cadence_config.adaptive          = 1;
+    cadence_config.sync_mm_prefill   = 1;
+    cadence_config.sync_mm_max_batch = 2;
+
+    PDFusionCoordinatedScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager, nullptr, 0, cadence_config);
+
+    // Seed one pure-text stream into running decode.
+    auto decode_stream = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context);
+    ASSERT_TRUE(scheduler.enqueue(decode_stream).ok());
+    auto p1 = scheduler.prepareLocal(1);
+    ASSERT_EQ(p1.ready_prefill, 1);
+    auto c1 = scheduler.commitLocal(1, PDFusionPlan::PREFILL);
+    ASSERT_EQ(c1.size(), 1);
+    decode_stream->setSeqLength(decode_stream->seqLength() + 1);
+    decode_stream->setIsContextStream(false);
+    scheduler.completeModelStep(1000);
+
+    // Enqueue 3 pending late-multimodal streams. Stream 2 will fail ViT to verify partial failure handling.
+    std::vector<size_t> batch_call_sizes;
+    auto                batch_preparer = std::make_shared<GenerateInput::PrepareMultimodalBatch>(
+        [&batch_call_sizes](std::vector<std::shared_ptr<GenerateInput>>& inputs) {
+            batch_call_sizes.push_back(inputs.size());
+            std::vector<ErrorInfo> results;
+            results.reserve(inputs.size());
+            for (auto& input : inputs) {
+                if (input->request_id == 102) {
+                    results.emplace_back(ErrorCode::MM_PROCESS_ERROR, "injected ViT failure");
+                    continue;
+                }
+                input->multimodal_features = std::vector<torch::Tensor>{torch::zeros({2, 4}, torch::kFloat32)};
+                results.push_back(ErrorInfo::OkStatus());
+            }
+            return results;
+        });
+
+    auto makeLateMmStream = [&](int64_t request_id, const std::vector<int>& tokens) {
+        auto stream                                = makeStream(tokens, model_config, runtime_config, resource_context);
+        stream->generateInput()->request_id        = request_id;
+        stream->generateInput()->multimodal_token_layout = MultimodalTokenLayout{{{1, 2}}, true};
+        stream->generateInput()->prepare_multimodal_batch = batch_preparer;
+        return stream;
+    };
+
+    auto mm1 = makeLateMmStream(101, {10, 0, 0, 11});
+    auto mm2 = makeLateMmStream(102, {12, 0, 0, 13});
+    auto mm3 = makeLateMmStream(103, {14, 0, 0, 15});
+    ASSERT_TRUE(scheduler.enqueue(mm1).ok());
+    ASSERT_TRUE(scheduler.enqueue(mm2).ok());
+    ASSERT_TRUE(scheduler.enqueue(mm3).ok());
+
+    // Epoch 2: prepareLocal reports bounded ready_prefill=2 without invoking ViT.
+    auto p2 = scheduler.prepareLocal(2);
+    EXPECT_EQ(p2.ready_decode, 1);
+    EXPECT_EQ(p2.ready_prefill, 2);
+    EXPECT_TRUE(batch_call_sizes.empty());
+    EXPECT_TRUE(mm1->hasPendingMultimodal());
+    EXPECT_TRUE(mm2->hasPendingMultimodal());
+
+    // Committing DECODE must NOT invoke ViT on any pending-MM stream.
+    auto c2 = scheduler.commitLocal(2, PDFusionPlan::DECODE);
+    EXPECT_EQ(c2.size(), 1);
+    EXPECT_EQ(c2.front().get(), decode_stream.get());
+    EXPECT_TRUE(batch_call_sizes.empty());
+    EXPECT_TRUE(mm1->hasPendingMultimodal());
+    EXPECT_TRUE(mm2->hasPendingMultimodal());
+    scheduler.completeModelStep(1000);
+
+    // Epoch 3: committing PREFILL synchronously executes ViT for [mm1, mm2] before returning prefill streams.
+    auto p3 = scheduler.prepareLocal(3);
+    EXPECT_EQ(p3.ready_prefill, 2);
+    EXPECT_TRUE(batch_call_sizes.empty());
+
+    auto c3 = scheduler.commitLocal(3, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch_call_sizes.size(), 1);
+    EXPECT_EQ(batch_call_sizes[0], 2);
+    // mm1 succeeded, mm2 failed ViT and was reaped, mm3 stayed waiting.
+    ASSERT_EQ(c3.size(), 1);
+    EXPECT_EQ(c3.front().get(), mm1.get());
+    EXPECT_FALSE(mm1->hasPendingMultimodal());
+    EXPECT_TRUE(mm2->hasError());
+    EXPECT_TRUE(mm2->isFinished());
+    EXPECT_TRUE(mm3->hasPendingMultimodal());
+    scheduler.completeModelStep(2000);
+
+    // Epoch 4: remaining mm3 runs in the next PREFILL round.
+    auto p4 = scheduler.prepareLocal(4);
+    EXPECT_EQ(p4.ready_prefill, 1);
+    auto c4 = scheduler.commitLocal(4, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch_call_sizes.size(), 2);
+    EXPECT_EQ(batch_call_sizes[1], 1);
+    ASSERT_EQ(c4.size(), 1);
+    EXPECT_EQ(c4.front().get(), mm3.get());
+    EXPECT_FALSE(mm3->hasPendingMultimodal());
+    scheduler.completeModelStep(1000);
 }
 
 }  // namespace rtp_llm

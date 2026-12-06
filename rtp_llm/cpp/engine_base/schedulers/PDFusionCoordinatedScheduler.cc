@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "autil/TimeUtility.h"
 #include <algorithm>
@@ -93,13 +94,15 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
         }
     }
     RTP_LLM_LOG_INFO("PDFUSION_CADENCE adaptive=%ld decode_window=%ld low_water_pct=%ld prefill_max_wait_ms=%ld "
-                     "min_decode_share_pct=%ld max_context_batch_size=%ld",
+                     "min_decode_share_pct=%ld max_context_batch_size=%ld sync_mm_prefill=%ld sync_mm_max_batch=%ld",
                      cadence_config_.adaptive,
                      cadence_config_.decode_window,
                      cadence_config_.low_water_pct,
                      cadence_config_.prefill_max_wait_ms,
                      cadence_config_.min_decode_share_pct,
-                     max_context_batch_size_);
+                     max_context_batch_size_,
+                     cadence_config_.sync_mm_prefill,
+                     cadence_config_.sync_mm_max_batch);
 }
 bool PDFusionCoordinatedScheduler::observeDrainMarker() {
     if (draining_ || drain_file_.empty()) {
@@ -169,6 +172,126 @@ void PDFusionCoordinatedScheduler::cancelExtraStreams() {
     decode_last_served_us_.clear();
     prefill_ready_since_us_.clear();
     prefill_reservations_.clear();
+    prepared_sync_mm_prefill_.clear();
+}
+void PDFusionCoordinatedScheduler::selectSyncMultimodalCandidates() {
+    prepared_sync_mm_prefill_.clear();
+    if (!prefill_admit_allowed_) {
+        return;
+    }
+    if (!cadence_config_.adaptive && (!new_streams_.empty() || !loading_cache_streams_.empty())) {
+        return;
+    }
+    for (const auto& stream : waiting_streams_) {
+        if (!stream->hasError() && stream->generateInput()->multimodal_prepared_late) {
+            return;  // KV shortage must not grow a second prepared cohort.
+        }
+    }
+    const size_t mm_limit = cadence_config_.adaptive ?
+                                (cadence_config_.sync_mm_max_batch > 0 ?
+                                     static_cast<size_t>(cadence_config_.sync_mm_max_batch) :
+                                     std::max<size_t>(1, static_cast<size_t>(max_context_batch_size_))) :
+                                size_t{1};
+
+    std::list<GenerateStreamPtr>        dry_batch;
+    std::unordered_set<GenerateStream*> included;
+    for (const auto* queue : {&new_streams_, &loading_cache_streams_, &waiting_streams_}) {
+        for (const auto& stream : *queue) {
+            if (stream->isContextStream() && stream->hasEvent(StreamEvents::CanRun)
+                && stream->hasEvent(StreamEvents::LoadInitiated) && !stream->hasError()
+                && included.insert(stream.get()).second) {
+                dry_batch.push_back(stream);
+            }
+        }
+    }
+
+    bool has_scheduling_type     = !new_streams_.empty();
+    bool scheduling_prefill_only = has_scheduling_type ? isPrefillOnly(new_streams_.front()) : false;
+
+    const size_t inited_kv_streams =
+        max_inited_kv_cache_streams_ > 0 ? (countInitedKVCacheStreams() + pending_decode_streams_.size()) : 0;
+    size_t admitted_new_init = 0;
+
+    resetAdmissionPeakState();
+    buildAdmissionPeakState(new_streams_);
+    for (const auto& stream : waiting_streams_) {
+        if (prepared_sync_mm_prefill_.size() >= mm_limit) {
+            break;
+        }
+        if (stream->hasError() || !stream->hasPendingMultimodal()) {
+            continue;
+        }
+        const bool prefill_only = isPrefillOnly(stream);
+        if (has_scheduling_type && scheduling_prefill_only != prefill_only) {
+            continue;
+        }
+        const bool already_inited_kv = stream->curBlocksNum() > 0;
+        if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv
+            && inited_kv_streams + admitted_new_init >= max_inited_kv_cache_streams_) {
+            break;
+        }
+        if (!evaluatePrefillMemory(dry_batch, stream, /*packed_tokens=*/cadence_config_.adaptive != 0)) {
+            continue;
+        }
+        dry_batch.push_back(stream);
+        prepared_sync_mm_prefill_.push_back(stream);
+        if (!has_scheduling_type) {
+            has_scheduling_type     = true;
+            scheduling_prefill_only = prefill_only;
+        }
+        if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv) {
+            ++admitted_new_init;
+        }
+        if (!cadence_config_.adaptive) {
+            break;
+        }
+    }
+    resetAdmissionPeakState();
+}
+void PDFusionCoordinatedScheduler::admitPreparedSyncMultimodal(const std::vector<GenerateStreamPtr>& batch) {
+    if (batch.empty()) {
+        return;
+    }
+    std::unordered_set<GenerateStream*> targets;
+    targets.reserve(batch.size());
+    for (const auto& stream : batch) {
+        if (stream) {
+            targets.insert(stream.get());
+        }
+    }
+    std::list<GenerateStreamPtr> cohort_waiting;
+    for (auto it = waiting_streams_.begin(); it != waiting_streams_.end();) {
+        if (targets.count(it->get())) {
+            auto current = it++;
+            cohort_waiting.splice(cohort_waiting.end(), waiting_streams_, current);
+        } else {
+            ++it;
+        }
+    }
+    if (cohort_waiting.empty()) {
+        return;
+    }
+    if (cadence_config_.adaptive) {
+        prefill_reservations_.clear();
+        std::unordered_set<GenerateStream*> included;
+        for (const auto* queue : {&new_streams_, &loading_cache_streams_, &waiting_streams_}) {
+            for (const auto& stream : *queue) {
+                if (stream->isContextStream() && stream->hasEvent(StreamEvents::CanRun)
+                    && stream->hasEvent(StreamEvents::LoadInitiated) && !stream->hasError()
+                    && included.insert(stream.get()).second) {
+                    prefill_reservations_.push_back(stream);
+                }
+            }
+        }
+    }
+    resetAdmissionPeakState();
+    buildAdmissionPeakState(new_streams_);
+    evaluateWaitingStreams(cohort_waiting, /*include_running_mode=*/false);
+    resetAdmissionPeakState();
+    prefill_reservations_.clear();
+    if (!cohort_waiting.empty()) {
+        waiting_streams_.splice(waiting_streams_.begin(), cohort_waiting);
+    }
 }
 PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) {
     std::unique_lock<std::mutex> guard(lock_);
@@ -201,7 +324,12 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
     // batch can always refill, including after cancellation and at the tail.
     prefill_admit_allowed_ = cadence_.prefillAdmissionAllowed() || running_streams_.empty();
     // Never wait for media/ViT in the global PREPARE/COMMIT exchange.
-    advanceLateMultimodal(guard, prefill_admit_allowed_);
+    // When sync_mm_prefill is enabled, defer ViT to the synchronized PREFILL phase
+    // so Decode runs without ViT GPU contention and ViT runs serially before Prefill.
+    prepared_sync_mm_prefill_.clear();
+    if (!cadence_config_.sync_mm_prefill) {
+        advanceLateMultimodal(guard, prefill_admit_allowed_);
+    }
     if (cadence_config_.adaptive) {
         // Snapshot all existing reservations before evaluating fresh candidates.
         // evaluateWaitingStreams owns the CanRun/initKVBlock/LoadInitiated transitions.
@@ -221,6 +349,9 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
     } else if (new_streams_.empty() && loading_cache_streams_.empty()) {
         admitWaitingForCoordination();
     }
+    if (cadence_config_.sync_mm_prefill) {
+        selectSyncMultimodalCandidates();
+    }
     const auto                          now = nowUs();
     std::unordered_set<GenerateStream*> ready_streams;
     for (const auto& stream : new_streams_) {
@@ -228,6 +359,13 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
             || !stream->hasEvent(StreamEvents::LoadInitiated)) {
             throw std::logic_error("prefill reservation is not executable");
         }
+        ++state.ready_prefill;
+        state.input_tokens += stream->contextLength();
+        ready_streams.insert(stream.get());
+        const auto since      = prefill_ready_since_us_.emplace(stream.get(), now).first->second;
+        state.oldest_ready_us = std::max(state.oldest_ready_us, now - since);
+    }
+    for (const auto& stream : prepared_sync_mm_prefill_) {
         ++state.ready_prefill;
         state.input_tokens += stream->contextLength();
         ready_streams.insert(stream.get());
@@ -272,9 +410,21 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
     return state;
 }
 std::list<GenerateStreamPtr> PDFusionCoordinatedScheduler::commitLocal(int64_t epoch, PDFusionPlan plan) {
-    std::lock_guard<std::mutex> guard(lock_);
+    std::unique_lock<std::mutex> guard(lock_);
     if (epoch != prepared_epoch_ || committed_epoch_ == epoch || stop_) {
         throw std::logic_error("commitLocal duplicate, stale epoch or stop");
+    }
+    auto sync_mm_batch = std::move(prepared_sync_mm_prefill_);
+    prepared_sync_mm_prefill_.clear();
+    if (plan == PDFusionPlan::PREFILL && !sync_mm_batch.empty()) {
+        guard.unlock();
+        auto complete = GenerateStream::prepareLateMultimodalBatchDeferred(sync_mm_batch);
+        guard.lock();
+        if (stop_) {
+            throw std::logic_error("commitLocal duplicate, stale epoch or stop");
+        }
+        complete();
+        admitPreparedSyncMultimodal(sync_mm_batch);
     }
     committed_epoch_ = epoch;
     plan_            = plan;
@@ -307,6 +457,7 @@ std::list<GenerateStreamPtr> PDFusionCoordinatedScheduler::commitLocal(int64_t e
 absl::Status PDFusionCoordinatedScheduler::stop() {
     std::lock_guard<std::mutex> guard(lock_);
     stop_ = true;
+    prepared_sync_mm_prefill_.clear();
     // Do not release reserved KV while the engine may be executing or waiting
     // for commit acknowledgements. Resource release follows engine-loop join.
     for (const auto* streams :

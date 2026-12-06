@@ -478,6 +478,10 @@ void PDFusionRatioScheduler::buildAdmissionPeakState(const std::list<GenerateStr
     admission_peak_state_ = std::move(state);
 }
 
+void PDFusionRatioScheduler::resetAdmissionPeakState() {
+    admission_peak_state_.reset();
+}
+
 bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr& new_stream,
                                                         int64_t                  initial_capacity,
                                                         int64_t                  lifecycle_capacity) {

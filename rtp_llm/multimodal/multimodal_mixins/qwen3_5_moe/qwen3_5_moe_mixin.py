@@ -64,9 +64,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
             self.video_backend,
             self.video_decode_workers,
         )
-        self.mm_processor = self._load_processor(
-            mm_related_params.config["ckpt_path"]
-        )
+        self.mm_processor = self._load_processor(mm_related_params.config["ckpt_path"])
         if self.image_processor_class is not None:
             self.mm_processor.image_processor = (
                 self.image_processor_class.from_pretrained(
@@ -213,6 +211,37 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
     def get_batch_work_budget(self, max_batch_media: int):
         if max_batch_media >= 1 << 30:
             return None
+        max_patches_raw = os.environ.get("QWEN35_VIT_MAX_BATCH_PATCHES", "").strip()
+        max_workspace_mb_raw = os.environ.get(
+            "QWEN35_VIT_MAX_BATCH_WORKSPACE_MB", ""
+        ).strip()
+        max_patches = int(max_patches_raw) if max_patches_raw else 0
+        max_workspace_mb = int(max_workspace_mb_raw) if max_workspace_mb_raw else 0
+        if max_patches < 0:
+            raise ValueError(
+                f"QWEN35_VIT_MAX_BATCH_PATCHES must be >= 0, got {max_patches}"
+            )
+        if max_workspace_mb < 0:
+            raise ValueError(
+                f"QWEN35_VIT_MAX_BATCH_WORKSPACE_MB must be >= 0, got {max_workspace_mb}"
+            )
+        if max_patches > 0 or max_workspace_mb > 0:
+            budget = MMWorkEstimate(
+                input_patches=max_patches,
+                output_tokens=0,
+                estimated_workspace_bytes=max_workspace_mb * 1024 * 1024,
+                max_attention_segment=0,
+                attention_work=0,
+            )
+            logging.info(
+                "Qwen3_5MoeImageEmbedding: using env ViT micro-batch budget "
+                "(QWEN35_VIT_MAX_BATCH_PATCHES=%d, "
+                "QWEN35_VIT_MAX_BATCH_WORKSPACE_MB=%d, budget=%s)",
+                max_patches,
+                max_workspace_mb,
+                budget,
+            )
+            return budget
         # One reference item is bounded by the model's configured image/video
         # pixel policy. Variable media count alone cannot bound GPU work.
         image = self.mm_processor.image_processor

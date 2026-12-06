@@ -52,6 +52,13 @@ uint64_t runRank(int rank, const std::string& id, const std::string& scenario, i
             peer_config.prefill_max_wait_ms = 500;
         if (scenario == "adaptive_share_mismatch")
             peer_config.min_decode_share_pct = 30;
+        if (scenario == "adaptive_sync_mm_mismatch")
+            peer_config.sync_mm_prefill = 1;
+        if (scenario == "adaptive_sync_mm_batch_mismatch") {
+            config.sync_mm_prefill      = 1;
+            peer_config.sync_mm_prefill = 1;
+            peer_config.sync_mm_max_batch = 4;
+        }
     }
     PDFusionScheduleCoordinator channel(
         id,
@@ -734,4 +741,36 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptivePlanIgnoresLegacyNWhileDisabledCad
     }
     EXPECT_EQ(legacy.choose(states), PDFusionPlan::PREFILL);
     EXPECT_THROW(PDFusionGlobalCadence(0), std::runtime_error);
+}
+
+TEST(PDFusionScheduleCoordinatorTest, SyncMultimodalPrefillEnvValidationAndHandshake) {
+    CadenceEnvScope adaptive_env("PDFUSION_CADENCE_ADAPTIVE");
+    CadenceEnvScope sync_env("PDFUSION_CADENCE_SYNC_MM_PREFILL");
+    CadenceEnvScope max_batch_env("PDFUSION_CADENCE_SYNC_MM_MAX_BATCH");
+
+    auto config = PDFusionCadenceConfig::fromEnv();
+    EXPECT_EQ(config.sync_mm_prefill, 0);
+    EXPECT_EQ(config.sync_mm_max_batch, 0);
+
+    ::setenv("PDFUSION_CADENCE_ADAPTIVE", "1", 1);
+    ::setenv("PDFUSION_CADENCE_SYNC_MM_PREFILL", "1", 1);
+    ::setenv("PDFUSION_CADENCE_SYNC_MM_MAX_BATCH", "8", 1);
+    config = PDFusionCadenceConfig::fromEnv();
+    EXPECT_EQ(config.adaptive, 1);
+    EXPECT_EQ(config.sync_mm_prefill, 1);
+    EXPECT_EQ(config.sync_mm_max_batch, 8);
+
+    ::setenv("PDFUSION_CADENCE_SYNC_MM_PREFILL", "2", 1);
+    EXPECT_THROW(PDFusionCadenceConfig::fromEnv(), std::runtime_error);
+
+    ::setenv("PDFUSION_CADENCE_SYNC_MM_PREFILL", "1", 1);
+    ::setenv("PDFUSION_CADENCE_SYNC_MM_MAX_BATCH", "10001", 1);
+    EXPECT_THROW(PDFusionCadenceConfig::fromEnv(), std::runtime_error);
+
+    ::unsetenv("PDFUSION_CADENCE_ADAPTIVE");
+    ::unsetenv("PDFUSION_CADENCE_SYNC_MM_PREFILL");
+    ::unsetenv("PDFUSION_CADENCE_SYNC_MM_MAX_BATCH");
+
+    exercise("adaptive_sync_mm_mismatch", false);
+    exercise("adaptive_sync_mm_batch_mismatch", false);
 }
