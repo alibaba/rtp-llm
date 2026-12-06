@@ -809,10 +809,35 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
                     break
             return collected_deltas, normalizer_yielded
 
-        # Non-streaming: accumulate all text first, then process once
-        all_text = "".join(
-            normalizer.normalize_tokens(status.prev_token_id, new_token_ids)
-        )
+        # A merged nonstream response already contains the complete token span.
+        # Decoding every growing prefix here is quadratic in response length;
+        # the detector consumes this text once, so one complete decode suffices.
+        # Retain the existing normalizer for partial contexts or mid-text invalid UTF-8.
+        if not new_token_ids:
+            return [], False
+        prev_token_ids = status.prev_token_id
+        all_text = self.tokenizer.decode(new_token_ids) if not prev_token_ids else None
+        if all_text is not None and "\uFFFD" in all_text:
+            # Handle truncated multi-byte UTF-8 at the response tail in O(N)
+            # instead of falling back to O(N^2) prefix normalization.
+            if all_text.endswith("\uFFFD") and "\uFFFD" not in all_text[:-1]:
+                trimmed_text = None
+                max_trim = min(6, len(new_token_ids))
+                for trim in range(1, max_trim + 1):
+                    prefix_ids = new_token_ids[:-trim]
+                    prefix_text = (
+                        self.tokenizer.decode(prefix_ids) if prefix_ids else ""
+                    )
+                    if "\uFFFD" not in prefix_text:
+                        trimmed_text = prefix_text
+                        break
+                all_text = trimmed_text
+            else:
+                all_text = None
+        if all_text is None:
+            all_text = "".join(
+                normalizer.normalize_tokens(prev_token_ids, new_token_ids)
+            )
         if not all_text:
             return [], False
 
