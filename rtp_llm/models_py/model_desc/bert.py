@@ -70,15 +70,16 @@ class BertDecoderLayer(nn.Module):
         self.quantize_mlp_input = (
             supports_fused_width
             and self.mlp.up_proj.supports_prequantized_activation
-            and getattr(self.mlp.up_proj, "scale_ue8m0", False)
-            and hasattr(self.input_layernorm, "forward_quantized")
+            and self.mlp.up_proj.scale_ue8m0
+            and self.input_layernorm.supports_quantized_output
         )
         self.accepts_quantized_input = (
             self.self_attn.qkv_proj.supports_prequantized_activation
-            and getattr(self.self_attn.qkv_proj, "scale_ue8m0", False)
+            and self.self_attn.qkv_proj.scale_ue8m0
         )
-        self.can_quantize_output = supports_fused_width and hasattr(
-            self.post_attention_layernorm, "forward_quantized"
+        self.can_quantize_output = (
+            supports_fused_width
+            and self.post_attention_layernorm.supports_quantized_output
         )
 
     def forward(
@@ -100,7 +101,7 @@ class BertDecoderLayer(nn.Module):
             fmha_impl=fmha_impl,
             kv_cache=kv_cache,
             quantized_hidden_states=quantized_hidden_states,
-            **({"output_rows": output_rows} if output_rows is not None else {}),
+            output_rows=output_rows,
         )
         attention_bias_tensor = (
             attention_bias.to(hidden_states.dtype)

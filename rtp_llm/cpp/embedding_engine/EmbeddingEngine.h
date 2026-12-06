@@ -63,6 +63,7 @@ private:
 private:
     ModelConfig                         model_config_;
     ParallelismConfig                   parallelism_config;
+    c10::DeviceIndex                    device_index_;
     ConcurrencyConfig                   concurrency_config;
     std::thread                         loop_thread_;
     std::atomic<bool>                   running_{false};

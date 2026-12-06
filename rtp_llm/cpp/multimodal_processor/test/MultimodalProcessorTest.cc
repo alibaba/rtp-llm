@@ -378,6 +378,30 @@ TEST_F(MultimodalProcessorTest, testGetMMFeatures) {
     EXPECT_EQ(res.expanded_ids.numel(), 6);
 }
 
+TEST_F(MultimodalProcessorTest, EmbeddingInputPreservesStridedHostMetadata) {
+    auto ids     = torch::tensor({2, 1, 3, 1, 5, 2}, torch::kInt32);
+    auto tokens  = ids.slice(0, 0, 6, 2);
+    auto types   = ids.slice(0, 1, 6, 2);
+    auto lengths = torch::tensor({1, 0, 2, 0}, torch::kInt32).slice(0, 0, 4, 2);
+
+    EmbeddingInput input(tokens, types, lengths, 1);
+    EXPECT_EQ(input.total_length, 3);
+    EXPECT_TRUE(input.token_ids.is_contiguous());
+    EXPECT_TRUE(input.token_type_ids.is_contiguous());
+    EXPECT_TRUE(input.input_lengths.is_contiguous());
+    EXPECT_TRUE(torch::equal(input.token_ids, tokens));
+    EXPECT_TRUE(torch::equal(input.token_type_ids, types));
+    EXPECT_TRUE(torch::equal(input.input_lengths, lengths));
+}
+
+TEST_F(MultimodalProcessorTest, EmbeddingInputRequiresHostTokenMetadata) {
+    auto host    = torch::tensor({1}, torch::kInt32);
+    auto nonhost = torch::empty({1}, torch::TensorOptions(torch::kInt32).device(torch::kMeta));
+    EXPECT_THROW(EmbeddingInput(nonhost, host, host, 1), std::invalid_argument);
+    EXPECT_THROW(EmbeddingInput(host, nonhost, host, 1), std::invalid_argument);
+    EXPECT_THROW(EmbeddingInput(host, host, nonhost, 1), std::invalid_argument);
+}
+
 TEST_F(MultimodalProcessorTest, EmbeddingInputAndFeatureRoutesRespectHashPolicy) {
     MMModelConfig config;
     config.mm_sep_tokens           = {{1, 2}};
@@ -514,11 +538,11 @@ TEST_F(MultimodalProcessorTest, testExpandedLayoutDoesNotScanHashValuesAsTags) {
     EXPECT_TRUE(torch::equal(input.input_ids, torch::tensor({1, 99, -2, 3, 99, 4}, torch::kInt32)));
     EXPECT_TRUE(torch::equal(refreshed.value().locs, result.value().locs));
     EXPECT_TRUE(torch::equal(refreshed.value().text_tokens_mask, result.value().text_tokens_mask));
-    input.generate_config = std::make_shared<GenerateConfig>();
+    input.generate_config                = std::make_shared<GenerateConfig>();
     input.generate_config->pd_separation = true;
     EXPECT_EQ(processor.useExpandedTokenLayout(input, features, hashes).status().code(), ErrorCode::MM_PROCESS_ERROR);
     input.generate_config->pd_separation = false;
-    hashes[0] = torch::tensor({42}, torch::kInt32);
+    hashes[0]                            = torch::tensor({42}, torch::kInt32);
     EXPECT_FALSE(processor.useExpandedTokenLayout(input, features, hashes).ok());
 }
 

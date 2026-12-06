@@ -1,6 +1,6 @@
 #include "rtp_llm/cpp/embedding_engine/EmbeddingQuery.h"
 
-#include <numeric>
+#include <stdexcept>
 
 using namespace std;
 
@@ -22,8 +22,6 @@ EmbeddingInput::EmbeddingInput(const std::vector<int32_t>&             token_ids
                                       torch::kInt32)
                          .clone();
 
-    total_length = std::accumulate(input_lengths_param.begin(), input_lengths_param.end(), 0);
-
     input_lengths = torch::from_blob(const_cast<int32_t*>(input_lengths_param.data()),
                                      {(int64_t)input_lengths_param.size()},
                                      torch::kInt32)
@@ -44,9 +42,6 @@ EmbeddingInput::EmbeddingInput(const torch::Tensor&                    token_ids
     token_ids      = token_ids_;
     token_type_ids = token_type_ids_;
 
-    total_length = std::accumulate(
-        input_lengths_.data_ptr<int32_t>(), input_lengths_.data_ptr<int32_t>() + input_lengths_.size(0), 0);
-
     input_lengths       = input_lengths_;
     request_id          = request_id_;
     multimodal_features = multimodal_features_;
@@ -55,14 +50,30 @@ EmbeddingInput::EmbeddingInput(const torch::Tensor&                    token_ids
 }
 
 void EmbeddingInput::checkVaild() {
-    if (token_ids.dim() != 1 || token_type_ids.dim() != 1) {
-        throw std::runtime_error("token id shape size or token type id shape size != 1");
+    // Token metadata is consumed by the host scheduler and multimodal token
+    // expansion before the model sees it. Feature/embedding payloads may stay on device.
+    for (auto* tensor : {&token_ids, &token_type_ids, &input_lengths}) {
+        if (!tensor->defined() || !tensor->device().is_cpu() || tensor->scalar_type() != torch::kInt32
+            || tensor->dim() != 1) {
+            throw std::invalid_argument("token_ids, token_type_ids and input_lengths must be 1D CPU int32 tensors");
+        }
+        if (!tensor->is_contiguous()) {
+            *tensor = tensor->contiguous();
+        }
     }
     if (token_ids.size(0) == 0) {
         throw std::runtime_error("input length can't be 0");
     }
     if (token_ids.size(0) != token_type_ids.size(0)) {
         throw std::runtime_error("token length should equal to token type length");
+    }
+    total_length        = 0;
+    const auto* lengths = input_lengths.data_ptr<int32_t>();
+    for (int64_t i = 0; i < input_lengths.numel(); ++i) {
+        if (lengths[i] < 0) {
+            throw std::invalid_argument("input_lengths must be nonnegative");
+        }
+        total_length += lengths[i];
     }
     if (total_length != token_ids.size(0)) {
         throw std::runtime_error("sum of token length don't equal to total_length");

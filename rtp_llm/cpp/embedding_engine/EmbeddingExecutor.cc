@@ -1,6 +1,7 @@
 #include "ATen/ops/ones.h"
 #include "c10/core/ScalarType.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
+#include "rtp_llm/cpp/utils/TorchCudaOom.h"
 #include "rtp_llm/cpp/embedding_engine/EmbeddingExecutor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/pybind/PyUtils.h"
@@ -8,12 +9,14 @@
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include <ATen/TensorIndexing.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <algorithm>
 #include <chrono>
+#include <new>
 #include "rtp_llm/cpp/utils/DebugUtils.h"
 using namespace std;
 using namespace at::indexing;
@@ -102,6 +105,22 @@ void EmbeddingExecutor::init_position_ids(int max_seq_len) {
 }
 
 namespace {
+// Only the staging allocation is optional. Copy, stream and device failures
+// must still reach the request's normal error handling.
+torch::Tensor emptyPinnedHostOrPageable(at::IntArrayRef sizes, const torch::TensorOptions& options, bool& use_pinned) {
+    if (use_pinned) {
+        try {
+            return torch::empty(sizes, options.pinned_memory(true));
+        } catch (const std::exception& ex) {
+            if (!isTorchCudaOom(ex) && dynamic_cast<const std::bad_alloc*>(&ex) == nullptr) {
+                throw;
+            }
+            use_pinned = false;
+        }
+    }
+    return torch::empty(sizes, options.pinned_memory(false));
+}
+
 #if USING_CUDA
 torch::Tensor toCudaInt32ModelInput(const torch::Tensor& tensor) {
     if (!tensor.defined()) {
@@ -124,7 +143,10 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
     int64_t batch_size = 0;
     calcTokenNum(streams, token_num, batch_size);
     GptModelInputs model_input;
-    auto           i32_options = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    bool           use_pinned = true;
+    const auto     host_i32   = [&use_pinned](at::IntArrayRef sizes) {
+        return emptyPinnedHostOrPageable(sizes, torch::TensorOptions(torch::kInt32).device(torch::kCPU), use_pinned);
+    };
 
     torch::Tensor packed_fields;
     if (pooled_output_ && requires_host_input_metadata_) {
@@ -132,18 +154,18 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
         // its device token, position, type and optional mask one DMA transfer.
         const bool has_media = std::any_of(
             streams.begin(), streams.end(), [](const auto& stream) { return stream->multimodalFeature().has_value(); });
-        packed_fields                     = torch::empty({has_media ? 4 : 3, token_num}, i32_options);
+        packed_fields                     = host_i32({has_media ? 4 : 3, token_num});
         model_input.combo_tokens          = packed_fields[0];
         model_input.combo_position_ids    = packed_fields[1];
         model_input.combo_tokens_type_ids = packed_fields[2];
     } else {
-        model_input.combo_tokens          = torch::empty({token_num}, i32_options);
-        model_input.combo_position_ids    = torch::empty({token_num}, i32_options);
-        model_input.combo_tokens_type_ids = torch::empty({token_num}, i32_options);
+        model_input.combo_tokens          = host_i32({token_num});
+        model_input.combo_position_ids    = host_i32({token_num});
+        model_input.combo_tokens_type_ids = host_i32({token_num});
     }
-    model_input.input_lengths    = torch::empty({batch_size}, i32_options);
-    model_input.sequence_lengths = torch::empty({0}, i32_options);
-    model_input.prefix_lengths   = torch::zeros({batch_size}, i32_options);
+    model_input.input_lengths    = host_i32({batch_size});
+    model_input.sequence_lengths = host_i32({0});
+    model_input.prefix_lengths   = host_i32({batch_size}).zero_();
     int* merged_tokens           = model_input.combo_tokens.data_ptr<int>();
     int* input_lengths           = model_input.input_lengths.data_ptr<int>();
     int* merged_positon_ids      = model_input.combo_position_ids.data_ptr<int>();
@@ -168,19 +190,25 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
             for (const auto& feature : mm_feature.value().features) {
                 gathered_mm_features.emplace_back(feature);
             }
-            const auto mm_locs      = mm_feature.value().locs;
+            const auto& feature = mm_feature.value();
+            if (!feature.locs.defined() || !feature.locs.device().is_cpu()
+                || feature.locs.scalar_type() != torch::kInt32 || !feature.text_tokens_mask.defined()
+                || !feature.text_tokens_mask.device().is_cpu()
+                || feature.text_tokens_mask.scalar_type() != torch::kInt32) {
+                return absl::InvalidArgumentError("multimodal locs and text_tokens_mask must be CPU int32 tensors");
+            }
+            const auto mm_locs      = feature.locs.contiguous();
             auto       mm_locs_data = mm_locs.data_ptr<int>();
             for (int i = 0; i < mm_locs.numel(); ++i) {
                 new_locs.push_back(mm_locs_data[i] + token_idx);
             }
-            const auto text_token_mask = mm_feature.value().text_tokens_mask;
+            const auto text_token_mask = feature.text_tokens_mask.contiguous();
             if (text_token_mask.numel() != length) {
                 return absl::InvalidArgumentError("text_tokens_mask length does not match input length");
             }
             if (!merged_text_mask.defined()) {
-                // The model transfers this mask asynchronously. Gather directly
-                // into pinned storage and fill any preceding text-only streams.
-                merged_text_mask = packed_fields.defined() ? packed_fields[3] : torch::empty({token_num}, i32_options);
+                // Fill preceding text-only streams before appending this mask.
+                merged_text_mask = packed_fields.defined() ? packed_fields[3] : host_i32({token_num});
                 std::fill_n(merged_text_mask.data_ptr<int>(), token_idx, 1);
             }
             memcpy(merged_text_mask.data_ptr<int>() + token_idx,
@@ -242,6 +270,13 @@ absl::StatusOr<GptModelInputs> EmbeddingExecutor::gatherModelInput(const std::li
         model_input.need_moe_gating = true;
     }
     reportMetrics(batch_size, token_num, max_seq_len);
+#if USING_CUDA || USING_ROCM
+    if (!use_pinned && !model_input.combo_position_ids.is_pinned()) {
+        // The shared attention path otherwise sends host position IDs to its
+        // pinned-only fused copier. Upload this pageable view synchronously.
+        model_input.combo_position_ids = model_input.combo_position_ids.to(torch::kCUDA);
+    }
+#endif
 #if USING_CUDA
     // TODO(async): embedding streams are still gathered through CPU pointers,
     // but the model-facing GptModelInputs metadata should be CUDA resident.
@@ -312,14 +347,33 @@ absl::Status EmbeddingExecutor::sliceTensor(py::object                          
     }
     torch::Tensor               cpu_tensors;
     std::shared_ptr<c10::Event> ready;
-    if (overlap && gpu_tensors.is_cuda()) {
-        cpu_tensors = torch::empty(gpu_tensors.sizes(), gpu_tensors.options().device(torch::kCPU).pinned_memory(true));
-        cpu_tensors.copy_(gpu_tensors, /*non_blocking=*/true);
-        ready            = runtimeCreateEvent();
+    bool                        use_pinned = true;
+    if (overlap && gpu_tensors.is_cuda()
+        && gpu_tensors.get_device() == parallelism_config.world_rank % parallelism_config.local_world_size) {
+        cpu_tensors =
+            emptyPinnedHostOrPageable(gpu_tensors.sizes(), gpu_tensors.options().device(torch::kCPU), use_pinned);
+        if (use_pinned) {
+            // A handler can return storage allocated on a different stream. Keep the
+            // allocator from reusing it while this stream's D2H is still in flight.
+            const c10::impl::VirtualGuardImpl guard(gpu_tensors.device().type());
+            gpu_tensors.record_stream(guard.getStream(gpu_tensors.device()));
+            cpu_tensors.copy_(gpu_tensors, /*non_blocking=*/true);
+            ready = runtimeTryCreateEvent();
+        }
+    }
+    if (ready) {
         oldest_result_   = std::move(previous_result_);
         previous_result_ = ready;
     } else {
-        cpu_tensors = gpu_tensors.cpu();
+        // CPU results need not depend on all queued model work. Finish its reads
+        // before notifying the caller or rotating TensorHolder's staging buffers.
+        py::gil_scoped_release release;
+        if (!cpu_tensors.defined()) {
+            cpu_tensors = gpu_tensors.cpu();
+        } else if (!use_pinned) {
+            cpu_tensors.copy_(gpu_tensors, /*non_blocking=*/false);
+        }
+        cudaSyncAndCheck();
     }
     int index = 0;
     for (auto& stream : streams) {
@@ -369,6 +423,10 @@ absl::Status EmbeddingExecutor::updateStreams(py::object                        
                                               int                                  total_batch_size,
                                               bool                                 overlap) {
     if (pybind11::isinstance<py::list>(post_process_output)) {
+        {
+            py::gil_scoped_release release;
+            cudaSyncAndCheck();
+        }
         return slicePyList(post_process_output, streams, total_batch_size);
         // need use python class type to check
     } else if (py::isinstance(post_process_output, torch_type_)) {
