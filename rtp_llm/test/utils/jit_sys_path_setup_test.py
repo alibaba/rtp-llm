@@ -38,6 +38,36 @@ class FlashinferCacheTest(unittest.TestCase):
                 str(new), setup.copy_package_with_lock("flashinfer", cache)
             )
 
+    def test_deep_gemm_cuh_patch_gets_a_distinct_stable_copy(self):
+        source = self.root / "pip_cuda13_arm_torch_deep_gemm" / "deep_gemm"
+        header = source / "include/deep_gemm/epilogue/sm100_dsv41_qkv.cuh"
+        header.parent.mkdir(parents=True)
+        header.write_text("kv_out = rounded;\n")
+        cache = self.root / "cache"
+        cache.mkdir()
+        with patch.object(
+            setup,
+            "get_package_info",
+            return_value=("2.8.2+55c12bf.cu132", str(source), None),
+        ):
+            old = Path(setup.copy_package_with_lock("deep_gemm", cache))
+            header.write_text("kv_out = roundtripped;\n")
+            new = Path(setup.copy_package_with_lock("deep_gemm", cache))
+            self.assertNotEqual(old, new)
+            self.assertIn(
+                "rounded",
+                (
+                    old / "deep_gemm/include/deep_gemm/epilogue/sm100_dsv41_qkv.cuh"
+                ).read_text(),
+            )
+            self.assertIn(
+                "roundtripped",
+                (
+                    new / "deep_gemm/include/deep_gemm/epilogue/sm100_dsv41_qkv.cuh"
+                ).read_text(),
+            )
+            self.assertEqual(str(new), setup.copy_package_with_lock("deep_gemm", cache))
+
     def test_source_identity_ignores_action_path_and_bytecode(self):
         sources = [
             self.root / action / "pip_flashinfer" / "flashinfer"

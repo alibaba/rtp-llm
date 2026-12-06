@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -694,6 +695,49 @@ class MegaCSARuntimeTest(unittest.TestCase):
 
         self.assertEqual(first.main_state_rows.data_ptr(), 100)
         self.assertEqual(second.main_state_rows.data_ptr(), 200)
+
+    def test_mqa_schedule_dispatches_restored_legacy_metadata_only_on_arm_sm100(
+        self,
+    ) -> None:
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        modern_sched = torch.ones((2, 2), dtype=torch.int32)
+        legacy_sched = torch.full((2, 2), 2, dtype=torch.int32)
+        fake_deep_gemm = SimpleNamespace(
+            get_num_sms=lambda: 148,
+            get_paged_mqa_logits_metadata=MagicMock(return_value=modern_sched),
+            get_legacy_paged_mqa_logits_metadata=MagicMock(return_value=legacy_sched),
+        )
+        context_lens = torch.tensor([[64, 128], [256, 512]], dtype=torch.int32)
+
+        with patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}), patch.object(
+            legacy_mqa, "_device_capability", return_value=(10, 0)
+        ):
+            runtime = MegaCSARuntime()
+            got = runtime.mqa_schedule(context_lens, 64)
+            self.assertIs(got, legacy_sched)
+            fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.assert_called_once()
+            fake_deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+            call_kwargs = (
+                fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.call_args.kwargs
+            )
+            self.assertEqual(call_kwargs["indices"].tolist(), [0, 0, 1, 1])
+
+            with self.assertRaisesRegex(
+                ValueError, "Unsupported group-128 MQA page size"
+            ):
+                runtime.mqa_schedule(context_lens, 16)
+
+        fake_deep_gemm.get_paged_mqa_logits_metadata.reset_mock()
+        fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.reset_mock()
+        with patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}), patch.object(
+            legacy_mqa, "_device_capability", return_value=(10, 3)
+        ):
+            runtime = MegaCSARuntime()
+            got = runtime.mqa_schedule(context_lens, 64)
+            self.assertIs(got, modern_sched)
+            fake_deep_gemm.get_paged_mqa_logits_metadata.assert_called_once()
+            fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.assert_not_called()
 
     def test_slots_reject_non_framework_dtype(self) -> None:
         runtime = MegaCSARuntime()

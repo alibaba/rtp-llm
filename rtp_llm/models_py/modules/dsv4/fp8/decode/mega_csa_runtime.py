@@ -8,6 +8,8 @@ from weakref import ReferenceType, ref
 
 import torch
 
+from rtp_llm.models_py.utils import legacy_mqa
+
 from .mega_csa_weights import (
     DIM,
     HC,
@@ -245,7 +247,16 @@ class MegaCSARuntime:
             .repeat_interleave(int(context_2d.shape[1]))
             .contiguous()
         )
-        schedule = deep_gemm.get_paged_mqa_logits_metadata(
+        get_metadata = legacy_mqa.group128_metadata(
+            deep_gemm, context_lens.device, entries_per_block
+        )
+        if get_metadata is None:
+            if legacy_mqa.restored_support(deep_gemm, context_lens.device):
+                raise ValueError(
+                    f"Unsupported group-128 MQA page size: {entries_per_block}"
+                )
+            get_metadata = deep_gemm.get_paged_mqa_logits_metadata
+        schedule = get_metadata(
             lengths, entries_per_block, deep_gemm.get_num_sms(), indices=request_ids
         )
         # Like the ordinary indexer, let the allocator/capture pool own storage.

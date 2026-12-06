@@ -52,10 +52,10 @@ except ImportError:
 
     pytest = _NoOpPytest()
 
+from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as _indexer_score_mod
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_q_quant_triton import (
     indexer_q_fp8_quant_fold,
 )
-from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as _indexer_score_mod
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
     fp8_paged_indexer_score,
     supports_paged_mqa_logits,
@@ -168,7 +168,7 @@ def test_fp8_paged_indexer_score_via_deepgemm(block_size, monkeypatch):
     # Run on every device: when the predicate is False the wrapper must serve
     # the case through the Triton fallback, and the numerics below still have
     # to match the reference — only the path assertion changes (see the end).
-    expects_deepgemm = supports_paged_mqa_logits(torch.device("cuda"), block_size)
+    expects_deepgemm = supports_paged_mqa_logits(torch.device("cuda"), block_size, 64)
     if not expects_deepgemm:
         logging.info(
             "block_kv=%s not served by DeepGEMM on capability %s; "
@@ -184,9 +184,7 @@ def test_fp8_paged_indexer_score_via_deepgemm(block_size, monkeypatch):
     deepgemm = _CountingDeepGemm(_indexer_score_mod._deep_gemm)
     monkeypatch.setattr(_indexer_score_mod, "_deep_gemm", deepgemm)
     fallback = _CountingFallback(_legacy_fallback_mod.legacy_fp8_paged_mqa_logits)
-    monkeypatch.setattr(
-        _legacy_fallback_mod, "legacy_fp8_paged_mqa_logits", fallback
-    )
+    monkeypatch.setattr(_legacy_fallback_mod, "legacy_fp8_paged_mqa_logits", fallback)
 
     torch.manual_seed(0xDEAD)
     device = torch.device("cuda")

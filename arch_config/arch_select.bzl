@@ -180,7 +180,7 @@ def whl_deps():
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
             # GLM5 kernels shared by the CUDA13 inference paths.
-            "deep-gemm==2.8.2+341b656.cu132",
+            "deep-gemm==2.8.2+55c12bf.cu132",
             "flash-mla==1.0.0+2e5429f",
             "flash-mla-legacy@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/miji/whl/eplb-20261023-01a16309/flash_mla_legacy-1.0.0%2B9241ae3.rtp1-cp310-cp310-linux_x86_64.whl",
             "deep-ep==2.1.0+a56d615",
@@ -206,7 +206,7 @@ def whl_deps():
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
             # DeepGEMM opt_glm5 + SM12x, CI-built against torch 2.11+cu130.
-            "deep-gemm==2.8.2+341b656.cu132",
+            "deep-gemm==2.8.2+55c12bf.cu132",
             "flash-mla==1.0.0+2e5429f",
             "flash-mla-legacy==1.0.0+92fd68b.rtp1",
             "deep-ep==2.1.0+a56d615",

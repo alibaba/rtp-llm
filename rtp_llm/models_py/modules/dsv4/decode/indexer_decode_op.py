@@ -38,14 +38,12 @@ import os
 
 import torch
 
+from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import deepgemm_supports_block_kv
 from rtp_llm.models_py.modules.dsv4.indexer_topk import (
     TorchIndexerTopKBackend,
     select_indexer_topk,
 )
-
-from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
-    deepgemm_supports_block_kv,
-)
+from rtp_llm.models_py.utils import legacy_mqa
 
 try:
     import deep_gemm
@@ -65,6 +63,7 @@ def _fast_path_available(device=None, block_kv=None) -> bool:
         and deep_gemm is not None
         and hasattr(deep_gemm, "fp8_paged_mqa_logits")
         and hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
+        and not legacy_mqa.has_restored_api(deep_gemm)
     ):
         return False
     return block_kv is None or deepgemm_supports_block_kv(device, block_kv)
@@ -76,6 +75,11 @@ _USE_DEEP_GEMM_FAST_PATH = (
 
 
 def _fast_path_unavailable_reason(q_indexer: torch.Tensor, block_kv=None) -> str:
+    if legacy_mqa.has_restored_api(deep_gemm):
+        return (
+            "this decode op packs KV scales inline, while the restored paged MQA "
+            "kernel requires a separate scale plane per page"
+        )
     if not q_indexer.is_cuda:
         return f"q_indexer is on {q_indexer.device}, expected CUDA"
     if not torch.cuda.is_available():
@@ -246,7 +250,12 @@ class IndexerDecodeV4Op:
             lengths=compressed_len_per_req.view(B, 1).expand(B, q_len).reshape(-1),
         )
         if k_eff < self.index_topk and idxs.shape[-1] != self.index_topk:
-            pad = torch.full((B, q_len, self.index_topk - k_eff), -1, dtype=torch.int32, device=device)
+            pad = torch.full(
+                (B, q_len, self.index_topk - k_eff),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
             idxs = torch.cat([idxs, pad], dim=-1)
 
         out_buffer.copy_(idxs)
