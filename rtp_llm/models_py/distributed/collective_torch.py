@@ -6,7 +6,10 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
+
+if TYPE_CHECKING:
+    from rtp_llm.models_py.distributed.nvlink_comm import NvlinkCommunicator
 
 import torch
 import torch.distributed
@@ -37,6 +40,9 @@ _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
 _canonical_p2p = None
+_nvlink_comms: Dict[Group, object] = {}
+_nvlink_comms_by_pg_id: Dict[int, object] = {}
+_stage_gloo_group: Optional[torch.distributed.ProcessGroup] = None
 
 
 def _get_rocm_rccl():
@@ -193,7 +199,7 @@ def init_distributed_environment(
     Raises:
         RuntimeError: If changing a live collective policy without destroying it
     """
-    global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
+    global _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
 
     if collective_config is None:
         collective_config = CollectiveConfig()
@@ -296,6 +302,7 @@ def init_distributed_environment(
     _init_glm5_cp_comm(parallelism_config)
     init_user_buffers_environment(parallelism_config)
     _init_all_reduce(parallelism_config, collective_config)
+    _init_nvlink_comms(parallelism_config, backend)
 
 
 def _create_process_groups(
@@ -310,7 +317,7 @@ def _create_process_groups(
         backend: Distributed backend
         timeout: Timeout for process group creation
     """
-    global _group_map
+    global _stage_gloo_group
 
     world_rank = parallelism_config.world_rank
     world_size = parallelism_config.world_size
@@ -434,8 +441,29 @@ def _create_process_groups(
             )
             if world_rank in result_ranks:
                 _group_map[f"PP_RESULT{dp_rank}"] = result_group
+        if backend == "gloo":
+            _stage_gloo_group = (
+                _group_map[stage_key] if stage_key in _group_map else None
+            )
+        elif torch.distributed.is_initialized() and tp_size * dp_size > 1:
+            for stage_ranks in layout.groups(Group.STAGE):
+                stage_gloo = torch.distributed.new_group(
+                    ranks=stage_ranks,
+                    backend="gloo",
+                    timeout=timedelta(days=36500),
+                )
+                if world_rank in stage_ranks:
+                    _stage_gloo_group = stage_gloo
+                torch.distributed.barrier()
     else:
         _group_map[Group.STAGE] = torch.distributed.group.WORLD
+        if backend == "gloo":
+            _stage_gloo_group = torch.distributed.group.WORLD
+        elif torch.distributed.is_initialized() and world_size > 1:
+            _stage_gloo_group = torch.distributed.new_group(
+                backend="gloo",
+                timeout=timedelta(days=36500),
+            )
 
 
 def _init_glm5_cp_comm(parallelism_config: ParallelismConfig) -> None:
@@ -522,7 +550,7 @@ def _register_process_groups_to_cpp():
         and _parallelism_config.world_size == _parallelism_config.tp_size
         and _CPP_PARALLEL_MODE_TP not in registered_modes
     ):
-        pg_world = _group_map.get(Group.WORLD)
+        pg_world = _group_map[Group.WORLD] if Group.WORLD in _group_map else None
         if pg_world is not None:
             mode_to_group[_CPP_PARALLEL_MODE_TP] = pg_world
 
@@ -533,7 +561,7 @@ def _register_process_groups_to_cpp():
         and _parallelism_config.world_size == _parallelism_config.dp_size
         and _CPP_PARALLEL_MODE_DP not in registered_modes
     ):
-        pg_world = _group_map.get(Group.WORLD)
+        pg_world = _group_map[Group.WORLD] if Group.WORLD in _group_map else None
         if pg_world is not None:
             mode_to_group[_CPP_PARALLEL_MODE_DP] = pg_world
 
@@ -543,7 +571,8 @@ def _register_process_groups_to_cpp():
         mode_to_group[_CPP_PARALLEL_MODE_PP] = pp_group
         p2p_groups[_PP_DEVICE_GROUP_NAME] = pp_group
         p2p_groups[_PP_CPU_GROUP_NAME] = _get_group(Group.PP, cpu_backend=True)
-        result_group = _group_map.get(f"PP_RESULT{_parallelism_config.dp_rank}")
+        result_key = f"PP_RESULT{_parallelism_config.dp_rank}"
+        result_group = _group_map[result_key] if result_key in _group_map else None
         if result_group is not None:
             p2p_groups[_PP_RESULT_GROUP_NAME] = result_group
 
@@ -609,7 +638,41 @@ def _register_process_groups_to_cpp():
                 return tensor
             dest.copy_(tensor)
             return dest
+        if (
+            not tensor.is_cuda
+            and (dest is None or not dest.is_cuda)
+            and mode == _CPP_PARALLEL_MODE_STAGE
+            and _stage_gloo_group is not None
+        ):
+            target = dest if dest is not None else tensor
+            if dest is not None:
+                target.copy_(tensor)
+            torch.distributed.all_reduce(
+                target,
+                op=(
+                    _REDUCE_OPS[op]
+                    if op in _REDUCE_OPS
+                    else torch.distributed.ReduceOp.SUM
+                ),
+                group=_stage_gloo_group,
+            )
+            return target
         target = dest if dest is not None else tensor
+        nvlink_comm = (
+            _nvlink_comms_by_pg_id[id(pg)] if id(pg) in _nvlink_comms_by_pg_id else None
+        )
+        if (
+            op == 0
+            and tensor.is_cuda
+            and target.is_cuda
+            and tensor.shape == target.shape
+            and tensor.dtype == target.dtype
+            and tensor.device == target.device
+            and target.is_contiguous()
+            and nvlink_comm is not None
+            and nvlink_comm.can_all_reduce(tensor)
+        ):
+            return nvlink_comm.all_reduce(tensor, out=target)
         all_reduce_comm = _get_all_reduce_module().get_all_reduce()
         if (
             op == 0
@@ -816,8 +879,8 @@ def destroy_distributed_environment():
     After calling this function, init_distributed_environment() can be called again
     to reinitialize the distributed environment.
     """
-    global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
-    global _canonical_p2p
+    global _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
+    global _canonical_p2p, _stage_gloo_group
 
     rank = torch.distributed.get_rank()
     logging.info(f"[rank: {rank}] Destroying distributed environment")
@@ -830,6 +893,7 @@ def destroy_distributed_environment():
         )
 
         destroy_user_buffers_communicator()
+    _destroy_nvlink_comms()
     _get_all_reduce_module().destroy_all_reduce()
 
     try:
@@ -855,7 +919,7 @@ def destroy_distributed_environment():
     from rtp_llm.models_py.distributed import pynccl_cp
 
     pynccl_cp.destroy()
-
+    _stage_gloo_group = None
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
     _group_map.clear()
@@ -887,7 +951,6 @@ def _get_group(
     """
     if cpu_backend and group != Group.PP:
         raise ValueError("cpu_backend is only supported for the PP group")
-    global _parallelism_config, _initialized
 
     if not torch.distributed.is_initialized() or not _initialized:
         raise RuntimeError(
@@ -979,6 +1042,97 @@ def broadcast(tensor: torch.Tensor, src: int, group: Group) -> None:
     torch.distributed.broadcast(tensor, src, group=process_group)
 
 
+def _group_is_single_node(parallelism_config: ParallelismConfig, group: Group) -> bool:
+    if group == Group.WORLD:
+        return parallelism_config.world_size <= parallelism_config.local_world_size
+    ranks = RankLayout.from_parallelism_config(parallelism_config).group_of(
+        group, parallelism_config.world_rank
+    )
+    local_world_size = parallelism_config.local_world_size
+    return min(ranks) // local_world_size == max(ranks) // local_world_size
+
+
+def _init_nvlink_comms(
+    parallelism_config: ParallelismConfig,
+    backend: str,
+) -> None:
+    """Initialize pure-IPC NVLink communicators for single-node SM100/SM103 P2P groups.
+
+    Deduplicates communicators when multiple Group enums alias the same
+    ProcessGroup (e.g. TP8==STAGE==WORLD or DP8==STAGE==WORLD) so each unique
+    group allocates at most one static IPC slab. Gracefully falls back on
+    non-SM10x, multi-node, PCIe-only, non-CUDA, or unsupported world sizes.
+    """
+    _destroy_nvlink_comms()
+    if backend != "nccl":
+        return
+    from rtp_llm.models_py.utils.arch import is_cuda
+
+    if not is_cuda() or not torch.cuda.is_available():
+        return
+    device_idx = torch.cuda.current_device()
+    major, _ = torch.cuda.get_device_capability(device_idx)
+    if major != 10:
+        return
+
+    from rtp_llm.models_py.distributed.nvlink_comm import (
+        NvlinkCommInitError,
+        NvlinkCommunicator,
+    )
+
+    seen_pg_ids: Dict[int, Optional[NvlinkCommunicator]] = {}
+    for group in (Group.TP, Group.DP, Group.STAGE, Group.WORLD):
+        try:
+            pg = _get_group(group)
+        except (ValueError, RuntimeError):
+            continue
+        pg_size = torch.distributed.get_world_size(pg)
+        if pg_size not in (2, 4, 8):
+            continue
+        if not _group_is_single_node(parallelism_config, group):
+            continue
+        pg_id = id(pg)
+        if pg_id not in seen_pg_ids:
+            try:
+                comm: Optional[NvlinkCommunicator] = NvlinkCommunicator(
+                    pg, device=device_idx
+                )
+                logging.info(
+                    f"[rank: {parallelism_config.world_rank}] Initialized NvlinkCommunicator "
+                    f"for group={group.name} (size={pg_size}, sm{major})"
+                )
+            except NvlinkCommInitError as exc:
+                logging.info(
+                    f"[rank: {parallelism_config.world_rank}] Skipping NvlinkCommunicator "
+                    f"for group={group.name}: {exc}"
+                )
+                comm = None
+            seen_pg_ids[pg_id] = comm
+        comm = seen_pg_ids[pg_id]
+        if comm is not None:
+            _nvlink_comms[group] = comm
+            _nvlink_comms_by_pg_id[pg_id] = comm
+
+
+def _destroy_nvlink_comms() -> None:
+    destroyed_ids = set()
+    for comm in _nvlink_comms.values():
+        cid = id(comm)
+        if cid not in destroyed_ids:
+            destroyed_ids.add(cid)
+            try:
+                comm.destroy()
+            except Exception:
+                logging.exception("Failed to destroy NvlinkCommunicator")
+    _nvlink_comms.clear()
+    _nvlink_comms_by_pg_id.clear()
+
+
+def get_nvlink_comm(group: Group):
+    """Return the active NvlinkCommunicator for ``group``, or None if unavailable."""
+    return _nvlink_comms[group] if group in _nvlink_comms else None
+
+
 def all_reduce(
     tensor: torch.Tensor, group: Group, *, inplace: bool = True
 ) -> torch.Tensor:
@@ -999,6 +1153,10 @@ def all_reduce(
         if rocm_rccl.should_use_capture_collectives(group == Group.TP):
             target = tensor if inplace else tensor.clone()
             return rocm_rccl.capture_all_reduce(target, _get_group(group))
+
+    nvlink_comm = _nvlink_comms[group] if group in _nvlink_comms else None
+    if nvlink_comm is not None and nvlink_comm.can_all_reduce(tensor):
+        return nvlink_comm.all_reduce(tensor, out=tensor if inplace else None)
 
     if group == Group.TP:
         if _canonical_p2p is not None and _canonical_p2p.should_use(tensor):
@@ -1038,6 +1196,12 @@ def _all_gather_impl(
         rocm_rccl.ensure_capture_comm_ready(group == Group.TP)
         if rocm_rccl.should_use_capture_collectives(group == Group.TP):
             return rocm_rccl.capture_all_gather(tensor, _get_group(group))
+
+    nvlink_comm = _nvlink_comms[group] if group in _nvlink_comms else None
+    if nvlink_comm is not None and tensor.is_cuda:
+        total_bytes = nvlink_comm.world_size * tensor.numel() * tensor.element_size()
+        if nvlink_comm.can_all_gather(total_bytes):
+            return nvlink_comm.all_gather(tensor)
 
     if group == Group.TP:
         symm_mem_comm = _get_symm_mem().get_symm_mem_communicator()
@@ -1097,6 +1261,87 @@ def all_gather(tensor: torch.Tensor, group: Group) -> torch.Tensor:
     # return torch.cat(tensor_list, dim=0)
 
 
+def nvlink_reduce_scatter(
+    nvlink_comm: Optional[NvlinkCommunicator], src: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Deterministic IEEE-FP32 ReduceScatter over ``nvlink_comm`` (fixed 0..W-1 order).
+
+    Uses a single ``all_reduce`` for decode / captured tensors within ``ar_max_bytes``
+    and chunks larger eager prefill tensors along dim 0 so large cached vs. cold
+    prefills never fall back to NCCL ring BF16/FP32 non-associative summation order.
+    """
+    if (
+        nvlink_comm is None
+        or nvlink_comm._destroyed
+        or not src.is_cuda
+        or src.ndim < 2
+        or src.device != nvlink_comm.device
+        or src.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return None
+    world_size = nvlink_comm.world_size
+    if src.shape[0] % world_size != 0:
+        return None
+    chunk = src.shape[0] // world_size
+    if chunk == 0 or src[0].numel() == 0:
+        return src[:0].contiguous()
+
+    total_bytes = src.numel() * src.element_size()
+    two_shot_ok = (world_size == 2) or (
+        2 * ((total_bytes // 16 + world_size - 1) // world_size) * 16
+        <= nvlink_comm.ar_slot_bytes
+    )
+    if (
+        total_bytes % 16 == 0
+        and total_bytes <= nvlink_comm.ar_max_bytes
+        and two_shot_ok
+    ):
+        reduced = nvlink_comm.all_reduce(src)
+        return reduced[
+            nvlink_comm.rank * chunk : (nvlink_comm.rank + 1) * chunk
+        ].contiguous()
+
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    row_bytes = src[0].numel() * src.element_size()
+    limit_bytes = (
+        nvlink_comm.ar_max_bytes
+        if world_size == 2
+        else min(
+            nvlink_comm.ar_max_bytes,
+            (nvlink_comm.ar_slot_bytes // 32) * 16 * world_size,
+        )
+    )
+    align_rows = 8 * world_size
+    step_rows = ((limit_bytes // row_bytes) // align_rows) * align_rows
+    if step_rows <= 0:
+        return None
+
+    out = torch.empty((chunk, *src.shape[1:]), device=src.device, dtype=src.dtype)
+    my_s = nvlink_comm.rank * chunk
+    my_e = my_s + chunk
+    for s in range(0, src.shape[0], step_rows):
+        e = min(s + step_rows, src.shape[0])
+        sl = src[s:e]
+        rem = sl.shape[0] % align_rows
+        if rem != 0:
+            pad_buf = torch.zeros(
+                (sl.shape[0] + align_rows - rem, *src.shape[1:]),
+                device=src.device,
+                dtype=src.dtype,
+            )
+            pad_buf[: sl.shape[0]].copy_(sl)
+            red = nvlink_comm.all_reduce(pad_buf)[: sl.shape[0]]
+        else:
+            red = nvlink_comm.all_reduce(sl)
+        ov_s = max(s, my_s)
+        ov_e = min(e, my_e)
+        if ov_s < ov_e:
+            out[ov_s - my_s : ov_e - my_s].copy_(red[ov_s - s : ov_e - s])
+    return out
+
+
 def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
     """Reduce-scatter a tensor across all ranks in the group.
 
@@ -1133,6 +1378,103 @@ def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
     return output_tensor
 
 
+def all_gather_packed(
+    tensors: Sequence[torch.Tensor],
+    group: Group,
+    outs: Optional[Sequence[torch.Tensor]] = None,
+) -> List[torch.Tensor]:
+    """All-gather a list of heterogeneous tensors in one fused NVLink launch when eligible.
+
+    Falls back cleanly to per-tensor ``torch.distributed.all_gather_into_tensor``
+    when the NVLink communicator is unavailable or the packed payload exceeds
+    its static IPC slot capacity.
+    """
+    if not tensors:
+        return []
+    nvlink_comm = _nvlink_comms[group] if group in _nvlink_comms else None
+    if nvlink_comm is not None and all(t.is_cuda for t in tensors):
+        total_bytes = sum(
+            ((t.numel() * t.element_size() + 15) // 16) * 16 * nvlink_comm.world_size
+            for t in tensors
+        )
+        if nvlink_comm.can_all_gather(total_bytes):
+            return nvlink_comm.all_gather_packed(tensors, outs=outs)
+
+    process_group = _get_group(group)
+    world_size = torch.distributed.get_world_size(process_group)
+    results: List[torch.Tensor] = []
+    for idx, t in enumerate(tensors):
+        src = t if t.is_contiguous() else t.contiguous()
+        if outs is not None:
+            out = outs[idx]
+        elif src.ndim == 0:
+            out = torch.empty((world_size,), device=src.device, dtype=src.dtype)
+        else:
+            out = torch.empty(
+                (world_size * src.shape[0], *src.shape[1:]),
+                device=src.device,
+                dtype=src.dtype,
+            )
+        torch.distributed.all_gather_into_tensor(out, src, group=process_group)
+        results.append(out)
+    return results
+
+
+def all_reduce_residual_rmsnorm(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    eps: float,
+    group: Group,
+    *,
+    out: Optional[torch.Tensor] = None,
+    residual_out: Optional[torch.Tensor] = None,
+    weight_offset: float = 0.0,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """Fused 1-shot NVLink AllReduce [+ Residual Add] + RMSNorm with clean fallback."""
+    nvlink_comm = _nvlink_comms[group] if group in _nvlink_comms else None
+    if (
+        nvlink_comm is not None
+        and tensor.ndim == 2
+        and nvlink_comm.can_all_reduce(tensor)
+        and tensor.numel() * tensor.element_size() <= nvlink_comm.ar_slot_bytes
+        and (tensor.shape[-1] * tensor.element_size()) % 16 == 0
+    ):
+        return nvlink_comm.all_reduce_residual_rmsnorm(
+            tensor,
+            residual,
+            weight,
+            eps,
+            out=out,
+            residual_out=residual_out,
+            weight_offset=weight_offset,
+        )
+
+    reduced = all_reduce(tensor, group, inplace=False)
+    if residual is not None:
+        summed = reduced + residual
+        if residual_out is not None:
+            residual_out.copy_(summed)
+            res_ret = residual_out
+        else:
+            res_ret = summed
+        x = summed
+    else:
+        res_ret = None
+        x = reduced
+    x_f32 = x.float()
+    inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w = weight.float() + weight_offset if weight_offset != 0.0 else weight.float()
+    normed = (x_f32 * inv_rms * w).to(tensor.dtype)
+    if out is not None:
+        out.copy_(normed)
+        normed = out
+    if residual is not None:
+        assert res_ret is not None
+        return normed, res_ret
+    return normed
+
+
 def barrier(group: Group) -> None:
     """Barrier all ranks in the group.
 
@@ -1153,7 +1495,10 @@ __all__ = [
     "recv",
     "broadcast",
     "all_reduce",
+    "all_reduce_residual_rmsnorm",
     "all_gather",
+    "all_gather_packed",
+    "get_nvlink_comm",
     "reduce_scatter",
     "barrier",
 ]

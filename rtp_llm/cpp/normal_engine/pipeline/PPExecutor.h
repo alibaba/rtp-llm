@@ -272,6 +272,20 @@ private:
     torch::Tensor                                    d2t_map_;
     torch::Tensor                                    dspark_markov_w1_;
     torch::Tensor                                    dspark_markov_w2_;
+    torch::Tensor                                    dspark_markov_b2_;
+    torch::Tensor                                    dspark_rnn_proj_w_;
+    torch::Tensor                                    dspark_rnn_proj_b_;
+    torch::Tensor                                    dspark_multimax_ranges_;
+    torch::Tensor                                    dspark_multimax_ts_;
+    torch::Tensor                                    dspark_corr_gate_up_w_t_;
+    torch::Tensor                                    dspark_corr_down_w_t_;
+    torch::Tensor                                    dspark_corr_hidden_norm_;
+    torch::Tensor                                    dspark_corr_embed_norm_;
+    torch::Tensor                                    dspark_corr_embed_;
+    torch::Tensor                                    dspark_corr_lm_head_;
+    double                                           dspark_corr_norm_eps_    = 1e-5;
+    float                                            dspark_logit_softcap_    = 0.0f;
+    int64_t                                          dspark_valid_vocab_size_ = 0;
     std::unique_ptr<SpecLogitsVerifyRunner>          spec_logits_verify_runner_;
     std::unique_ptr<speculative::SpeculativeSampler> speculative_sampler_;
     /** DSpARK separates PROPOSE/COMMIT wrappers over a shared model and KV; eager MTP/EAGLE reuses draft_model_. */

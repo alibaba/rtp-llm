@@ -674,9 +674,9 @@ decord==0.6.0 \
 deep-ep==2.1.0+a56d615 \
     --hash=sha256:76c04452cfbd8acf363ceeea1b59dc95b970fc945f86dec5b39bbb1b200dfcf0
     # via -r deps/requirements_torch_gpu_cuda13.txt
-deep-gemm==2.8.2+341b656.cu132 \
-    --hash=sha256:4ec4f82f3ccdf4cfbe6c7674d917d1bd6dd5793fce468c8892aa8fdbbdde99c9
-    # via -r internal_source/deps/requirements_torch_gpu_cuda13.txt
+deep-gemm==2.8.2+5387c2b.cu132 \
+    --hash=sha256:089cabc84ed0a64cef6614b9553f8a99e7b42e95369aea71c974f50d2788cfae
+    # via -r deps/requirements_torch_gpu_cuda13.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
     --hash=sha256:7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2

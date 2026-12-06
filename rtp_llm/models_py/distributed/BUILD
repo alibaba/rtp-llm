@@ -14,6 +14,7 @@ py_library(
         "pynccl_cp.py",
         "flashinfer_all_reduce.py",
         "flashinfer_ipc_all_reduce.py",
+        "nvlink_comm.py",
         "all_reduce.py",
         "rocm_rccl.py",
         "symm_mem.py",

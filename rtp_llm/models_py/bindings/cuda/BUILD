@@ -129,6 +129,45 @@ cc_library(
 )
 
 cc_library(
+    name = "ernie55_moe_op",
+    srcs = ["ernie55_moe_op.cc"],
+    hdrs = ["ernie55_moe_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels/ernie55:ernie55_moe_kernels",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "ernie55_vha_op",
+    srcs = ["ernie55_vha_op.cc"],
+    hdrs = ["ernie55_vha_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels:ernie55_vha_ops",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "cp_row_gather_op",
+    srcs = ["cp_row_gather_op.cc"],
+    hdrs = ["cp_row_gather_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels/ernie55:cp_row_gather",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "cuda_bindings",
     srcs = glob([
         "*.cc",
@@ -138,6 +177,9 @@ cc_library(
         "SplitKvCacheCopy.cc",
         "NoBlockCopy.cc",
         "cuda_host_utils.cc",
+        "ernie55_moe_op.cc",
+        "ernie55_vha_op.cc",
+        "cp_row_gather_op.cc",
     ]),
     hdrs = glob([
         "*.h",
@@ -148,6 +190,9 @@ cc_library(
         "launch_utils.h",
         "cuda_fp8_utils.h",
         "trt_utils.h",
+        "ernie55_moe_op.h",
+        "ernie55_vha_op.h",
+        "cp_row_gather_op.h",
     ]),
     copts = cuda_copts(),
     deps = torch_deps() + [
@@ -162,9 +207,11 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:fast_topk",
         "//rtp_llm/models_py/bindings/cuda/kernels:persistent_topk",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_persistent_topk",
+        "//rtp_llm/models_py/bindings/cuda/kernels:routing_flash",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_fp32",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
+        "//rtp_llm/models_py/bindings/cuda/kernels:ernie55_mhc_kernels",
         "//rtp_llm/models_py/bindings/cuda/kernels:mha_paged_attn_plan",
         "//rtp_llm/models_py/bindings/cuda/kernels:mla_quant_kernel",
         "//rtp_llm/models_py/bindings:op_defs",
@@ -177,6 +224,7 @@ cc_library(
         # which the PPU toolkit lacks; python indexer.py degrades via hasattr.
         "@//:using_ppu": [],
         "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvlink_comm_kernels",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3",
             "//rtp_llm/models_py/bindings/cuda/kernels:dsv41_grouped_score_bounds",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_tie_break",
@@ -204,9 +252,20 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_fp32",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
+        "//rtp_llm/models_py/bindings/cuda/kernels:ernie55_mhc_kernels",
         ":cuda_bindings",
         "//rtp_llm/models_py/bindings/cuda/kernels:v41_quantization",
-    ],
+    ] + select({
+        "@//:using_ppu": [],
+        "//conditions:default": [
+            ":cp_row_gather_op",
+            ":ernie55_moe_op",
+            ":ernie55_vha_op",
+            "//rtp_llm/models_py/bindings/cuda/kernels:hy4_ihc_decode",
+            "//rtp_llm/models_py/bindings/cuda/kernels:hy4_indexer_kernels",
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvlink_comm_kernels",
+        ],
+    }),
     visibility = ["//visibility:public"],
     alwayslink = 1,
 )

@@ -1,5 +1,3 @@
-import functools
-import json
 import logging
 import os
 from functools import lru_cache
@@ -581,6 +579,33 @@ def requant_weight_ue8m0(
     weight_scale_inv: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     weight_block_size = [128, 128]
+    if weight.dim() == 3:
+        num_experts, n, k = weight.shape
+        out_w = torch.empty_like(weight, dtype=fp8_dtype)
+        if num_experts == 0:
+            s_empty = torch.empty(
+                (0, n, ceil_div(ceil_div(k, weight_block_size[1]), 4)),
+                dtype=torch.int32,
+                device=weight.device,
+            )
+            return out_w, s_empty
+        out_s_list = []
+        for e in range(num_experts):
+            w_dequant = block_quant_dequant(
+                weight[e],
+                weight_scale_inv[e],
+                weight_block_size,
+                torch.bfloat16,
+            )
+            w_e, s_e = quant_weight_ue8m0(
+                weight_dequant=w_dequant,
+                weight_block_size=weight_block_size,
+            )
+            out_w[e].copy_(w_e)
+            out_s_list.append(s_e)
+            del w_dequant, w_e
+        out_s = _transform_scale_ue8m0(torch.stack(out_s_list, dim=0), mn=n)
+        return out_w, out_s
 
     weight_dequant = block_quant_dequant(
         weight,

@@ -322,6 +322,7 @@ class LoadConfig:
         self.force_cpu_load_weights: bool = False
         self.loader_recycle_handles: bool = True
         self.moe_pure_tp_preshard: bool = False
+        self.repeat_layer_weights: bool = False
         self.loader_drop_page_cache: bool = True
         self.loader_drop_page_cache_threshold_mb: int = 2048
         self.resident_weights_config: ResidentWeightsConfig = ResidentWeightsConfig()
@@ -332,6 +333,7 @@ class LoadConfig:
             f"force_cpu_load_weights: {self.force_cpu_load_weights}\n"
             f"loader_recycle_handles: {self.loader_recycle_handles}\n"
             f"moe_pure_tp_preshard: {self.moe_pure_tp_preshard}\n"
+            f"repeat_layer_weights: {self.repeat_layer_weights}\n"
             f"loader_drop_page_cache: {self.loader_drop_page_cache}\n"
             f"loader_drop_page_cache_threshold_mb: "
             f"{self.loader_drop_page_cache_threshold_mb}\n"

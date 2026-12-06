@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import weakref
 from abc import ABC, abstractmethod
 from enum import Enum
@@ -9,6 +10,40 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 QWEN4_FP8_NVFP4_RECIPE = "qwen4_fp8_nvfp4"
+HY4_NVFP4_FP8_RECIPE = "hy4_nvfp4_fp8"
+
+
+def _parse_block_structure(raw_block_structure: Any, group_name: str) -> Tuple[int, int]:
+    if str(raw_block_structure) == raw_block_structure:
+        raise ValueError(
+            f"compressed-tensors group {group_name} requires square block_structure, "
+            f"got {raw_block_structure}"
+        )
+    try:
+        b0, b1 = raw_block_structure
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"compressed-tensors group {group_name} requires square block_structure, "
+            f"got {raw_block_structure}"
+        ) from exc
+    if b0 is True or b0 is False or b1 is True or b1 is False:
+        raise ValueError(
+            f"compressed-tensors group {group_name} requires square block_structure, "
+            f"got {raw_block_structure}"
+        )
+    try:
+        i0, i1 = int(b0), int(b1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"compressed-tensors group {group_name} requires square block_structure, "
+            f"got {raw_block_structure}"
+        ) from exc
+    if i0 != b0 or i1 != b1 or i0 != i1:
+        raise ValueError(
+            f"compressed-tensors group {group_name} requires square block_structure, "
+            f"got {[b0, b1]}"
+        )
+    return i0, i1
 
 
 def _validate_compressed_targets(group_name: str, group_config: Dict[str, Any]) -> None:
@@ -50,12 +85,64 @@ def _pick_config_group(config_groups: Dict[str, Any]) -> Tuple[str, Dict[str, An
             f"got {sorted(config_groups)}"
         )
     group_name, group_config = next(iter(config_groups.items()))
-    # targets describes which modules the group covers and nothing reads it, so
-    # only a whole-model scope can be honoured. Anything narrower would be
-    # applied as if it covered everything and fail later asking a BF16 module
-    # for a weight scale.
-    _validate_compressed_targets(group_name, group_config)
+    weights_cfg = (group_config["weights"] if "weights" in group_config else None) or {}
+    is_block_fp8 = (
+        ("type" in weights_cfg and weights_cfg["type"] == "float")
+        and ("num_bits" in weights_cfg and weights_cfg["num_bits"] == 8)
+        and ("strategy" in weights_cfg and weights_cfg["strategy"] == "block")
+    )
+    # Block-FP8 checkpoints (e.g. Hy4-FP8) scope per-module quantization via
+    # regex targets and per-tensor scale presence in WeightInfo. Other schemes
+    # apply whole-model quantization and require targets == ["Linear"].
+    if not is_block_fp8:
+        _validate_compressed_targets(group_name, group_config)
     return group_name, group_config
+
+
+_HYBRID_ATTN_TARGET_TOKENS = (
+    "attn",
+    "linear",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "qkv_proj",
+)
+
+
+def _is_block_fp8_attn_config_group(group_cfg: Any) -> bool:
+    """Match ModelOpt config_groups entries for blockwise FP8 attention/linear layers."""
+    if type(group_cfg) is not dict:
+        return False
+    weights_cfg = group_cfg["weights"] if "weights" in group_cfg else None
+    if type(weights_cfg) is not dict:
+        return False
+    w_type = weights_cfg["type"] if "type" in weights_cfg else None
+    w_bits = weights_cfg["num_bits"] if "num_bits" in weights_cfg else None
+    if w_type != "float" or w_bits != 8:
+        return False
+    strategy = weights_cfg["strategy"] if "strategy" in weights_cfg else None
+    has_block_struct = (
+        "block_structure" in weights_cfg
+        and weights_cfg["block_structure"] is not None
+    )
+    if strategy != "block" and not has_block_struct:
+        return False
+    targets = group_cfg["targets"] if "targets" in group_cfg else None
+    if type(targets) not in (list, tuple) or not targets:
+        return False
+    non_lm_targets = [
+        str(t).lower()
+        for t in targets
+        if "lm_head" not in str(t).lower()
+    ]
+    if not non_lm_targets or all("shared_expert" in t for t in non_lm_targets):
+        return False
+    return any(
+        tok in target
+        for target in non_lm_targets
+        for tok in _HYBRID_ATTN_TARGET_TOKENS
+    )
 
 
 class QuantizationType(str, Enum):
@@ -71,6 +158,12 @@ class QuantizationConfig(ABC):
     """Base class for quantization configs."""
 
     _registry = weakref.WeakValueDictionary()
+    is_modelopt_fp4: bool = False
+    hybrid_attn_quant_method: Optional[str] = None
+    kv_cache_quant_method: Optional[str] = None
+    kv_cache_quant_algo: Optional[str] = None
+    activation_amax: Optional[float] = None
+    online_cache_dir: Optional[str] = None
 
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__()
@@ -145,6 +238,15 @@ class QuantizationConfig(ABC):
     def group_size(self) -> int:
         return self._group_size
 
+    def is_per_channel_fp8_compressed(self) -> bool:
+        return False
+
+    def is_per_block_fp8(self) -> bool:
+        return False
+
+    def apply_pricing_scope(self, model_config: Any) -> None:
+        return None
+
     @classmethod
     def load_from_ckpt(cls, ckpt_path: str) -> Optional["QuantizationConfig"]:
         """
@@ -178,6 +280,39 @@ class QuantizationConfig(ABC):
                     "is_quanted": True,
                 }
             )
+
+        # Inkling-2 checkpoints ship a detailed per-layer NVFP4/MXFP8/BF16/FP32
+        # manifest in hf_quant_config.json alongside a minimal modelopt stub in
+        # config.json; honor hf_quant_config.json first when quant_method is inkling2.
+        ckpt_root = os.path.normpath(os.path.abspath(ckpt_path))
+        hf_quant_config_path = os.path.normpath(
+            os.path.join(ckpt_root, "hf_quant_config.json")
+        )
+        prefix = ckpt_root if ckpt_root.endswith(os.sep) else ckpt_root + os.sep
+        if hf_quant_config_path.startswith(prefix) and os.path.exists(
+            hf_quant_config_path
+        ):
+            with open(hf_quant_config_path, "r") as f:
+                hf_quant_json = json.load(f)
+            try:
+                raw_method = hf_quant_json["quant_method"]
+            except (KeyError, TypeError):
+                raw_method = ""
+            hf_quant_method = raw_method.lower() if type(raw_method) is str else ""
+            if hf_quant_method == "inkling2":
+                nvfp4_layers, mxfp8_layers = Inkling2QuantConfig.parse_layer_schemes(
+                    hf_quant_json
+                )
+                return Inkling2QuantConfig.from_config(
+                    {
+                        "bits": 4,
+                        "method": Inkling2QuantConfig.get_method(),
+                        "group_size": 16,
+                        "is_quanted": True,
+                        "nvfp4_layers": nvfp4_layers,
+                        "mxfp8_layers": mxfp8_layers,
+                    }
+                )
 
         config_path = os.path.join(ckpt_path, "config.json")
         if not os.path.exists(config_path):
@@ -249,6 +384,22 @@ class QuantizationConfig(ABC):
                         group_name,
                     )
                 quant_method = Fp8PerChannelCompressedQuantConfig.get_method()
+            elif (
+                weight_type == "float"
+                and bits == 8
+                and weight_strategy == "block"
+            ):
+                raw_block_structure = (
+                    weights_config["block_structure"]
+                    if "block_structure" in weights_config
+                    and weights_config["block_structure"]
+                    else [128, 128]
+                )
+                block_structure = _parse_block_structure(
+                    raw_block_structure, group_name
+                )
+                group_size = block_structure[0]
+                quant_method = Fp8BlockWiseQuantConfig.get_method()
             elif (
                 weight_type == "float"
                 and bits == 8
@@ -342,9 +493,24 @@ class QuantizationConfig(ABC):
                 quant_method = MXFp4QuarkQuantConfig.get_method()
                 group_size = quark_weights_config["group_size"]
 
-        if quant_method == "modelopt":
+        if quant_method in ("modelopt", "modelopt_fp4", "modelopt_nvfp4") or (
+            quant_method == "nvfp4"
+            and "quantization" in config_json
+            and config_json["quantization"] is not None
+        ):
             exclude_modules = set(quant_config.get("ignore", []) or [])
             exclude_modules.update(quant_config.get("exclude", []) or [])
+            hybrid_attn_quant = (
+                quant_config["hybrid_attn_quant_method"]
+                if "hybrid_attn_quant_method" in quant_config
+                else None
+            )
+            if "kv_cache_quant_method" in quant_config:
+                kv_cache_quant = quant_config["kv_cache_quant_method"]
+            elif "kv_cache_quant_algo" in quant_config:
+                kv_cache_quant = quant_config["kv_cache_quant_algo"]
+            else:
+                kv_cache_quant = None
 
             text_config = config_json.get("text_config")
             if (
@@ -363,6 +529,11 @@ class QuantizationConfig(ABC):
                 bits = weights_config["num_bits"]
                 activation_bits = activation_config["num_bits"]
                 group_size = weights_config["group_size"]
+                if hybrid_attn_quant is None and any(
+                    _is_block_fp8_attn_config_group(grp)
+                    for grp in config_groups.values()
+                ):
+                    hybrid_attn_quant = "FP8_PER_BLOCK"
                 if (
                     weights_config["type"] == "float"
                     and bits == 4
@@ -377,6 +548,8 @@ class QuantizationConfig(ABC):
                             "group_size": group_size,
                             "is_quanted": True,
                             "mixed_attention": mixed_attention,
+                            "hybrid_attn_quant_method": hybrid_attn_quant,
+                            "kv_cache_quant_method": kv_cache_quant,
                             "exclude_modules": exclude_modules,
                             "scale_fmt": quant_config.get("scale_fmt", None),
                         }
@@ -399,17 +572,23 @@ class QuantizationConfig(ABC):
                         "invalid flat ModelOpt quantization config: "
                         f"with_input_scale must be true, got {with_input_scale!r}"
                     )
-                return ModelOptFp4Config.from_config(
-                    {
-                        "bits": 4,
-                        "method": ModelOptFp4Config.get_method(),
-                        "group_size": group_size,
-                        "is_quanted": True,
-                        "mixed_attention": mixed_attention,
-                        "exclude_modules": exclude_modules,
-                        "scale_fmt": quant_config.get("scale_fmt", None),
-                    }
-                )
+                flat_cfg: Dict[str, Any] = {
+                    "bits": 4,
+                    "method": ModelOptFp4Config.get_method(),
+                    "group_size": group_size,
+                    "is_quanted": True,
+                    "mixed_attention": mixed_attention,
+                    "exclude_modules": exclude_modules,
+                    "scale_fmt": quant_config["scale_fmt"] if "scale_fmt" in quant_config else None,
+                }
+                if hybrid_attn_quant is not None:
+                    flat_cfg["hybrid_attn_quant_method"] = hybrid_attn_quant
+                if kv_cache_quant is not None:
+                    flat_cfg["kv_cache_quant_method"] = kv_cache_quant
+                    flat_cfg["kv_cache_quant_algo"] = kv_cache_quant
+                if "model_recipe" in quant_config and quant_config["model_recipe"] is not None:
+                    flat_cfg["model_recipe"] = quant_config["model_recipe"]
+                return ModelOptFp4Config.from_config(flat_cfg)
 
         normalized_config = {
             "bits": bits,
@@ -546,6 +725,9 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
     def get_algo(cls) -> str:
         return "fp8"
 
+    def is_per_block_fp8(self) -> bool:
+        return True
+
     def get_supported_compute_dtypes(self) -> List[torch.dtype]:
         return [torch.bfloat16]
 
@@ -620,6 +802,9 @@ class Fp8PerChannelCompressedQuantConfig(CompressedTensorsQuantConfig):
     @classmethod
     def get_algo(cls) -> str:
         return "fp8-perchannel-compressed-tensors"
+
+    def is_per_channel_fp8_compressed(self) -> bool:
+        return True
 
     def get_supported_act_dtypes(self) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
@@ -851,6 +1036,7 @@ class ModelOptFp4Config(QuantizationConfig):
     """
 
     SUPPORTED_HYBRID_ATTN_METHODS = ("FP8_PER_BLOCK",)
+    is_modelopt_fp4: bool = True
 
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
@@ -858,11 +1044,21 @@ class ModelOptFp4Config(QuantizationConfig):
         self.dense_storage = kwargs.get("dense_storage", "fp8")
         self.mtp_dense_storage = kwargs.get("mtp_dense_storage", "inherit")
         qwen4_recipe = self.model_recipe == QWEN4_FP8_NVFP4_RECIPE
-        if self.model_recipe is not None and not qwen4_recipe:
+        hy4_recipe = self.model_recipe == HY4_NVFP4_FP8_RECIPE
+        if self.model_recipe is not None and not (qwen4_recipe or hy4_recipe):
             raise ValueError(f"Unsupported modelopt_fp4 recipe: {self.model_recipe}")
-        self.supported_model_types = (
-            ("qwen4_exp", "qwen4_exp_mtp") if qwen4_recipe else None
-        )
+        if qwen4_recipe:
+            self.supported_model_types = ("qwen4_exp", "qwen4_exp_mtp")
+        elif hy4_recipe:
+            self.supported_model_types = (
+                "hy_v4_flash",
+                "hy_v4_flash_dfly",
+                "hy_v4",
+                "hy_v4_vl",
+                "hy_v4_dfly",
+            )
+        else:
+            self.supported_model_types = None
         self.mixed_attention = kwargs.get("mixed_attention", False)
         self.activation_amax = kwargs.get(
             "activation_amax", 32.0 if qwen4_recipe else None
@@ -875,7 +1071,38 @@ class ModelOptFp4Config(QuantizationConfig):
             "require_contiguous_experts", qwen4_recipe
         )
         self.scale_fmt = kwargs.get("scale_fmt", None)
-        hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
+        if "kv_cache_quant_algo" in kwargs and kwargs["kv_cache_quant_algo"] is not None:
+            raw_kv_cache_quant = kwargs["kv_cache_quant_algo"]
+        elif (
+            "kv_cache_quant_method" in kwargs
+            and kwargs["kv_cache_quant_method"] is not None
+        ):
+            raw_kv_cache_quant = kwargs["kv_cache_quant_method"]
+        elif hy4_recipe and (
+            "kv_cache_quant_algo" not in kwargs
+            and "kv_cache_quant_method" not in kwargs
+        ):
+            raw_kv_cache_quant = "NVFP4"
+        else:
+            raw_kv_cache_quant = None
+        if raw_kv_cache_quant is not None:
+            kv_norm = str(raw_kv_cache_quant).strip().upper()
+            if kv_norm in ("", "NONE"):
+                self.kv_cache_quant_algo = None
+                self.kv_cache_quant_method = None
+            else:
+                self.kv_cache_quant_algo = kv_norm
+                self.kv_cache_quant_method = kv_norm.lower()
+        else:
+            self.kv_cache_quant_algo = None
+            self.kv_cache_quant_method = None
+        hybrid_attn_quant_method = (
+            kwargs["hybrid_attn_quant_method"]
+            if "hybrid_attn_quant_method" in kwargs
+            else None
+        )
+        if hybrid_attn_quant_method is None and hy4_recipe:
+            hybrid_attn_quant_method = "FP8_PER_BLOCK"
         if hybrid_attn_quant_method is not None:
             method_norm = str(hybrid_attn_quant_method).upper()
             if method_norm not in self.SUPPORTED_HYBRID_ATTN_METHODS:
@@ -1092,6 +1319,116 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
         )
 
 
+class Inkling2QuantConfig(QuantizationConfig):
+    """Per-layer mixed NVFP4 + MXFP8 quantization config for Inkling-2 models.
+
+    Early MoE layers use dynamic per-token NVFP4 (block-16, E2M1 weights with
+    F8_E4M3 scales and per-expert ``amax / outer_scale_denominator``), while the
+    final MoE layers use MXFP8 (block-32, E4M3 weights with U8 UE8M0 scales).
+    Attention, sconv, embeddings, vision, and lm_head remain BF16/FP32.
+    """
+
+    _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.")
+
+    def __init__(
+        self,
+        bits: int = 4,
+        group_size: int = 16,
+        is_quanted: bool = True,
+        nvfp4_layers: Optional[Sequence[int]] = None,
+        mxfp8_layers: Optional[Sequence[int]] = None,
+        **kwargs: Any,
+    ):
+        super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self._nvfp4_layers = sorted(set(int(x) for x in (nvfp4_layers or ())))
+        self._mxfp8_layers = sorted(set(int(x) for x in (mxfp8_layers or ())))
+        self._nvfp4_set = set(self._nvfp4_layers)
+        self._mxfp8_set = set(self._mxfp8_layers)
+
+    @classmethod
+    def get_method(cls) -> str:
+        return "inkling2"
+
+    @classmethod
+    def get_algo(cls) -> str:
+        return "modelopt_fp4"
+
+    @property
+    def nvfp4_layers(self) -> List[int]:
+        return list(self._nvfp4_layers)
+
+    @property
+    def mxfp8_layers(self) -> List[int]:
+        return list(self._mxfp8_layers)
+
+    def layer_quant_scheme(self, layer_id: int) -> str:
+        if layer_id in self._mxfp8_set:
+            return "mxfp8"
+        if layer_id in self._nvfp4_set:
+            return "nvfp4"
+        return "nvfp4"
+
+    def is_mxfp8_layer(self, layer_id: int) -> bool:
+        return layer_id in self._mxfp8_set
+
+    def is_nvfp4_layer(self, layer_id: int) -> bool:
+        return not self.is_mxfp8_layer(layer_id)
+
+    @classmethod
+    def parse_layer_schemes(
+        cls, hf_quant_json: Dict[str, Any]
+    ) -> Tuple[List[int], List[int]]:
+        nvfp4_set = set()
+        mxfp8_set = set()
+        model_block = hf_quant_json["model"] if "model" in hf_quant_json else {}
+        groups = (
+            model_block["parameter_groups"]
+            if "parameter_groups" in model_block
+            else []
+        )
+        for group in groups:
+            compute_dtype = str(
+                group["compute_dtype"] if "compute_dtype" in group else ""
+            ).lower()
+            if compute_dtype not in ("nvfp4", "mxfp8"):
+                continue
+            target_set = nvfp4_set if compute_dtype == "nvfp4" else mxfp8_set
+            tensors = group["tensors"] if "tensors" in group else []
+            for tensor_name in tensors:
+                m = cls._LAYER_RE.search(tensor_name)
+                if m:
+                    target_set.add(int(m.group(1)))
+        return sorted(nvfp4_set), sorted(mxfp8_set)
+
+    def get_supported_compute_dtypes(self) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
+    def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.float8_e4m3fn]
+
+    def apply_pricing_scope(self, model_config: Any) -> None:
+        # Inkling-2 checkpoints keep dense/attention/vision/lm_head weights BF16
+        # while routed MoE experts use NVFP4 (early layers) or MXFP8 (final layers).
+        model_config.dense_weight_dtype = "bf16"
+        if not (model_config.expert_weight_dtype or "").strip():
+            model_config.expert_weight_dtype = "fp4"
+
+    @classmethod
+    def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
+        return cls(
+            bits=config["bits"] if "bits" in config else 4,
+            group_size=config["group_size"] if "group_size" in config else 16,
+            is_quanted=config["is_quanted"] if "is_quanted" in config else True,
+            nvfp4_layers=config["nvfp4_layers"] if "nvfp4_layers" in config else None,
+            mxfp8_layers=config["mxfp8_layers"] if "mxfp8_layers" in config else None,
+        )
+
+
+DEFAULT_INKLING2_QUANT_CONFIG = Inkling2QuantConfig(
+    bits=4, group_size=16, is_quanted=True
+)
+
+
 DEFAULT_FP8_BLOCK_WISE_QUANT_CONFIG = Fp8BlockWiseQuantConfig(
     bits=8,
     group_size=Fp8BlockWiseQuantConfig.DEFAULT_FP8_QUANT_BLOCK_SIZE,
@@ -1136,6 +1473,16 @@ DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG = ModelOptFp4Config(
     model_recipe=QWEN4_FP8_NVFP4_RECIPE,
 )
 
+# Hy4-Flash mixed precision: NVFP4 routed MoE + FP8 W8A8 block-128 attention/dense/shared + NVFP4 KV.
+DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG = ModelOptFp4Config(
+    bits=4,
+    group_size=16,
+    is_quanted=False,
+    hybrid_attn_quant_method="FP8_PER_BLOCK",
+    model_recipe=HY4_NVFP4_FP8_RECIPE,
+    kv_cache_quant_algo="NVFP4",
+)
+
 preset_quant_config = {
     "INT8": DEFAULT_WEIGHT_ONLY_INT8_PER_CHANNEL_QUANT_CONFIG,
     "FP8": DEFAULT_FP8_PER_TENSOR_QUANT_CONFIG,
@@ -1145,7 +1492,10 @@ preset_quant_config = {
     "FP8_PER_CHANNEL_QUARK": DEFAULT_FP8_PER_CHANNEL_QUARK_QUANT_CONFIG,
     "QUARKMXFP4": DEFAULT_QUARK_MXFP4_QUANT_CONFIG,
     "MODELOPT_FP4": DEFAULT_MODELOPT_FP4_QUANT_CONFIG,
+    "MODELOPT_NVFP4": DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG,
     "QWEN4_FP8_NVFP4": DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG,
+    "HY4_NVFP4_FP8": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,
+    "HY4_NVFP4": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,
     "MODELOPT_FP4_HYBRID_FP8_PER_BLOCK": (
         DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG
     ),
@@ -1153,6 +1503,7 @@ preset_quant_config = {
     "W4A8_INT4_PER_CHANNEL_COMPRESSED": (
         DEFAULT_COMPRESSED_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG
     ),
+    "INKLING2": DEFAULT_INKLING2_QUANT_CONFIG,
 }
 
 

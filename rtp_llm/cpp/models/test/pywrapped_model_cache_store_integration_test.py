@@ -69,6 +69,26 @@ _skip_rocm_context_parallel = unittest.skipIf(
 )
 PyModelInputs = _extension.PyModelInputs
 PyModelOutputs = _extension.PyModelOutputs
+
+
+def _load_models_py_module(
+    rel_path: str, module_name: str, module_patches: Optional[dict[str, Any]] = None
+):
+    root = Path(__file__).parents[3] / "models_py"
+    spec = importlib.util.spec_from_file_location(module_name, root / rel_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    if module_patches is not None:
+        with patch.dict(sys.modules, module_patches):
+            spec.loader.exec_module(module)
+    else:
+        spec.loader.exec_module(module)
+    return module
+
+
+_POST_LAYERS = _load_models_py_module(
+    "model_desc/post_layers.py", "_pywrapped_test_post_layers"
+)
 run_generation_prefill_capture_scenario = (
     _extension.run_generation_prefill_capture_scenario
 )
@@ -568,7 +588,75 @@ def _register_identity_allreduce(*, submit_frames=None) -> None:
 
 
 
-class CacheStoreForwardModel:
+class _PostLayersTestMixin:
+    """Test mixin delegating post-layers to shared ``post_layers`` helpers."""
+
+    custom_output_handler: Any = None
+    _test_lm_head_kernel: Optional[torch.Tensor] = None
+    _test_lm_head_scales: Optional[torch.Tensor] = None
+    _test_tp_size: int = 1
+    _test_tp_rank: int = 0
+    _test_output_vocab_size: int = 0
+    _test_output_vocab_padded_size: int = 0
+
+    def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        return logits
+
+    def forward_post_layers(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        assert self._test_lm_head_kernel is not None
+        logits = _POST_LAYERS.project_lm_head(
+            last_hidden,
+            self._test_lm_head_kernel,
+            self._test_lm_head_scales,
+            tp_size=self._test_tp_size,
+            output_vocab_size=self._test_output_vocab_size,
+            output_vocab_padded_size=self._test_output_vocab_padded_size,
+            output=output,
+        )
+        logits = self._post_process_local_logits(logits)
+        all_gather_fn = (
+            (
+                lambda tensor: _extension.exec_all_gather(
+                    tensor, self._test_tp_size, self._test_tp_rank
+                )
+            )
+            if self._test_tp_size > 1
+            else None
+        )
+        return _POST_LAYERS.finalize_logits(
+            logits,
+            tp_size=self._test_tp_size,
+            output_vocab_size=self._test_output_vocab_size,
+            output_vocab_padded_size=self._test_output_vocab_padded_size,
+            all_gather_fn=all_gather_fn,
+        )
+
+    def run_post_layers(
+        self,
+        hidden: torch.Tensor,
+        lm_output_indexes: Optional[torch.Tensor] = None,
+        need_all_logits: bool = False,
+        custom_output_indexes: Optional[torch.Tensor] = None,
+        custom_output_dtype: Optional[torch.dtype] = None,
+        check_nan: bool = False,
+        proposal_output: Optional[torch.Tensor] = None,
+    ):
+        return _POST_LAYERS.execute_post_layers(
+            hidden,
+            self.forward_post_layers,
+            lm_output_indexes=lm_output_indexes,
+            need_all_logits=need_all_logits,
+            custom_output_handler=self.custom_output_handler,
+            custom_output_indexes=custom_output_indexes,
+            custom_output_dtype=custom_output_dtype,
+            check_nan=check_nan,
+            proposal_output=proposal_output,
+        )
+
+
+class CacheStoreForwardModel(_PostLayersTestMixin):
     """Test model that replaces attention math but keeps the real cache-store call."""
 
     supports_hidden_state_capture = True
@@ -704,7 +792,7 @@ class MixedDeviceMetadataModel(CacheStoreForwardModel):
         return super()._forward_one(inputs)
 
 
-class DirtyGenerationPrefillCaptureModel:
+class DirtyGenerationPrefillCaptureModel(_PostLayersTestMixin):
     """Fail on the graph-capture body after all eager generation-prefill warmups."""
 
     def __init__(self) -> None:
@@ -859,26 +947,17 @@ class FinalNormParityModel(CacheStoreForwardModel):
 def _load_capture_context(return_module=False):
     # Execute the production helper and profiler, but reuse this fixture's native
     # output binding: importing compute_ops would register the types a second time.
-    root = Path(__file__).parents[3] / "models_py"
-    profiler_spec = importlib.util.spec_from_file_location(
-        "rtp_llm.models_py.utils.profiler", root / "utils/profiler.py"
+    profiler = _load_models_py_module(
+        "utils/profiler.py", "rtp_llm.models_py.utils.profiler"
     )
-    assert profiler_spec is not None and profiler_spec.loader is not None
-    profiler = importlib.util.module_from_spec(profiler_spec)
-    profiler_spec.loader.exec_module(profiler)
-    capture_spec = importlib.util.spec_from_file_location(
-        "_pywrapped_test_hidden_state_capture", root / "model_desc/hidden_state_capture.py"
-    )
-    assert capture_spec is not None and capture_spec.loader is not None
-    capture = importlib.util.module_from_spec(capture_spec)
-    with patch.dict(
-        sys.modules,
+    capture = _load_models_py_module(
+        "model_desc/hidden_state_capture.py",
+        "_pywrapped_test_hidden_state_capture",
         {
             "rtp_llm.models_py.utils.profiler": profiler,
             "rtp_llm.ops.compute_ops": _extension,
         },
-    ):
-        capture_spec.loader.exec_module(capture)
+    )
     return capture if return_module else capture.CaptureContext
 
 
@@ -6880,7 +6959,11 @@ class CustomOutputPostLayersTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/ROCm")
 class NativeLogitsBoundaryTest(unittest.TestCase):
-    def test_python_logits_hook_is_not_consulted(self):
+    def test_python_post_layers_contract_and_custom_hook(self):
+        class HookedForwardModel(ForwardModel):
+            def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+                return logits + 1.0
+
         for compact, graph in ((False, False), (False, True), (True, False)):
             with self.subTest(compact=compact, graph=graph):
 
@@ -6898,7 +6981,7 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
 
                 def forbidden(_):
                     raise AssertionError(
-                        "native post-layers delegated LM head ownership to Python"
+                        "legacy compute_logits hook must not be consulted"
                     )
 
                 model.compute_logits = forbidden
@@ -6906,9 +6989,19 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
                 torch.testing.assert_close(
                     result["logits"], baseline["logits"], rtol=0, atol=0
                 )
+                hooked = run(HookedForwardModel())
+                torch.testing.assert_close(
+                    hooked["logits"], baseline["logits"] + 1.0, rtol=0, atol=0
+                )
                 if graph:
                     torch.testing.assert_close(
                         result["next_logits"], baseline["next_logits"], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        hooked["next_logits"],
+                        baseline["next_logits"] + 1.0,
+                        rtol=0,
+                        atol=0,
                     )
 
 

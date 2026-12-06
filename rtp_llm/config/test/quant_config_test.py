@@ -149,6 +149,39 @@ class QuantConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, missing_key):
                     self._load_config({"quantization_config": quantization_config})
 
+    def test_modelopt_nvfp4_with_8bit_lm_head_does_not_enable_hybrid_fp8(self):
+        for group_name, w_cfg in (
+            (
+                "lm_head_fp8_tensor",
+                {"type": "float", "num_bits": 8, "strategy": "tensor"},
+            ),
+            (
+                "lm_head_int8_block",
+                {"type": "int", "num_bits": 8, "strategy": "block"},
+            ),
+        ):
+            with self.subTest(group_name=group_name):
+                q_cfg = self._grouped_modelopt_config()
+                q_cfg["config_groups"][group_name] = {
+                    "targets": ["lm_head"],
+                    "weights": w_cfg,
+                    "input_activations": {"num_bits": 8, "type": "float"},
+                }
+                parsed = self._load_config(
+                    {"full_attention_interval": 4, "quantization_config": q_cfg}
+                )
+                self.assertIsNone(parsed.hybrid_attn_quant_method)
+                self.assertTrue(parsed.mixed_attention)
+
+        q_cfg_attn = self._grouped_modelopt_config()
+        q_cfg_attn["config_groups"]["group_1"] = {
+            "targets": ["model.layers.*.self_attn.*"],
+            "weights": {"type": "float", "num_bits": 8, "strategy": "block"},
+            "input_activations": {"num_bits": 8, "type": "float"},
+        }
+        parsed_attn = self._load_config({"quantization_config": q_cfg_attn})
+        self.assertEqual(parsed_attn.hybrid_attn_quant_method, "FP8_PER_BLOCK")
+
 
 if __name__ == "__main__":
     unittest.main()

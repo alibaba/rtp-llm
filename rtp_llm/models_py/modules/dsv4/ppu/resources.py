@@ -86,7 +86,10 @@ def configure_weight_splits(info):
             table = getattr(weight, "gpt_style_tp_strategy", None)
             if table is not None:
                 weight.gpt_style_tp_strategy = {**table, weight.name: strategies[weight.name]}
-        children = getattr(weight, "sub_weights", {})
+        try:
+            children = weight.sub_weights or {}
+        except AttributeError:
+            children = {}
         for name, child in children.items():
             children[name] = configure(child)
         return weight

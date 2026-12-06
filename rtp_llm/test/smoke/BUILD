@@ -137,6 +137,7 @@ load("//rtp_llm/test/smoke:suites_rocm_oss.bzl", "rocm_oss_suites")
 load("//rtp_llm/test/smoke:suites_remote_cache.bzl", "remote_cache_suites")
 load("//rtp_llm/test/smoke:suites_pp.bzl", "pp_suites")
 load("//rtp_llm/test/smoke:suites_ppu.bzl", "ppu_suites")
+load("//rtp_llm/test/smoke:suites_community.bzl", "community_smoke_suites")
 
 
 h20_oss_suites()
@@ -148,6 +149,7 @@ rocm_oss_suites()
 remote_cache_suites()
 pp_suites(gpu_type = ["H20_CU13"])
 ppu_suites()
+community_smoke_suites()
 
 # ============================================================================
 # Top-level CI suites (OSS plus public PPU tests)

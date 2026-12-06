@@ -164,16 +164,27 @@ void reportPoolCacheMetrics(const kmonitor::MetricsReporterPtr& metrics_reporter
 
 std::shared_ptr<const CacheTopology> projectTopology(const CacheTopology&       source,
                                                      const std::vector<size_t>& global_layer_ids) {
-    std::vector<GroupBase> groups = source.groups();
-
-    std::vector<LayerBase> layers;
+    std::vector<LayerBase>          layers;
+    std::unordered_set<std::string> referenced_tags;
     layers.reserve(global_layer_ids.size());
     for (size_t local_layer_id = 0; local_layer_id < global_layer_ids.size(); ++local_layer_id) {
         const auto& source_layer = source.layer(static_cast<int>(global_layer_ids[local_layer_id]));
         LayerBase   layer;
         layer.layer_id   = static_cast<int>(local_layer_id);
         layer.group_tags = source_layer.group_tags;
+        for (const auto& tag : layer.group_tags) {
+            referenced_tags.insert(tag);
+        }
         layers.push_back(std::move(layer));
+    }
+
+    std::vector<GroupBase> groups;
+    groups.reserve(source.groups().size());
+    for (const auto& group : source.groups()) {
+        if (group.policy.allow_draft_only && referenced_tags.count(group.tag) == 0) {
+            continue;
+        }
+        groups.push_back(group);
     }
     return CacheTopology::create(std::move(groups), std::move(layers));
 }

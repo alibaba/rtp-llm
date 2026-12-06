@@ -2,7 +2,7 @@
 
 import unittest
 from typing import Any, Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
@@ -12,7 +12,6 @@ from rtp_llm.config.quant_config import (
     MXFp4QuarkQuantConfig,
     W4a8Int4PerChannelQuantConfig,
 )
-from rtp_llm.device.device_type import DeviceType
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
@@ -343,7 +342,7 @@ class TestCudaFp8PerBlockNoDPStrategy(unittest.TestCase):
         strategy = CudaFp8PerBlockNoDPStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.DEEPGEMM_CONTINUOUS
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -420,7 +419,7 @@ class TestCudaFp8PerBlockNoDPMaskedStrategy(unittest.TestCase):
         strategy = CudaFp8PerBlockNoDPMaskedStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.DEEPGEMM_MASKED
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -605,7 +604,7 @@ class TestCudaFp8PerBlockEpNormalStrategy(unittest.TestCase):
         strategy = CudaFp8PerBlockEpNormalStrategy()
         router_type = RouterType.DEEPEP_NORMAL
         executor_type = ExecutorType.DEEPGEMM_CONTINUOUS
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -647,7 +646,7 @@ class TestCudaFp8PerTensorNoDPStrategy(unittest.TestCase):
         strategy = CudaFp8PerTensorNoDPStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.CUTLASS_FP8
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -676,7 +675,7 @@ class TestCudaW4a8Int4PerChannelNoDPStrategy(unittest.TestCase):
         strategy = CudaW4a8Int4PerChannelNoDPStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.CUTLASS_W4A8_INT4_PER_CHANNEL
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -797,7 +796,7 @@ class TestCudaFp8PerBlockPureCPStrategy(unittest.TestCase):
         strategy = CudaFp8PerBlockPureCPStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.DEEPGEMM_CONTINUOUS
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)
@@ -939,7 +938,7 @@ class TestCudaFp8PerBlockPureDPStrategy(unittest.TestCase):
         strategy = CudaFp8PerBlockPureDPStrategy()
         router_type = RouterType.PURE_TP
         executor_type = ExecutorType.DEEPGEMM_MASKED
-        expected_priority = router_type.value * 10 + executor_type.value
+        expected_priority = router_type.value * 100 + executor_type.value
 
         attributes = strategy.get_attributes()
         self.assertEqual(attributes.router_class.router_type(), router_type)

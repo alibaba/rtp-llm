@@ -232,6 +232,22 @@ cc_library(
 # See dsv4_persistent_topk.h for the contract. Distinct from the legacy
 # ``persistent_topk`` (rtp_llm:: namespace) above — the dsv4 variant lives
 # in ``torch_ext::`` and writes -1 padding past per-row lengths inline.
+# Fused LongCat-2.5 router kernel vendored from meituan-longcat/flashinfer
+# (feature/longcat_main routing_flash.cuh, single-warp variant) with the
+# zero_scale output for the identity zero-expert residual. E=896 only;
+# the Triton router remains the fallback for other expert counts.
+cc_library(
+    name = "routing_flash",
+    srcs = ["routing_flash.cu"],
+    hdrs = ["routing_flash.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "dsv4_persistent_topk",
     srcs = ["dsv4_persistent_topk.cu"],
@@ -377,6 +393,18 @@ cc_library(
 )
 
 cc_library(
+    name = "ernie55_mhc_kernels",
+    srcs = ["ernie55_mhc_kernels.cu"],
+    hdrs = ["ernie55_mhc_kernels.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mtp_target_verify_prepare",
     srcs = ["mtp_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],
@@ -418,6 +446,21 @@ cc_library(
 )
 
 cc_library(
+    name = "ernie55_vha_ops",
+    srcs = ["ernie55_vha_ops.cu"],
+    hdrs = ["ernie55_vha_ops.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts() + [
+        "-O3",
+        "-nvcc_options=ftz=false",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "cuda_cu",
     deps = [
         ":cuda_no_aux_tc",
@@ -425,6 +468,15 @@ cc_library(
         ":cuda_fused_qk_rmsnorm",
         ":mla_quant_kernel",
     ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "nvlink_comm_kernels",
+    srcs = ["nvlink_comm_kernels.cu"],
+    hdrs = ["nvlink_comm_kernels.h"],
+    deps = cuda_deps + torch_deps(),
+    copts = cuda_copts(),
     visibility = ["//visibility:public"],
 )
 
@@ -513,7 +565,6 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-
 cc_library(
     name = "v41_quantization",
     srcs = [
@@ -530,4 +581,49 @@ cc_library(
     ] + torch_deps(),
     # Match legacy BF16 quantization, preserving finite subnormal inputs.
     copts = cuda_copts() + ["-nvcc_options=ftz=false"],
+)
+
+hy4_cuda_copts = [
+    "-DRTP_HY4_CUDA_ENABLED",
+    "-O3",
+    "-U__CUDA_NO_HALF_OPERATORS__",
+    "-U__CUDA_NO_HALF_CONVERSIONS__",
+    "-U__CUDA_NO_HALF2_OPERATORS__",
+    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+    "-nvcc_options=expt-relaxed-constexpr",
+    "-nvcc_options=expt-extended-lambda",
+    "--cuda-include-ptx=sm_100a", "--cuda-gpu-arch=sm_100a",
+    "--cuda-include-ptx=sm_103a", "--cuda-gpu-arch=sm_103a",
+]
+
+cc_library(
+    name = "hy4_ihc_decode",
+    srcs = ["hy4_ihc_decode.cu"],
+    hdrs = ["hy4_ihc_decode.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "hy4_indexer_kernels",
+    srcs = ["hy4_indexer_kernels.cu"],
+    hdrs = ["hy4_indexer_kernels.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
 )

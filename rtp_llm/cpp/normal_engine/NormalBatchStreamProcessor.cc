@@ -32,11 +32,10 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         // Scalar layout metadata is meaningful only for a single group.
         // Multi-group consumers read their tagged specs and block tables.
         model_input_gatherer_config_.kernel_seq_size_per_block = 0;
-        if (cache_config.groupNums() == 1) {
-            const auto& group                                      = cache_config.topology().groups().front();
-            model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
-            model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
-            model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
+        if (const auto* main_group = cache_config.soleMainModelGroup()) {
+            model_input_gatherer_config_.block_stride_bytes        = main_group->kvBlockStrideBytes();
+            model_input_gatherer_config_.scale_stride_bytes        = main_group->kvScaleStrideBytes();
+            model_input_gatherer_config_.kernel_seq_size_per_block = main_group->kernelSeqSizePerBlock();
         }
         model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.topology().maxKernelBlocksPerKvBlock();
         const auto& topology_groups                             = cache_config.topology().groups();

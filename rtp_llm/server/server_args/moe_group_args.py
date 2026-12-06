@@ -4,8 +4,14 @@ from rtp_llm.utils.backend_registry import run_backend_registrations
 MOE_STRATEGY_CHOICES = (
     "auto",
     "no_auant_ep_low_latency",
+    # Corrected spelling of no_auant_ep_low_latency (typo kept for compatibility).
+    "no_quant_ep_low_latency",
     "no_quant_cpp",
     "no_auant_dp_normal",
+    # Corrected spelling of no_auant_dp_normal (typo kept for compatibility).
+    "no_quant_dp_normal",
+    "no_quant_pure_cp",
+    "no_quant_pure_dp",
     "fp8_per_block_no_dp_masked",
     "fp8_per_block_no_dp",
     "fp8_per_block_ep_low_latency",

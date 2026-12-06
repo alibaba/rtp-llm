@@ -315,6 +315,122 @@ class CollectiveTorchCommOpsUnitTest(unittest.TestCase):
                     else:
                         module.init_all_reduce.assert_not_called()
 
+    def test_cpu_stage_allreduce_uses_stage_gloo_group_without_cuda_staging(self):
+        stage_group = MagicMock()
+        stage_group.size.return_value = 8
+        stage_gloo_group = MagicMock()
+        config = SimpleNamespace(
+            tp_size=1,
+            dp_size=8,
+            pp_size=1,
+            world_size=8,
+            local_world_size=8,
+            tp_rank=0,
+            dp_rank=0,
+        )
+        with patch.object(collective, "_stage_gloo_group", stage_gloo_group):
+            allreduce = self._registered_callbacks(config, stage_group, stage_group)[1]
+            flag = torch.tensor([0], dtype=torch.int32)
+            with (
+                patch.object(
+                    torch.cuda,
+                    "current_device",
+                    side_effect=AssertionError(
+                        "CPU stage allreduce must not touch CUDA"
+                    ),
+                ),
+                patch.object(
+                    torch.distributed,
+                    "all_reduce",
+                    side_effect=lambda t, **_kw: t.fill_(1),
+                ) as dist_all_reduce,
+            ):
+                out = allreduce(flag, 2, collective._CPP_PARALLEL_MODE_STAGE, None)
+                self.assertIs(out, flag)
+                self.assertEqual(int(out.item()), 1)
+                dist_all_reduce.assert_called_once_with(
+                    flag,
+                    op=torch.distributed.ReduceOp.MAX,
+                    group=stage_gloo_group,
+                )
+
+    def test_init_nvlink_comms_runs_only_on_sm10x(self):
+        from rtp_llm.models_py.distributed import nvlink_comm
+
+        config = SimpleNamespace(
+            world_rank=0,
+            world_size=2,
+            local_world_size=2,
+        )
+        shared_pg = MagicMock()
+        self.addCleanup(collective._destroy_nvlink_comms)
+
+        for cap in ((8, 9), (9, 0), (12, 0)):
+            with (
+                patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=True),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch.object(collective, "_get_group", return_value=shared_pg),
+                patch.object(torch.distributed, "get_world_size", return_value=2),
+                patch.object(collective, "_group_is_single_node", return_value=True),
+                patch.object(
+                    nvlink_comm, "NvlinkCommunicator", side_effect=MagicMock
+                ) as ctor,
+            ):
+                collective._init_nvlink_comms(config, "nccl")
+                ctor.assert_not_called()
+                self.assertIsNone(collective.get_nvlink_comm(collective.Group.TP))
+
+        for cap in ((10, 0), (10, 3)):
+            with (
+                patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=True),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch.object(collective, "_get_group", return_value=shared_pg),
+                patch.object(torch.distributed, "get_world_size", return_value=2),
+                patch.object(collective, "_group_is_single_node", return_value=True),
+                patch.object(
+                    nvlink_comm, "NvlinkCommunicator", side_effect=MagicMock
+                ) as ctor,
+            ):
+                collective._init_nvlink_comms(config, "nccl")
+                ctor.assert_called_once_with(shared_pg, device=0)
+                self.assertIsNotNone(collective.get_nvlink_comm(collective.Group.TP))
+
+    def test_find_loaded_cudart_paths_parses_proc_maps(self):
+        from pathlib import Path
+
+        from rtp_llm.models_py.distributed import nvlink_comm
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmpdir:
+            real_lib = Path(tmpdir) / "libcudart.so.13.0.48"
+            real_lib.write_text("")
+            link_lib = Path(tmpdir) / "libcudart.so.13"
+            os.symlink(real_lib, link_lib)
+            maps_text = "\n".join(
+                [
+                    "7f0000-7f1000 r-xp 00000000 00:00 1 /usr/lib/x86_64-linux-gnu/libc.so.6",
+                    f"7f1000-7f2000 r-xp 00000000 00:00 2 {real_lib}",
+                    f"7f2000-7f3000 r--p 00001000 00:00 2 {link_lib}",
+                ]
+            )
+            orig_read_text = Path.read_text
+
+            def _fake_read_text(path_obj: Path, *args, **kwargs) -> str:
+                if str(path_obj) == "/proc/self/maps":
+                    return maps_text
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            with patch.object(
+                Path, "read_text", autospec=True, side_effect=_fake_read_text
+            ):
+                self.assertEqual(
+                    nvlink_comm._find_loaded_cudart_paths(),
+                    [str(real_lib.resolve())],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

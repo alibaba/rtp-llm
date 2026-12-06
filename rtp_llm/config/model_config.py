@@ -55,18 +55,30 @@ def apply_quant_scope_to_pricing(model_config: "ModelConfig", quant_config) -> N
         # linears) while the dense slice ships BF16.
         model_config.dense_weight_dtype = "bf16"
     elif isinstance(quant_config, ModelOptFp4Config):
+        is_hybrid_fp8 = quant_config.hybrid_attn_quant_method == "FP8_PER_BLOCK"
         if not quant_config.is_quanted():
             # Online NVFP4 (--quantization MODELOPT_FP4 on a BF16 MoE
             # checkpoint): experts are quantized to FP4 in flight (resident
-            # ~0.53 B/param) while the dense slice stays BF16.
+            # ~0.53 B/param) while dense weights stay BF16 unless paired with
+            # FP8_PER_BLOCK hybrid attention/dense quantization.
+            model_config.dense_weight_dtype = "fp8" if is_hybrid_fp8 else "bf16"
+            if not (model_config.expert_weight_dtype or "").strip():
+                model_config.expert_weight_dtype = "fp4"
+        elif (
+            quant_config.mixed_attention
+            and quant_config.hybrid_attn_quant_method is None
+        ):
+            # Mixed-attention NVFP4 checkpoints without hybrid block-FP8 attn:
+            # full-attention layers and ignore-list modules stay BF16.
             model_config.dense_weight_dtype = "bf16"
+        elif is_hybrid_fp8:
+            model_config.dense_weight_dtype = "fp8"
             if not (model_config.expert_weight_dtype or "").strip():
                 model_config.expert_weight_dtype = "fp4"
         elif quant_config.mixed_attention:
-            # Mixed-attention NVFP4 checkpoints: full-attention layers and
-            # the ignore-list modules are BF16; only linear/SWA layers and
-            # the routed experts carry FP4.
             model_config.dense_weight_dtype = "bf16"
+    elif quant_config is not None:
+        quant_config.apply_pricing_scope(model_config)
 
 
 def kv_cache_dtype_to_torch_dtype(
@@ -167,6 +179,11 @@ class ModelConfig(CppModelConfig):
         "is_mtp",
         "is_deepseek_v41",
         "deepseek_v41_config",
+        "hy4_config",
+        "ernie55_config",
+        "longcat_extra_config",
+        "inkling2_config",
+        "inkling2_mtp_config",
         "dspark_noise_token_id",
         "dspark_target_layer_ids",
         "dspark_markov_rank",
@@ -782,6 +799,11 @@ class ModelConfig(CppModelConfig):
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
+        self.hy4_config = None
+        self.ernie55_config = None
+        self.longcat_extra_config = None
+        self.inkling2_config = None
+        self.inkling2_mtp_config = None
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only
         # from sp_config.gen_num_per_cycle.
         self.dspark_noise_token_id: Optional[int] = None
@@ -1355,9 +1377,10 @@ def build_model_config(
             model_config.attn_config.size_per_head * model_config.attn_config.head_num
         )
 
-    # Apply hack_layer_num if needed
+    # Apply hack_layer_num to the target model only; speculative draft models
+    # (is_mtp=True, typically 1 layer) must retain their own draft layer count.
     hack_layer_num = profiling_debug_logging_config.hack_layer_num
-    if hack_layer_num:
+    if hack_layer_num and not model_config.is_mtp:
         logging.info(f"hack layernum to {hack_layer_num}")
         apply_layer_num_override(model_config, hack_layer_num)
 

@@ -60,6 +60,23 @@ class BaseDatabase:
     def get_max_file_size(self) -> int:
         raise NotImplementedError
 
+    def get_tensor_shape(self, name: str) -> torch.Size:
+        raise NotImplementedError
+
+    def load_tensor_slice(
+        self,
+        name: str,
+        tensor_slice: Tuple[Union[int, slice], ...],
+        data_type: torch.dtype,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def get_tensor_file_path(self, name: str) -> Optional[str]:
+        return None
+
+    def note_tensor_slice_read(self, name: str, nbytes: int) -> None:
+        del name, nbytes
+
     @property
     def is_safetensor(self) -> bool:
         return False
@@ -88,6 +105,7 @@ class CkptDatabase(BaseDatabase):
         recycle_handles: bool = False,
     ) -> None:
         self.path: Optional[str] = path
+        self._all_pretrain_file_list: List[CkptFileInfo] = []
 
         if path is None:
             return
@@ -105,6 +123,7 @@ class CkptDatabase(BaseDatabase):
             raise Exception(f"CkptDatabase needs directory contains checkpoint files")
 
         hf_index = self.load_hf_meta(path)
+        self._all_pretrain_file_list = list(self.pretrain_file_list)
         self._recycle_handles = self._recycle_handles and self.is_safetensor
 
         self.load_ptuning_meta(ptuning_path)
@@ -228,6 +247,8 @@ class CkptDatabase(BaseDatabase):
             )
             return
 
+        if not self._all_pretrain_file_list:
+            self._all_pretrain_file_list = list(self.pretrain_file_list)
         self.pretrain_file_list = filtered_file_list
         # Keep _tensor_index complete. pretrain_file_list limits the shards fed
         # to the bulk AutoLoader, while late-bound/misc weights may still use
@@ -287,6 +308,22 @@ class CkptDatabase(BaseDatabase):
                 return True
         return False
 
+    def add_pretrain_file(self, ckpt_file: CkptFileInfo) -> None:
+        """Register an extra pretrain safetensors shard across single- and multi-rank indexes."""
+        if self._contains(Path(ckpt_file.file_name)):
+            return
+        self.pretrain_file_list.append(ckpt_file)
+        if self._all_pretrain_file_list is not None:
+            self._all_pretrain_file_list.append(ckpt_file)
+        max_layer = -1
+        for tname in ckpt_file.get_tensor_names():
+            self._tensor_index[tname] = ckpt_file
+            match = _LAYER_RE.search(tname)
+            if match:
+                max_layer = max(max_layer, int(match.group(1)))
+        if max_layer >= 0:
+            self._file_max_layer[ckpt_file.file_name] = max_layer
+
     def get_pretrain_tensor_names(self) -> List[str]:
         tensor_names = []
         for ckptfile in self.pretrain_file_list:
@@ -315,6 +352,18 @@ class CkptDatabase(BaseDatabase):
         ckpt_file = self._tensor_index[name]
         self._recycle_consumed_shards(name)
         return ckpt_file.load_tensor_slice(name, tensor_slice, data_type)
+
+    def get_tensor_file_path(self, name: str) -> Optional[str]:
+        ckpt_file = self._tensor_index[name] if name in self._tensor_index else None
+        if ckpt_file is None or not ckpt_file.is_safetensor():
+            return None
+        return ckpt_file.file_name
+
+    def note_tensor_slice_read(self, name: str, nbytes: int) -> None:
+        ckpt_file = self._tensor_index[name] if name in self._tensor_index else None
+        if ckpt_file is not None:
+            self._recycle_consumed_shards(name)
+            ckpt_file._note_bytes_read(nbytes)
 
     def get_tensor_shape(self, name: str) -> torch.Size:
         return self._tensor_index[name].get_tensor_shape(name)
@@ -388,7 +437,7 @@ class CkptDatabase(BaseDatabase):
                 pg = SingleGroup()
 
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                [file.file_name for file in self._fastsafetensors_pretrain_files(pg)]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
@@ -439,13 +488,22 @@ class CkptDatabase(BaseDatabase):
 
         return iterator(device, use_tqdm_on_load)
 
+    def _fastsafetensors_pretrain_files(self, pg) -> List[CkptFileInfo]:
+        if (
+            self._all_pretrain_file_list
+            and torch.distributed.is_initialized()
+            and pg.size() > 1
+        ):
+            return self._all_pretrain_file_list
+        return self.pretrain_file_list
+
     def _fastsafetensors_read_filter(self, local_filter, stacked_key_config, pg):
         if local_filter is None:
             return None
         names = sorted(
             {
                 name
-                for shard in self.pretrain_file_list
+                for shard in self._fastsafetensors_pretrain_files(pg)
                 for name in shard.get_tensor_names()
             }
         )
@@ -499,8 +557,22 @@ class CkptDatabase(BaseDatabase):
             else:
                 pg = SingleGroup()
 
+            pretrain_files = self._fastsafetensors_pretrain_files(pg)
+            tensor_filter = self._fastsafetensors_read_filter(
+                local_copyout_filter, stacked_key_config, pg
+            )
+            if tensor_filter is not None:
+                filtered_files = [
+                    file.file_name
+                    for file in pretrain_files
+                    if any(tensor_filter(name) for name in file.get_tensor_names())
+                ]
+            else:
+                filtered_files = []
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                filtered_files
+                if filtered_files
+                else [file.file_name for file in pretrain_files]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
@@ -517,9 +589,7 @@ class CkptDatabase(BaseDatabase):
                 pg,
                 hf_weights_files,
                 device=device,
-                tensor_filter=self._fastsafetensors_read_filter(
-                    local_copyout_filter, stacked_key_config, pg
-                ),
+                tensor_filter=tensor_filter,
                 local_copyout_filter=local_copyout_filter,
                 stacked_moe_tensors=stacked_key_config,
             )

@@ -132,7 +132,15 @@ def _register_builtin_lazy_tokenizers() -> None:
         "rtp_llm.frontend.tokenizer_factory.tokenizers.llama_tokenizer",
     )
     register_lazy_tokenizer(
+        ["inkling2", "inkling2_loop", "inkling2_mtp", "inkling2_loop_mtp"],
+        "rtp_llm.frontend.tokenizer_factory.tokenizers.inkling2_tokenizer",
+    )
+    register_lazy_tokenizer(
         "llava", "rtp_llm.frontend.tokenizer_factory.tokenizers.llava_tokenizer"
+    )
+    register_lazy_tokenizer(
+        ["longcat_2_5", "longcat_2_5_mtp"],
+        "rtp_llm.frontend.tokenizer_factory.tokenizers.longcat_tokenizer",
     )
     register_lazy_tokenizer(
         ["qwen", "qwen_7b", "qwen_13b", "qwen_1b8"],

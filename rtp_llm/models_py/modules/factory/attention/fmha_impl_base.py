@@ -5,8 +5,8 @@ from typing import Any, Dict, List, Optional
 import torch
 
 from rtp_llm.models_py.modules.base.common.kvcache_store import WriteCacheStoreOp
-from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
-from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
+from rtp_llm.ops import AttentionConfigs, FMHAConfig, ParallelismConfig
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 
 
 class MtpAttentionCapabilities:
@@ -67,6 +67,7 @@ class MlaImplBase(MtpAttentionCapabilities):
         self.is_cuda_graph = is_cuda_graph
         self.fmha_params: Any = None
         self.cp_params: Optional[Any] = None
+        self.write_cache_store_impl: Optional[WriteCacheStoreOp] = None
         self.parallelism_config = parallelism_config
 
     @staticmethod

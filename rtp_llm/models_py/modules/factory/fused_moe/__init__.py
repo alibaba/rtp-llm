@@ -93,6 +93,8 @@ else:
         CudaNoQuantCppStrategy,
         CudaNoQuantDpNormalStrategy,
         CudaNoQuantEpLowLatencyStrategy,
+        CudaNoQuantPureCPStrategy,
+        CudaNoQuantPureDPStrategy,
         CudaNvfp4MarlinStrategy,
         CudaW4a8Int4PerChannelEpLowLatencyStrategy,
         CudaW4a8Int4PerChannelEpNormalStrategy,
@@ -120,6 +122,8 @@ else:
     registry.register(CudaFp8PerTensorNoDPStrategy())
     registry.register(CudaNoQuantEpLowLatencyStrategy())
     registry.register(CudaNoQuantDpNormalStrategy())
+    registry.register(CudaNoQuantPureCPStrategy())
+    registry.register(CudaNoQuantPureDPStrategy())
     registry.register(CudaNoQuantCppStrategy())
     registry.register(BatchedTritonStrategy())
     registry.register(CudaW4a8Int4PerChannelEpLowLatencyStrategy())

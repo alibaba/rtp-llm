@@ -140,6 +140,30 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
         self.assertEqual(fake_deep_gemm.logits_calls, [2])
         self.assertEqual(indexer_op_module._paged_mqa_context_lens_dim, 2)
 
+    def test_prefers_legacy_paged_mqa_logits_metadata_when_available(self):
+        legacy_calls = []
+
+        def legacy_metadata(context_lens, block_kv, num_sms):
+            legacy_calls.append((context_lens.dim(), block_kv, num_sms))
+            return torch.tensor([context_lens.dim(), block_kv, num_sms])
+
+        fake_deep_gemm = SimpleNamespace(
+            get_num_sms=lambda: 80,
+            get_legacy_paged_mqa_logits_metadata=legacy_metadata,
+            get_paged_mqa_logits_metadata=mock.Mock(
+                side_effect=RuntimeError("384-token metadata requires indices")
+            ),
+            fp8_paged_mqa_logits=lambda q, kv, w, ctx, tbl, sched, max_len, clean_logits: torch.tensor(
+                [ctx.dim(), max_len]
+            ),
+        )
+        with mock.patch.object(indexer_op_module, "deep_gemm", fake_deep_gemm):
+            logits = self._run_compat()
+
+        self.assertEqual(logits.tolist(), [2, 4096])
+        self.assertEqual(legacy_calls, [(2, 64, 80)])
+        fake_deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+
 
 def set_seed(seed: int):
     """Set random seed for reproducibility."""

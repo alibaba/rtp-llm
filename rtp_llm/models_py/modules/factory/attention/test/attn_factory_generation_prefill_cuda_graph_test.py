@@ -78,6 +78,12 @@ class _NoPrefillCpAttentionImpl(_SafeAttentionImpl):
         self.parallelism_config = parallelism_config
 
 
+class _SparseGraphAttentionImpl(_SafeAttentionImpl):
+    @classmethod
+    def is_sparse(cls):
+        return True
+
+
 class AttentionFactoryGenerationPrefillCudaGraphTest(unittest.TestCase):
 
     def setUp(self):
@@ -248,6 +254,23 @@ class AttentionFactoryGenerationPrefillMlaCudaGraphTest(
                     )
                 self.assertIsInstance(selected, expected)
                 self.assertEqual(lengths.max.call_count, 0 if cp else 1)
+
+    def test_mtp_draft_prefill_cuda_graph_skips_dense_fast_path_for_sparse_mla(self):
+        class _FailIfMaxCalled:
+            def max(self):
+                raise AssertionError(
+                    "must not sync cu_kv_seqlens_device when is_cuda_graph=True"
+                )
+
+        self.attn_configs.is_sparse = True
+        self.attn_configs.indexer_topk = 128
+        self.attn_inputs.cu_kv_seqlens_device = _FailIfMaxCalled()
+        selected = self._select(
+            [_NoCudaGraphAttentionImpl, _SparseGraphAttentionImpl],
+            mode=None,
+            is_cuda_graph=True,
+        )
+        self.assertIsInstance(selected, _SparseGraphAttentionImpl)
 
 
 class AttnFactoryRegistryDispatchTest(unittest.TestCase):

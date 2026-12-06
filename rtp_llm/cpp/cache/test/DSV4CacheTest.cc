@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
@@ -4646,6 +4647,310 @@ TEST(CacheConfigCreatorTest, ExplicitPoolBudgetMultiplicationOverflowIsRejected)
     } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string(error.what()).find("kv cache budget overflow"), std::string::npos);
     }
+}
+
+namespace {
+
+static ModelConfig makeHy4SwaTestModelConfig(bool use_swa_group, uint32_t explicit_swa_blocks) {
+    ModelConfig mc;
+    mc.num_layers = 6; mc.hidden_size = 6144;
+    mc.attn_config.head_num = 64; mc.attn_config.kv_head_num = 1; mc.attn_config.size_per_head = 512;
+    mc.attn_config.rope_head_dim = 64; mc.attn_config.sliding_window = 512; mc.attn_config.tokens_per_block = 128;
+    mc.hybrid_attention_config.enable_hybrid_attention = true;
+    mc.hybrid_attention_config.hybrid_attention_types.assign(6, HybridAttentionType::NONE);
+    auto makeHy4Desc = [](const std::string& tag, uint32_t entry_elems) {
+        KVCacheSpecDesc desc;
+        desc.tag = tag; desc.cache_type = KVCacheSpecType::OpaqueKV; desc.dtype = DataType::TYPE_BF16;
+        desc.entry_elems = entry_elems; desc.entry_dtype = DataType::TYPE_BF16;
+        desc.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+        desc.compression_ratio = 1; desc.is_state_cache = false;
+        desc.block_stride_bytes_alignment = (entry_elems == 576u) ? 4608u : 0u;
+        return desc;
+    };
+    auto hy_kv = makeHy4Desc("hy_kv", 576u), indexer_kv = makeHy4Desc("indexer_kv", 128u), swa_kv = makeHy4Desc("swa_kv", 576u);
+    if (use_swa_group) {
+        swa_kv.group_type = CacheGroupType::SWA;
+        swa_kv.tail = CacheTailPolicyDesc{}; swa_kv.tail->active_tail_blocks = 5; swa_kv.tail->validate_tail_blocks = true;
+        swa_kv.reuse = CacheReusePolicyDesc{}; swa_kv.reuse->enable_prefix_reuse = true;
+        swa_kv.capacity = CacheCapacityPolicyDesc{}; swa_kv.capacity->explicit_block_num = explicit_swa_blocks; swa_kv.capacity->charge_to_paged_budget = true;
+    }
+    mc.kv_cache_spec_descs = {{hy_kv, indexer_kv}, {swa_kv}, {swa_kv}, {hy_kv}, {swa_kv}, {swa_kv}};
+    return mc;
+}
+
+}  // namespace
+
+TEST(CacheConfigCreatorTest, Hy4FlashSwaSpecReclaimsFullBudgetAndPinsTailBlocks) {
+    ParallelismConfig pc;
+    RuntimeConfig     rt;
+    rt.max_generate_batch_size                      = 8;
+    rt.fifo_scheduler_config.max_context_batch_size = 1;
+    KVCacheConfig kv_cfg;
+    kv_cfg.kv_cache_mem_mb    = 1024;
+    kv_cfg.seq_size_per_block = 128;
+
+    auto       mc_full       = makeHy4SwaTestModelConfig(/*use_swa_group=*/false, /*explicit_swa_blocks=*/0);
+    auto       layout_full   = CacheConfigCreator::createConfig(mc_full, pc, kv_cfg);
+    const auto blocks_full   = CacheConfigCreator::computeLocalBlockNum(layout_full, mc_full, rt, kv_cfg, pc);
+    auto       cfg_full      = finalizeCacheConfig(layout_full, blocks_full);
+
+    auto       mc_swa        = makeHy4SwaTestModelConfig(/*use_swa_group=*/true, /*explicit_swa_blocks=*/16);
+    auto       layout_swa    = CacheConfigCreator::createConfig(mc_swa, pc, kv_cfg);
+    const auto blocks_swa    = CacheConfigCreator::computeLocalBlockNum(layout_swa, mc_swa, rt, kv_cfg, pc);
+    auto       cfg_swa       = finalizeCacheConfig(layout_swa, blocks_swa);
+
+    EXPECT_EQ(cfg_swa.group("swa_kv").policy.group_type, CacheGroupType::SWA);
+    EXPECT_EQ(cfg_swa.group("swa_kv").policy.active_tail_blocks, 5u);
+    EXPECT_TRUE(cfg_swa.group("swa_kv").policy.enable_prefix_reuse);
+    EXPECT_EQ(cfg_swa.group("swa_kv").block_num, 16u);
+    EXPECT_EQ(cfg_swa.group("hy_kv").policy.group_type, CacheGroupType::FULL);
+    EXPECT_EQ(cfg_swa.group("indexer_kv").policy.group_type, CacheGroupType::FULL);
+    EXPECT_GT(cfg_swa.group("hy_kv").block_num, cfg_full.group("hy_kv").block_num * 2u);
+}
+
+TEST_F(DSV4AllocatorTest, Hy4FlashSwaEvictsPrefixAtLongSeqAndSupportsReuseCache) {
+    auto              mc = makeHy4SwaTestModelConfig(/*use_swa_group=*/true, /*explicit_swa_blocks=*/20);
+    ParallelismConfig pc;
+    auto              config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
+    setGroupBlockNumsForTest(config, config.groupTags(), [&]() {
+        std::vector<uint32_t> nums;
+        for (const auto& tag : config.groupTags()) {
+            nums.push_back(tag == "swa_kv" ? 20u : 600u);
+        }
+        return nums;
+    }());
+
+    auto allocator = std::make_shared<TestDSV4HybridTypeAllocator>(config, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator->init());
+
+    std::shared_ptr<IBlockPool> swa_pool;
+    for (const auto& group : allocator->cacheGroups()) {
+        if (group->tag() == "swa_kv") {
+            swa_pool = group->blockPool();
+        }
+    }
+    ASSERT_NE(swa_pool, nullptr);
+    const size_t swa_free_before = swa_pool->freeBlocksNum();
+    const int    spb             = allocator->seqSizePerBlock();
+    ASSERT_EQ(spb, 128);
+
+    // Non-reuse allocation at 768 and 65536 tokens consumes ONLY active_tail_blocks=5.
+    for (const int seq_len : {768, 65536}) {
+        const size_t num_blocks = static_cast<size_t>(seq_len) / static_cast<size_t>(spb);
+        auto         res        = std::make_shared<BatchKVCacheResource>();
+        res->resetBatchSize(1);
+        initDsv4BatchGroups(*res, config);
+        CacheKeysType keys(num_blocks);
+        for (size_t i = 0; i < num_blocks; ++i) {
+            keys[i] = static_cast<int64_t>(10000 + seq_len + i);
+        }
+        res->setBatchCacheKeys(0, keys);
+
+        auto tokens            = std::make_shared<CompleteTokenIds>(1, 1, seq_len + spb, spb);
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::arange(seq_len, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        tokens->init(input);
+
+        MallocInfo info{res, tokens};
+        info.reuse_cache         = false;
+        info.enable_cache_lookup = false;
+        ASSERT_TRUE(allocator->malloc(info).success) << "seq_len=" << seq_len;
+
+        const auto& swa_blocks = res->blocks(0, "swa_kv");
+        ASSERT_EQ(swa_blocks.size(), num_blocks);
+        for (size_t i = 0; i < num_blocks - 5; ++i) {
+            EXPECT_EQ(swa_blocks[i], -1) << "seq_len=" << seq_len << " col=" << i;
+        }
+        for (size_t i = num_blocks - 5; i < num_blocks; ++i) {
+            EXPECT_GT(swa_blocks[i], 0) << "seq_len=" << seq_len << " col=" << i;
+        }
+        EXPECT_EQ(swa_pool->freeBlocksNum(), swa_free_before - 5u);
+
+        allocator->free(FreeInfo{res});
+        EXPECT_EQ(swa_pool->freeBlocksNum(), swa_free_before);
+    }
+
+    // REUSE_CACHE=1: seed 768-token prefix into BlockTreeCache, then match 769-token request.
+    const int     seq_len = 768;
+    const int     nblks   = 6;
+    CacheKeysType prefix_keys;
+    for (int i = 0; i < nblks; ++i) {
+        prefix_keys.push_back(77000 + i);
+    }
+    auto res1 = std::make_shared<BatchKVCacheResource>();
+    res1->resetBatchSize(1);
+    initDsv4BatchGroups(*res1, config);
+    res1->setBatchCacheKeys(0, prefix_keys);
+    auto tok1          = std::make_shared<CompleteTokenIds>(1, 1, 2048, spb);
+    auto in1           = std::make_shared<GenerateInput>();
+    in1->input_ids     = torch::arange(seq_len, torch::kInt32);
+    in1->generate_config = std::make_shared<GenerateConfig>();
+    tok1->init(in1);
+    MallocInfo m1{res1, tok1};
+    m1.reuse_cache         = true;
+    m1.enable_cache_lookup = false;
+    ASSERT_TRUE(allocator->malloc(m1).success);
+    const auto seeded_swa = res1->blocks(0, "swa_kv");
+    size_t     resident   = 0;
+    allocator->insertIntoCache(InsertInfo{res1, tok1, /*is_resident=*/false}, resident);
+    allocator->free(FreeInfo{res1});
+
+    auto res2 = std::make_shared<BatchKVCacheResource>();
+    res2->resetBatchSize(1);
+    initDsv4BatchGroups(*res2, config);
+    auto keys2 = prefix_keys;
+    keys2.push_back(77000 + nblks);
+    res2->setBatchCacheKeys(0, keys2);
+    auto tok2            = std::make_shared<CompleteTokenIds>(1, 1, 2048, spb);
+    auto in2             = std::make_shared<GenerateInput>();
+    in2->input_ids       = torch::arange(seq_len + 1, torch::kInt32);
+    in2->generate_config = std::make_shared<GenerateConfig>();
+    tok2->init(in2);
+    MallocInfo m2{res2, tok2};
+    m2.reuse_cache         = true;
+    m2.enable_cache_lookup = true;
+    auto m2_res            = allocator->malloc(m2);
+    ASSERT_TRUE(m2_res.success);
+    EXPECT_EQ(m2_res.reuse_len, seq_len);
+    const auto& swa2 = res2->blocks(0, "swa_kv");
+    ASSERT_EQ(swa2.size(), 7u);
+    EXPECT_EQ(swa2[0], -1);
+    EXPECT_EQ(swa2[1], -1);
+    for (size_t i = 2; i < 6; ++i) {
+        EXPECT_EQ(swa2[i], seeded_swa[i]);
+    }
+    EXPECT_GT(swa2[6], 0);
+    allocator->free(FreeInfo{res2});
+}
+
+static ModelConfig makeHy4DflyDraftTestModelConfig(bool use_dfly_anchor_swa, uint32_t explicit_anchor_blocks) {
+    ModelConfig mc;
+    mc.num_layers = 5; mc.hidden_size = 3072; mc.gen_num_per_cycle = 5;
+    mc.attn_config.head_num = 32; mc.attn_config.kv_head_num = 1; mc.attn_config.size_per_head = 512;
+    mc.attn_config.rope_head_dim = 64; mc.attn_config.sliding_window = 512; mc.attn_config.tokens_per_block = 128;
+    mc.hybrid_attention_config.enable_hybrid_attention = true;
+    mc.hybrid_attention_config.hybrid_attention_types.assign(5, HybridAttentionType::NONE);
+    auto makeHy4Desc = [](const std::string& tag, uint32_t entry_elems) {
+        KVCacheSpecDesc desc;
+        desc.tag = tag; desc.cache_type = KVCacheSpecType::OpaqueKV; desc.dtype = DataType::TYPE_BF16;
+        desc.entry_elems = entry_elems; desc.entry_dtype = DataType::TYPE_BF16;
+        desc.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+        desc.compression_ratio = 1; desc.is_state_cache = false;
+        desc.block_stride_bytes_alignment = (entry_elems == 576u) ? 4608u : 0u;
+        return desc;
+    };
+    auto hy_kv = makeHy4Desc("hy_kv", 576u);
+    auto anc = makeHy4Desc(use_dfly_anchor_swa ? "dfly_anchor" : "indexer_kv", use_dfly_anchor_swa ? 640u : 128u);
+    if (use_dfly_anchor_swa) {
+        anc.group_type = CacheGroupType::SWA;
+        anc.tail = CacheTailPolicyDesc{}; anc.tail->active_tail_blocks = 2; anc.tail->validate_tail_blocks = true;
+        anc.reuse = CacheReusePolicyDesc{}; anc.reuse->enable_prefix_reuse = false;
+        anc.capacity = CacheCapacityPolicyDesc{}; anc.capacity->explicit_block_num = explicit_anchor_blocks;
+        anc.capacity->charge_to_paged_budget = true; anc.capacity->allow_draft_only = true;
+    } else {
+        anc.entry_elems = 640u;
+    }
+    mc.kv_cache_spec_descs.assign(5, {hy_kv, anc});
+    return mc;
+}
+
+TEST(CacheConfigCreatorTest, Hy4FlashDflyAnchorSwaGroupReclaimsIndexerBudgetAndPreservesTargetLayout) {
+    ParallelismConfig          pc;
+    RuntimeConfig              rt;
+    SpeculativeExecutionConfig sp;
+    sp.type              = SP_TYPE_DSPARK;
+    sp.gen_num_per_cycle = 5;
+    KVCacheConfig kv_cfg;
+    kv_cfg.kv_cache_mem_mb    = 1024;
+    kv_cfg.seq_size_per_block = 128;
+
+    auto       target_mc   = makeHy4SwaTestModelConfig(/*use_swa_group=*/true, /*explicit_swa_blocks=*/16);
+    auto       draft_full  = makeHy4DflyDraftTestModelConfig(/*use_dfly_anchor_swa=*/false, 0);
+    auto       layout_full = CacheConfigCreator::createConfig(target_mc, pc, kv_cfg, sp, &draft_full);
+    const auto blk_full    = CacheConfigCreator::computeLocalBlockNum(layout_full, target_mc, rt, kv_cfg, pc, std::nullopt, sp);
+    auto       cfg_full    = finalizeCacheConfig(layout_full, blk_full);
+
+    auto       draft_swa   = makeHy4DflyDraftTestModelConfig(/*use_dfly_anchor_swa=*/true, 16);
+    auto       layout_swa  = CacheConfigCreator::createConfig(target_mc, pc, kv_cfg, sp, &draft_swa);
+    const auto blk_swa     = CacheConfigCreator::computeLocalBlockNum(layout_swa, target_mc, rt, kv_cfg, pc, std::nullopt, sp);
+    auto       cfg_swa     = finalizeCacheConfig(layout_swa, blk_swa);
+
+    EXPECT_TRUE(cfg_swa.layerIdsForGroup("dfly_anchor") == (std::vector<int>{6, 7, 8, 9, 10}));
+    EXPECT_EQ(cfg_swa.layerIdsForGroup("indexer_kv"), (std::vector<int>{0}));
+    EXPECT_EQ(cfg_swa.group("dfly_anchor").policy.group_type, CacheGroupType::SWA);
+    EXPECT_EQ(cfg_swa.group("dfly_anchor").policy.active_tail_blocks, 2u);
+    EXPECT_FALSE(cfg_swa.group("dfly_anchor").policy.enable_prefix_reuse);
+    EXPECT_TRUE(cfg_swa.group("dfly_anchor").policy.allow_draft_only);
+    EXPECT_EQ(cfg_swa.group("dfly_anchor").block_num, 16u);
+    EXPECT_GT(cfg_swa.group("hy_kv").block_num, cfg_full.group("hy_kv").block_num);
+
+    // Non-draft-only unknown draft tag must still be rejected.
+    auto draft_bad = draft_swa;
+    draft_bad.kv_cache_spec_descs[0][1].capacity->allow_draft_only = false;
+    EXPECT_THROW(
+        CacheConfigCreator::createConfig(target_mc, pc, kv_cfg, sp, &draft_bad),
+        std::runtime_error);
+}
+
+TEST(CacheConfigCreatorTest, SingleGroupMainModelMergesDraftOnlyGroupPreservingMainStride) {
+    ParallelismConfig pc;
+    RuntimeConfig     rt;
+    SpeculativeExecutionConfig sp;
+    sp.type              = SP_TYPE_DSPARK;
+    sp.gen_num_per_cycle = 4;
+    KVCacheConfig kv_cfg;
+    kv_cfg.kv_cache_mem_mb    = 1024;
+    kv_cfg.seq_size_per_block = 64;
+
+    ModelConfig target_mc;
+    target_mc.num_layers                   = 4;
+    target_mc.hidden_size                  = 512;
+    target_mc.attn_config.head_num         = 8;
+    target_mc.attn_config.kv_head_num      = 2;
+    target_mc.attn_config.size_per_head    = 64;
+    target_mc.attn_config.tokens_per_block = 64;
+
+    ModelConfig draft_mc         = target_mc;
+    draft_mc.num_layers          = 1;
+    KVCacheSpecDesc main_alias_desc;
+    main_alias_desc.tag                 = "default";
+    main_alias_desc.cache_type          = KVCacheSpecType::MultiHeadAttention;
+    main_alias_desc.dtype               = DataType::TYPE_BF16;
+    main_alias_desc.entry_count_mode    = OpaqueBlockEntryCountMode::EXPLICIT;
+    target_mc.kv_cache_spec_descs.assign(4, {main_alias_desc});
+    KVCacheSpecDesc draft_only_desc;
+    draft_only_desc.tag                 = "draft_state";
+    draft_only_desc.cache_type          = KVCacheSpecType::OpaqueKV;
+    draft_only_desc.dtype               = DataType::TYPE_BF16;
+    draft_only_desc.entry_elems         = 128u;
+    draft_only_desc.entry_dtype         = DataType::TYPE_BF16;
+    draft_only_desc.entry_count_mode    = OpaqueBlockEntryCountMode::EXPLICIT;
+    draft_only_desc.explicit_entry_count = 1u;
+    draft_only_desc.is_state_cache      = true;
+    draft_only_desc.group_type          = CacheGroupType::LINEAR;
+    draft_only_desc.capacity            = CacheCapacityPolicyDesc{};
+    draft_only_desc.capacity->explicit_block_num     = 16u;
+    draft_only_desc.capacity->charge_to_paged_budget = true;
+    draft_only_desc.capacity->allow_draft_only       = true;
+    draft_mc.kv_cache_spec_descs = {{main_alias_desc, draft_only_desc}};
+
+    auto layout = CacheConfigCreator::createConfig(target_mc, pc, kv_cfg, sp, &draft_mc);
+    auto blocks = CacheConfigCreator::computeLocalBlockNum(layout, target_mc, rt, kv_cfg, pc, std::nullopt, sp);
+    auto cfg    = finalizeCacheConfig(layout, blocks);
+
+    EXPECT_EQ(cfg.groupNums(), 2);
+    const GroupBase* main_group = cfg.soleMainModelGroup();
+    ASSERT_NE(main_group, nullptr);
+    EXPECT_EQ(main_group->tag, "default");
+    EXPECT_GT(main_group->kvBlockStrideBytes(), 0u);
+    ASSERT_EQ(cfg.mtp_sub_configs.size(), 1u);
+    EXPECT_EQ(cfg.mtp_sub_configs.front()->soleMainModelGroup(), nullptr);
+
+    auto cache_mgr = std::make_shared<KVCacheManager>(cfg);
+    ASSERT_TRUE(cache_mgr->init());
+    auto main_layout = cache_mgr->getMainModelGroupedCacheLayerLayout();
+    EXPECT_EQ(main_layout.topology().groups().size(), 1u);
 }
 
 }  // namespace test

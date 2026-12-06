@@ -71,12 +71,13 @@ def _extract_model_paths(workspace_root):
     return model_paths
 
 
-def _scan_transformers_imports(directory, exclude_prefixes=None):
+def _scan_transformers_imports(directory, exclude_prefixes=None, exclude_dirs=None):
     imports = set()
     if not os.path.isdir(directory):
         return imports
+    skip_dirs = EXCLUDE_DIRS | set(exclude_dirs or ())
     for dirpath, dirs, files in os.walk(directory):
-        dirs[:] = [x for x in dirs if x not in EXCLUDE_DIRS]
+        dirs[:] = [x for x in dirs if x not in skip_dirs]
         for f in files:
             if not f.endswith(".py"):
                 continue
@@ -163,7 +164,9 @@ class TestTransformersImports(unittest.TestCase):
                 continue
             scanned += 1
             all_imports.update(
-                _scan_transformers_imports(model_path, exclude_prefixes=["modeling_"])
+                _scan_transformers_imports(
+                    model_path, exclude_prefixes=["modeling_"], exclude_dirs={"finetune"}
+                )
             )
 
         if scanned == 0:

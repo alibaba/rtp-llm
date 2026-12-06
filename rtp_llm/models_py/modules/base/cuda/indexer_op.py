@@ -40,10 +40,36 @@ def _fp8_mqa_logits_compat(*args, **kwargs):
 _paged_mqa_context_lens_dim: Optional[int] = None
 
 
+def _resolve_paged_mqa_logits_metadata_fn():
+    """Return the DeepGEMM schedule builder matching ``fp8_paged_mqa_logits``.
+
+    DeepGEMM >= 2.8.2 uses ``get_paged_mqa_logits_metadata`` for the 384-token
+    ``fp8_fp4_paged_mqa_logits`` schedule (requiring varlen ``indices`` on
+    SM100/SM103), while ``fp8_paged_mqa_logits`` consumes the 256-token
+    schedule from ``get_legacy_paged_mqa_logits_metadata``. Older builds only
+    expose ``get_paged_mqa_logits_metadata``.
+    """
+    if deep_gemm is None:
+        return None
+    try:
+        return deep_gemm.get_legacy_paged_mqa_logits_metadata
+    except AttributeError:
+        try:
+            return deep_gemm.get_paged_mqa_logits_metadata
+        except AttributeError:
+            return None
+
+
 def _get_paged_mqa_logits_metadata_compat(
     context_lens: torch.Tensor, block_kv: int, num_sms: int
 ) -> torch.Tensor:
     """Prepare a schedule before the logits call has resolved the vendor ABI."""
+    metadata_fn = _resolve_paged_mqa_logits_metadata_fn()
+    if metadata_fn is None:
+        raise RuntimeError(
+            "deep_gemm does not expose get_legacy_paged_mqa_logits_metadata or "
+            "get_paged_mqa_logits_metadata"
+        )
     flat = context_lens.reshape(-1).contiguous()
     cached_dim = _paged_mqa_context_lens_dim
     lengths = (
@@ -54,12 +80,12 @@ def _get_paged_mqa_logits_metadata_compat(
     # Metadata acceptance alone does not establish the logits ABI. Only the
     # complete logits call below may publish _paged_mqa_context_lens_dim.
     try:
-        return deep_gemm.get_paged_mqa_logits_metadata(lengths, block_kv, num_sms)
+        return metadata_fn(lengths, block_kv, num_sms)
     except (AssertionError, RuntimeError) as error:
         if cached_dim is not None:
             raise
         try:
-            return deep_gemm.get_paged_mqa_logits_metadata(flat, block_kv, num_sms)
+            return metadata_fn(flat, block_kv, num_sms)
         except (AssertionError, RuntimeError) as fallback_error:
             raise error from fallback_error
 
@@ -104,7 +130,14 @@ def _fp8_paged_mqa_logits_compat(
         try:
             metadata = schedule_metadata
             if metadata is None:
-                metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                metadata_fn = _resolve_paged_mqa_logits_metadata_fn()
+                if metadata_fn is None:
+                    raise RuntimeError(
+                        "deep_gemm does not expose "
+                        "get_legacy_paged_mqa_logits_metadata or "
+                        "get_paged_mqa_logits_metadata"
+                    )
+                metadata = metadata_fn(
                     adapted_context_lens,
                     block_kv,
                     deep_gemm.get_num_sms(),

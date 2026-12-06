@@ -64,6 +64,33 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertIs(cuda.gpt_style_tp_strategy["routed"], baseline)
         self.assertIs(Leaf.gpt_style_tp_strategy["routed"], baseline)
 
+    def test_configure_weight_splits_handles_none_sub_weights(self):
+        path = Path(__file__).resolve().parents[6] / "rtp_llm/models_py/modules/dsv4/ppu/resources.py"
+        module = load_source("ppu_weight_resources_none_test", path)
+        custom = lambda *args: "ppu"
+
+        class WeightWithClassNone:
+            sub_weights = None
+            gpt_style_tp_strategy = None
+
+            def __init__(self, name):
+                self.name = name
+
+        leaf = WeightWithClassNone("other")
+        routed = WeightWithClassNone("routed")
+        routed.gpt_style_tp_strategy = {}
+        parent = WeightWithClassNone("pair")
+        parent.sub_weights = {"child": routed}
+        info = SimpleNamespace(layer_weights=[[leaf, parent]], weights=[])
+        with patch.dict(sys.modules, {
+            "rtp_llm.model_loader.ffn_weight": SimpleNamespace(MoeAtomicWeight=type("MoeAtomicWeight", (), {})),
+            "rtp_llm.models_py.modules.dsv4.ppu.moe.routed_weight": SimpleNamespace(PpuRoutedWeight=type("PpuRoutedWeight", (), {})),
+        }), patch.object(module, "tp_split_strategies", return_value={"routed": custom}):
+            module.configure_weight_splits(info)
+        self.assertIsNone(WeightWithClassNone.sub_weights)
+        self.assertIsNone(leaf.sub_weights)
+        self.assertIs(routed.gpt_style_tp_strategy["routed"], custom)
+
 
 if __name__ == "__main__":
     unittest.main()

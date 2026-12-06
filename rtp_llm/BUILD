@@ -34,6 +34,7 @@ if_rocm = _if_rocm
 flashinfer = [
     "apache-tvm-ffi",
     "flashinfer-python",
+    "ninja",
 ]
 
 flashinfer_with_cache = [
@@ -41,6 +42,7 @@ flashinfer_with_cache = [
     "flashinfer-python",
     "flashinfer-cubin",
     "nvidia-cutlass-dsl",
+    "ninja",
 ]
 
 # flashinfer-jit-cache is intentionally absent: the precompiled AOT modules
@@ -597,6 +599,7 @@ py_library(
         ":warmup",
         ":numa",
         ":jit_cache_manager_lib",
+        ":ninja",
         "//rtp_llm/models_py/kernel_tuning",
     ],
     data = jit_deps(),

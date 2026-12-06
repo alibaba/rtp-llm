@@ -20,6 +20,7 @@ from rtp_llm.config.quant_config import (
     init_quant_config,
 )
 from rtp_llm.config.server_config_setup import (
+    _configure_nccl_p2p_disable,
     configure_kv_cache_event_host_ip_port,
     set_parallelism_config,
     setup_and_configure_server,
@@ -1281,6 +1282,121 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(pc.ep_size, 8)
         self.assertEqual(pc.ep_rank, 5)
         self.assertEqual(pc.ffn_tp_rank, 1)
+
+
+class NcclP2pSetupTest(TestCase):
+    @staticmethod
+    def _config(local_world_size: int = 2, local_rank: int = 0) -> PyEnvConfigs:
+        config = PyEnvConfigs()
+        config.role_config.role_type = RoleType.DECODE
+        config.parallelism_config.local_world_size = local_world_size
+        config.parallelism_config.local_rank = local_rank
+        return config
+
+    def _run_probe(
+        self,
+        *,
+        device_count: int,
+        device_name,
+        peer_access_effect,
+        local_world_size: int = 2,
+        local_rank: int = 0,
+    ):
+        name_kwargs = (
+            {"side_effect": device_name}
+            if callable(device_name)
+            else {"return_value": device_name}
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "rtp_llm.config.server_config_setup.os.path.exists",
+                return_value=False,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.is_available",
+                return_value=True,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.device_count",
+                return_value=device_count,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.get_device_name",
+                **name_kwargs,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.can_device_access_peer",
+                side_effect=peer_access_effect,
+            ) as can_access_peer,
+        ):
+            _configure_nccl_p2p_disable(self._config(local_world_size, local_rank))
+            p2p_val = os.environ["NCCL_P2P_DISABLE"] if "NCCL_P2P_DISABLE" in os.environ else None
+            return p2p_val, can_access_peer.call_args_list
+
+    def test_all_connected_devices_keep_p2p_enabled(self):
+        value, _ = self._run_probe(
+            device_count=2,
+            device_name="NVIDIA H20",
+            peer_access_effect=lambda _src, _dst: True,
+        )
+        self.assertIsNone(value)
+
+    @patch.dict(os.environ, {"NCCL_P2P_DISABLE": "0"}, clear=True)
+    def test_explicit_override_is_preserved(self):
+        with patch(
+            "rtp_llm.config.server_config_setup.torch.cuda.is_available"
+        ) as is_available:
+            _configure_nccl_p2p_disable(self._config())
+        self.assertEqual(os.environ["NCCL_P2P_DISABLE"], "0")
+        is_available.assert_not_called()
+
+    def test_consumer_geforce_rtx_sets_nccl_p2p_disable_even_with_peer_access(self):
+        value, calls = self._run_probe(
+            device_count=2,
+            device_name="NVIDIA GeForce RTX 4090",
+            peer_access_effect=lambda _src, _dst: True,
+        )
+        self.assertEqual(value, "1")
+        self.assertEqual(calls, [])
+
+    def test_workstation_rtx_uses_per_pair_probe_and_keeps_p2p_enabled(self):
+        for name in ("NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX A6000"):
+            with self.subTest(name=name):
+                value, calls = self._run_probe(
+                    device_count=2,
+                    device_name=name,
+                    peer_access_effect=lambda _src, _dst: True,
+                )
+                self.assertIsNone(value)
+                self.assertTrue(calls)
+
+    def test_local_rank_offset_probes_actual_gang_devices(self):
+        names = [
+            "NVIDIA H20",
+            "NVIDIA H20",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA GeForce RTX 4090",
+        ]
+        value, calls = self._run_probe(
+            device_count=4,
+            device_name=lambda idx: names[idx],
+            peer_access_effect=lambda _src, _dst: True,
+            local_world_size=2,
+            local_rank=2,
+        )
+        self.assertEqual(value, "1")
+        self.assertEqual(calls, [])
+
+        value_p2p, calls_p2p = self._run_probe(
+            device_count=4,
+            device_name="NVIDIA H20",
+            peer_access_effect=lambda _src, _dst: True,
+            local_world_size=2,
+            local_rank=3,
+        )
+        self.assertIsNone(value_p2p)
+        self.assertEqual([(c.args[0], c.args[1]) for c in calls_p2p], [(2, 3), (3, 2)])
 
 
 if __name__ == "__main__":

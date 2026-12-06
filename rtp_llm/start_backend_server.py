@@ -402,6 +402,7 @@ def _wait_for_ranks_startup(
     processes: List[BaseProcess],
     rank_pipe_readers: List[Connection],
     local_world_size: int,
+    startup_timeout: int = 3600,
 ):
     """
     Wait for all ranks to report startup status via pipe.
@@ -410,6 +411,7 @@ def _wait_for_ranks_startup(
         processes: List of rank processes
         rank_pipe_readers: List of pipe readers for each rank
         local_world_size: Total number of ranks
+        startup_timeout: Startup health check timeout in seconds
 
     Raises:
         Exception: If any rank fails to start or times out
@@ -422,7 +424,7 @@ def _wait_for_ranks_startup(
     ranks_received = [False] * local_world_size
     max_seq_len = None
     poll_timeout = 0.5  # seconds per poll
-    max_wait_time = 3600  # Maximum 1 hour wait
+    max_wait_time = max(3600, int(startup_timeout or 3600))
     start_time = time.time()
 
     try:
@@ -535,8 +537,15 @@ def multi_rank_start(
         # Ranks report ready only after Epsilon releases the entire process
         # tree. The manager must arrive while the ranks are still waiting.
         _start_scr_manager_arrival(scr_manifest)
+        try:
+            startup_timeout = py_env_configs.server_config.startup_health_check_timeout
+        except AttributeError:
+            startup_timeout = 3600
         max_seq_len = _wait_for_ranks_startup(
-            processes, rank_pipe_readers, local_world_size
+            processes,
+            rank_pipe_readers,
+            local_world_size,
+            startup_timeout=startup_timeout,
         )
 
         manager = ProcessManager(

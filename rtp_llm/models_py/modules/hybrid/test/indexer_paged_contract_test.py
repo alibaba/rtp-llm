@@ -537,6 +537,75 @@ class IndexerPagedContractTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "page geometry mismatch"):
             self.make_operator()._indexer_cache_view(cache)
 
+    def test_prefers_legacy_paged_mqa_logits_metadata_when_present(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+            flashmla_sparse_impl as sparse,
+        )
+
+        lengths = torch.tensor([7, 11], dtype=torch.int32)
+        inputs = SimpleNamespace(
+            is_prefill=False,
+            is_target_verify=False,
+            is_draft_extend=False,
+            kv_cache_kernel_block_id_device=torch.zeros(2, 1, dtype=torch.int32),
+        )
+        cache = SimpleNamespace(
+            seq_size_per_block=64,
+            kv_cache_base=torch.zeros(1, 64 * 132, dtype=torch.uint8),
+        )
+
+        for include_shared_entry in (True, False):
+            metadata = torch.tensor([1, 2], dtype=torch.int32)
+            legacy_meta = Mock(return_value=metadata)
+            shared_meta = Mock(side_effect=RuntimeError("indices required on SM100"))
+            paged_logits = Mock(return_value=torch.zeros(2, 64))
+            vendor_kwargs = dict(
+                get_legacy_paged_mqa_logits_metadata=legacy_meta,
+                fp8_paged_mqa_logits=paged_logits,
+                get_num_sms=lambda: 80,
+            )
+            if include_shared_entry:
+                vendor_kwargs["get_paged_mqa_logits_metadata"] = shared_meta
+            vendor = SimpleNamespace(**vendor_kwargs)
+
+            impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+            impl.seq_size_per_block = 64
+            impl.fmha_params = SimpleNamespace(
+                kvlen_d=lengths, expanded_seq_lens=lengths
+            )
+            params = SimpleNamespace(
+                expanded_seq_lens=lengths,
+                kvlen_d=lengths,
+                schedule_metadata=None,
+            )
+
+            with (
+                self.subTest(include_shared_entry=include_shared_entry),
+                patch.dict("sys.modules", {"deep_gemm": vendor}),
+                patch.object(indexer_op, "deep_gemm", vendor),
+                patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
+                patch.object(indexer_op, "is_sm10x", return_value=True),
+                patch.object(sparse, "is_sm10x", return_value=True),
+                patch.object(
+                    indexer_op, "_get_topk_workspace", return_value=torch.empty(0)
+                ),
+            ):
+                impl._refresh_paged_mqa_schedule_metadata(inputs, False)
+                self.assertIs(impl.fmha_params.schedule_metadata, metadata)
+
+                result = self.make_operator()._get_topk_paged(
+                    torch.zeros(2, 2, 128),
+                    torch.ones(2, 2, 1),
+                    cache,
+                    params,
+                    inputs,
+                )
+                self.assertEqual(result.shape, (2, 2))
+
+            self.assertEqual(legacy_meta.call_count, 2)
+            shared_meta.assert_not_called()
+            paged_logits.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

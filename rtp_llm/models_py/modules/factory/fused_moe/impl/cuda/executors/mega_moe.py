@@ -195,6 +195,26 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
     def _fast_math(self):
         return self._prepared_policy.fast_math if self._prepared_policy else True
 
+    @property
+    def _activation(self) -> str:
+        return self._prepared_policy.activation if self._prepared_policy else "swiglu"
+
+    @property
+    def _activation_beta(self) -> float | None:
+        return (
+            self._prepared_policy.activation_beta
+            if self._prepared_policy is not None
+            else None
+        )
+
+    @property
+    def _activation_linear_beta(self) -> float | None:
+        return (
+            self._prepared_policy.activation_linear_beta
+            if self._prepared_policy is not None
+            else None
+        )
+
     def _new_input_packer(self):
         return get_mega_moe_input_packer(prepared=self._prepared_policy is not None)
 
@@ -351,7 +371,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
                 else cfg.moe_inter_dim
             ),
             use_fp8_dispatch=True,
-            activation="swiglu",
+            activation=self._activation,
         )
 
     def _allocate_mega_buffer(self):
@@ -514,9 +534,13 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
         # Mega MoE transform: L1 gate/up interleave (gran=8 along N) +
         # both SFs UTCCP-transposed. Drop inputs immediately after.
+        transform_kwargs = (
+            {"activation": self._activation} if self._activation != "swiglu" else {}
+        )
         (l1_w, l1_sf), (l2_w, l2_sf) = self._routed_transform()(
             (w13, s13_int),
             (w2, s2_int),
+            **transform_kwargs,
         )
         del w13, s13_int, w2, s2_int
         torch.cuda.empty_cache()
@@ -599,6 +623,9 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             str(self._mega_l1_w.device),
             self._num_shared_experts,
             self._prepared_policy is not None,
+            self._activation,
+            self._activation_beta,
+            self._activation_linear_beta,
             self._activation_clamp,
             self._fast_math,
             cfg.ep_size,
@@ -750,13 +777,17 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         kwargs = {"assume_all_topk_valid": True} if self._fp8_routed else {}
         if expert_load is not None:
             kwargs["cumulative_local_expert_recv_stats"] = expert_load.expert_token_counts
+        if self._activation_beta is not None:
+            kwargs["activation_beta"] = self._activation_beta
+        if self._activation_linear_beta is not None:
+            kwargs["activation_linear_beta"] = self._activation_linear_beta
         getattr(deep_gemm, self._kernel_name)(
             y,
             (self._mega_l1_w, self._mega_l1_sf),
             (self._mega_l2_w, self._mega_l2_sf),
             self._mega_buf,
             recipe=(1, 1, FP4_BLOCK),
-            activation="swiglu",
+            activation=self._activation,
             activation_clamp=self._activation_clamp,
             fast_math=self._fast_math,
             **kwargs,

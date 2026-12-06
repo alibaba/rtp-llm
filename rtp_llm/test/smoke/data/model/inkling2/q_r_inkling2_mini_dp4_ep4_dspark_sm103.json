@@ -1,0 +1,777 @@
+{
+  "model_type": "inkling2_loop",
+  "model_path": "/mnt/fuse/smoke-test/hf/thinkingmachines--Inkling-2-Mini--1040c7393f82a68d2b0ae53d241c71e440ac7e17",
+  "tokenizer_path": "/mnt/fuse/smoke-test/hf/thinkingmachines--Inkling-2-Mini--1040c7393f82a68d2b0ae53d241c71e440ac7e17",
+  "endpoint": "/v1/chat/completions",
+  "query_result": [
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the capital of France? Answer in one short sentence."
+          }
+        ],
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": false,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user asks a simple factual question: capital of France. Need answer in one short sentence. Need final only. Ensure no extra. Capital of"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 26,
+          "total_tokens": 58,
+          "completion_tokens": 32
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 10,
+          "input_len": 26,
+          "output_len": 32,
+          "step_output_len": 32,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "oai_text_think_off",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 17 * 23? Answer briefly."
+          }
+        ],
+        "max_tokens": 160,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": false,
+          "do_sample": false
+        },
+        "reasoning_effort": "low"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "391",
+              "partial": false,
+              "reasoning_content": "The user asks for 17*23. Compute: 17*20=340, 17*3=51, total 391. Need answer briefly. Ensure no extra. Final just 391."
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 26,
+          "total_tokens": 75,
+          "completion_tokens": 49,
+          "completion_tokens_details": {
+            "audio_tokens": null,
+            "reasoning_tokens": 42
+          }
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 14,
+          "input_len": 26,
+          "output_len": 49,
+          "step_output_len": 49,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "oai_text_think_on",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Name three oceans on Earth concisely."
+          }
+        ],
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": true,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": false,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": "",
+              "reasoning_content": "The user asks for three oceans on Earth concisely. Need answer concise. Need ensure factual: Earth has five oceans traditionally"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 23,
+          "total_tokens": 55,
+          "completion_tokens": 32
+        },
+        "id": "chat",
+        "object": "chat.completion.chunk",
+        "model": null
+      },
+      "case_name": "oai_text_stream"
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Write two short words separated by a newline:\nalpha\nbeta"
+          }
+        ],
+        "max_tokens": 24,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": false,
+          "do_sample": false
+        },
+        "reasoning_effort": "none",
+        "stop": [
+          "\n"
+        ]
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user asks: \"Write two short words separated by a newline:"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 27,
+          "total_tokens": 45,
+          "completion_tokens": 18
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 4,
+          "input_len": 27,
+          "output_len": 18,
+          "step_output_len": 18,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "oai_stop_words",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Call the provided tool when asked for current weather."
+          },
+          {
+            "role": "user",
+            "content": "What is the current weather in Beijing in celsius?"
+          }
+        ],
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": false,
+          "do_sample": false
+        },
+        "reasoning_effort": "none",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_current_weather",
+              "description": "Get the current weather conditions for a given city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "description": "City name, e.g. 'Beijing'."
+                  },
+                  "unit": {
+                    "type": "string",
+                    "enum": [
+                      "celsius",
+                      "fahrenheit"
+                    ]
+                  }
+                },
+                "required": [
+                  "location"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user asks current weather in Beijing in celsius. Need use get_current_weather tool. Do that."
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 174,
+          "total_tokens": 238,
+          "completion_tokens": 64
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 11,
+          "input_len": 174,
+          "output_len": 64,
+          "step_output_len": 64,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "oai_tools_non_stream",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Registry Record [ALPHA] => Code: 7392-4185 | Status: ACTIVE\nRegistry Record [BETA] => Code: 5816-3942 | Status: VERIFIED\nRegistry Record [GAMMA] => Code: 9047-2618 | Status: LOCKED\nArchive Section 001: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-001].\nArchive Section 002: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-002].\nArchive Section 003: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-003].\nArchive Section 004: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-004].\nArchive Section 005: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-005].\nArchive Section 006: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-006].\nArchive Section 007: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-007].\nArchive Section 008: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-008].\nArchive Section 009: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-009].\nArchive Section 010: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-010].\nArchive Section 011: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-011].\nArchive Section 012: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-012].\nArchive Section 013: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-013].\nArchive Section 014: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-014].\nArchive Section 015: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-015].\nArchive Section 016: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-016].\nArchive Section 017: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-017].\nArchive Section 018: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-018].\nArchive Section 019: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-019].\nArchive Section 020: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-020].\nArchive Section 021: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-021].\nArchive Section 022: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-022].\nArchive Section 023: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-023].\nArchive Section 024: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-024].\nArchive Section 025: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-025].\nArchive Section 026: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-026].\nArchive Section 027: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-027].\nArchive Section 028: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-028].\nArchive Section 029: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-029].\nArchive Section 030: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-030].\nArchive Section 031: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-031].\nArchive Section 032: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-032].\nArchive Section 033: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-033].\nArchive Section 034: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-034].\nArchive Section 035: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-035].\nArchive Section 036: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-036].\nArchive Section 037: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-037].\nArchive Section 038: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-038].\nArchive Section 039: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-039].\nArchive Section 040: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-040].\nArchive Section 041: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-041].\nArchive Section 042: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-042].\nArchive Section 043: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-043].\nArchive Section 044: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-044].\nArchive Section 045: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-045].\nArchive Section 046: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-046].\nArchive Section 047: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-047].\nArchive Section 048: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-048].\nArchive Section 049: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-049].\nArchive Section 050: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-050].\nArchive Section 051: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-051].\nArchive Section 052: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-052].\nArchive Section 053: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-053].\nArchive Section 054: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-054].\nArchive Section 055: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-055].\nArchive Section 056: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-056].\nArchive Section 057: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-057].\nArchive Section 058: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-058].\nArchive Section 059: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-059].\nArchive Section 060: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-060].\nArchive Section 061: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-061].\nArchive Section 062: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-062].\nArchive Section 063: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-063].\nArchive Section 064: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-064].\nArchive Section 065: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-065].\nArchive Section 066: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-066].\nArchive Section 067: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-067].\nArchive Section 068: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-068].\nArchive Section 069: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-069].\nArchive Section 070: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-070].\nArchive Section 071: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-071].\nArchive Section 072: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-072].\nArchive Section 073: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-073].\nArchive Section 074: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-074].\nArchive Section 075: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-075].\nArchive Section 076: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-076].\nArchive Section 077: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-077].\nArchive Section 078: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-078].\nArchive Section 079: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-079].\nArchive Section 080: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-080].\nArchive Section 081: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-081].\nArchive Section 082: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-082].\nArchive Section 083: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-083].\nArchive Section 084: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-084].\nArchive Section 085: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-085].\nArchive Section 086: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-086].\nArchive Section 087: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-087].\nArchive Section 088: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-088].\nArchive Section 089: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-089].\nArchive Section 090: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-090].\nArchive Section 091: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-091].\nArchive Section 092: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-092].\nArchive Section 093: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-093].\nArchive Section 094: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-094].\nArchive Section 095: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-095].\nArchive Section 096: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-096].\nArchive Section 097: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-097].\nArchive Section 098: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-098].\nArchive Section 099: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-099].\nArchive Section 100: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-100].\nArchive Section 101: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-101].\nArchive Section 102: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-102].\nArchive Section 103: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-103].\nArchive Section 104: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-104].\nArchive Section 105: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-105].\nArchive Section 106: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-106].\nArchive Section 107: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-107].\nArchive Section 108: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-108].\nArchive Section 109: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-109].\nArchive Section 110: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-110].\nArchive Section 111: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-111].\nArchive Section 112: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-112].\nArchive Section 113: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-113].\nArchive Section 114: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-114].\nArchive Section 115: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-115].\nWhat is the code for Registry Record [GAMMA]? Reply with the code only."
+          }
+        ],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": true,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user asks for code for Registry Record [GAMMA]. In the"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 3424,
+          "total_tokens": 3440,
+          "completion_tokens": 16
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 5,
+          "input_len": 3424,
+          "output_len": 16,
+          "step_output_len": 16,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "long_ctx_seed_0",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1,
+          "max_reuse_len": 0
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Registry Record [ALPHA] => Code: 7392-4185 | Status: ACTIVE\nRegistry Record [BETA] => Code: 5816-3942 | Status: VERIFIED\nRegistry Record [GAMMA] => Code: 9047-2618 | Status: LOCKED\nArchive Section 001: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-001].\nArchive Section 002: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-002].\nArchive Section 003: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-003].\nArchive Section 004: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-004].\nArchive Section 005: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-005].\nArchive Section 006: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-006].\nArchive Section 007: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-007].\nArchive Section 008: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-008].\nArchive Section 009: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-009].\nArchive Section 010: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-010].\nArchive Section 011: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-011].\nArchive Section 012: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-012].\nArchive Section 013: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-013].\nArchive Section 014: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-014].\nArchive Section 015: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-015].\nArchive Section 016: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-016].\nArchive Section 017: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-017].\nArchive Section 018: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-018].\nArchive Section 019: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-019].\nArchive Section 020: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-020].\nArchive Section 021: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-021].\nArchive Section 022: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-022].\nArchive Section 023: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-023].\nArchive Section 024: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-024].\nArchive Section 025: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-025].\nArchive Section 026: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-026].\nArchive Section 027: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-027].\nArchive Section 028: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-028].\nArchive Section 029: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-029].\nArchive Section 030: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-030].\nArchive Section 031: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-031].\nArchive Section 032: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-032].\nArchive Section 033: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-033].\nArchive Section 034: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-034].\nArchive Section 035: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-035].\nArchive Section 036: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-036].\nArchive Section 037: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-037].\nArchive Section 038: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-038].\nArchive Section 039: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-039].\nArchive Section 040: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-040].\nArchive Section 041: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-041].\nArchive Section 042: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-042].\nArchive Section 043: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-043].\nArchive Section 044: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-044].\nArchive Section 045: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-045].\nArchive Section 046: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-046].\nArchive Section 047: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-047].\nArchive Section 048: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-048].\nArchive Section 049: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-049].\nArchive Section 050: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-050].\nArchive Section 051: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-051].\nArchive Section 052: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-052].\nArchive Section 053: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-053].\nArchive Section 054: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-054].\nArchive Section 055: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-055].\nArchive Section 056: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-056].\nArchive Section 057: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-057].\nArchive Section 058: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-058].\nArchive Section 059: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-059].\nArchive Section 060: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-060].\nArchive Section 061: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-061].\nArchive Section 062: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-062].\nArchive Section 063: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-063].\nArchive Section 064: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-064].\nArchive Section 065: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-065].\nArchive Section 066: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-066].\nArchive Section 067: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-067].\nArchive Section 068: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-068].\nArchive Section 069: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-069].\nArchive Section 070: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-070].\nArchive Section 071: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-071].\nArchive Section 072: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-072].\nArchive Section 073: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-073].\nArchive Section 074: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-074].\nArchive Section 075: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-075].\nArchive Section 076: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-076].\nArchive Section 077: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-077].\nArchive Section 078: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-078].\nArchive Section 079: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-079].\nArchive Section 080: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-080].\nArchive Section 081: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-081].\nArchive Section 082: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-082].\nArchive Section 083: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-083].\nArchive Section 084: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-084].\nArchive Section 085: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-085].\nArchive Section 086: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-086].\nArchive Section 087: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-087].\nArchive Section 088: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-088].\nArchive Section 089: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-089].\nArchive Section 090: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-090].\nArchive Section 091: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-091].\nArchive Section 092: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-092].\nArchive Section 093: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-093].\nArchive Section 094: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-094].\nArchive Section 095: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-095].\nArchive Section 096: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-096].\nArchive Section 097: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-097].\nArchive Section 098: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-098].\nArchive Section 099: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-099].\nArchive Section 100: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-100].\nArchive Section 101: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-101].\nArchive Section 102: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-102].\nArchive Section 103: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-103].\nArchive Section 104: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-104].\nArchive Section 105: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-105].\nArchive Section 106: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-106].\nArchive Section 107: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-107].\nArchive Section 108: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-108].\nArchive Section 109: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-109].\nArchive Section 110: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-110].\nArchive Section 111: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-111].\nArchive Section 112: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-112].\nArchive Section 113: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-113].\nArchive Section 114: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-114].\nArchive Section 115: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-115].\nWhat is the code for Registry Record [GAMMA]? Reply with the code only."
+          }
+        ],
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": true,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 3424,
+          "total_tokens": 3428,
+          "completion_tokens": 4
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 2,
+          "input_len": 3424,
+          "output_len": 4,
+          "step_output_len": 4,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "long_ctx_seed_1",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Registry Record [ALPHA] => Code: 7392-4185 | Status: ACTIVE\nRegistry Record [BETA] => Code: 5816-3942 | Status: VERIFIED\nRegistry Record [GAMMA] => Code: 9047-2618 | Status: LOCKED\nArchive Section 001: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-001].\nArchive Section 002: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-002].\nArchive Section 003: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-003].\nArchive Section 004: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-004].\nArchive Section 005: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-005].\nArchive Section 006: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-006].\nArchive Section 007: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-007].\nArchive Section 008: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-008].\nArchive Section 009: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-009].\nArchive Section 010: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-010].\nArchive Section 011: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-011].\nArchive Section 012: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-012].\nArchive Section 013: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-013].\nArchive Section 014: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-014].\nArchive Section 015: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-015].\nArchive Section 016: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-016].\nArchive Section 017: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-017].\nArchive Section 018: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-018].\nArchive Section 019: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-019].\nArchive Section 020: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-020].\nArchive Section 021: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-021].\nArchive Section 022: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-022].\nArchive Section 023: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-023].\nArchive Section 024: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-024].\nArchive Section 025: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-025].\nArchive Section 026: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-026].\nArchive Section 027: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-027].\nArchive Section 028: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-028].\nArchive Section 029: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-029].\nArchive Section 030: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-030].\nArchive Section 031: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-031].\nArchive Section 032: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-032].\nArchive Section 033: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-033].\nArchive Section 034: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-034].\nArchive Section 035: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-035].\nArchive Section 036: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-036].\nArchive Section 037: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-037].\nArchive Section 038: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-038].\nArchive Section 039: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-039].\nArchive Section 040: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-040].\nArchive Section 041: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-041].\nArchive Section 042: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-042].\nArchive Section 043: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-043].\nArchive Section 044: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-044].\nArchive Section 045: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-045].\nArchive Section 046: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-046].\nArchive Section 047: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-047].\nArchive Section 048: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-048].\nArchive Section 049: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-049].\nArchive Section 050: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-050].\nArchive Section 051: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-051].\nArchive Section 052: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-052].\nArchive Section 053: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-053].\nArchive Section 054: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-054].\nArchive Section 055: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-055].\nArchive Section 056: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-056].\nArchive Section 057: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-057].\nArchive Section 058: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-058].\nArchive Section 059: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-059].\nArchive Section 060: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-060].\nArchive Section 061: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-061].\nArchive Section 062: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-062].\nArchive Section 063: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-063].\nArchive Section 064: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-064].\nArchive Section 065: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-065].\nArchive Section 066: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-066].\nArchive Section 067: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-067].\nArchive Section 068: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-068].\nArchive Section 069: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-069].\nArchive Section 070: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-070].\nArchive Section 071: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-071].\nArchive Section 072: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-072].\nArchive Section 073: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-073].\nArchive Section 074: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-074].\nArchive Section 075: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-075].\nArchive Section 076: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-076].\nArchive Section 077: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-077].\nArchive Section 078: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-078].\nArchive Section 079: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-079].\nArchive Section 080: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-080].\nArchive Section 081: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-081].\nArchive Section 082: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-082].\nArchive Section 083: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-083].\nArchive Section 084: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-084].\nArchive Section 085: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-085].\nArchive Section 086: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-086].\nArchive Section 087: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-087].\nArchive Section 088: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-088].\nArchive Section 089: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-089].\nArchive Section 090: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-090].\nArchive Section 091: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-091].\nArchive Section 092: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-092].\nArchive Section 093: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-093].\nArchive Section 094: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-094].\nArchive Section 095: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-095].\nArchive Section 096: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-096].\nArchive Section 097: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-097].\nArchive Section 098: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-098].\nArchive Section 099: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-099].\nArchive Section 100: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-100].\nArchive Section 101: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-101].\nArchive Section 102: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-102].\nArchive Section 103: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-103].\nArchive Section 104: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-104].\nArchive Section 105: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-105].\nArchive Section 106: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-106].\nArchive Section 107: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-107].\nArchive Section 108: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-108].\nArchive Section 109: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-109].\nArchive Section 110: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-110].\nArchive Section 111: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-111].\nArchive Section 112: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-112].\nArchive Section 113: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-113].\nArchive Section 114: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-114].\nArchive Section 115: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-115].\nWhat is the code for Registry Record [GAMMA]? Reply with the code only."
+          }
+        ],
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": true,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 3424,
+          "total_tokens": 3428,
+          "completion_tokens": 4
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 2,
+          "input_len": 3424,
+          "output_len": 4,
+          "step_output_len": 4,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "long_ctx_seed_2",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Registry Record [ALPHA] => Code: 7392-4185 | Status: ACTIVE\nRegistry Record [BETA] => Code: 5816-3942 | Status: VERIFIED\nRegistry Record [GAMMA] => Code: 9047-2618 | Status: LOCKED\nArchive Section 001: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-001].\nArchive Section 002: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-002].\nArchive Section 003: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-003].\nArchive Section 004: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-004].\nArchive Section 005: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-005].\nArchive Section 006: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-006].\nArchive Section 007: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-007].\nArchive Section 008: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-008].\nArchive Section 009: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-009].\nArchive Section 010: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-010].\nArchive Section 011: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-011].\nArchive Section 012: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-012].\nArchive Section 013: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-013].\nArchive Section 014: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-014].\nArchive Section 015: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-015].\nArchive Section 016: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-016].\nArchive Section 017: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-017].\nArchive Section 018: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-018].\nArchive Section 019: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-019].\nArchive Section 020: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-020].\nArchive Section 021: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-021].\nArchive Section 022: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-022].\nArchive Section 023: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-023].\nArchive Section 024: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-024].\nArchive Section 025: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-025].\nArchive Section 026: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-026].\nArchive Section 027: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-027].\nArchive Section 028: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-028].\nArchive Section 029: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-029].\nArchive Section 030: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-030].\nArchive Section 031: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-031].\nArchive Section 032: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-032].\nArchive Section 033: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-033].\nArchive Section 034: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-034].\nArchive Section 035: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-035].\nArchive Section 036: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-036].\nArchive Section 037: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-037].\nArchive Section 038: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-038].\nArchive Section 039: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-039].\nArchive Section 040: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-040].\nArchive Section 041: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-041].\nArchive Section 042: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-042].\nArchive Section 043: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-043].\nArchive Section 044: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-044].\nArchive Section 045: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-045].\nArchive Section 046: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-046].\nArchive Section 047: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-047].\nArchive Section 048: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-048].\nArchive Section 049: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-049].\nArchive Section 050: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-050].\nArchive Section 051: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-051].\nArchive Section 052: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-052].\nArchive Section 053: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-053].\nArchive Section 054: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-054].\nArchive Section 055: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-055].\nArchive Section 056: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-056].\nArchive Section 057: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-057].\nArchive Section 058: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-058].\nArchive Section 059: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-059].\nArchive Section 060: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-060].\nArchive Section 061: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-061].\nArchive Section 062: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-062].\nArchive Section 063: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-063].\nArchive Section 064: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-064].\nArchive Section 065: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-065].\nArchive Section 066: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-066].\nArchive Section 067: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-067].\nArchive Section 068: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-068].\nArchive Section 069: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-069].\nArchive Section 070: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-070].\nArchive Section 071: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-071].\nArchive Section 072: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-072].\nArchive Section 073: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-073].\nArchive Section 074: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-074].\nArchive Section 075: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-075].\nArchive Section 076: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-076].\nArchive Section 077: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-077].\nArchive Section 078: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-078].\nArchive Section 079: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-079].\nArchive Section 080: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-080].\nArchive Section 081: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-081].\nArchive Section 082: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-082].\nArchive Section 083: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-083].\nArchive Section 084: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-084].\nArchive Section 085: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-085].\nArchive Section 086: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-086].\nArchive Section 087: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-087].\nArchive Section 088: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-088].\nArchive Section 089: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-089].\nArchive Section 090: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-090].\nArchive Section 091: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-091].\nArchive Section 092: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-092].\nArchive Section 093: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-093].\nArchive Section 094: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-094].\nArchive Section 095: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-095].\nArchive Section 096: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-096].\nArchive Section 097: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-097].\nArchive Section 098: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-098].\nArchive Section 099: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-099].\nArchive Section 100: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-100].\nArchive Section 101: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-101].\nArchive Section 102: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-102].\nArchive Section 103: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-103].\nArchive Section 104: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-104].\nArchive Section 105: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-105].\nArchive Section 106: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-106].\nArchive Section 107: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-107].\nArchive Section 108: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-108].\nArchive Section 109: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-109].\nArchive Section 110: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-110].\nArchive Section 111: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-111].\nArchive Section 112: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-112].\nArchive Section 113: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-113].\nArchive Section 114: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-114].\nArchive Section 115: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-115].\nWhat is the code for Registry Record [GAMMA]? Reply with the code only."
+          }
+        ],
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": true,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 3424,
+          "total_tokens": 3428,
+          "completion_tokens": 4
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 2,
+          "input_len": 3424,
+          "output_len": 4,
+          "step_output_len": 4,
+          "pd_sep": false,
+          "reuse_len": 0,
+          "local_reuse_len": 0,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "long_ctx_seed_3",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Registry Record [ALPHA] => Code: 7392-4185 | Status: ACTIVE\nRegistry Record [BETA] => Code: 5816-3942 | Status: VERIFIED\nRegistry Record [GAMMA] => Code: 9047-2618 | Status: LOCKED\nArchive Section 001: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-001].\nArchive Section 002: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-002].\nArchive Section 003: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-003].\nArchive Section 004: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-004].\nArchive Section 005: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-005].\nArchive Section 006: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-006].\nArchive Section 007: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-007].\nArchive Section 008: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-008].\nArchive Section 009: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-009].\nArchive Section 010: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-010].\nArchive Section 011: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-011].\nArchive Section 012: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-012].\nArchive Section 013: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-013].\nArchive Section 014: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-014].\nArchive Section 015: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-015].\nArchive Section 016: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-016].\nArchive Section 017: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-017].\nArchive Section 018: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-018].\nArchive Section 019: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-019].\nArchive Section 020: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-020].\nArchive Section 021: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-021].\nArchive Section 022: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-022].\nArchive Section 023: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-023].\nArchive Section 024: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-024].\nArchive Section 025: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-025].\nArchive Section 026: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-026].\nArchive Section 027: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-027].\nArchive Section 028: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-028].\nArchive Section 029: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-029].\nArchive Section 030: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-030].\nArchive Section 031: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-031].\nArchive Section 032: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-032].\nArchive Section 033: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-033].\nArchive Section 034: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-034].\nArchive Section 035: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-035].\nArchive Section 036: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-036].\nArchive Section 037: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-037].\nArchive Section 038: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-038].\nArchive Section 039: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-039].\nArchive Section 040: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-040].\nArchive Section 041: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-041].\nArchive Section 042: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-042].\nArchive Section 043: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-043].\nArchive Section 044: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-044].\nArchive Section 045: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-045].\nArchive Section 046: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-046].\nArchive Section 047: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-047].\nArchive Section 048: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-048].\nArchive Section 049: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-049].\nArchive Section 050: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-050].\nArchive Section 051: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-051].\nArchive Section 052: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-052].\nArchive Section 053: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-053].\nArchive Section 054: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-054].\nArchive Section 055: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-055].\nArchive Section 056: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-056].\nArchive Section 057: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-057].\nArchive Section 058: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-058].\nArchive Section 059: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-059].\nArchive Section 060: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-060].\nArchive Section 061: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-061].\nArchive Section 062: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-062].\nArchive Section 063: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-063].\nArchive Section 064: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-064].\nArchive Section 065: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-065].\nArchive Section 066: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-066].\nArchive Section 067: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-067].\nArchive Section 068: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-068].\nArchive Section 069: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-069].\nArchive Section 070: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-070].\nArchive Section 071: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-071].\nArchive Section 072: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-072].\nArchive Section 073: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-073].\nArchive Section 074: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-074].\nArchive Section 075: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-075].\nArchive Section 076: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-076].\nArchive Section 077: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-077].\nArchive Section 078: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-078].\nArchive Section 079: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-079].\nArchive Section 080: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-080].\nArchive Section 081: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-081].\nArchive Section 082: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-082].\nArchive Section 083: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-083].\nArchive Section 084: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-084].\nArchive Section 085: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-085].\nArchive Section 086: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-086].\nArchive Section 087: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-087].\nArchive Section 088: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-088].\nArchive Section 089: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-089].\nArchive Section 090: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-090].\nArchive Section 091: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-091].\nArchive Section 092: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-092].\nArchive Section 093: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-093].\nArchive Section 094: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-094].\nArchive Section 095: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-095].\nArchive Section 096: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-096].\nArchive Section 097: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-097].\nArchive Section 098: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-098].\nArchive Section 099: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-099].\nArchive Section 100: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-100].\nArchive Section 101: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-101].\nArchive Section 102: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-102].\nArchive Section 103: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-103].\nArchive Section 104: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-104].\nArchive Section 105: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-105].\nArchive Section 106: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-106].\nArchive Section 107: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-107].\nArchive Section 108: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-108].\nArchive Section 109: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-109].\nArchive Section 110: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-110].\nArchive Section 111: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-111].\nArchive Section 112: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-112].\nArchive Section 113: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-113].\nArchive Section 114: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-114].\nArchive Section 115: Hybrid sparse indexer and sliding-window KV rings preserve deterministic prefix state across blocks [MARKER-115].\nWhat is the code for Registry Record [ALPHA]? Reply with the code only."
+          }
+        ],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "top_k": 1,
+        "stream": false,
+        "aux_info": true,
+        "extra_configs": {
+          "reuse_cache": true,
+          "do_sample": false
+        },
+        "reasoning_effort": "none"
+      },
+      "result": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "partial": false,
+              "reasoning_content": "The user asks for code for Registry Record [ALPHA]. In the"
+            },
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 3424,
+          "total_tokens": 3440,
+          "completion_tokens": 16,
+          "prompt_tokens_details": {
+            "audio_tokens": null,
+            "cached_tokens": 3392,
+            "image_tokens": null,
+            "video_tokens": null
+          }
+        },
+        "id": "chat-",
+        "object": "chat.completion",
+        "model": "",
+        "aux_info": {
+          "iter_count": 5,
+          "input_len": 3424,
+          "output_len": 16,
+          "step_output_len": 16,
+          "pd_sep": false,
+          "reuse_len": 3392,
+          "local_reuse_len": 3392,
+          "remote_reuse_len": 0,
+          "memory_reuse_len": 0,
+          "disk_reuse_len": 0,
+          "prefill_total_reuse_len": 0,
+          "prefill_local_reuse_len": 0,
+          "prefill_remote_reuse_len": 0,
+          "prefill_memory_reuse_len": 0,
+          "prefill_disk_reuse_len": 0,
+          "decode_total_reuse_len": 0,
+          "decode_local_reuse_len": 0,
+          "decode_remote_reuse_len": 0,
+          "decode_memory_reuse_len": 0,
+          "decode_disk_reuse_len": 0,
+          "multimodal_lengths": {}
+        }
+      },
+      "case_name": "long_ctx_warm_hit",
+      "compare_config": {
+        "aux_info_health_check": {
+          "min_output_len": 1,
+          "min_reuse_len": 1
+        }
+      }
+    },
+    {
+      "query": {
+        "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is the square root of 144?<|end_message|>",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0,
+          "do_sample": false,
+          "reuse_cache": false,
+          "aux_info": true,
+          "return_incremental": true
+        },
+        "yield_generator": true
+      },
+      "result": {
+        "response": "<|message_model|><|content_thinking|>The user asks a simple math question: square root of 144.",
+        "finished": true,
+        "aux_info": {
+          "input_len": 22,
+          "output_len": 16,
+          "reuse_len": 0,
+          "iter_count": 5,
+          "pd_sep": false,
+          "iter_count_tolerance": 2
+        }
+      },
+      "endpoint": "/",
+      "case_name": "raw_stream_incremental"
+    },
+    {
+      "endpoint": "/rtp_llm/cache_status",
+      "case_name": "cache_status",
+      "query": {
+        "latest_cache_version": -1
+      },
+      "result": {
+        "block_size": 64,
+        "version": 52
+      }
+    }
+  ]
+}

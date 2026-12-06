@@ -17,7 +17,7 @@ from rtp_llm.config.quant_config import (
 )
 from rtp_llm.model_loader.attn_weight import AttnConfig
 from rtp_llm.model_loader.ffn_weight import FfnConfig, FfnWeight
-from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
+from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -36,7 +36,6 @@ from rtp_llm.utils.model_weight import (
     ones,
     tolerate_failed,
 )
-from rtp_llm.utils.weight_type import WEIGHT_TYPE
 
 if TYPE_CHECKING:
     from rtp_llm.config.kv_cache_config import KVCacheConfig
@@ -900,6 +899,7 @@ class ModelDeployWeightInfo:
         exported_device: Optional[Any] = None,
         force_cpu_load_weights: bool = False,
         moe_pure_tp_preshard: bool = False,
+        repeat_layer_weights: bool = False,
     ):
         merge_lora = False
 
@@ -964,6 +964,7 @@ class ModelDeployWeightInfo:
             use_swizzleA=self._use_swizzleA,
             force_cpu_load_weights=force_cpu_load_weights,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
+            repeat_layer_weights=repeat_layer_weights,
         )
         return load_config
 

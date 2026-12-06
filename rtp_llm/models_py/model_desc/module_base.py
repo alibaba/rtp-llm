@@ -17,6 +17,12 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
     CanonicalHiddenHook,
     CaptureContext,
 )
+from rtp_llm.models_py.model_desc.post_layers import (
+    PostLayerOutputs,
+    execute_post_layers,
+    finalize_logits,
+    project_lm_head,
+)
 from rtp_llm.models_py.modules import AttnImplFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
 from rtp_llm.ops.compute_ops import (
@@ -29,6 +35,7 @@ from rtp_llm.utils.model_weight import W
 
 
 class GptModelBase(nn.Module):
+    custom_output_handler: Any = None
     def __init__(
         self,
         config: ModelConfig,
@@ -71,6 +78,9 @@ class GptModelBase(nn.Module):
         self._decode_gate = None
         self._dynamic_decode_enabled = False
         self.decode_backend_plan = {}
+        self._lm_head_kernel: Optional[torch.Tensor] = None
+        self._lm_head_scales: Optional[torch.Tensor] = None
+        self._lm_head_resolved: bool = False
 
     def set_decode_backend_gate(self, names) -> None:
         from rtp_llm.models_py.modules.factory.attention.attn_factory import (
@@ -147,6 +157,7 @@ class GptModelBase(nn.Module):
         raise NotImplementedError(f"{type(self).__name__} does not support EPLB")
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
+        self._cache_lm_head_from_weight()
         self.kv_cache = init_resource.kv_cache
         if self.kv_cache is not None:
             num_layers = self.kv_cache.layer_count
@@ -376,6 +387,123 @@ class GptModelBase(nn.Module):
                 f"{hidden.shape[0]} captured rows"
             )
         return hidden[:num_tokens]
+
+    def _cache_lm_head_from_weight(self) -> None:
+        try:
+            weight = self.weight
+        except AttributeError:
+            weight = None
+        if weight is None:
+            return
+        self._lm_head_kernel = None
+        self._lm_head_scales = None
+        self._lm_head_resolved = False
+        try:
+            get_optional = weight.get_global_weight_or_none
+        except AttributeError:
+            get_optional = None
+        if not callable(get_optional):
+            return
+        kernel = get_optional(W.lm_head)
+        if kernel is None:
+            return
+        scales = get_optional(W.lm_head_s)
+        self._lm_head_kernel = kernel
+        self._lm_head_scales = scales
+        self._lm_head_resolved = True
+
+    def _resolve_lm_head(self) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if not self._lm_head_resolved:
+            try:
+                weight = self.weight
+            except AttributeError:
+                weight = None
+            if weight is None:
+                raise RuntimeError(
+                    f"{type(self).__name__} cannot resolve {W.lm_head}: "
+                    "self.weight was released before LM head was cached"
+                )
+            kernel = weight.get_global_weight(W.lm_head)
+            scales = weight.get_global_weight_or_none(W.lm_head_s)
+            self._lm_head_kernel = kernel
+            self._lm_head_scales = scales
+            self._lm_head_resolved = True
+        assert self._lm_head_kernel is not None
+        return self._lm_head_kernel, self._lm_head_scales
+
+    def _tp_size(self) -> int:
+        if self.parallelism_config is None:
+            return 1
+        return max(int(self.parallelism_config.tp_size or 1), 1)
+
+    def _output_vocab_layout(self) -> tuple[int, int]:
+        output_vocab_ids = self.config.output_vocab_ids or ()
+        output_vocab_size = len(output_vocab_ids)
+        output_vocab_padded_size = (
+            int(self.config.output_vocab_padded_size or 0)
+            if output_vocab_size > 0
+            else 0
+        )
+        return output_vocab_size, output_vocab_padded_size
+
+    def _project_lm_head(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        kernel, scales = self._resolve_lm_head()
+        output_vocab_size, output_vocab_padded_size = self._output_vocab_layout()
+        return project_lm_head(
+            last_hidden,
+            kernel,
+            scales,
+            tp_size=self._tp_size(),
+            output_vocab_size=output_vocab_size,
+            output_vocab_padded_size=output_vocab_padded_size,
+            output=output,
+        )
+
+    def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Hook for subclasses to transform rank-local FP32 logits before TP gather."""
+        return logits
+
+    def _finalize_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        output_vocab_size, output_vocab_padded_size = self._output_vocab_layout()
+        return finalize_logits(
+            logits,
+            tp_size=self._tp_size(),
+            output_vocab_size=output_vocab_size,
+            output_vocab_padded_size=output_vocab_padded_size,
+        )
+
+    def forward_post_layers(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Compute LM-head logits, apply model postprocess, gather TP shards, and trim vocab."""
+        logits = self._project_lm_head(last_hidden, output=output)
+        logits = self._post_process_local_logits(logits)
+        return self._finalize_logits(logits)
+
+    def run_post_layers(
+        self,
+        hidden: torch.Tensor,
+        lm_output_indexes: Optional[torch.Tensor] = None,
+        need_all_logits: bool = False,
+        custom_output_indexes: Optional[torch.Tensor] = None,
+        custom_output_dtype: Optional[torch.dtype] = None,
+        check_nan: bool = False,
+        proposal_output: Optional[torch.Tensor] = None,
+    ) -> PostLayerOutputs:
+        """Run full post-layer selection, LM head, optional custom output, and NaN check."""
+        return execute_post_layers(
+            hidden,
+            self.forward_post_layers,
+            lm_output_indexes=lm_output_indexes,
+            need_all_logits=need_all_logits,
+            custom_output_handler=self.custom_output_handler,
+            custom_output_indexes=custom_output_indexes,
+            custom_output_dtype=custom_output_dtype,
+            check_nan=check_nan,
+            proposal_output=proposal_output,
+        )
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         raise NotImplementedError("forward method must be implemented in subclass")
